@@ -154,7 +154,7 @@ jobs:
           $extracted = Join-Path $env:RUNNER_TEMP 'portable-check'
           Expand-Archive -LiteralPath $zip -DestinationPath $extracted
           $app = Join-Path $extracted 'SCAN-MONITOR-Windows-x64'
-          $node = (Get-Command node -CommandType Application).Source
+          $node = Get-Command node.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source
           # The harness uses the absolute Node path. The simulator gets only Windows paths.
           $env:Path = "$env:SystemRoot/System32;$env:SystemRoot"
           & $node tools/check_public_sample.mjs (Join-Path $app 'gx3sim.exe') (Join-Path $app 'samples/contact-coil.gx3') (Join-Path $app 'ui')
