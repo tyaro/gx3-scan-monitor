@@ -406,6 +406,22 @@ impl ScanRunner {
         Ok(self.committed_values(ranges))
     }
 
+    /// Read one saved scalar label from the same successful END as device watches.
+    pub fn observe_label_end(&self, operand: &str, kind: &str) -> Result<serde_json::Value> {
+        if self.engine.state.number == 0 || self.io.lock()?.stopped {
+            return Err("参照できる確定ENDがありません".into());
+        }
+        let arg = crate::memory::Arg::parse(operand, kind, true)?;
+        use crate::memory::Scalar;
+        match self.engine.state.memory.read(&arg)? {
+            Scalar::Bool(value) => Ok(serde_json::json!(value)),
+            Scalar::Int(value) => Ok(serde_json::json!(value)),
+            Scalar::Float(value) => Ok(serde_json::json!(value.as_f64())),
+            Scalar::LongReal(value) if value.is_finite() => Ok(serde_json::json!(value)),
+            _ => Err("有限値でないため表示できません".into()),
+        }
+    }
+
     /// Run a scan with deterministic hooks outside the client lock.
     pub fn scan_with(
         &mut self,

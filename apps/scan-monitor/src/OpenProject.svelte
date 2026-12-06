@@ -1,8 +1,7 @@
 <script>
-  let { disabled, uploading, idle, onopen } = $props();
+  let { disabled, uploading, idle, onopen, expanded = $bindable(false) } = $props();
   let projectFiles = $state(), treeFiles = $state(), equipmentFiles = $state();
-  let period = $state(10), initial = $state('zero'), watch = $state('');
-  let expanded = $state(false);
+  let period = $state(10), initial = $state('zero'), watch = $state(''), manual = $state('');
 
   $effect(() => { if (idle) expanded = true; });
 
@@ -17,6 +16,7 @@
     data.append('initial', initial);
     const devices = watch.trim().split(/[,\s]+/).filter(Boolean);
     if (devices.length) data.append('watch', [...new Set(devices)].join(','));
+    if (manual.trim()) data.append('manual', manual.trim());
     onopen(data);
   }
 </script>
@@ -34,8 +34,12 @@
         <option value="latch+labels">ラッチ＋ラベル</option>
       </select>
     </label>
-    <label>監視点（任意）<input bind:value={watch} placeholder="X58, X59, Y71" aria-describedby="watch-hint"></label>
-    <small id="watch-hint">複数の番地はカンマまたは空白で区切ります。</small>
+    <details class="equipment-settings">
+      <summary>監視・手動入力（任意）</summary>
+      <label>ウォッチの初期登録<input bind:value={watch} placeholder="X58, X59, Y71"></label>
+      <label>手動入力を許可する番地<input bind:value={manual} placeholder="M0, D100:E"></label>
+      <small>複数の番地はカンマまたは空白で区切ります。</small>
+    </details>
     <details class="equipment-settings">
       <summary>設備シミュレーション（任意）</summary>
       <label>設備設定ファイル<input type="file" accept=".json" bind:files={equipmentFiles}></label>

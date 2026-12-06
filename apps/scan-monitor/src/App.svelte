@@ -5,6 +5,7 @@
   import ActionButton from './ActionButton.svelte';
   import DockWorkspace from './DockWorkspace.svelte';
   import DeviceMonitor from './DeviceMonitor.svelte';
+  import WatchList from './WatchList.svelte';
   import { desktop, downloadFile } from './desktop.js';
   import DraftEditor from './DraftEditor.svelte';
   import EndHistory from './EndHistory.svelte';
@@ -32,6 +33,7 @@
   const runUrl = '/api/v1/runs/1';
   const ladderOverview = 'ladder-overview';
   const tagFbInventory = 'tag-fb-inventory';
+  const deviceDocument = 'device-monitor';
   const labels = { idle: '原本未選択', viewable: '閲覧可能', loading: '読込中', unavailable: '試走不可', paused: '一時停止', running: '連続運転', failed: 'エラー停止' };
   let project = $state(null), layout = $state(null), run = $state(null);
   let fanPanel = $state(false), fanDraft = $state(null), fanPick = $state(null);
@@ -71,7 +73,8 @@
     if (index < 0) return null;
     return replayAt(call, index, sheet.fc_trace, call.events[index].circuit, sheet.trace_aliases);
   });
-  let documents = $state([]), activeDocument = $state(null), documentPane = $state();
+  let documents = $state([]), activeDocument = $state(deviceDocument), documentPane = $state();
+  let dock = $state(), projectPickerOpen = $state(false), stateMenuOpen = $state(false);
   let documentsInitialized = false;
   const loadedSheets = new Map();
   const documentScroll = new Map();
@@ -96,23 +99,23 @@
   const displayEnd = $derived(historyPick ? (displayedHistory?.end ?? null) : (run?.end ?? null));
   const points = $derived(new Map((historyPick ? displayedHistory?.points ?? []
     : [...(run?.frame?.points ?? []), ...(currentSheetFrame?.points ?? [])]).map(point => [point.name, point])));
-  const names = $derived([...new Set([...(sheet ? sheet.devices ?? [] : layout?.devices ?? []),
-    ...(sheet ? project?.watch ?? [] : points.keys()), ...(run?.manual_inputs ?? [])])]);
   const deviceEndpoint = $derived(activeId != null && run?.generation != null && run.project_id === activeId
     ? '/api/v1/projects/' + activeId + '/devices/' + run.generation : undefined);
+  const watchEndpoint = $derived(connected && !stopped && deviceEndpoint
+    ? '/api/v1/projects/' + activeId + '/watch/' + run.generation : undefined);
   const inputs = $derived((run?.manual_inputs ?? []).filter(name => name !== project?.equipment_fan?.control));
   const canReserveInputs = $derived(paused || run?.state === 'running' && Boolean(project?.equipment_fan?.control));
   const blocks = $derived(Map.groupBy(project?.blocks ?? [], block => block.program_position));
   const documentLabels = $derived(new Map((project?.blocks ?? []).flatMap(block =>
     (block.sheets ?? []).map(item => [item.id, { short: `${block.block_name ?? '本文'} · ${item.language} ${item.position}`,
       full: item.title }]))));
-  const tabs = $derived(documents.map(document => ({
+  const tabs = $derived([...documents.map(document => ({
     id: document.id,
     label: documents.some(other => other.id !== document.id && other.label === document.label)
       ? document.title : document.label,
     closable: true,
     dirty: Boolean(dirtyDraft(sheetDrafts.get(documentDraftKey(document.id))))
-  })));
+  })), { id:deviceDocument, label:'デバイスモニタ', closable:false }]);
   const limits = { u16: [0, 65535], i16: [-32768, 32767], i32: [-2147483648, 2147483647] };
   const reading = value => value === true ? 'ON' : value === false ? 'OFF' : value ?? '—';
   const analogFormat = new Intl.NumberFormat('ja-JP', {maximumFractionDigits: 3});
@@ -229,7 +232,7 @@
     project = layout = run = null;
     sheet = selectedSheet = null;
     documents = [];
-    activeDocument = null;
+    activeDocument = deviceDocument;
     documentsInitialized = false;
     loadedSheets.clear();
     documentScroll.clear();
@@ -274,9 +277,10 @@
             Object.hasOwn(next.watch_sheets, linkedDevice) ? next.watch_sheets[linkedDevice] : null;
           if (!documentsInitialized) {
             documentsInitialized = true;
+            if (next.readiness === 'ready') projectPickerOpen = false;
             if (linkedSheet) openSheet(linkedSheet);
-            else if (layout?.rungs?.length) openLadder();
             else if (next.default_sheet) openSheet(next.default_sheet);
+            else if (layout?.rungs?.length) openLadder();
           }
         }
       }
@@ -360,7 +364,7 @@
     documentScroll.delete(id);
     loadedSheets.delete(id);
     documents = documents.filter(item => item.id !== id);
-    if (activeDocument === id) selectDocument(null);
+    if (activeDocument === id) selectDocument(documents.at(-1)?.id ?? deviceDocument);
   }
 
   function restoreScroll(node, id) {
@@ -378,10 +382,10 @@
 
   async function selectDocument(id) {
     const owner = project;
-    if (!owner || (activeDocument === id && !sheetError)) return;
+    if ((!owner && id !== deviceDocument) || (activeDocument === id && !sheetError)) return;
     const request = ++sheetRequest;
     activeDocument = id;
-    selectedSheet = id === ladderOverview || id === tagFbInventory ? null : id;
+    selectedSheet = documentLabels.has(id) ? id : null;
     sheet = loadedSheets.get(id) ?? null;
     sheetError = '';
     watchError = '';
@@ -603,11 +607,13 @@
   let statePicker;
   let pickerGeneration;
   function pickCheckpoint() {
+    stateMenuOpen = false;
     pickerGeneration = run.generation;
     statePicker.click();
   }
 
   async function checkpoint(file, exitAfterSave = false) {
+    stateMenuOpen = false;
     if (locked) return;
     if (file && pickerGeneration !== run.generation) {
       notice = '実行世代が変わりました。状態ファイルを選び直してください。';
@@ -666,6 +672,11 @@
     } catch (error) { notice = error.message; }
     finally { busy = false; }
   }
+
+  function showProjectPicker() {
+    dock?.showPane('project');
+    projectPickerOpen = true;
+  }
 </script>
 
 {#if desktop}<ConfirmHost store={confirmations}/>{/if}
@@ -674,20 +685,38 @@
   <header class="run-header">
     <section class="control compact-control" aria-label="スキャン操作">
       <div class="run-project">
-        <strong>SCAN-monitor</strong>
+        <ActionButton action="open" label="原本を開く" disabled={stopped || run?.state === 'running' || Boolean(project?.slmp_address)} onclick={showProjectPicker}/>
+        <details class="command-menu" bind:open={stateMenuOpen}>
+          <summary>状態ファイル</summary>
+          <div>
+            <button disabled={locked || !paused || !run?.checkpoint_available} onclick={() => checkpoint(null)}>保存</button>
+            <button disabled={locked || (!paused && run?.state !== 'failed')} onclick={pickCheckpoint}>保存した状態から再開</button>
+            {#if project?.checkpoint_destination}
+              <button disabled={locked || !paused || !run?.checkpoint_available} onclick={() => checkpoint(null, true)}>保存して終了</button>
+            {/if}
+          </div>
+        </details>
+        <input type="file" hidden accept=".gx3state" bind:this={statePicker} onchange={event => {
+          const file = event.currentTarget.files[0];
+          event.currentTarget.value = '';
+          if (file) checkpoint(file);
+        }}>
+        <ActionButton action="devices" label="デバイスモニタを表示" onclick={() => {
+          selectDocument(deviceDocument);
+          dock?.showPane('circuit');
+        }}/>
         {#if project?.name}<span title={project.name}>{project.name}</span>{/if}
         <StatusBadge label={stopped ? '終了' : project?.readiness === 'viewable' ? '閲覧可能' : labels[run?.state] ?? '接続中'} variant={run?.state === 'running' ? 'success' : run?.diagnostic ? 'danger' : 'neutral'} />
       </div>
-      <div class="metrics">
+      {#if run?.scan_ms != null}<div class="metrics">
         <div><small title="最後に処理が完了したスキャン番号">最新スキャン</small><b>{run?.end ?? '—'}</b></div>
         <div><small>仮想時刻</small><b>{run?.frame ? run.frame.virtual_time_ns / 1000000 + ' ms' : '—'}</b></div>
         <div><small>スキャン周期</small><b>{run?.scan_ms != null ? run.scan_ms + ' ms' : '—'}</b></div>
-        <div><small>実行世代</small><b>{run?.generation ?? '—'}</b></div>
         {#if project?.slmp_address}
           <div><small>SLMP接続先</small><b>{project.slmp_address}</b></div>
           <div><small>適用済み書込み番号</small><b>{run?.frame?.applied_through ?? '—'}</b></div>
         {/if}
-      </div>
+      </div>{/if}
       <div class="actions" role="group" aria-label="試走操作">
         <ActionButton action="step" label="1回送り" primary disabled={locked || !paused} onclick={() => command('step')}/>
         {#if run?.state === 'running'}
@@ -699,7 +728,10 @@
             title="ラッチ値を引き継ぎ、スキャンを最初から始めます"
             onclick={() => command('restart')}>CPU再起動</button>
         {/if}
-        {#if !stopped}<StFbTransfer/>{/if}
+        {#if !stopped}
+          <details class="command-menu"><summary>ツール</summary><div><StFbTransfer/></div></details>
+          {#if !desktop}<button type="button" onclick={shutdown} disabled={busy || uploading}>試走を終了</button>{/if}
+        {/if}
       </div>
     </section>
     {#if stopped}<p role="status">アプリを終了しました。</p>{/if}
@@ -714,8 +746,8 @@
       </details>
     {/if}
   </header>
-  <DockWorkspace project={projectPane} circuit={circuitPane} monitor={watchPane} devices={devicePane} input={inputPane}
-    history={historyPane} properties={propertiesPane} titles={{ circuit: '文書', history: 'スキャン履歴' }}/>
+  <DockWorkspace bind:this={dock} project={projectPane} circuit={circuitPane} monitor={watchPane} input={inputPane}
+    history={historyPane} properties={propertiesPane} titles={{ circuit: '文書', monitor: 'ウォッチリスト', history: 'スキャン履歴' }}/>
 </main>
 
 {#snippet projectPane(revealDocument)}
@@ -724,7 +756,7 @@
       <small>SLMP試走の原本を切り替えるにはホストを再起動してください。</small>
     {:else}
       <OpenProject disabled={!connected || uploading || busy || stopped || run?.state === 'running'}
-        {uploading} idle={project?.readiness === 'idle'} onopen={openProject}/>
+        {uploading} idle={project?.readiness === 'idle'} bind:expanded={projectPickerOpen} onopen={openProject}/>
     {/if}
     {#if uploadError}<p role="alert">{uploadError}</p>{/if}
     {#if run?.state === 'running'}<small>原本を切り替えるには一時停止してください。</small>{/if}
@@ -741,7 +773,8 @@
       <details class="tree" open={entries.some(block => block.sheets?.some(item => item.id === selectedSheet))}>
         <summary>{entries[0].program_name ?? 'プログラム ' + position}</summary>
         <ul>{#each entries as block (block.block_position)}
-          <li>{block.block_name ?? 'ブロック ' + block.block_position}
+          <li class:single-block={entries.length === 1 && block.block_name === block.program_name}>
+            {#if entries.length !== 1 || block.block_name !== block.program_name}{block.block_name ?? 'ブロック ' + block.block_position}{/if}
             {#if block.sheets?.length}<ul class="sheet-list">
               {#each block.sheets as item (item.id)}
                 <li><button aria-current={item.id === selectedSheet ? 'true' : undefined}
@@ -760,34 +793,11 @@
         {#if project.tree_sha256}<small>補助ツリー SHA-256</small><code>{project.tree_sha256}</code>{/if}
       </details>
     {/if}
-    <details>
-      <summary>状態ファイル</summary>
-      <small>再開するには、保存時と同じ原本と試走設定を開いてください。</small>
-      <button disabled={locked || !paused || !run?.checkpoint_available}
-        onclick={() => checkpoint(null)}>状態ファイルを保存</button>
-      <input type="file" hidden accept=".gx3state" bind:this={statePicker} onchange={event => {
-        const file = event.currentTarget.files[0];
-        event.currentTarget.value = '';
-        if (file) checkpoint(file);
-      }}>
-      <button disabled={locked || (!paused && run?.state !== 'failed')} onclick={pickCheckpoint}>保存した状態から再開</button>
-      {#if project?.checkpoint_destination}
-        <button disabled={locked || !paused || !run?.checkpoint_available}
-          onclick={() => checkpoint(null, true)}>状態を保存して終了</button>
-      {/if}
-    </details>
-    <button class="exit" disabled={busy || uploading || stopped} onclick={shutdown}>アプリ終了</button>
   </section>
 {/snippet}
 
 {#snippet circuitPane()}
   <div class="document-workspace" role="region" aria-label="プログラム文書" tabindex="-1" bind:this={documentPane}>
-    {#if fanPanel}
-      <FanSetup bind:draft={fanDraft} bind:pickRole={fanPick} onclose={toggleFanPanel}/>
-    {/if}
-    {#if valvePanel}
-      <ValveSetup model={project?.equipment_valve} onclose={() => valvePanel = false}/>
-    {/if}
     <div class="document-tabs">
       {#if (historyPick && tabs.length && !currentDraft?.editing) || (sheet && !sheet.read_error && !currentDraft?.editing) ||
         activeDocument === ladderOverview && layout?.rungs?.length}
@@ -808,30 +818,36 @@
           {/if}
         </div>
       {/if}
-      <Tabs {tabs} label="開いている文書" value={activeDocument ?? undefined} onchange={selectDocument}
-        activation="manual" confirmClose={confirmDocumentClose} onclose={closeDocument}
+      <Tabs {tabs} label="開いている文書" value={activeDocument} onchange={selectDocument}
+        activation="manual" keepMounted confirmClose={confirmDocumentClose} onclose={closeDocument}
         emptyFocus={() => documentPane}>
         {#snippet panel(id)}
-          {#if id === activeDocument}
-            {#if sheetLoading}
-              <p class="pane" role="status">シートを読み込み中…</p>
-            {:else if sheetError}
-              <div class="pane"><p role="alert">{sheetError}</p><button onclick={() => selectDocument(id)}>再試行</button></div>
-            {:else}
-              <div class="document-viewport" use:restoreScroll={id}>
-                {@render circuitDocument()}
-              </div>
-            {/if}
+          {#if id === deviceDocument}
+            <DeviceMonitor active={id === activeDocument && connected && !stopped} endpoint={deviceEndpoint} end={run?.end}/>
+          {:else if id === activeDocument}
+            <div class="document-content">
+              {#if fanPanel}<FanSetup bind:draft={fanDraft} bind:pickRole={fanPick} onclose={toggleFanPanel}/>{/if}
+              {#if valvePanel}<ValveSetup model={project?.equipment_valve} onclose={() => valvePanel = false}/>{/if}
+              {#if sheetLoading}
+                <p class="pane" role="status">シートを読み込み中…</p>
+              {:else if sheetError}
+                <div class="pane"><p role="alert">{sheetError}</p><button onclick={() => selectDocument(id)}>再試行</button></div>
+              {:else}
+                <div class="document-viewport" use:restoreScroll={id}>
+                  {@render circuitDocument()}
+                </div>
+              {/if}
+            </div>
           {/if}
         {/snippet}
       </Tabs>
-      {#if !tabs.length}<p class="pane document-empty">プロジェクトツリーから本文を開いてください。</p>{/if}
     </div>
   </div>
 {/snippet}
 
 {#snippet circuitDocument()}
   <section class="pane circuit-pane" aria-label={sheet?.title ?? '監視回路一覧'}>
+    {#if watchError && !historyPick}<p role="alert">{watchError}</p>{/if}
     {#if sheet}
       {#if sheet.read_error}
         <p role="alert">{sheet.read_error}</p>
@@ -890,7 +906,6 @@
     {#if sheet}
       {#if sheet.source}
         <details><summary>保存参照</summary>
-          <small>{sheet.title}</small>
           <small>{sheet.language}本文</small><code>{sheet.source.body_member}</code>
           {#if sheet.source.row_id}<small>先頭の行ID</small><code>{sheet.source.row_id}</code>{/if}
           {#if sheet.source.mil_member}<small>MIL</small><code>{sheet.source.mil_member}</code>{/if}
@@ -902,26 +917,15 @@
           <ul>{#each sheet.diagnostics as diagnostic}<li>{diagnostic}</li>{/each}</ul>
         </details>
       {/if}
-    {:else}
-      <p>本文の文書を開くと保存参照を確認できます。</p>
     {/if}
   </section>
 {/snippet}
 
-{#snippet devicePane(visible)}
-  <DeviceMonitor active={visible && connected && !stopped} endpoint={deviceEndpoint} end={run?.end}/>
-{/snippet}
-
-{#snippet watchPane()}
-  <section class="pane monitor-pane">
-    <h2>監視点</h2>
-    {#if currentDraft?.editing}<small>試走中の原本の値</small>{/if}
-    {#if historyPick}<small>スキャン {historyPick.end} の監視値</small>
-    {:else if watchError}<p role="alert">{watchError}</p>{/if}
-    {#if names.length}<table><thead><tr><th>デバイス</th><th>値</th></tr></thead>
-      <tbody>{#each names as name}<tr><td>{name}</td><td>{points.get(name)?.reason ?? reading(points.get(name)?.value)}</td></tr>{/each}</tbody></table>
-    {:else}<p>スキャンの完了を待っています。</p>{/if}
-  </section>
+{#snippet watchPane(_revealDocument, visible)}
+  <WatchList projectKey={project?.sha256 ?? (project?.readiness === 'ready' ? String(activeId) : null)}
+    seed={project?.watch ?? []} endpoint={visible ? watchEndpoint : undefined} cursor={run?.cursor}
+    writable={run?.manual_input_types ?? {}} canWrite={!locked && paused && !historyPick}
+    onwrite={(name, value) => command('reserve', [{ name, value }])}/>
 {/snippet}
 
 {#snippet inputPane()}

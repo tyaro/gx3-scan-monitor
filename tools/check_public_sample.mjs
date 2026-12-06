@@ -101,6 +101,20 @@ try {
     await send('reserve', [{ name: 'M0', value: true }]);
     const run = await send('step');
     assert.deepEqual(snapshot(run), [1, 200_000_000, true, true]);
+    const projectPath = `/api/v1/projects/${run.project_id}`;
+    const watch = await (await post(`${projectPath}/watch/${run.generation}`, [
+      { name: 'M0', kind: 'auto' },
+      { name: 'D0', kind: 'signed_word' },
+      { name: 'D0', kind: 'dword' },
+      { name: 'D0', kind: 'real' },
+      { name: 'missingLabel', kind: 'auto' },
+    ])).json();
+    assert.equal(watch.cursor, run.cursor);
+    assert.deepEqual(watch.points.slice(0, 4).map(({ type, value }) => [type, value]),
+      [['bool', true], ['i16', 0], ['u32', 0], ['f32', 0]]);
+    assert.ok(watch.points[4].reason);
+    const span = await (await request(`${projectPath}/devices/${run.generation}/X0/2/bit`)).json();
+    assert.deepEqual(span.points.map(({ name, type }) => [name, type]), [['X0', 'bool'], ['X1', 'bool']]);
     const saved = await post(`${runPath}/checkpoint`, {
       generation: run.generation,
       expected_cursor: run.cursor,

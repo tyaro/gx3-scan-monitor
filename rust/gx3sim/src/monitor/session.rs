@@ -289,6 +289,7 @@ pub(crate) struct Session {
     timing: bool,
     end_digests: bool,
     device_limits: BTreeMap<String, u32>,
+    watch_labels: Option<gx3sim_reader::input_labels::InputLabels>,
     pub(super) fan: Option<Fan>,
     pub(super) valve: Option<super::valve::Valve>,
     pub(super) sample_controls: bool,
@@ -340,6 +341,7 @@ impl Session {
             timing,
             end_digests,
             device_limits: BTreeMap::new(),
+            watch_labels: None,
             fan: None,
             valve: None,
             sample_controls: false,
@@ -347,7 +349,62 @@ impl Session {
     }
 
     pub(super) fn load_device_limits(&mut self, path: &std::path::Path) {
-        self.device_limits = device_monitor::limits(path, &self.doc.source.sha256);
+        if let Some(archive) = gx3sim_reader::archive::Archive::open(path)
+            .ok()
+            .filter(|archive| archive.sha256() == self.doc.source.sha256)
+        {
+            self.device_limits = device_monitor::limits_from_archive(&archive);
+            self.watch_labels = gx3sim_reader::input_labels::InputLabels::from_archive(&archive).ok();
+        }
+    }
+
+    fn watch_values(&self, project: u64, generation: u64, rows: &[super::WatchItem]) -> Result<Value, String> {
+        if self.view.project_id != Some(project) || self.view.generation != generation {
+            return Err("原本または実行世代が変わりました".into());
+        }
+        let frame = self.view.frame.as_ref().ok_or("最初のスキャンの完了を待っています")?;
+        let points = rows.iter().map(|row| {
+            self.watch_value(row).unwrap_or_else(|reason| json!({ "reason": reason }))
+        }).collect::<Vec<_>>();
+        Ok(json!({"project_id":project,"generation":generation,"cursor":frame.cursor,"end":frame.end,"points":points}))
+    }
+
+    fn watch_value(&self, row: &super::WatchItem) -> Result<Value, String> {
+        let raw = row.name.trim();
+        let typed = match row.kind.as_str() {
+            "auto" => raw.to_owned(),
+            "word" => format!("{raw}:U"),
+            "signed_word" => format!("{raw}:S"),
+            "dword" => format!("{raw}:UD"),
+            "signed_dword" => format!("{raw}:D"),
+            "real" => format!("{raw}:E"),
+            _ => return Err("未対応のデータ型です".into()),
+        };
+        if let Ok(point) = Point::parse(&typed) {
+            let last = point.range.start.checked_add(point.range.points as u32 - 1)
+                .ok_or("番地が範囲外です")?;
+            if self.device_limits.get(&point.range.area).is_some_and(|limit| last >= *limit) {
+                return Err("CPUのデバイス割付範囲外".into());
+            }
+            let words = self.runner.observe_end(std::slice::from_ref(&point.range))?
+                .into_iter().next().ok_or("確定値を取得できません")?;
+            return Ok(point.value(words));
+        }
+        if row.kind != "auto" {
+            return Err("デバイスに対応する型を選んでください。ラベルは自動を使います。".into());
+        }
+        let labels = self.watch_labels.as_ref().ok_or("監視可能なデバイスまたはラベルを指定してください")?;
+        let (operand, code) = labels.resolve(raw)?;
+        let kind = match code {
+            "Abl" => "bool",
+            "A16s" => "i16",
+            "A16" => "u16",
+            "A32s" => "i32",
+            "A32" => "u32",
+            "Ar32" => "f32",
+            _ => "f64",
+        };
+        Ok(json!({"name":raw,"type":kind,"label":true,"value":self.runner.observe_label_end(&operand,code)?}))
     }
 
     fn observe_devices(
@@ -913,6 +970,9 @@ impl Session {
                 }
                 Message::Observe(project, sheet, points, reply) => {
                     let _ = reply.send(self.observe(project, &sheet, &points));
+                }
+                Message::Watch(project, generation, rows, reply) => {
+                    let _ = reply.send(self.watch_values(project, generation, &rows));
                 }
                 Message::DeviceMonitor(project, generation, range, reply) => {
                     let result = self.observe_devices(project, generation, &range);

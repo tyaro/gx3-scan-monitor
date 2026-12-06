@@ -19,13 +19,13 @@
     navigation,
     { type: 'split', id: 'editor-and-tools', direction: 'column', sizes: [0.80, 0.20], children: [
       document,
-      { type: 'tabs', id: 'editor-tools', children: [values, commands, timeline, ...(devicePanel ? [devicePanel] : [])], activeIndex: 2 }
+      { type: 'tabs', id: 'editor-tools', children: [values, commands, timeline, ...(devicePanel ? [devicePanel] : [])], activeIndex: 0 }
     ] },
     inspector
   ] : [
-    navigation, document,
+    navigation, devicePanel ? { type:'tabs', id:'station-documents', children:[document, devicePanel], activeIndex:0 } : document,
     { type: 'split', id: 'instrument-stack', direction: 'column', sizes: [0.38, 0.35, 0.27],
-      children: [devicePanel ? { type:'tabs', id:'station-observation', children:[values, devicePanel], activeIndex:0 } : values, timeline, commands] }
+      children: [values, timeline, commands] }
   ];
 
   const desktop = createDockState({
@@ -44,9 +44,13 @@
   });
   let host = $state();
   const singleStation = Boolean(inspector);
+
+  export function showPane(id) {
+    host?.showPanel(id);
+  }
 </script>
 
-<div class="dock-workspace">
+<div class="dock-workspace" class:embedded-document={singleStation && !compact.current}>
   {#key compact.current}
     <DockHost bind:this={host} dock={compact.current ? mobile : desktop}
       capabilities={id => singleStation && id === 'circuit'
@@ -58,7 +62,8 @@
           {#if content.id === 'project'}{@render project(() => host?.showPanel('circuit'), () => compact.current && host?.showPanel('monitor'))}
           {:else if content.id === 'circuit'}{@render circuit(() => compact.current && host?.showPanel('monitor'))}
           {:else if content.id === 'monitor'}
-            {@render monitor(() => host?.showPanel('circuit'))}
+            {@render monitor(() => host?.showPanel('circuit'),
+              (compact.current ? mobile : desktop).panels.some(pane => pane.id === 'monitor' && pane.onScreen))}
           {:else if content.id === 'devices'}
             {@render devices?.((compact.current ? mobile : desktop).panels.some(pane => pane.id === 'devices' && pane.onScreen))}
           {:else if content.id === 'history'}{@render history()}
@@ -80,6 +85,10 @@
 
   .dock-workspace :global(.tab-strip) {
     overflow-x: auto;
+  }
+
+  .embedded-document :global([data-dock-drop-id="circuit"] > .titlebar) {
+    display: none;
   }
 
   .fill-dock {
