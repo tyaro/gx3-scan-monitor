@@ -4,34 +4,41 @@
 
   let { active, endpoint, end, multi = false, stations = [], selectedStation = '' } = $props();
   const formats = [
-    ['u16', '16ビット符号なし'], ['i16', '16ビット符号あり'], ['hex', '16進（16ビット）'],
+    ['u16', '16ビット符号なし'], ['i16', '16ビット符号あり'],
     ['u32', '32ビット符号なし'], ['i32', '32ビット符号あり'], ['real', 'REAL'],
   ];
   const bits = Array.from({ length:16 }, (_, index) => 15 - index);
   const initialFirst = untrack(() => multi ? 'W0' : 'D0');
   let stationName = $state('');
-  let first = $state(initialFirst), count = $state(16), format = $state('u16');
+  let first = $state(initialFirst), count = $state(16), format = $state('u16'), radix = $state('decimal');
   let range = $state(null), monitoring = $state(false);
   let result = $state(null), failure = $state(null), loading = $state(false);
   const station = $derived(stations.find(item => item.name === stationName)
     ?? stations.find(item => item.name === selectedStation) ?? stations[0]);
   const scope = $derived(multi && station ? '/api/v1/multi/stations/' + encodeURIComponent(station.name) + '/devices' : endpoint);
   const scan = $derived(multi ? station?.end : end);
-  const bitDevice = $derived(first.trim().toUpperCase().startsWith('M'));
-  const address = $derived(range && /^(ZR|[DMW])([0-9A-F]+)$/.exec(range.first));
+  const isBit = value => /^(?:DX|DY|SB|SM|X|Y|B|M|L|F|V)[0-9A-F]+$/i.test(value.trim());
+  const isHexArea = area => ['X','Y','B','W','SB','SW','DX','DY'].includes(area);
+  const bitDevice = $derived(isBit(first));
+  const address = $derived(range && /^(DX|DY|SB|SW|SD|SM|ZR|[A-Z])([0-9A-F]+)$/.exec(range.first));
   const stride = $derived(range && ['u32', 'i32', 'real'].includes(range.format) ? 2 : 1);
   const pageSize = $derived((range?.count ?? 0) * stride);
-  const offset = $derived(address ? Number.parseInt(address[2], address[1] === 'W' ? 16 : 10) : 0);
+  const offset = $derived(address ? Number.parseInt(address[2], isHexArea(address[1]) ? 16 : 10) : 0);
   const url = $derived(scope && range ? scope + '/' + encodeURIComponent(range.first) + '/' + range.count + '/' + range.format : null);
   const sample = $derived(result?.url === url ? result?.sample : null);
   const problem = $derived(failure?.url === url ? failure?.message : '');
-  const showBits = $derived(range && ['u16', 'i16', 'hex'].includes(range.format));
+  const showBits = $derived(range && ['u16', 'i16'].includes(range.format));
   const hasDiagnostics = $derived(sample?.points.some(point => point.reason));
 
   function editFirst(event) {
     first = event.currentTarget.value;
-    if (first.trim().toUpperCase().startsWith('M')) format = 'bit';
-    else if (format === 'bit') format = 'u16';
+    if (isBit(first) && format !== 'bit') {
+      format = 'bit';
+      radix = 'decimal';
+    } else if (!isBit(first) && format === 'bit') {
+      format = 'u16';
+      radix = 'decimal';
+    }
   }
 
   function start(event) {
@@ -40,10 +47,15 @@
     monitoring = true;
   }
 
+  function changeFormat(event) {
+    format = event.currentTarget.value;
+    if (monitoring && range?.first === first.trim().toUpperCase()) range = { ...range, format };
+  }
+
   function movePage(direction) {
     const base = address[1];
     const next = Math.max(0, offset + pageSize * direction);
-    first = base + next.toString(base === 'W' ? 16 : 10).toUpperCase();
+    first = base + next.toString(isHexArea(base) ? 16 : 10).toUpperCase();
     count = range.count;
     format = range.format;
     range = { first, count, format };
@@ -86,8 +98,13 @@
 
   function display(point) {
     if (point.reason) return '—';
-    if (typeof point.value === 'boolean') return point.value ? 'ON' : 'OFF';
-    if (range.format === 'hex') return '0x' + point.value.toString(16).toUpperCase().padStart(4, '0');
+    if (typeof point.value === 'boolean') return radix === 'truth' ? String(point.value).toUpperCase() : point.value ? 'ON' : 'OFF';
+    if (range.format !== 'real' && radix !== 'decimal' && radix !== 'truth') {
+      const width = stride * 16;
+      const bits = width === 16 ? point.value & 0xffff : point.value >>> 0;
+      return radix === 'hex' ? '0x' + bits.toString(16).toUpperCase().padStart(width / 4, '0')
+        : bits.toString(2).padStart(width, '0');
+    }
     return String(point.value);
   }
 </script>
@@ -102,10 +119,17 @@
       </label>
     {/if}
     <label>先頭デバイス<input required maxlength="12" value={first} oninput={editFirst} placeholder="D0・M0・W1200・ZR0"></label>
-    <label>表示形式
-      <select aria-label="表示形式" bind:value={format}>
+    <label>データ型
+      <select aria-label="データ型" value={format} onchange={changeFormat}>
         {#if bitDevice}<option value="bit">ビット</option>
         {:else}{#each formats as [id, label] (id)}<option value={id}>{label}</option>{/each}{/if}
+      </select>
+    </label>
+    <label>表示形式
+      <select aria-label="表示形式" bind:value={radix} disabled={format === 'real'}>
+        <option value="decimal">{bitDevice ? 'ON / OFF' : '10進'}</option>
+        {#if bitDevice}<option value="truth">TRUE / FALSE</option>
+        {:else}<option value="hex">16進</option><option value="binary">2進</option>{/if}
       </select>
     </label>
     <label class="count">行数<input type="number" min="1" max="128" step="1" required bind:value={count}></label>

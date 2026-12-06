@@ -251,7 +251,7 @@
         <button onclick={() => saveCheckpoint(true)} disabled={busy || !frame.checkpoint_available || frame.state === 'closed'}>状態を保存して終了</button>
       {/if}
       {/if}
-      <button onclick={close} disabled={busy || frame.state === 'closed'}>終了</button>
+      {#if !desktop}<button onclick={close} disabled={busy || frame.state === 'closed'}>試走を終了</button>{/if}
     </div>
     <div class="status" aria-live="polite">
       <strong>{states[frame.state]}</strong>

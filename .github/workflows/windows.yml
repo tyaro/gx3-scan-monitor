@@ -3,6 +3,7 @@ name: Windows CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -12,7 +13,7 @@ permissions:
 
 jobs:
   windows:
-    name: Windows x64 build and GX3 smoke test
+    name: Build and verify Windows x64 portable ZIP
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: windows-2022
     timeout-minutes: 45
@@ -48,6 +49,15 @@ jobs:
             Copy-Item -LiteralPath $source.FullName -Destination $destination -Force
           }
           Write-Host "Staged $($files.Count) public files"
+
+      - name: Check the release tag and desktop version
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: |
+          $desktop = Get-Content -LiteralPath apps/scan-monitor/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$($desktop.version)") {
+            throw "Tag $env:GITHUB_REF_NAME must match the desktop version v$($desktop.version)"
+          }
+          "Desktop version: v$($desktop.version)" >> $env:GITHUB_STEP_SUMMARY
 
       - uses: actions/setup-node@v6
         with:
@@ -147,17 +157,13 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -LiteralPath "$zip.sha256" -Value "$hash  SCAN-MONITOR-Windows-x64.zip" -Encoding ascii
 
-      - name: Smoke test the extracted ZIP
+      - name: Start the desktop app from the extracted ZIP and verify save and resume
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'portable-release/SCAN-MONITOR-Windows-x64.zip'
           $extracted = Join-Path $env:RUNNER_TEMP 'portable-check'
           Expand-Archive -LiteralPath $zip -DestinationPath $extracted
-          $app = Join-Path $extracted 'SCAN-MONITOR-Windows-x64'
-          $node = Get-Command node.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source
-          # The harness uses the absolute Node path. The simulator gets only Windows paths.
-          $env:Path = "$env:SystemRoot/System32;$env:SystemRoot"
-          & $node tools/check_public_sample.mjs (Join-Path $app 'gx3sim.exe') (Join-Path $app 'samples/contact-coil.gx3') (Join-Path $app 'ui')
+          ./tools/check_portable_desktop.ps1 -AppDirectory (Join-Path $extracted 'SCAN-MONITOR-Windows-x64')
 
       - uses: actions/upload-artifact@v6
         with:

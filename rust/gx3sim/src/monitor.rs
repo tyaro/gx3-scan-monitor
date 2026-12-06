@@ -505,6 +505,7 @@ enum Message {
         oneshot::Sender<Result<Value, String>>,
     ),
     DeviceMonitor(u64, u64, device_monitor::Range, oneshot::Sender<Result<Value, String>>),
+    Watch(u64, u64, Vec<WatchItem>, oneshot::Sender<Result<Value, String>>),
     History(history::Request, oneshot::Sender<Result<Value, String>>),
     SaveCheckpoint(
         checkpoint::SaveRequest,
@@ -709,7 +710,7 @@ fn run_owner(
                 let _ = reply.send(Err(crate::slmp::REMOTE_STATE));
             }
             Some(Message::Observe(_, _, _, reply)) | Some(Message::History(_, reply))
-            | Some(Message::DeviceMonitor(_, _, _, reply)) => {
+            | Some(Message::DeviceMonitor(_, _, _, reply)) | Some(Message::Watch(_, _, _, reply)) => {
                 let _ = reply.send(Err("原本の試走が可能になっていません".into()));
             }
             Some(Message::SaveCheckpoint(_, _, reply)) => {
@@ -840,6 +841,11 @@ async fn open_project(State(host): State<Host>, form: Multipart) -> Response {
             return error(StatusCode::BAD_REQUEST, &message);
         }
     }
+    for point in upload.manual {
+        if let Err(message) = Config::add_watch(&mut config.manual, &point, true) {
+            return error(StatusCode::BAD_REQUEST, &message);
+        }
+    }
     let (send, receive) = oneshot::channel();
     if *host.shutdown.borrow()
         || host
@@ -943,6 +949,32 @@ async fn device_values(
     let (send, receive) = oneshot::channel();
     if host.commands.try_send(Message::DeviceMonitor(id, generation, range, send)).is_err() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "監視要求が混み合っています");
+    }
+    match receive.await {
+        Ok(Ok(values)) => Json(values).into_response(),
+        Ok(Err(message)) => error(StatusCode::CONFLICT, &message),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "試走を終了しました"),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchItem {
+    name: String,
+    kind: String,
+}
+
+async fn watch_values(
+    State(host): State<Host>,
+    RoutePath((id, generation)): RoutePath<(u64, u64)>,
+    Json(rows): Json<Vec<WatchItem>>,
+) -> Response {
+    if !(1..=128).contains(&rows.len()) || rows.iter().any(|row| row.name.is_empty() || row.name.len() > 256) {
+        return error(StatusCode::BAD_REQUEST, "ウォッチ項目は1〜128件、名前は256バイトまでです");
+    }
+    let (send, receive) = oneshot::channel();
+    if host.commands.try_send(Message::Watch(id, generation, rows, send)).is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "確定値の取得要求が混み合っています");
     }
     match receive.await {
         Ok(Ok(values)) => Json(values).into_response(),
@@ -1223,6 +1255,7 @@ async fn serve(config: Config, attached: bool) -> Result<(), String> {
         )
         .route("/api/v1/runs/1", get(current))
         .route("/api/v1/projects/{id}/devices/{generation}/{first}/{count}/{format}", get(device_values))
+        .route("/api/v1/projects/{id}/watch/{generation}", post(watch_values))
         .route("/api/v1/runs/1/history", get(history::index))
         .route("/api/v1/runs/1/history/{cursor}", get(history::detail))
         .route("/api/v1/runs/1/commands", post(command))

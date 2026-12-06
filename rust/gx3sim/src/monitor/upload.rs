@@ -48,6 +48,7 @@ pub(super) struct Upload {
     pub scan_ms: Option<f64>,
     pub initial: Option<String>,
     pub watch: Vec<String>,
+    pub manual: Vec<String>,
 }
 
 impl Upload {
@@ -300,6 +301,7 @@ pub(super) async fn receive(mut form: Multipart, dir: &Path) -> Result<Upload, E
         scan_ms: None,
         initial: None,
         watch: Vec::new(),
+        manual: Vec::new(),
     };
     let mut remaining = FILE_LIMIT;
     let mut seen = HashSet::new();
@@ -345,13 +347,15 @@ pub(super) async fn receive(mut form: Multipart, dir: &Path) -> Result<Upload, E
                 }
                 upload.initial = Some(value);
             }
-            "watch" => {
-                upload.watch = parameter(field)
+            "watch" | "manual" => {
+                let points = parameter(field)
                     .await?
                     .split(|c: char| c == ',' || c.is_whitespace())
                     .filter(|part| !part.is_empty())
                     .map(str::to_owned)
                     .collect();
+                if key == "watch" { upload.watch = points; }
+                else { upload.manual = points; }
             }
             _ => return Err(bad("未対応のアップロード項目です")),
         }

@@ -251,14 +251,25 @@ fn main() {
             multi_setup::stage_multi_setup,
         ])
         .menu(|app| {
-            let menu = Menu::default(app)?;
+            let menu = if cfg!(target_os = "macos") { Menu::default(app)? } else { Menu::new(app)? };
+            let close = MenuItem::with_id(app, "close-run", "この試走を閉じる", true, Some("CmdOrCtrl+W"))?;
             let single = MenuItem::with_id(app, "single", "単局試走を開く", true, None::<&str>)?;
             let multi = MenuItem::with_id(app, "multi", "多局試走を開く", true, None::<&str>)?;
+            menu.append(&Submenu::with_items(app, "ファイル", true, &[&close])?)?;
             menu.append(&Submenu::with_items(app, "試走", true, &[&single, &multi])?)?;
             Ok(menu)
         })
         .on_menu_event(|app, event| {
             let mode = match event.id().as_ref() {
+                "close-run" => {
+                    let windows = app.webview_windows();
+                    let current = windows.values().find(|window| window.is_focused().unwrap_or(false))
+                        .or_else(|| if windows.len() == 1 { windows.values().next() } else { None });
+                    if let Some(window) = current {
+                        let _ = window.close();
+                    }
+                    return;
+                }
                 "single" => Mode::Single,
                 "multi" => Mode::Multi,
                 _ => return,

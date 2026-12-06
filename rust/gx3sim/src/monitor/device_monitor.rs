@@ -12,13 +12,13 @@ impl Range {
     pub fn parse(first: &str, count: usize, format: &str) -> Result<Self, String> {
         let first = first.to_ascii_uppercase();
         let device = gx3sim_reader::device::parse(&first).ok_or("先頭番地が不正です")?;
-        let (stride, suffix) = match (device.area, format) {
-            ("M", "bit") | ("D" | "W" | "ZR", "u16" | "hex") => (1, ""),
-            ("D" | "W" | "ZR", "i16") => (1, ":S"),
-            ("D" | "W" | "ZR", "i32") => (2, ":D"),
-            ("D" | "W" | "ZR", "u32") => (2, ":UD"),
-            ("D" | "W" | "ZR", "real") => (2, ":E"),
-            _ => return Err("Mはビット、D・W・ZRはワードの表示形式を選んでください".into()),
+        let (stride, suffix) = match (device.bit, format) {
+            (true, "bit") | (false, "u16" | "hex") => (1, ""),
+            (false, "i16") => (1, ":S"),
+            (false, "i32") => (2, ":D"),
+            (false, "u32") => (2, ":UD"),
+            (false, "real") => (2, ":E"),
+            _ => return Err("デバイスに対応する型を選んでください".into()),
         };
         if !(1..=128).contains(&count) {
             return Err("表示行数は1〜128です".into());
@@ -33,8 +33,8 @@ impl Range {
         let points = (0..count)
             .map(|index| {
                 let address = device.address + (index * stride) as u32;
-                let base = if device.area == "W" {
-                    format!("W{address:X}")
+                let base = if matches!(device.area, "X" | "Y" | "B" | "W" | "SB" | "SW" | "DX" | "DY") {
+                    format!("{}{address:X}", device.area)
                 } else {
                     format!("{}{address}", device.area)
                 };
@@ -88,15 +88,18 @@ impl Range {
 /// Confirm allocations the same way as gx3reader.configuration: the CPU.PRM
 /// quantity and one w3pa allocation item must agree before applying a limit.
 pub(super) fn limits(path: &std::path::Path, sha256: &str) -> BTreeMap<String, u32> {
-    read_limits(path, sha256).unwrap_or_default()
+    gx3sim_reader::archive::Archive::open(path)
+        .ok()
+        .filter(|archive| archive.sha256() == sha256)
+        .map(|archive| limits_from_archive(&archive))
+        .unwrap_or_default()
 }
 
-fn read_limits(path: &std::path::Path, sha256: &str) -> Option<BTreeMap<String, u32>> {
-    use gx3sim_reader::archive::Archive;
-    let archive = Archive::open(path).ok()?;
-    if archive.sha256() != sha256 {
-        return None;
-    }
+pub(super) fn limits_from_archive(archive: &gx3sim_reader::archive::Archive) -> BTreeMap<String, u32> {
+    read_limits(archive).unwrap_or_default()
+}
+
+fn read_limits(archive: &gx3sim_reader::archive::Archive) -> Option<BTreeMap<String, u32>> {
     let cpu = archive.read("CPU.PRM").ok()?;
     let u16_at = |bytes: &[u8], at| {
         bytes

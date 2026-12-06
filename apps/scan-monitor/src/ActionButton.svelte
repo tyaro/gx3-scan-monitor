@@ -13,6 +13,7 @@
     save: 'M12 3v11m-4-4 4 4 4-4M4 15v5h16v-5',
     open: 'M3 18V5h6l3 3h8v3M3 18l4-7h15l-4 7H3z',
     view: 'M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12zm13 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0z',
+    devices: 'M4 5h16v14H4zM4 10h16M4 14h16M10 10v9',
     live: 'M4 5l8 7-8 7V5zm8 0 8 7-8 7V5z',
     previous: 'M15 5l-7 7 7 7',
     next: 'M9 5l7 7-7 7'

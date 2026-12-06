@@ -6,7 +6,11 @@ pub struct InputLabels(Symbols);
 
 impl InputLabels {
     pub fn open(path: &Path) -> Result<Self, String> {
-        Ok(Self(Symbols::open(&Archive::open(path)?)?))
+        Self::from_archive(&Archive::open(path)?)
+    }
+
+    pub fn from_archive(archive: &Archive) -> Result<Self, String> {
+        Ok(Self(Symbols::open(archive)?))
     }
 
     pub fn resolve(&self, name: &str) -> Result<(String, &'static str), String> {
