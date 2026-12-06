@@ -8,8 +8,8 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const executable = process.argv[2];
-assert.ok(executable, 'Usage: node tools/check_public_sample.mjs <gx3sim.exe>');
+const [, , executable, sample = 'samples/contact-coil.gx3', assets = 'apps/scan-monitor/dist'] = process.argv;
+assert.ok(executable, 'Usage: node tools/check_public_sample.mjs <gx3sim.exe> [sample.gx3] [assets]');
 const runPath = '/api/v1/runs/1';
 
 function timeout(message) {
@@ -20,9 +20,9 @@ function timeout(message) {
 
 async function withHost(extraArgs, verify) {
   const child = spawn(resolve(executable), [
-    '--monitor', 'samples/contact-coil.gx3',
+    '--monitor', sample,
     '--watch', 'M0', '--watch', 'M1', '--manual-input', 'M0', '--scan-ms', '200',
-    '--assets', 'apps/scan-monitor/dist',
+    '--assets', assets,
     ...extraArgs,
   ], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
   const exited = once(child, 'close');

@@ -110,4 +110,57 @@ jobs:
           $sidecars = Join-Path $desktop 'binaries'
           New-Item -ItemType Directory -Force -Path $sidecars | Out-Null
           Copy-Item -LiteralPath 'rust/target/release/gx3sim.exe' -Destination (Join-Path $sidecars 'gx3sim-x86_64-pc-windows-msvc.exe')
-          cargo build --locked --manifest-path (Join-Path $desktop 'Cargo.toml')
+          cargo build --locked --release --manifest-path (Join-Path $desktop 'Cargo.toml')
+
+      - name: Assemble the portable ZIP
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'SCAN-MONITOR-Windows-x64'
+          $output = Join-Path $env:RUNNER_TEMP 'portable-release'
+          New-Item -ItemType Directory -Path $package, $output | Out-Null
+          Copy-Item -LiteralPath 'apps/scan-monitor/src-tauri/target/release/scan-monitor-desktop.exe' -Destination (Join-Path $package 'SCAN-monitor.exe')
+          Copy-Item -LiteralPath 'rust/target/release/gx3sim.exe' -Destination $package
+          Copy-Item -LiteralPath 'apps/scan-monitor/dist' -Destination (Join-Path $package 'ui') -Recurse
+          Copy-Item -LiteralPath 'samples' -Destination $package -Recurse
+
+          $installed = Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed/x64-windows'
+          Get-ChildItem -LiteralPath (Join-Path $installed 'bin') -Filter '*.dll' -File |
+            Copy-Item -Destination $package
+          $licenses = New-Item -ItemType Directory -Path (Join-Path $package 'licenses')
+          foreach ($port in 'libxml2', 'sqlite3') {
+            Copy-Item -LiteralPath (Join-Path $installed "share/$port/copyright") -Destination (Join-Path $licenses.FullName "$port.txt")
+          }
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vs -or $LASTEXITCODE) { throw 'Visual Studio was not found' }
+          $redist = Get-ChildItem -LiteralPath (Join-Path $vs 'VC/Redist/MSVC') -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' -and
+              (Test-Path -LiteralPath (Join-Path $_.FullName 'x64/Microsoft.VC143.CRT')) } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (-not $redist) { throw 'The Visual C++ x64 redistributable was not found' }
+          Get-ChildItem -LiteralPath (Join-Path $redist.FullName 'x64/Microsoft.VC143.CRT') -Filter '*.dll' -File |
+            Copy-Item -Destination $package
+
+          $zip = Join-Path $output 'SCAN-MONITOR-Windows-x64.zip'
+          Compress-Archive -LiteralPath $package -DestinationPath $zip
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$zip.sha256" -Value "$hash  SCAN-MONITOR-Windows-x64.zip" -Encoding ascii
+
+      - name: Smoke test the extracted ZIP
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'portable-release/SCAN-MONITOR-Windows-x64.zip'
+          $extracted = Join-Path $env:RUNNER_TEMP 'portable-check'
+          Expand-Archive -LiteralPath $zip -DestinationPath $extracted
+          $app = Join-Path $extracted 'SCAN-MONITOR-Windows-x64'
+          $node = (Get-Command node -CommandType Application).Source
+          # The harness uses the absolute Node path. The simulator gets only Windows paths.
+          $env:Path = "$env:SystemRoot/System32;$env:SystemRoot"
+          & $node tools/check_public_sample.mjs (Join-Path $app 'gx3sim.exe') (Join-Path $app 'samples/contact-coil.gx3') (Join-Path $app 'ui')
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: scan-monitor-windows-x64
+          path: ${{ runner.temp }}/portable-release/
+          if-no-files-found: error
