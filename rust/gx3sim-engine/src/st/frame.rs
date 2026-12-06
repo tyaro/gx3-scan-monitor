@@ -1,0 +1,543 @@
+//! ST expressions call project functions on private typed rows. FBD FUNCALL
+//! and FB instances continue to use their bound addresses in device memory.
+use super::{Compiler, Result, StProgram};
+use crate::fc_trace::{self, Reading};
+use crate::memory::{Arg, Code, Memory, Scalar, TransferValue};
+use crate::st_expression::Expression;
+use gx3sim_ir::fbd::StContext;
+use gx3sim_ir::LabelShapes;
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+const MAX_CALL_DEPTH: usize = 32;
+
+pub(crate) enum Address {
+    Shared(Arg),
+    Indexed {
+        base: String,
+        index: Box<Expression>,
+        first: i64,
+        count: i64,
+        code: &'static str,
+    },
+    Row(i64, Code),
+}
+
+impl Address {
+    fn shared(&self, memory: &mut Memory) -> Result<Cow<'_, Arg>> {
+        match self {
+            Self::Shared(arg) => Ok(Cow::Borrowed(arg)),
+            Self::Row(..) => Err("ST row outside function".into()),
+            Self::Indexed {
+                base,
+                index,
+                first,
+                count,
+                code,
+            } => {
+                let index = index.read(memory)?.integer()?;
+                if !index
+                    .checked_sub(*first)
+                    .is_some_and(|offset| (0..*count).contains(&offset))
+                {
+                    return Err(format!("index_out_of_range: {base}[{index}]"));
+                }
+                let key = crate::memory::element_key(base, index as i16);
+                Ok(Cow::Owned(Arg::parse(&key, code, false)?))
+            }
+        }
+    }
+}
+
+pub(crate) trait StMemory {
+    fn load(&mut self, addr: &Address) -> Result<Scalar>;
+    fn store(&mut self, addr: &Address, value: Scalar) -> Result<()>;
+
+    fn skip_operation_error(&mut self, _error: &str, _statement: usize) -> bool {
+        false
+    }
+
+    fn load_transfer(&mut self, addr: &Address) -> Result<TransferValue> {
+        Ok(TransferValue::Scalar(self.load(addr)?))
+    }
+
+    fn store_transfer(&mut self, addr: &Address, value: TransferValue) -> Result<()> {
+        self.store(addr, value.scalar()?)
+    }
+
+    fn shared_memory(&mut self) -> Result<&mut Memory> {
+        Err("ST nonlocal function call in private frame".into())
+    }
+
+    fn copy_value(&mut self, source: &Address, target: &Address) -> Result<()> {
+        let value = self.load_transfer(source)?;
+        self.store_transfer(target, value)
+    }
+}
+
+impl StMemory for Memory {
+    fn skip_operation_error(&mut self, error: &str, statement: usize) -> bool {
+        Memory::skip_operation_error(self, error, || format!("ST 文 {statement}: {error}"))
+    }
+
+    fn shared_memory(&mut self) -> Result<&mut Memory> {
+        Ok(self)
+    }
+
+    fn load(&mut self, addr: &Address) -> Result<Scalar> {
+        let arg = addr.shared(self)?;
+        self.read(arg.as_ref())
+    }
+
+    fn store(&mut self, addr: &Address, value: Scalar) -> Result<()> {
+        let arg = addr.shared(self)?;
+        fc_trace::observe_write(
+            self,
+            |mem| Reading::new(0, Some(arg.code), mem.read(&arg)),
+            |mem| mem.write(&arg, value),
+        )
+    }
+
+    fn load_transfer(&mut self, addr: &Address) -> Result<TransferValue> {
+        let arg = addr.shared(self)?;
+        self.read_transfer(arg.as_ref())
+    }
+
+    fn store_transfer(&mut self, addr: &Address, value: TransferValue) -> Result<()> {
+        let arg = addr.shared(self)?;
+        fc_trace::observe_write(
+            self,
+            |mem| Reading::new(0, Some(arg.code), mem.read(&arg)),
+            |mem| mem.write_transfer(&arg, value),
+        )
+    }
+
+    fn copy_value(&mut self, source: &Address, target: &Address) -> Result<()> {
+        let source = source.shared(self)?;
+        let value = self.read_transfer(source.as_ref())?;
+        self.store_transfer(target, value)
+    }
+}
+
+struct Frame {
+    rows: HashMap<i64, (Code, TransferValue)>,
+}
+
+pub(crate) fn readable(written: Code, read: Code) -> bool {
+    use Code::*;
+    written == read
+        || matches!(
+            (written, read),
+            (Word | Signed16, Word | Signed16) | (Double | Signed32, Double | Signed32)
+        )
+}
+
+impl StMemory for Frame {
+    fn load(&mut self, addr: &Address) -> Result<Scalar> {
+        self.load_transfer(addr)?.scalar()
+    }
+
+    fn load_transfer(&mut self, addr: &Address) -> Result<TransferValue> {
+        let Address::Row(row, read) = addr else {
+            return Err("ST function nonlocal read".into());
+        };
+        let (written, value) = self.rows.get(row).ok_or_else(|| {
+            if *row == -1 {
+                "function_result_unset".into()
+            } else {
+                format!("function_local_unset: row {row}")
+            }
+        })?;
+        if !readable(*written, *read) {
+            return Err(format!(
+                "type_mismatch: ST row {row} {written:?} as {read:?}"
+            ));
+        }
+        Ok(match value {
+            TransferValue::Scalar(value) => TransferValue::Scalar(read.normalize(*value)?),
+            unknown => unknown.clone(),
+        })
+    }
+
+    fn store(&mut self, addr: &Address, value: Scalar) -> Result<()> {
+        self.store_transfer(addr, TransferValue::Scalar(value))
+    }
+
+    fn store_transfer(&mut self, addr: &Address, value: TransferValue) -> Result<()> {
+        let Address::Row(row, code) = addr else {
+            return Err("ST function nonlocal write".into());
+        };
+        let value = match value {
+            TransferValue::Scalar(value) => TransferValue::Scalar(code.normalize(value)?),
+            unknown => unknown,
+        };
+        fc_trace::observe_write(
+            self,
+            |frame| Reading::new(*row, Some(*code), frame.load(addr)),
+            |frame| {
+                frame.rows.insert(*row, (*code, value));
+                Ok(())
+            },
+        )
+    }
+}
+
+pub(crate) struct FunctionCall {
+    pub inputs: Vec<(Address, Expression)>,
+    pub function: Arc<CompiledFunction>,
+    pub result: Code,
+    pub consumer: Code,
+    pub site: String,
+}
+
+impl FunctionCall {
+    pub fn read(&self, caller: &mut impl StMemory) -> Result<Scalar> {
+        let mut frame = Frame {
+            rows: HashMap::with_capacity(self.inputs.len() + 1),
+        };
+        for (target, source) in &self.inputs {
+            let value = source.read(caller)?;
+            fc_trace::with_call(None, || frame.store(target, value))?;
+        }
+        let trace = fc_trace::begin(&self.function.pou, &self.site);
+        if let Some(index) = trace {
+            fc_trace::inputs(
+                index,
+                frame
+                    .snapshot(self.inputs.iter().filter_map(|(target, _)| match target {
+                        Address::Row(row, _) => Some(*row),
+                        _ => None,
+                    }))
+                    .0,
+            );
+        }
+        self.function
+            .program
+            .run_traced(&mut frame, &mut [], trace)?;
+        let result = self
+            .consumer
+            .normalize(frame.load(&Address::Row(-1, self.result))?)?;
+        if let Some(index) = trace {
+            let (values, omitted) = frame.snapshot(self.function.rows.iter().copied());
+            fc_trace::finish(
+                index,
+                values,
+                Some(Reading::new(-1, Some(self.consumer), Ok(result))),
+                omitted,
+            );
+        }
+        Ok(result)
+    }
+}
+
+impl Frame {
+    fn snapshot(&self, rows: impl Iterator<Item = i64>) -> (Vec<Reading>, usize) {
+        let mut omitted = 0;
+        let mut readings = Vec::new();
+        for row in rows {
+            if readings.len() == fc_trace::MAX_ROWS {
+                omitted += 1;
+                continue;
+            }
+            let (code, value) = self.rows.get(&row).map_or(
+                (None, Err("function_local_unset".into())),
+                |(code, value)| (Some(*code), value.scalar()),
+            );
+            readings.push(Reading::new(row, code, value));
+        }
+        (readings, omitted)
+    }
+}
+
+pub(crate) struct CompiledFunction {
+    pou: String,
+    table: String,
+    program: StProgram,
+    rows: std::collections::BTreeSet<i64>,
+}
+
+#[derive(Default)]
+pub(super) struct Functions<'a> {
+    pub(super) section: Option<&'a gx3sim_ir::fbd::FbdSection>,
+    context: Option<&'a StContext>,
+    pub(super) compiled: HashMap<String, (String, Arc<crate::fb::FunctionBody>)>,
+    // The same body can be reached at different depths. Keep its validated
+    // remaining depth budget with the cached program.
+    cache: RefCell<HashMap<(String, usize), Arc<CompiledFunction>>>,
+}
+
+impl<'a> Functions<'a> {
+    pub fn new(context: Option<&'a StContext>) -> Self {
+        Self {
+            context,
+            ..Self::default()
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        pou: &str,
+        table: &str,
+        labels: &LabelShapes,
+        stack: &[String],
+    ) -> Result<Arc<CompiledFunction>> {
+        if stack.iter().any(|parent| parent == pou) {
+            return Err(format!("recursive_call: {pou}"));
+        }
+        if stack.len() >= MAX_CALL_DEPTH {
+            return Err(format!("call_depth: {MAX_CALL_DEPTH}"));
+        }
+        let key = (pou.to_owned(), stack.len());
+        if let Some(function) = self.cache.borrow().get(&key) {
+            if function.table != table {
+                return Err(format!("ST function table_mismatch: {pou}"));
+            }
+            return Ok(function.clone());
+        }
+        let body = self
+            .context
+            .ok_or("ST function context unavailable")?
+            .expression_function(pou)?;
+        if body.table != table {
+            return Err(format!("ST function table_mismatch: {pou}"));
+        }
+        let mut nested = stack.to_vec();
+        nested.push(pou.to_owned());
+        let mut compiler = Compiler::new(&body, labels, self, &nested)?;
+        let program = compiler.compile_body(&body)?;
+        let rows = body
+            .labels
+            .iter()
+            .filter_map(|(_, _, label)| label.rsplit_once('/')?.1.parse().ok())
+            .collect();
+        let function = Arc::new(CompiledFunction {
+            pou: pou.into(),
+            program,
+            table: body.table,
+            rows,
+        });
+        self.cache.borrow_mut().insert(key, function.clone());
+        Ok(function)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::st::Statement;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn conditional_function_results_are_private_to_each_invocation() {
+        let cond = Arg::parse("M0", "Abl", true).unwrap();
+        let output = Arg::parse("_lid/10/-1", "A16", true).unwrap();
+        let mut mem = Memory::default();
+        mem.write(&cond, Scalar::Bool(true)).unwrap();
+        mem.write(&output, Scalar::Int(41)).unwrap();
+        let call = FunctionCall {
+            inputs: vec![(
+                Address::Row(1, Code::Bool),
+                Expression::Address(Address::Shared(cond.clone())),
+            )],
+            function: Arc::new(CompiledFunction {
+                pou: "123".into(),
+                table: "10".into(),
+                rows: [-1, 1].into(),
+                program: StProgram {
+                    positions: Vec::new(),
+                    block_span: None,
+                    statements: vec![Statement::If {
+                        branches: vec![(
+                            Expression::Address(Address::Row(1, Code::Bool)),
+                            StProgram {
+                                positions: Vec::new(),
+                                block_span: None,
+                                statements: vec![Statement::Move(
+                                    Address::Row(-1, Code::Word),
+                                    Expression::Literal(Scalar::Int(65535)),
+                                )],
+                            },
+                        )],
+                        otherwise: StProgram::default(),
+                    }],
+                },
+            }),
+            result: Code::Word,
+            consumer: Code::Signed16,
+            site: "ST".into(),
+        };
+        let ((), trace) = fc_trace::capture("123", || {
+            assert_eq!(call.read(&mut mem).unwrap(), Scalar::Int(-1));
+            assert_eq!(call.read(&mut mem).unwrap(), Scalar::Int(-1));
+        });
+        let trace = serde_json::to_value(trace).unwrap();
+        let calls = trace["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["inputs"][0]["value"], true);
+        assert_eq!(calls[0]["exit"][0]["value"], 65535);
+        assert_eq!(calls[1]["caller_result"]["value"], -1);
+        let (_, next) = fc_trace::capture("123", || {});
+        assert!(next.calls.is_empty());
+        assert_eq!(mem.read(&output).unwrap(), Scalar::Int(41));
+        mem.write(&cond, Scalar::Bool(false)).unwrap();
+        assert_eq!(call.read(&mut mem).unwrap_err(), "function_result_unset");
+
+        let mut frame = Frame {
+            rows: HashMap::new(),
+        };
+        assert!(frame
+            .load(&Address::Row(2, Code::Real32))
+            .unwrap_err()
+            .contains("function_local_unset"));
+        frame
+            .store(&Address::Row(2, Code::Double), Scalar::Int(1))
+            .unwrap();
+        assert!(frame
+            .load(&Address::Row(2, Code::Real32))
+            .unwrap_err()
+            .contains("type_mismatch"));
+    }
+
+    #[test]
+    fn trace_keeps_two_invocations_and_their_locals_separate() {
+        let input = Arg::parse("D0", "A16s", true).unwrap();
+        let selected = Arg::parse("M0", "Abl", true).unwrap();
+        let mut memory = Memory::default();
+        let assign = |span| StProgram {
+            positions: vec![span],
+            block_span: Some(span),
+            statements: vec![Statement::Move(
+                Address::Row(2, Code::Signed16),
+                Expression::Address(Address::Row(1, Code::Signed16)),
+            )],
+        };
+        let call = FunctionCall {
+            inputs: vec![
+                (
+                    Address::Row(1, Code::Signed16),
+                    Expression::Address(Address::Shared(input.clone())),
+                ),
+                (
+                    Address::Row(4, Code::Bool),
+                    Expression::Address(Address::Shared(selected.clone())),
+                ),
+            ],
+            function: Arc::new(CompiledFunction {
+                pou: "20".into(),
+                table: "10".into(),
+                rows: [-1, 1, 2, 3, 4].into(),
+                program: StProgram {
+                    positions: vec![(0, 11), (12, 90), (91, 108)],
+                    block_span: None,
+                    statements: vec![
+                        Statement::Move(
+                            Address::Row(2, Code::Signed16),
+                            Expression::Literal(Scalar::Int(99)),
+                        ),
+                        Statement::If {
+                            branches: vec![(
+                                Expression::Address(Address::Row(4, Code::Bool)),
+                                assign((23, 36)),
+                            )],
+                            otherwise: assign((50, 64)),
+                        },
+                        Statement::Move(
+                            Address::Row(-1, Code::Signed16),
+                            Expression::Address(Address::Row(2, Code::Signed16)),
+                        ),
+                    ],
+                },
+            }),
+            result: Code::Signed16,
+            consumer: Code::Signed16,
+            site: "ST".into(),
+        };
+        let ((), trace) = fc_trace::capture("20", || {
+            for input_value in [7, -12] {
+                memory.write(&input, Scalar::Int(input_value)).unwrap();
+                memory
+                    .write(&selected, Scalar::Bool(input_value > 0))
+                    .unwrap();
+                assert_eq!(call.read(&mut memory).unwrap(), Scalar::Int(input_value));
+            }
+        });
+        let trace = serde_json::to_value(trace).unwrap();
+        for (ordinal, input_value) in [7, -12].into_iter().enumerate() {
+            let call = &trace["calls"][ordinal];
+            assert_eq!(call["inputs"][0]["value"], input_value);
+            assert_eq!(call["exit"][0]["value"], input_value);
+            assert_eq!(call["exit"][2]["value"], input_value);
+            assert_eq!(call["exit"][3]["reason"], "function_local_unset");
+            let events = call["events"].as_array().unwrap();
+            assert_eq!(events[0]["before"]["reason"], "function_local_unset: row 2");
+            assert_eq!(events[0]["after"]["value"], 99);
+            assert_eq!(
+                events[1]["outcome"],
+                if ordinal == 0 { "taken" } else { "false" }
+            );
+            if ordinal == 1 {
+                assert_eq!(events[2]["outcome"], "else");
+            }
+            let write = &events[2 + ordinal];
+            assert_eq!(write["kind"], "write");
+            assert_eq!(
+                write["source"],
+                if ordinal == 0 {
+                    serde_json::json!([23, 36])
+                } else {
+                    serde_json::json!([50, 64])
+                }
+            );
+            assert_eq!(write["before"]["value"], 99);
+            assert_eq!(write["after"]["value"], input_value);
+        }
+        let ((), trace) = fc_trace::capture("99", || {
+            assert_eq!(call.read(&mut memory).unwrap(), Scalar::Int(-12));
+        });
+        assert!(trace.calls.is_empty());
+    }
+
+    #[test]
+    fn plain_st_move_carries_an_unwritten_function_output() {
+        let layout = Arc::new(crate::fc_memory::Layout::new("10", &[]));
+        let source = Arg::parse("_lid/10/2", "Abl", false).unwrap();
+        let output = Arg::parse("_lid/20/1", "Abl", true).unwrap();
+        let program = StProgram {
+            positions: Vec::new(),
+            block_span: None,
+            statements: vec![Statement::Move(
+                Address::Shared(output.clone()),
+                Expression::Address(Address::Shared(source)),
+            )],
+        };
+        let mut mem = Memory::default();
+        mem.with_function_scope(|mem| {
+            mem.call_function(&layout, |_| Ok(()))?;
+            program.run(mem, &mut [])
+        })
+        .unwrap();
+        assert_eq!(
+            mem.read(&output).unwrap_err(),
+            "indeterminate_value_used: _lid/10/2"
+        );
+    }
+
+    #[test]
+    fn recursion_and_depth_stop_before_resolving_a_body() {
+        let labels = LabelShapes {
+            declarations: BTreeMap::new(),
+            fb_tables: vec![],
+            member_locations: vec![],
+            member_at: vec![],
+        };
+        let functions = Functions::default();
+        assert!(
+            matches!(functions.resolve("1", "10", &labels, &["1".into()]), Err(e) if e == "recursive_call: 1")
+        );
+        assert!(
+            matches!(functions.resolve("1", "10", &labels, &vec!["2".into(); MAX_CALL_DEPTH]), Err(e) if e == "call_depth: 32")
+        );
+    }
+}

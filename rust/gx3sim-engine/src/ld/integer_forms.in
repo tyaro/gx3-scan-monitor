@@ -1,0 +1,127 @@
+// Exact LD spelling, MIL opcode, execution condition and saved operand widths.
+match (ld, mil, condition, types) {
+    ("+P_U", "AddOpe", "p", ["A16u", "A16u"] | ["A16u", "A16u", "A16u"])
+    | ("D+P", "AddOpe", "p", ["A32s", "A32s"] | ["A32s", "A32s", "A32s"])
+    | ("D+P_U", "AddOpe", "p", ["A32u", "A32u"] | ["A32u", "A32u", "A32u"]) => Some((Kind::Add, "arithmetic", "ld-cpu-data-provisional-1")),
+    ("+", "AddOpe", "a", ["A16s", "A16s"] | ["A16s", "A16s", "A16s"])
+    | ("+P", "AddOpe", "p", ["A16s", "A16s"] | ["A16s", "A16s", "A16s"])
+    | ("+_U", "AddOpe", "a", ["A16u", "A16u"])
+    | ("D+", "AddOpe", "a", ["A32s", "A32s"] | ["A32s", "A32s", "A32s"])
+    | ("D+_U", "AddOpe", "a", ["A32u", "A32u"] | ["A32u", "A32u", "A32u"]) => Some((Kind::Add, "arithmetic", "ld-instructions-provisional-1")),
+    ("DANDP", "AND", "p", ["A32", "A32", "A32"])
+    | ("WANDP", "AND", "p", ["A16", "A16"] | ["A16", "A16", "A16"]) => Some((Kind::And, "word_and", "ld-cpu-data-provisional-1")),
+    ("DAND", "AND", "a", ["A32", "A32", "A32"])
+    | ("WAND", "AND", "a", ["A16", "A16"] | ["A16", "A16", "A16"]) => Some((Kind::And, "word_and", "ld-instructions-provisional-1")),
+    ("BCDP", "BCD", "p", ["A16", "A16"])
+    | ("DBCD", "BCD", "a", ["A32", "A32"])
+    | ("DBCDP", "BCD", "p", ["A32", "A32"]) => Some((Kind::Bcd, "bcd", "ld-cpu-data-provisional-1")),
+    ("BCD", "BCD", "a", ["A16", "A16"]) => Some((Kind::Bcd, "bcd", "ld-words-provisional-1")),
+    ("CMLP", "CML", "p", ["A16", "A16"])
+    | ("DCML", "CML", "a", ["A32", "A32"])
+    | ("DCMLP", "CML", "p", ["A32", "A32"]) => Some((Kind::Complement, "word_complement", "ld-cpu-data-provisional-1")),
+    ("CML", "CML", "a", ["A16", "A16"]) => Some((Kind::Complement, "word_complement", "ld-extensions-provisional-1")),
+    ("DINT2INTP", "INT2INT", "p", ["A32s", "A16s"])
+    | ("DINT2UDINT", "INT2INT", "a", ["A32s", "A32u"])
+    | ("DINT2UDINTP", "INT2INT", "p", ["A32s", "A32u"])
+    | ("DINT2UINT", "INT2INT", "a", ["A32s", "A16u"])
+    | ("DINT2UINTP", "INT2INT", "p", ["A32s", "A16u"])
+    | ("INT2DINTP", "INT2INT", "p", ["A16s", "A32s"])
+    | ("INT2UDINT", "INT2INT", "a", ["A16s", "A32u"])
+    | ("INT2UDINTP", "INT2INT", "p", ["A16s", "A32u"])
+    | ("INT2UINT", "INT2INT", "a", ["A16s", "A16u"])
+    | ("INT2UINTP", "INT2INT", "p", ["A16s", "A16u"])
+    | ("UDINT2DINT", "INT2INT", "a", ["A32u", "A32s"])
+    | ("UDINT2DINTP", "INT2INT", "p", ["A32u", "A32s"])
+    | ("UDINT2INT", "INT2INT", "a", ["A32u", "A16s"])
+    | ("UDINT2INTP", "INT2INT", "p", ["A32u", "A16s"])
+    | ("UDINT2UINT", "INT2INT", "a", ["A32u", "A16u"])
+    | ("UDINT2UINTP", "INT2INT", "p", ["A32u", "A16u"])
+    | ("UINT2DINT", "INT2INT", "a", ["A16u", "A32s"])
+    | ("UINT2DINTP", "INT2INT", "p", ["A16u", "A32s"])
+    | ("UINT2INT", "INT2INT", "a", ["A16u", "A16s"])
+    | ("UINT2INTP", "INT2INT", "p", ["A16u", "A16s"])
+    | ("UINT2UDINT", "INT2INT", "a", ["A16u", "A32u"])
+    | ("UINT2UDINTP", "INT2INT", "p", ["A16u", "A32u"]) => Some((Kind::ConvertInt, "cpu_conversion", "ld-r08p-conversion-provisional-1")),
+    ("DDECP", "DEC", "p", ["A32s"])
+    | ("DDECP_U", "DEC", "p", ["A32u"])
+    | ("DDEC_U", "DEC", "a", ["A32u"])
+    | ("DEC", "DEC", "a", ["A16s"])
+    | ("DECP", "DEC", "p", ["A16s"])
+    | ("DECP_U", "DEC", "p", ["A16u"])
+    | ("DEC_U", "DEC", "a", ["A16u"]) => Some((Kind::Decrement, "decrement", "ld-cpu-data-provisional-1")),
+    ("DDEC", "DEC", "a", ["A32s"]) => Some((Kind::Decrement, "decrement", "ld-instructions-provisional-1")),
+    ("DXCH", "DXCH", "a", ["A32", "A32"])
+    | ("DXCHP", "DXCH", "p", ["A32", "A32"])
+    | ("XCH", "XCH", "a", ["A16", "A16"])
+    | ("XCHP", "XCH", "p", ["A16", "A16"]) => Some((Kind::Exchange, "exchange", "ld-cpu-data-provisional-1")),
+    ("BIN", "BIN", "a", ["A16", "A16"])
+    | ("BINP", "BIN", "p", ["A16", "A16"])
+    | ("DBIN", "BIN", "a", ["A32", "A32"])
+    | ("DBINP", "BIN", "p", ["A32", "A32"]) => Some((Kind::FromBcd, "binary_from_bcd", "ld-cpu-data-provisional-1")),
+    ("DGBIN", "GBIN", "a", ["A32s", "A32s"])
+    | ("DGBINP", "GBIN", "p", ["A32s", "A32s"])
+    | ("DGBINP_U", "GBIN", "p", ["A32u", "A32u"])
+    | ("DGBIN_U", "GBIN", "a", ["A32u", "A32u"])
+    | ("GBIN", "GBIN", "a", ["A16s", "A16s"])
+    | ("GBINP", "GBIN", "p", ["A16s", "A16s"])
+    | ("GBINP_U", "GBIN", "p", ["A16u", "A16u"])
+    | ("GBIN_U", "GBIN", "a", ["A16u", "A16u"]) => Some((Kind::FromGray, "gray_code", "ld-cpu-data-provisional-1")),
+    ("DGRY", "GRY", "a", ["A32s", "A32s"])
+    | ("DGRYP", "GRY", "p", ["A32s", "A32s"])
+    | ("DGRYP_U", "GRY", "p", ["A32u", "A32u"])
+    | ("DGRY_U", "GRY", "a", ["A32u", "A32u"])
+    | ("GRY", "GRY", "a", ["A16s", "A16s"])
+    | ("GRYP", "GRY", "p", ["A16s", "A16s"])
+    | ("GRYP_U", "GRY", "p", ["A16u", "A16u"])
+    | ("GRY_U", "GRY", "a", ["A16u", "A16u"]) => Some((Kind::Gray, "gray_code", "ld-cpu-data-provisional-1")),
+    ("DINCP_U", "INC", "p", ["A32u"])
+    | ("DINC_U", "INC", "a", ["A32u"])
+    | ("INCP_U", "INC", "p", ["A16u"])
+    | ("INC_U", "INC", "a", ["A16u"]) => Some((Kind::Increment, "increment", "ld-cpu-data-provisional-1")),
+    ("INC", "INC", "a", ["A16s"])
+    | ("INCP", "INC", "p", ["A16s"]) => Some((Kind::Increment, "increment", "ld-extensions-provisional-1")),
+    ("DINC", "INC", "a", ["A32s"])
+    | ("DINCP", "INC", "p", ["A32s"]) => Some((Kind::Increment, "increment", "ld-instructions-provisional-1")),
+    ("*P", "MulOpe", "p", ["A16s", "A16s", "A32s"]) => Some((Kind::Multiply, "arithmetic", "ld-extensions-provisional-1")),
+    ("*", "MulOpe", "a", ["A16s", "A16s", "A32s"])
+    | ("*P_U", "MulOpe", "p", ["A16u", "A16u", "A32u"])
+    | ("*_U", "MulOpe", "a", ["A16u", "A16u", "A32u"]) => Some((Kind::Multiply, "arithmetic", "ld-instructions-provisional-1")),
+    ("DNEG", "NEG", "a", ["A32"])
+    | ("DNEGP", "NEG", "p", ["A32"])
+    | ("NEG", "NEG", "a", ["A16"])
+    | ("NEGP", "NEG", "p", ["A16"]) => Some((Kind::Negate, "negate", "ld-cpu-data-provisional-1")),
+    ("DORP", "OR", "p", ["A32", "A32", "A32"])
+    | ("WORP", "OR", "p", ["A16", "A16"] | ["A16", "A16", "A16"]) => Some((Kind::Or, "word_or", "ld-cpu-data-provisional-1")),
+    ("WOR", "OR", "a", ["A16", "A16"]) => Some((Kind::Or, "word_or", "ld-extensions-provisional-1")),
+    ("WOR", "OR", "a", ["A16", "A16", "A16"]) => Some((Kind::Or, "word_or", "ld-file-register-provisional-1")),
+    ("DOR", "OR", "a", ["A32", "A32", "A32"]) => Some((Kind::Or, "word_or", "ld-words-provisional-1")),
+    ("BRST", "BRST", "a", ["A16", "A16"])
+    | ("BRSTP", "BRST", "p", ["A16", "A16"]) => Some((Kind::Reset, "bit_reset", "ld-instructions-provisional-1")),
+    ("BSET", "BSET", "a", ["A16", "A16"])
+    | ("BSETP", "BSET", "p", ["A16", "A16"]) => Some((Kind::Set, "bit_set", "ld-instructions-provisional-1")),
+    ("-P_U", "SubOpe", "p", ["A16u", "A16u"] | ["A16u", "A16u", "A16u"])
+    | ("-_U", "SubOpe", "a", ["A16u", "A16u"] | ["A16u", "A16u", "A16u"])
+    | ("D-P", "SubOpe", "p", ["A32s", "A32s"] | ["A32s", "A32s", "A32s"])
+    | ("D-P_U", "SubOpe", "p", ["A32u", "A32u"] | ["A32u", "A32u", "A32u"])
+    | ("D-_U", "SubOpe", "a", ["A32u", "A32u"] | ["A32u", "A32u", "A32u"]) => Some((Kind::Subtract, "arithmetic", "ld-cpu-data-provisional-1")),
+    ("D-", "SubOpe", "a", ["A32s", "A32s"]) => Some((Kind::Subtract, "arithmetic", "ld-extensions-provisional-1")),
+    ("-", "SubOpe", "a", ["A16s", "A16s"] | ["A16s", "A16s", "A16s"])
+    | ("-P", "SubOpe", "p", ["A16s", "A16s"] | ["A16s", "A16s", "A16s"])
+    | ("D-", "SubOpe", "a", ["A32s", "A32s", "A32s"]) => Some((Kind::Subtract, "arithmetic", "ld-instructions-provisional-1")),
+    ("SWAP", "SWAP", "a", ["A16"])
+    | ("SWAPP", "SWAP", "p", ["A16"]) => Some((Kind::Swap, "byte_swap", "ld-cpu-data-provisional-1")),
+    ("TEST", "TEST", "a", ["A16", "A16", "Abl"])
+    | ("TESTP", "TEST", "p", ["A16", "A16", "Abl"]) => Some((Kind::Test, "bit_test", "ld-instructions-provisional-1")),
+    ("DTEST", "TEST", "a", ["A32", "A16", "Abl"])
+    | ("DTESTP", "TEST", "p", ["A32", "A16", "Abl"]) => Some((Kind::Test, "bit_test", "ld-r08p-block-provisional-1")),
+    ("DXNR", "XNR", "a", ["A32", "A32", "A32"])
+    | ("DXNRP", "XNR", "p", ["A32", "A32", "A32"])
+    | ("WXNR", "XNR", "a", ["A16", "A16"] | ["A16", "A16", "A16"])
+    | ("WXNRP", "XNR", "p", ["A16", "A16"] | ["A16", "A16", "A16"]) => Some((Kind::Xnr, "word_xnr", "ld-cpu-data-provisional-1")),
+    ("DXOR", "XOR", "a", ["A32", "A32", "A32"])
+    | ("DXORP", "XOR", "p", ["A32", "A32", "A32"])
+    | ("WXOR", "XOR", "a", ["A16", "A16", "A16"])
+    | ("WXORP", "XOR", "p", ["A16", "A16"] | ["A16", "A16", "A16"]) => Some((Kind::Xor, "word_xor", "ld-cpu-data-provisional-1")),
+    ("WXOR", "XOR", "a", ["A16", "A16"]) => Some((Kind::Xor, "word_xor", "ld-extensions-provisional-1")),
+    _ => None,
+}

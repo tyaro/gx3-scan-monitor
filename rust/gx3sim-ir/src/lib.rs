@@ -1,0 +1,321 @@
+//! Loader for the portable trial exported by gx3reader.
+use flate2::read::MultiGzDecoder;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::Path;
+
+pub mod database;
+pub mod fbd;
+pub mod module_io;
+pub mod services;
+pub mod sfc;
+pub mod st;
+mod validate;
+
+pub type Key = (String, String);
+
+#[derive(Debug, Deserialize)]
+pub struct TrialIr {
+    pub format: String,
+    pub version: u32,
+    pub model_versions: Vec<String>,
+    pub source: Source,
+    pub trial: Trial,
+    pub plan: Plan,
+    pub rows: Vec<Row>,
+    pub subroutines: Option<Subroutines>,
+    pub timer_limits: Option<TimerLimits>,
+    pub units: Option<Vec<(u32, String)>>,
+    pub database: Option<database::Database>,
+    pub services: Option<services::Services>,
+    pub register_file: Option<RegisterFile>,
+    pub labels: LabelShapes,
+    #[serde(default)]
+    pub label_device_aliases: BTreeMap<String, (String, u32)>,
+    pub initial_state: Option<InitialState>,
+    pub latch_ranges: Option<Vec<LatchRange>>,
+    // Mixed-language MIL and syntax are retained for versioned consumers.
+    pub fbd: Option<fbd::FbdSection>,
+    pub st: Option<Vec<st::StSheet>>,
+    pub sfc: Option<sfc::Diagram>,
+    pub module_io: Option<module_io::Image>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterFile {
+    pub name: String,
+    pub words: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Source {
+    pub name: String,
+    pub sha256: String,
+    pub tree_sha256: Option<String>,
+    // Before this metadata was exported, the simulator reported an R04CPU.
+    #[serde(default = "legacy_cpu_model")]
+    pub cpu_model: Option<String>,
+}
+
+fn legacy_cpu_model() -> Option<String> {
+    Some("R04CPU".to_owned())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Trial {
+    pub initial: String,
+    pub control_system: bool,
+    pub clock: [i32; 7],
+    pub indeterminate: String,
+    pub operation_error: String,
+    pub scans: u64,
+    pub scan_ms: f64,
+    pub inputs: Vec<Input>,
+    pub timed_inputs: Vec<TimedInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Input {
+    pub operand: String,
+    #[serde(rename = "type")]
+    pub type_code: String,
+    pub value: InputValue,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TimedInput {
+    pub start_ms: f64,
+    #[serde(flatten)]
+    pub input: Input,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum InputValue {
+    Bool(bool),
+    Integer(i64),
+    Real(f64),
+    Follow { follow: String, negate: bool },
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Plan {
+    #[serde(default)]
+    pub standby_ld: Vec<String>,
+    pub sheets: Vec<Sheet>,
+    pub not_run: Vec<(Key, String)>,
+    pub other_languages: BTreeMap<String, u64>,
+    pub skipped_programs: Vec<(i64, Option<String>, String)>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Sheet {
+    pub program_position: i64,
+    pub block_position: i64,
+    pub program_name: Option<String>,
+    pub block_name: Option<String>,
+    pub key: Key,
+    pub language: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(from = "WireRow")]
+pub struct Row {
+    pub key: Key,
+    pub stop: Option<String>,
+    pub position: Option<f64>,
+    pub mil_member: Option<String>,
+    pub pointers: Vec<Key>,
+    pub instructions: Vec<Instruction>,
+    pub call: Option<LdCall>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LdCall {
+    pub kind: String,
+    pub type_name: String,
+    pub target: String,
+    pub target_status: String,
+    pub segments: Vec<CallSegment>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CallSegment {
+    pub kind: String,
+    pub formal: String,
+    pub actual: String,
+    pub instructions: Vec<fbd::MilEntry>,
+    pub disconnected_cells: Vec<String>,
+    pub grid: Option<Vec<Instruction>>,
+}
+
+// Preserve the distinction between an unavailable row and a runnable empty row.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum WireRow {
+    Stopped {
+        key: Key,
+        stop: String,
+    },
+    Ready {
+        key: Key,
+        position: f64,
+        mil_member: String,
+        pointers: Vec<Key>,
+        instructions: Vec<Instruction>,
+        call: Option<LdCall>,
+    },
+}
+
+impl From<WireRow> for Row {
+    fn from(row: WireRow) -> Self {
+        match row {
+            WireRow::Stopped { key, stop } => Self {
+                key,
+                stop: Some(stop),
+                position: None,
+                mil_member: None,
+                pointers: vec![],
+                instructions: vec![],
+                call: None,
+            },
+            WireRow::Ready {
+                key,
+                position,
+                mil_member,
+                pointers,
+                instructions,
+                call,
+            } => Self {
+                key,
+                stop: None,
+                position: Some(position),
+                mil_member: Some(mil_member),
+                pointers,
+                instructions,
+                call,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Instruction {
+    pub kind: String,
+    pub operation: String,
+    pub cell: String,
+    pub ld_category: String,
+    pub ld_operation: String,
+    pub logic_type: String,
+    pub condition: String,
+    pub operands: Vec<Operand>,
+    pub model: ModelBinding,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Operand {
+    pub operand: String,
+    #[serde(rename = "type")]
+    pub type_code: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ModelBinding {
+    Bound {
+        name: String,
+        version: String,
+        pulse: bool,
+    },
+    Stop {
+        stop: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Subroutines {
+    pub depth: usize,
+    pub limit: usize,
+    pub targets: Vec<SubroutineTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SubroutineTarget {
+    pub program: Option<String>,
+    pub pointer: String,
+    pub stop: Option<String>,
+    pub row: Option<Key>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TimerLimits {
+    pub low_speed_ms: String,
+    pub high_speed_ms: String,
+    pub long_ms: String,
+    pub offset: i64,
+}
+
+pub type LabelShape = (Option<i64>, Vec<(i64, i64)>);
+
+#[derive(Debug, Deserialize)]
+pub struct LabelShapes {
+    pub declarations: BTreeMap<String, LabelShape>,
+    pub fb_tables: Vec<String>,
+    pub member_locations: Vec<(String, String, i64, i64)>,
+    pub member_at: Vec<(String, i64, i64, String)>,
+}
+
+pub type Run<T> = (String, u32, Vec<T>);
+pub type LabelKey = (String, i64);
+pub type AssignmentKey = (LabelKey, LabelKey);
+
+#[derive(Debug, Deserialize)]
+pub struct InitialLabels {
+    pub declarations: Vec<(LabelKey, String)>,
+    pub individual: Vec<(AssignmentKey, String)>,
+    pub ambiguous: Vec<AssignmentKey>,
+    pub device_assigned: Vec<AssignmentKey>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InitialState {
+    pub words: Vec<Run<u16>>,
+    pub bits: Vec<Run<bool>>,
+    pub labels: Option<InitialLabels>,
+    pub timers: Vec<(String, u16, Option<TimerSetting>)>,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub struct LatchRange {
+    pub area: String,
+    pub start: u32,
+    pub end: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum TimerSetting {
+    Constant(i64),
+    Operand(String, String),
+}
+
+/// Read UTF-8 JSON, or concatenated gzip streams for names ending in .gz.
+pub fn read_ir(path: impl AsRef<Path>) -> Result<TrialIr, String> {
+    let path = path.as_ref();
+    let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let reader = BufReader::new(file);
+    let result = if path.extension().is_some_and(|ext| ext == "gz") {
+        read_json(MultiGzDecoder::new(reader))
+    } else {
+        read_json(reader)
+    };
+    result.map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub fn read_json(reader: impl Read) -> Result<TrialIr, String> {
+    let ir: TrialIr = serde_json::from_reader(BufReader::new(reader)).map_err(|e| e.to_string())?;
+    ir.validate()?;
+    Ok(ir)
+}

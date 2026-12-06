@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>試走構成に登録されたGX3・補助ツリー・試走入力を再読込するために使います。</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>試走構成に登録されたGX3・補助ツリー・試走入力を再読込するために使います。</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>試走構成に登録されたGX3・補助ツリー・試走入力を再読込するために使います。</string>
+</dict>
+</plist>

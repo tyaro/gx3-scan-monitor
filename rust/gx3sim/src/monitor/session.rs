@@ -1,0 +1,1159 @@
+//! Single-PLC monitor session. The owner loop serializes commands and scanning.
+use super::{
+    checkpoint, device_monitor, fan::{Fan, Faults}, history::History, reject_selection, Circuits, Message,
+};
+use crate::slmp::{RemoteControl, RunClear, REMOTE_STATE};
+use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, DeviceWrite, ScanIo, ScanRunner};
+use gx3sim_engine::Engine;
+use gx3sim_ir::TrialIr;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+pub(crate) struct Point {
+    pub name: String,
+    kind: &'static str,
+    pub(super) range: DeviceRange,
+}
+
+impl Point {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let raw = raw.to_ascii_uppercase();
+        let (base, suffix) = raw
+            .split_once(':')
+            .map_or((raw.as_str(), None), |(base, suffix)| (base, Some(suffix)));
+        let device = gx3sim_reader::device::parse(base)
+            .ok_or_else(|| format!("監視番地が不正です: {raw}"))?;
+        let (kind, points, unit) = match (device.bit, suffix) {
+            (true, None) => ("bool", 1, AccessUnit::Bit),
+            (false, None | Some("U")) => ("u16", 1, AccessUnit::Word),
+            (false, Some("S")) => ("i16", 1, AccessUnit::Word),
+            (false, Some("D")) => ("i32", 2, AccessUnit::Word),
+            (false, Some("UD")) => ("u32", 2, AccessUnit::Word),
+            (false, Some("E")) => ("f32", 2, AccessUnit::Word),
+            _ => return Err(format!("監視点の型が未対応です: {raw}")),
+        };
+        let name = match suffix {
+            Some(suffix @ ("E" | "S" | "D" | "UD")) => format!("{}:{suffix}", device.name()),
+            _ => device.name(),
+        };
+        Ok(Self {
+            name,
+            kind,
+            range: DeviceRange {
+                area: device.area.into(),
+                start: device.address,
+                points,
+                unit,
+            },
+        })
+    }
+
+    pub fn validate_input(&self) -> Result<(), String> {
+        if matches!(self.range.area.as_str(), "X" | "M" | "B" | "D" | "W" | "ZR")
+            && self
+                .range
+                .start
+                .checked_add(self.range.points as u32 - 1)
+                .is_some()
+        {
+            Ok(())
+        } else {
+            Err(format!("手動入力に指定できない番地です: {}", self.name))
+        }
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let last = self
+            .range
+            .start
+            .saturating_add(self.range.points as u32 - 1);
+        let other_last = other
+            .range
+            .start
+            .saturating_add(other.range.points as u32 - 1);
+        self.range.area == other.range.area
+            && self.range.start <= other_last
+            && other.range.start <= last
+    }
+
+    pub(super) fn value(&self, words: Result<Vec<u16>, String>) -> Value {
+        let result = words.and_then(|words| match (self.kind, words.as_slice()) {
+            ("bool", [bit]) => Ok(json!(*bit != 0)),
+            ("u16", [word]) => Ok(json!(word)),
+            ("i16", [word]) => Ok(json!(*word as i16)),
+            ("i32", [low, high]) => Ok(json!((u32::from(*low) | (u32::from(*high) << 16)) as i32)),
+            ("u32", [low, high]) => Ok(json!(u32::from(*low) | (u32::from(*high) << 16))),
+            ("f32", [low, high]) => {
+                let value = f32::from_bits(u32::from(*low) | (u32::from(*high) << 16));
+                if value.is_finite() {
+                    Ok(json!(value))
+                } else {
+                    Err("finite_real_required".into())
+                }
+            }
+            _ => Err("unexpected_device_width".into()),
+        });
+        match result {
+            Ok(value) => json!({"name": self.name, "type": self.kind, "value": value}),
+            Err(reason) => json!({"name": self.name, "type": self.kind, "reason": reason}),
+        }
+    }
+
+    pub(super) fn write(&self, value: &Value) -> Result<DeviceWrite, String> {
+        let values = match self.kind {
+            "bool" => value.as_bool().map(|bit| vec![u16::from(bit)]),
+            "u16" => value
+                .as_u64()
+                .and_then(|word| u16::try_from(word).ok())
+                .map(|word| vec![word]),
+            "i16" => value
+                .as_i64()
+                .and_then(|word| i16::try_from(word).ok())
+                .map(|word| vec![word as u16]),
+            "i32" => value
+                .as_i64()
+                .and_then(|word| i32::try_from(word).ok())
+                .map(|word| vec![word as u16, (word >> 16) as u16]),
+            "u32" => value
+                .as_u64()
+                .and_then(|word| u32::try_from(word).ok())
+                .map(|word| vec![word as u16, (word >> 16) as u16]),
+            "f32" => value
+                .as_f64()
+                .map(|x| x as f32)
+                .filter(|x| x.is_finite())
+                .map(|x| {
+                    let bits = x.to_bits();
+                    vec![bits as u16, (bits >> 16) as u16]
+                }),
+            _ => None,
+        }
+        .ok_or_else(|| format!("{} に {} の値を指定してください", self.name, self.kind))?;
+        Ok(DeviceWrite {
+            area: self.range.area.clone(),
+            start: self.range.start,
+            unit: self.range.unit,
+            values,
+        })
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct View {
+    run_id: u8,
+    pub(super) project_id: Option<u64>,
+    pub(super) generation: u64,
+    cursor: Option<u64>,
+    end: Option<usize>,
+    state: &'static str,
+    scan_ms: Option<f64>,
+    diagnostic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_operation_warning: Option<WarningAtEnd>,
+    frame: Option<Arc<Frame>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fc_trace: Option<Arc<gx3sim_engine::fc_trace::Trace>>,
+    manual_inputs: Vec<String>,
+    manual_input_types: BTreeMap<String, &'static str>,
+    pending_inputs: Vec<Input>,
+    #[serde(flatten)]
+    fan_faults: Faults,
+    checkpoint_available: bool,
+}
+
+impl View {
+    pub fn loading() -> Self {
+        Self {
+            run_id: 1,
+            project_id: None,
+            generation: 0,
+            cursor: None,
+            end: None,
+            state: "loading",
+            scan_ms: None,
+            diagnostic: None,
+            latest_operation_warning: None,
+            frame: None,
+            fc_trace: None,
+            manual_inputs: vec![],
+            manual_input_types: BTreeMap::new(),
+            pending_inputs: vec![],
+            fan_faults: Faults::default(),
+            checkpoint_available: false,
+        }
+    }
+
+    pub fn is_available(&self) -> bool {
+        matches!(self.state, "paused" | "running" | "failed")
+    }
+
+    pub(super) fn idle() -> Self {
+        Self {
+            state: "idle",
+            ..Self::loading()
+        }
+    }
+
+    pub(super) fn select(id: u64, generation: u64) -> Self {
+        Self {
+            project_id: Some(id),
+            generation,
+            ..Self::loading()
+        }
+    }
+
+    pub(super) fn unavailable(mut self, error: String) -> Self {
+        self.state = "unavailable";
+        self.diagnostic = Some(error);
+        self
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct WarningAtEnd {
+    pub end: usize,
+    #[serde(flatten)]
+    pub warnings: gx3sim_engine::OperationWarnings,
+}
+
+#[derive(Clone, Serialize)]
+struct Frame {
+    version: u8,
+    run_id: u8,
+    generation: u64,
+    station_id: u8,
+    cursor: u64,
+    end: usize,
+    virtual_time_ns: u64,
+    applied_through: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
+    #[serde(flatten)]
+    fan_faults: Faults,
+    points: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Input {
+    name: String,
+    value: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Command {
+    generation: u64,
+    expected_cursor: Option<u64>,
+    op_id: String,
+    action: Action,
+    #[serde(default)]
+    inputs: Vec<Input>,
+    #[serde(default)]
+    trace_fc: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Step,
+    Run,
+    Pause,
+    Reset,
+    Restart,
+    Reserve,
+    FanStuckOff,
+    FanRecover,
+    FanFreezeAnalog,
+    FanRecoverAnalog,
+}
+
+pub(crate) type Reply = Result<View, Box<(String, View)>>;
+pub(crate) struct Session {
+    doc: TrialIr,
+    profile: [u8; 32],
+    runner: ScanRunner,
+    points: Vec<Point>,
+    ranges: Vec<DeviceRange>,
+    history: History,
+    manual: Vec<Point>,
+    reserved: BTreeMap<String, Input>,
+    receipts: VecDeque<(Command, Reply)>,
+    view: View,
+    period: Duration,
+    timing: bool,
+    end_digests: bool,
+    device_limits: BTreeMap<String, u32>,
+    pub(super) fan: Option<Fan>,
+    pub(super) valve: Option<super::valve::Valve>,
+    pub(super) sample_controls: bool,
+}
+
+impl Session {
+    pub(super) fn io(&self) -> ScanIo {
+        self.runner.io()
+    }
+
+    pub fn new(
+        doc: TrialIr,
+        points: Vec<Point>,
+        manual: Vec<Point>,
+        circuits: &Circuits,
+        profile: [u8; 32],
+        timing: bool,
+        end_digests: bool,
+    ) -> Result<Self, String> {
+        let period = Duration::try_from_secs_f64(doc.trial.scan_ms / 1000.0)
+            .ok()
+            .filter(|d| !d.is_zero())
+            .ok_or("スキャン周期が範囲外です")?;
+        let runner = ScanRunner::new(Engine::new(&doc)?);
+        let mut ranges: Vec<_> = points.iter().map(|point| point.range.clone()).collect();
+        let history = History::new(&points, circuits, &mut ranges);
+        let view = View {
+            state: "paused",
+            scan_ms: Some(doc.trial.scan_ms),
+            manual_inputs: manual.iter().map(|point| point.name.clone()).collect(),
+            manual_input_types: manual
+                .iter()
+                .map(|point| (point.name.clone(), point.kind))
+                .collect(),
+            ..View::loading()
+        };
+        Ok(Self {
+            doc,
+            profile,
+            runner,
+            points,
+            ranges,
+            history,
+            manual,
+            reserved: BTreeMap::new(),
+            receipts: VecDeque::new(),
+            view,
+            period,
+            timing,
+            end_digests,
+            device_limits: BTreeMap::new(),
+            fan: None,
+            valve: None,
+            sample_controls: false,
+        })
+    }
+
+    pub(super) fn load_device_limits(&mut self, path: &std::path::Path) {
+        self.device_limits = device_monitor::limits(path, &self.doc.source.sha256);
+    }
+
+    fn observe_devices(
+        &self,
+        project: u64,
+        generation: u64,
+        range: &device_monitor::Range,
+    ) -> Result<Value, String> {
+        if self.view.project_id != Some(project) || self.view.generation != generation {
+            return Err("原本または実行世代が変わりました".into());
+        }
+        let frame = self
+            .view
+            .frame
+            .as_ref()
+            .ok_or("最初のスキャンの完了を待っています")?;
+        let points = range.observe(&self.device_limits, |ranges| {
+            self.runner.observe_end(ranges)
+        })?;
+        Ok(json!({"project_id":project,"generation":generation,
+            "end":frame.end,"virtual_time_ns":frame.virtual_time_ns,"cursor":frame.cursor,
+            "allocation":range.limit(&self.device_limits),"points":points}))
+    }
+
+    pub(super) fn identify(&mut self, view: &View) {
+        self.view.project_id = view.project_id;
+        self.view.generation = view.generation;
+        if let Some(frame) = &mut self.view.frame {
+            Arc::make_mut(frame).generation = view.generation;
+        }
+    }
+
+    fn save_checkpoint(&self, request: checkpoint::SaveRequest) -> Result<Vec<u8>, String> {
+        if request.generation != self.view.generation
+            || Some(request.expected_cursor) != self.view.cursor
+        {
+            return Err("実行世代または表示中のENDが変わりました".into());
+        }
+        let frame = self
+            .view
+            .frame
+            .as_ref()
+            .filter(|_| self.view.state == "paused")
+            .ok_or("確定ENDで一時停止してから保存してください")?;
+        let bookmark = checkpoint::Bookmark {
+            profile: self.profile,
+            cursor: frame.cursor,
+            end: frame.end,
+            virtual_time_ns: frame.virtual_time_ns,
+            applied_through: frame.applied_through,
+            pending_inputs: self.view.pending_inputs.clone(),
+            fan_started_at_ns: self.fan.as_ref().and_then(|fan| fan.started_at_ns),
+            fan_stuck_off: self.view.fan_faults.fan_stuck_off,
+            fan_stuck_off_at_end: frame.fan_faults.fan_stuck_off,
+            fan_analog_frozen: self.view.fan_faults.fan_analog_frozen,
+            fan_analog_frozen_at_end: frame.fan_faults.fan_analog_frozen,
+        };
+        checkpoint::encode(&bookmark, &self.runner.checkpoint()?)
+    }
+
+    pub(super) fn restore_checkpoint(
+        &mut self,
+        generation: u64,
+        file: &[u8],
+    ) -> Result<View, String> {
+        if generation != self.view.generation {
+            return Err("実行世代が変わりました".into());
+        }
+        if !matches!(self.view.state, "paused" | "failed") {
+            return Err("試走を一時停止してから状態を読み込んでください".into());
+        }
+        let (bookmark, engine) = checkpoint::decode(file)?;
+        if bookmark.profile != self.profile {
+            return Err("状態ファイルと原本・補助ツリー・試走設定が一致しません".into());
+        }
+        let next_generation = generation.checked_add(1).ok_or("世代番号の上限")?;
+        let reserved = self.validate_inputs(&bookmark.pending_inputs)?;
+        let runner = ScanRunner::from_checkpoint(&self.doc, engine)?;
+        if bookmark.end.checked_add(1) != Some(runner.scan_number())
+            || u64::try_from(bookmark.end) != Ok(bookmark.cursor)
+            || self.period.as_nanos().checked_mul(bookmark.cursor.into())
+                != Some(bookmark.virtual_time_ns.into())
+            || bookmark.fan_started_at_ns.is_some_and(|start| {
+                self.fan.is_none()
+                    || start > bookmark.virtual_time_ns
+                    || u128::from(start) % self.period.as_nanos() != 0
+            })
+            || self.fan.is_none() && (bookmark.fan_stuck_off || bookmark.fan_stuck_off_at_end)
+            || !self.has_analog_equipment()
+                && (bookmark.fan_analog_frozen || bookmark.fan_analog_frozen_at_end)
+        {
+            return Err("状態ファイルの確定ENDまたは仮想時刻が不正です".into());
+        }
+        let values = runner.observe_end(&self.ranges)?;
+        let digest = self.end_digests.then(|| runner.end_digest()).transpose()?;
+        self.runner = runner;
+        if let Some(fan) = &mut self.fan {
+            fan.started_at_ns = bookmark.fan_started_at_ns;
+        }
+        self.reserved = reserved;
+        self.receipts.clear();
+        self.history.clear();
+        self.view.generation = next_generation;
+        self.view.state = "paused";
+        self.view.diagnostic = None;
+        self.view.latest_operation_warning = None;
+        self.view.pending_inputs = bookmark.pending_inputs;
+        self.view.fan_faults = Faults {
+            fan_stuck_off: bookmark.fan_stuck_off,
+            fan_analog_frozen: bookmark.fan_analog_frozen,
+        };
+        self.record_end(
+            bookmark.cursor,
+            bookmark.end,
+            bookmark.virtual_time_ns,
+            bookmark.applied_through,
+            values,
+            digest,
+            Faults {
+                fan_stuck_off: bookmark.fan_stuck_off_at_end,
+                fan_analog_frozen: bookmark.fan_analog_frozen_at_end,
+            },
+        );
+        self.view.checkpoint_available = true;
+        Ok(self.view.clone())
+    }
+
+    fn observe(&self, project: u64, sheet: &str, points: &[Point]) -> Result<Value, String> {
+        if self.view.project_id != Some(project) {
+            return Err("選択中の原本が変わりました".into());
+        }
+        let frame = self
+            .view
+            .frame
+            .as_ref()
+            .ok_or("スキャンの確定ENDを待っています")?;
+        let ranges: Vec<_> = points.iter().map(|point| point.range.clone()).collect();
+        let values = self.runner.observe_end(&ranges)?;
+        let values: Vec<_> = points
+            .iter()
+            .zip(values)
+            .map(|(point, words)| point.value(words))
+            .collect();
+        Ok(
+            json!({"project_id": project, "sheet_id": sheet, "generation": frame.generation,
+            "cursor": frame.cursor, "end": frame.end, "points": values}),
+        )
+    }
+
+    fn check(&self, request: &Command) -> Result<(), String> {
+        if request.op_id.is_empty() || request.op_id.len() > 128 {
+            return Err("操作IDが不正です".into());
+        }
+        if request.generation != self.view.generation {
+            return Err("実行世代が変わりました".into());
+        }
+        let fan_fault = matches!(
+            request.action,
+            Action::FanStuckOff | Action::FanRecover | Action::FanFreezeAnalog | Action::FanRecoverAnalog
+        );
+        let running_fan_input = self.view.state == "running"
+            && (fan_fault || request.action == Action::Reserve && self.sample_controls);
+        if (fan_fault
+            || matches!(
+                request.action,
+                Action::Step | Action::Reserve | Action::Reset | Action::Restart
+            ))
+            && !running_fan_input
+            && request.expected_cursor != self.view.cursor
+        {
+            return Err("表示中のENDが変わりました".into());
+        }
+        if request.action != Action::Reserve && !request.inputs.is_empty() {
+            return Err("入力は予約操作に指定してください".into());
+        }
+        if request.trace_fc.as_ref().is_some_and(|id| {
+            request.action != Action::Step
+                || !(id.len() <= 20 && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+                    || id.len() <= 90
+                        && id.strip_prefix("fbd/").is_some_and(|key| {
+                            key.split_once('/').is_some_and(|(body, row)| {
+                                !body.is_empty()
+                                    && !row.is_empty()
+                                    && body
+                                        .bytes()
+                                        .chain(row.bytes())
+                                        .all(|b| b.is_ascii_hexdigit() || b == b'-')
+                            })
+                        }))
+        }) {
+            return Err("検算はFCまたはFBDシートを指定して1回送りしてください".into());
+        }
+        Ok(())
+    }
+
+    fn action(&mut self, request: &Command) -> Result<(), String> {
+        self.check(request)?;
+        match (request.action, self.view.state) {
+            (Action::Pause, "running") => self.view.state = "paused",
+            (Action::Pause, "paused") => (),
+            (Action::Run, "paused") => self.view.state = "running",
+            (Action::Step, "paused") => self.advance(request.trace_fc.as_deref())?,
+            (Action::Restart, "paused") | (Action::Reset, "paused" | "failed") => {
+                let runner = if request.action == Action::Restart {
+                    self.runner.restart(&self.doc)?
+                } else {
+                    ScanRunner::new(Engine::new(&self.doc)?)
+                };
+                self.install_runner(runner)?;
+            }
+            (Action::Reserve, "paused") => self.reserve(&request.inputs)?,
+            (Action::Reserve, "running") if self.sample_controls => self.reserve(&request.inputs)?,
+            (Action::FanStuckOff | Action::FanRecover, "paused" | "running")
+                if self.fan.is_some() =>
+            {
+                self.view.fan_faults.fan_stuck_off = request.action == Action::FanStuckOff;
+            }
+            (Action::FanFreezeAnalog | Action::FanRecoverAnalog, "paused" | "running")
+                if self.has_analog_equipment() =>
+            {
+                self.view.fan_faults.fan_analog_frozen = request.action == Action::FanFreezeAnalog;
+            }
+            _ => return Err("現在の試走状態では実行できない操作です".into()),
+        }
+        self.view.checkpoint_available = self.view.state == "paused" && self.view.frame.is_some();
+        Ok(())
+    }
+
+    fn install_runner(&mut self, runner: ScanRunner) -> Result<(), String> {
+        let generation = self.view.generation.checked_add(1).ok_or("世代番号の上限")?;
+        self.runner = runner;
+        if let Some(fan) = &mut self.fan {
+            fan.started_at_ns = None;
+        }
+        self.reserved.clear();
+        self.receipts.clear();
+        self.history.clear();
+        self.view = View {
+            project_id: self.view.project_id,
+            generation,
+            state: "paused",
+            scan_ms: self.view.scan_ms,
+            manual_inputs: self.view.manual_inputs.clone(),
+            manual_input_types: self.view.manual_input_types.clone(),
+            ..View::loading()
+        };
+        Ok(())
+    }
+
+    fn remote_initialize(&mut self, retain_latches: bool) -> Result<(), String> {
+        let runner = if retain_latches && self.doc.latch_ranges.is_some() && self.runner.scan_number() != 0 {
+            self.runner.restart(&self.doc)?
+        } else {
+            ScanRunner::new(Engine::new(&self.doc)?)
+        };
+        self.install_runner(runner)
+    }
+
+    fn slmp_control(&mut self, operation: RemoteControl) -> Result<(), u16> {
+        match (operation, self.view.state) {
+            (RemoteControl::Stop, "running" | "paused") => self.view.state = "paused",
+            (RemoteControl::Stop, "failed") => (),
+            (RemoteControl::Run(RunClear::None), "running" | "paused") => self.view.state = "running",
+            (RemoteControl::Run(clear), "paused") => {
+                self.remote_initialize(clear == RunClear::NonLatched).map_err(|_| REMOTE_STATE)?;
+                self.view.state = "running";
+            }
+            (RemoteControl::Reset, "paused" | "failed") => {
+                self.remote_initialize(true).map_err(|_| REMOTE_STATE)?;
+            }
+            _ => return Err(REMOTE_STATE),
+        }
+        self.view.checkpoint_available = self.view.state == "paused" && self.view.frame.is_some();
+        Ok(())
+    }
+
+    fn reserve(&mut self, inputs: &[Input]) -> Result<(), String> {
+        if inputs.is_empty() {
+            return Err("予約する入力を指定してください".into());
+        }
+        self.reserved.extend(self.validate_inputs(inputs)?);
+        self.view.pending_inputs = self.reserved.values().cloned().collect();
+        Ok(())
+    }
+
+    fn validate_inputs(&self, inputs: &[Input]) -> Result<BTreeMap<String, Input>, String> {
+        let mut validated = BTreeMap::new();
+        for input in inputs {
+            self.manual
+                .iter()
+                .find(|point| point.name == input.name)
+                .ok_or_else(|| format!("試験設定にない入力です: {}", input.name))?
+                .write(&input.value)?;
+            if validated
+                .insert(input.name.clone(), input.clone())
+                .is_some()
+            {
+                return Err("同じ入力が複数あります".into());
+            }
+        }
+        Ok(validated)
+    }
+
+    fn step(&mut self) -> Result<(), String> {
+        self.advance(None)
+    }
+
+    fn has_analog_equipment(&self) -> bool {
+        self.valve.is_some() || self.fan.as_ref().is_some_and(Fan::has_analog)
+    }
+
+    fn advance(&mut self, trace_fc: Option<&str>) -> Result<(), String> {
+        let next = self
+            .view
+            .cursor
+            .map_or(Some(0), |cursor| cursor.checked_add(1))
+            .ok_or("スキャン番号の上限")?;
+        let virtual_time_ns = u64::try_from(
+            self.period
+                .as_nanos()
+                .checked_mul(next.into())
+                .ok_or("仮想時刻の上限")?,
+        )
+        .map_err(|_| "仮想時刻の上限")?;
+        let mut inputs = self
+            .manual
+            .iter()
+            .filter_map(|point| {
+                self.reserved
+                    .get(&point.name)
+                    .map(|input| point.write(&input.value))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (fan_started, module_inputs) = if let Some(fan) = &self.fan {
+            let previous_ns = self.view.frame.as_ref().map(|frame| frame.virtual_time_ns);
+            let (started, feedback, module_inputs) =
+                fan.input(&self.runner, previous_ns, virtual_time_ns, self.view.fan_faults)?;
+            inputs.extend(feedback);
+            (started, module_inputs)
+        } else {
+            (None, Vec::new())
+        };
+        if let Some(valve) = &self.valve {
+            let elapsed = self.view.frame.as_ref().map(|frame| virtual_time_ns - frame.virtual_time_ns);
+            inputs.extend(valve.inputs(&self.runner, elapsed, self.view.fan_faults.fan_analog_frozen)?);
+        }
+        self.reserved.clear();
+        self.view.pending_inputs.clear();
+        self.view.fc_trace = None;
+        let observed = match trace_fc {
+            Some(pou) => self
+                .runner
+                .scan_with_fc_trace_and_field_inputs(&inputs, &module_inputs, &self.ranges, pou)
+                .map(|(end, values, trace)| (end, values, Some(trace))),
+            None => self
+                .runner
+                .scan_observed_with_field_inputs(&inputs, &module_inputs, &self.ranges)
+                .map(|(end, values)| (end, values, None)),
+        };
+        let (end, values, digest, trace) = match observed.and_then(|(end, values, trace)| {
+            let digest = self
+                .end_digests
+                .then(|| self.runner.end_digest())
+                .transpose()?;
+            Ok((end, values, digest, trace))
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                self.view.state = "failed";
+                self.view.diagnostic = Some(error.clone());
+                self.view.checkpoint_available = false;
+                return Err(error);
+            }
+        };
+        if let Some(fan) = &mut self.fan {
+            fan.started_at_ns = fan_started;
+        }
+        self.record_end(
+            next,
+            end.scan,
+            virtual_time_ns,
+            end.applied_through,
+            values,
+            digest,
+            self.view.fan_faults,
+        );
+        self.view.fc_trace = trace.map(Arc::new);
+        if end.operation_warnings.count != 0 {
+            self.view.latest_operation_warning = Some(WarningAtEnd {
+                end: end.scan,
+                warnings: end.operation_warnings,
+            });
+        }
+        Ok(())
+    }
+
+    fn record_end(
+        &mut self,
+        next: u64,
+        end: usize,
+        virtual_time_ns: u64,
+        applied_through: u64,
+        values: Vec<Result<Vec<u16>, String>>,
+        digest: Option<String>,
+        fan_faults: Faults,
+    ) {
+        self.view.fc_trace = None;
+        self.history.push(next, end, virtual_time_ns, &values);
+        self.view.end = Some(end);
+        self.view.cursor = Some(next);
+        self.view.frame = Some(Arc::new(Frame {
+            version: 1,
+            run_id: 1,
+            generation: self.view.generation,
+            station_id: 1,
+            cursor: next,
+            end,
+            virtual_time_ns,
+            applied_through,
+            digest,
+            fan_faults,
+            points: self
+                .points
+                .iter()
+                .zip(values)
+                .map(|(point, words)| point.value(words))
+                .collect(),
+        }));
+    }
+
+    fn command(&mut self, request: Command) -> Reply {
+        if let Some((seen, result)) = self.receipts.iter().find(|(seen, _)| {
+            (seen.generation, &seen.op_id) == (request.generation, &request.op_id)
+        }) {
+            return if seen == &request {
+                result.clone()
+            } else {
+                Err(Box::new((
+                    "操作IDが別の要求で使用されました".into(),
+                    self.view.clone(),
+                )))
+            };
+        }
+        let result = match self.action(&request) {
+            Ok(()) => Ok(self.view.clone()),
+            Err(error) => Err(Box::new((error, self.view.clone()))),
+        };
+        if request.generation == self.view.generation
+            || matches!(request.action, Action::Reset | Action::Restart) && result.is_ok()
+        {
+            self.receipts.push_back((request, result.clone()));
+            // The earliest results may expire. A stale cursor still rejects an old step.
+            if self.receipts.len() > 256 {
+                self.receipts.pop_front();
+            }
+        }
+        result
+    }
+
+    pub fn run(
+        &mut self,
+        commands: &Receiver<Message>,
+        updates: &watch::Sender<View>,
+        shutdown: &watch::Receiver<bool>,
+        slmp: Option<&watch::Sender<Option<ScanIo>>>,
+    ) -> Option<Message> {
+        updates.send_replace(self.view.clone());
+        let mut deadline = Instant::now();
+        while !*shutdown.borrow() {
+            let message = if self.view.state == "running" {
+                match commands.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(message) => message,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let started = self.timing.then(Instant::now);
+                        if let Err(error) = self.step() {
+                            self.view.state = "failed";
+                            self.view.diagnostic = Some(error);
+                        }
+                        updates.send_replace(self.view.clone());
+                        if let (Some(started), "running", Some(frame)) =
+                            (started, self.view.state, &self.view.frame)
+                        {
+                            println!(
+                                "SHEET TIMING {} {} {}",
+                                frame.virtual_time_ns,
+                                started.elapsed().as_nanos(),
+                                started.saturating_duration_since(deadline).as_nanos(),
+                            );
+                        }
+                        deadline = deadline
+                            .checked_add(self.period)
+                            .unwrap_or_else(Instant::now);
+                        continue;
+                    }
+                }
+            } else {
+                match commands.recv() {
+                    Ok(message) => message,
+                    Err(_) => break,
+                }
+            };
+            if *shutdown.borrow() {
+                break;
+            }
+            match message {
+                Message::Shutdown => break,
+                Message::Command(request, response) => {
+                    let was_running = self.view.state == "running";
+                    let generation = self.view.generation;
+                    let result = self.command(request);
+                    if let Some(slmp) = slmp.filter(|_| generation != self.view.generation) {
+                        slmp.send_replace(Some(self.io()));
+                    }
+                    if !was_running && self.view.state == "running" {
+                        deadline = Instant::now();
+                    }
+                    updates.send_replace(self.view.clone());
+                    let _ = response.send(result);
+                }
+                Message::SlmpControl(operation, response) => {
+                    let was_running = self.view.state == "running";
+                    let generation = self.view.generation;
+                    let result = self.slmp_control(operation);
+                    if let Some(slmp) = slmp.filter(|_| generation != self.view.generation) {
+                        slmp.send_replace(Some(self.io()));
+                    }
+                    if !was_running && self.view.state == "running" {
+                        deadline = Instant::now();
+                    }
+                    updates.send_replace(self.view.clone());
+                    let _ = response.send(result);
+                }
+                Message::Select(selection) if self.view.state == "running" => {
+                    reject_selection(selection, "原本を切り替える前に一時停止してください");
+                }
+                Message::Prepared(..) => (),
+                Message::History(request, reply) => {
+                    let _ = reply.send(self.history.read(request, &self.view, &self.points));
+                }
+                Message::SaveCheckpoint(request, destination, reply) => {
+                    let result = self.save_checkpoint(request);
+                    if let Some((path, stop)) = destination {
+                        let result = result.and_then(|file| checkpoint::save_file(&path, &file));
+                        let saved = result.is_ok();
+                        let _ = reply.send(result.map(|()| None));
+                        if saved {
+                            stop.send_replace(true);
+                        }
+                    } else {
+                        let _ = reply.send(result.map(Some));
+                    }
+                }
+                Message::RestoreCheckpoint(generation, file, reply) => {
+                    let result = self.restore_checkpoint(generation, &file);
+                    if let Ok(view) = &result {
+                        if let Some(slmp) = slmp {
+                            slmp.send_replace(Some(self.io()));
+                        }
+                        updates.send_replace(view.clone());
+                    }
+                    let _ = reply.send(result);
+                }
+                Message::Observe(project, sheet, points, reply) => {
+                    let _ = reply.send(self.observe(project, &sheet, &points));
+                }
+                Message::DeviceMonitor(project, generation, range, reply) => {
+                    let result = self.observe_devices(project, generation, &range);
+                    let _ = reply.send(result);
+                }
+                message => return Some(message),
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+    use crate::monitor::{prepare, Config};
+    use std::path::PathBuf;
+
+    #[test]
+    fn public_gx3_sample_loads_scans_and_resumes() {
+        let open = || {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../samples/contact-coil.gx3");
+            let options = ["--watch", "M0", "--watch", "M1", "--manual-input", "M0",
+                "--scan-ms", "200"]
+                .into_iter()
+                .map(std::ffi::OsString::from);
+            prepare(Config::parse(path, options).unwrap(), "contact-coil.gx3", None)
+                .unwrap()
+                .session
+        };
+        let snapshot = |session: &Session| {
+            let frame = session.view.frame.as_ref().unwrap();
+            let bit = |name| {
+                frame.points.iter().find(|point| point["name"] == name).unwrap()["value"]
+                    .as_bool()
+                    .unwrap()
+            };
+            (frame.end, frame.virtual_time_ns, bit("M0"), bit("M1"))
+        };
+        let set_input = |session: &mut Session, on| {
+            session.action(&Command {
+                generation: session.view.generation,
+                expected_cursor: session.view.cursor,
+                op_id: "sample-input".into(),
+                action: Action::Reserve,
+                inputs: vec![input("M0", json!(on))],
+                trace_fc: None,
+            }).unwrap();
+        };
+
+        let mut live = open();
+        live.step().unwrap();
+        assert_eq!(snapshot(&live), (0, 0, false, false));
+        set_input(&mut live, true);
+        live.step().unwrap();
+        assert_eq!(snapshot(&live), (1, 200_000_000, true, true));
+        let file = live.save_checkpoint(checkpoint::SaveRequest {
+            generation: live.view.generation,
+            expected_cursor: live.view.cursor.unwrap(),
+            save_and_exit: false,
+        }).unwrap();
+        let mut resumed = open();
+        resumed.restore_checkpoint(resumed.view.generation, &file).unwrap();
+        assert_eq!(snapshot(&resumed), snapshot(&live));
+        for session in [&mut live, &mut resumed] {
+            set_input(session, false);
+            session.step().unwrap();
+            assert_eq!(snapshot(session), (2, 400_000_000, false, false));
+        }
+    }
+
+    #[test]
+    fn sample_fan_replays_startup_and_stop_across_a_checkpoint() {
+        let open = |delay| crate::monitor::demo_fan::prepare(delay, None, false, &[]).unwrap().session;
+        let mut live = open(400);
+        let snapshot = |session: &Session| {
+            let frame = session.view.frame.as_ref().unwrap();
+            let point = |name| {
+                frame.points.iter().find(|point| point["name"] == name).unwrap()["value"]
+                    .as_bool()
+                    .unwrap()
+            };
+            (frame.end, frame.virtual_time_ns, point("Y0"), point("X1"), point("M0"))
+        };
+        let reserve = |session: &mut Session, on| {
+            session.action(&Command {
+                generation: session.view.generation,
+                expected_cursor: None,
+                op_id: "fan-input".into(),
+                action: Action::Reserve,
+                inputs: vec![input("X0", json!(on))],
+                trace_fc: None,
+            }).unwrap();
+        };
+        live.step().unwrap();
+        live.view.state = "running";
+        reserve(&mut live, true);
+        live.step().unwrap();
+        assert_eq!(snapshot(&live), (1, 200_000_000, true, false, false));
+        live.step().unwrap();
+        assert_eq!(snapshot(&live), (2, 400_000_000, true, false, false));
+        live.view.state = "paused";
+        let file = live.save_checkpoint(checkpoint::SaveRequest {
+            generation: 0,
+            expected_cursor: 2,
+            save_and_exit: false,
+        }).unwrap();
+        let mut resumed = open(400);
+        resumed.restore_checkpoint(0, &file).unwrap();
+        assert_eq!(snapshot(&resumed), snapshot(&live));
+        assert!(open(200).restore_checkpoint(0, &file).is_err());
+        for session in [&mut live, &mut resumed] {
+            session.step().unwrap();
+            assert_eq!(snapshot(session), (3, 600_000_000, true, true, true));
+            session.view.state = "running";
+            reserve(session, false);
+            session.step().unwrap();
+            assert_eq!(snapshot(session), (4, 800_000_000, false, true, true));
+            session.step().unwrap();
+            assert_eq!(snapshot(session), (5, 1_000_000_000, false, false, false));
+        }
+    }
+
+    #[test]
+    fn fan_sensor_fault_and_pending_recovery_survive_a_checkpoint() {
+        let open = || crate::monitor::demo_fan::prepare(400, None, false, &[]).unwrap().session;
+        let apply = |session: &mut Session, action, inputs| {
+            session
+                .action(&Command {
+                    generation: session.view.generation,
+                    expected_cursor: session.view.cursor,
+                    op_id: "fan-test".into(),
+                    action,
+                    inputs,
+                    trace_fc: None,
+                })
+                .unwrap();
+        };
+        let values = |session: &Session| {
+            let frame = session.view.frame.as_ref().unwrap();
+            assert_eq!(frame.points[1]["name"], "Y0");
+            assert_eq!(frame.points[2]["name"], "X1");
+            assert_eq!(frame.points[3]["name"], "M0");
+            let bit = |index: usize| frame.points[index]["value"].as_bool().unwrap();
+            (frame.end, frame.fan_faults.fan_stuck_off, bit(1), bit(2), bit(3))
+        };
+
+        let mut session = open();
+        apply(&mut session, Action::Reserve, vec![input("X0", json!(true))]);
+        for _ in 0..3 {
+            session.step().unwrap();
+        }
+        assert_eq!(values(&session), (2, false, true, true, true));
+        apply(&mut session, Action::Run, vec![]);
+        apply(&mut session, Action::FanStuckOff, vec![]);
+        assert!(session.view.fan_faults.fan_stuck_off);
+        assert_eq!(values(&session), (2, false, true, true, true));
+        session.step().unwrap();
+        assert_eq!(values(&session), (3, true, true, false, false));
+        apply(&mut session, Action::Pause, vec![]);
+        apply(&mut session, Action::FanRecover, vec![]);
+        let file = session
+            .save_checkpoint(checkpoint::SaveRequest {
+                generation: 0,
+                expected_cursor: 3,
+                save_and_exit: false,
+            })
+            .unwrap();
+        let mut restored = open();
+        restored.restore_checkpoint(0, &file).unwrap();
+        assert!(!restored.view.fan_faults.fan_stuck_off);
+        assert_eq!(values(&restored), values(&session));
+        for session in [&mut session, &mut restored] {
+            session.step().unwrap();
+            assert_eq!(values(session), (4, false, true, true, true));
+        }
+    }
+
+    #[test]
+    fn fan_analog_follows_speed_only_while_answering_and_replays_a_frozen_reading() {
+        let open = || crate::monitor::demo_fan::prepare(400, None, true, &[]).unwrap().session;
+        let mut live = open();
+        let apply = |session: &mut Session, action, inputs| {
+            session
+                .action(&Command {
+                    generation: session.view.generation,
+                    expected_cursor: session.view.cursor,
+                    op_id: "fan-analog-test".into(),
+                    action,
+                    inputs,
+                    trace_fc: None,
+                })
+                .unwrap();
+        };
+        let observed = |session: &Session| {
+            let frame = session.view.frame.as_ref().unwrap();
+            let value = |name| frame.points.iter().find(|point| point["name"] == name).unwrap()["value"].clone();
+            (frame.end, value("X1").as_bool().unwrap(), value("D102:E").as_f64().unwrap(),
+                value("D104:E").as_f64().unwrap())
+        };
+        apply(&mut live, Action::Reserve, vec![input("X0", json!(true)), input("D100:E", json!(50))]);
+        for expected in [(0, false, 0.0, 0.0), (1, false, 0.0, 0.0), (2, true, 5.0, 1.0), (3, true, 10.0, 2.0)] {
+            live.step().unwrap();
+            assert_eq!(observed(&live), expected);
+        }
+        apply(&mut live, Action::FanFreezeAnalog, vec![]);
+        apply(&mut live, Action::Reserve, vec![input("D100:E", json!(-4))]);
+        live.step().unwrap();
+        assert_eq!(observed(&live), (4, true, 10.0, 2.0));
+        let file = live.save_checkpoint(checkpoint::SaveRequest {
+            generation: 0, expected_cursor: 4, save_and_exit: false
+        }).unwrap();
+        let mut resumed = open();
+        resumed.restore_checkpoint(0, &file).unwrap();
+        for session in [&mut live, &mut resumed] {
+            session.step().unwrap();
+            assert_eq!(observed(session), (5, true, 10.0, 2.0));
+            apply(session, Action::FanRecoverAnalog, vec![]);
+            session.step().unwrap();
+            assert_eq!(observed(session), (6, true, 5.0, 1.0));
+            session.step().unwrap();
+            assert_eq!(observed(session), (7, true, 0.0, 0.0));
+            apply(session, Action::Reserve, vec![input("D100:E", json!(80))]);
+            for _ in 0..16 {
+                session.step().unwrap();
+            }
+            assert_eq!(observed(session), (23, true, 60.0, 12.0));
+            apply(session, Action::FanStuckOff, vec![]);
+            session.step().unwrap();
+            assert_eq!(observed(session), (24, false, 0.0, 0.0));
+        }
+    }
+
+    #[cfg(gx3sim_private_regressions)]
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../private-regressions/gx3sim/monitor/session-1.rs"));
+
+    fn input(name: &str, value: Value) -> Input {
+        Input {
+            name: name.into(),
+            value,
+        }
+    }
+}

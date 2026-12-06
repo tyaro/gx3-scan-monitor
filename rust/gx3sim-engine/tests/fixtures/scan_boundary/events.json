@@ -1,0 +1,40 @@
+{
+  "reads": [
+    {"area":"D","start":0,"unit":"word","points":2},
+    {"area":"D","start":10,"unit":"word","points":1},
+    {"area":"X","start":0,"unit":"bit","points":3},
+    {"area":"Y","start":0,"unit":"word","points":1},
+    {"area":"M","start":16,"unit":"word","points":1},
+    {"area":"M","start":16,"unit":"bit","points":3},
+    {"area":"M","start":31,"unit":"bit","points":1},
+    {"area":"SM","start":400,"unit":"bit","points":2},
+    {"area":"SD","start":520,"unit":"word","points":2}
+  ],
+  "events": [
+    {"scan":0,"phase":"before_end","writes":[
+      {"area":"D","start":0,"unit":"word","values":[7,900]}
+    ]},
+    {"scan":0,"phase":"before_end","writes":[
+      {"area":"D","start":0,"unit":"word","values":[8]}
+    ]},
+    {"scan":1,"phase":"before_scan","writes":[
+      {"area":"X","start":0,"unit":"bit","values":[1]}
+    ]},
+    {"scan":1,"phase":"before_end","writes":[
+      {"area":"M","start":16,"unit":"word","values":[32769]}
+    ]},
+    {"scan":1,"phase":"before_end","writes":[
+      {"area":"M","start":16,"unit":"bit","values":[0,1,1]}
+    ]},
+    {"scan":2,"phase":"before_end","writes":[
+      {"area":"X","start":1,"unit":"bit","values":[1,1]}
+    ]},
+    {"scan":4,"phase":"before_scan","writes":[
+      {"area":"D","start":0,"unit":"word","values":[65535,1]},
+      {"area":"D","start":10,"unit":"word","values":[77]}
+    ]},
+    {"scan":5,"phase":"before_end","writes":[
+      {"area":"D","start":0,"unit":"word","values":[0]}
+    ]}
+  ]
+}

@@ -1,0 +1,17 @@
+[package]
+name = "gx3sim-reader"
+version.workspace = true
+edition.workspace = true
+build = "../private_inputs.rs"
+
+[dependencies]
+crc32fast = "1"
+flate2.workspace = true
+gx3sim-ir.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+gx3sim-engine.workspace = true

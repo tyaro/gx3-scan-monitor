@@ -1,0 +1,63 @@
+match (ld,mil,condition,types) {
+    ("BAND", "BAND", "a", ["A16s", "A16s", "A16s", "A16s"])
+    | ("BANDP", "BAND", "p", ["A16s", "A16s", "A16s", "A16s"])
+    | ("BANDP_U", "BAND", "p", ["A16u", "A16u", "A16u", "A16u"])
+    | ("BAND_U", "BAND", "a", ["A16u", "A16u", "A16u", "A16u"])
+    | ("DBAND", "BAND", "a", ["A32s", "A32s", "A32s", "A32s"])
+    | ("DBANDP", "BAND", "p", ["A32s", "A32s", "A32s", "A32s"])
+    | ("DBANDP_U", "BAND", "p", ["A32u", "A32u", "A32u", "A32u"])
+    | ("DBAND_U", "BAND", "a", ["A32u", "A32u", "A32u", "A32u"]) => Some((Band, "cpu_range", "ld-cpu-range-provisional-1")),
+    ("DSUMP", "SUM", "p", ["A32", "A16"])
+    | ("SUM", "SUM", "a", ["A16", "A16"])
+    | ("SUMP", "SUM", "p", ["A16", "A16"]) => Some((BitCount, "bit_count", "ld-application-probe-provisional-1")),
+    ("DSUM", "SUM", "a", ["A32", "A16"]) => Some((BitCount, "bit_count", "ld-words-provisional-1")),
+    ("DLIMITP", "LIMIT", "p", ["A32s", "A32s", "A32s", "A32s"])
+    | ("LIMITP", "LIMIT", "p", ["A16s", "A16s", "A16s", "A16s"]) => Some((Limit, "limit", "ld-application-probe-provisional-1")),
+    ("DLIMIT", "LIMIT", "a", ["A32s", "A32s", "A32s", "A32s"])
+    | ("LIMIT", "LIMIT", "a", ["A16s", "A16s", "A16s", "A16s"]) => Some((Limit, "limit", "ld-extensions-provisional-1")),
+    ("DLIMITP_U", "LIMIT", "p", ["A32u", "A32u", "A32u", "A32u"])
+    | ("DLIMIT_U", "LIMIT", "a", ["A32u", "A32u", "A32u", "A32u"])
+    | ("LIMITP_U", "LIMIT", "p", ["A16u", "A16u", "A16u", "A16u"])
+    | ("LIMIT_U", "LIMIT", "a", ["A16u", "A16u", "A16u", "A16u"]) => Some((Limit, "limit", "ld-r08p-scaling-provisional-1")),
+    ("DMEAN", "MEAN", "a", ["A32s", "A32s", "A16"])
+    | ("DMEANP", "MEAN", "p", ["A32s", "A32s", "A16"])
+    | ("DMEANP_U", "MEAN", "p", ["A32u", "A32u", "A16"])
+    | ("DMEAN_U", "MEAN", "a", ["A32u", "A32u", "A16"])
+    | ("MEANP_U", "MEAN", "p", ["A16u", "A16u", "A16"])
+    | ("MEAN_U", "MEAN", "a", ["A16u", "A16u", "A16"]) => Some((Mean, "cpu_range", "ld-cpu-range-provisional-1")),
+    ("MEANP", "MEAN", "p", ["A16s", "A16s", "A16"]) => Some((Mean, "word_mean", "ld-application-probe-provisional-1")),
+    ("MEAN", "MEAN", "a", ["A16s", "A16s", "A16"]) => Some((Mean, "word_mean", "ld-words-provisional-1")),
+    ("BTOW", "BTOW", "a", ["A16", "A16", "A16"])
+    | ("BTOWP", "BTOW", "p", ["A16", "A16", "A16"]) => Some((Pack, "cpu_conversion", "ld-r08p-conversion-provisional-1")),
+    ("DRCL", "DRCL", "a", ["A32", "A16"])
+    | ("DRCLP", "DRCL", "p", ["A32", "A16"])
+    | ("DRCR", "DRCR", "a", ["A32", "A16"])
+    | ("DRCRP", "DRCR", "p", ["A32", "A16"])
+    | ("DROL", "DROL", "a", ["A32", "A16"])
+    | ("DROLP", "DROL", "p", ["A32", "A16"])
+    | ("DROR", "DROR", "a", ["A32", "A16"])
+    | ("DRORP", "DROR", "p", ["A32", "A16"])
+    | ("RCL", "RCL", "a", ["A16", "A16"])
+    | ("RCLP", "RCL", "p", ["A16", "A16"])
+    | ("RCR", "RCR", "a", ["A16", "A16"])
+    | ("RCRP", "RCR", "p", ["A16", "A16"])
+    | ("ROL", "ROL", "a", ["A16", "A16"])
+    | ("ROLP", "ROL", "p", ["A16", "A16"])
+    | ("ROR", "ROR", "a", ["A16", "A16"])
+    | ("RORP", "ROR", "p", ["A16", "A16"]) => Some((Rotate, "rotate", "ld-application-probe-provisional-1")),
+    ("WSUMP_U", "WSUM", "p", ["A16u", "A32u", "A16"])
+    | ("WSUM_U", "WSUM", "a", ["A16u", "A32u", "A16"]) => Some((Sum, "cpu_range", "ld-cpu-range-provisional-1")),
+    ("WSUMP", "WSUM", "p", ["A16s", "A32s", "A16"]) => Some((Sum, "word_sum", "ld-application-probe-provisional-1")),
+    ("WSUM", "WSUM", "a", ["A16s", "A32s", "A16"]) => Some((Sum, "word_sum", "ld-words-provisional-1")),
+    ("WTOBP", "WTOB", "p", ["A16", "A16", "A16"]) => Some((Unpack, "word_to_byte", "ld-r08p-conversion-provisional-1")),
+    ("WTOB", "WTOB", "a", ["A16", "A16", "A16"]) => Some((Unpack, "word_to_byte", "ld-words-provisional-1")),
+    ("DZONE", "ZONE", "a", ["A32s", "A32s", "A32s", "A32s"])
+    | ("DZONEP", "ZONE", "p", ["A32s", "A32s", "A32s", "A32s"])
+    | ("DZONEP_U", "ZONE", "p", ["A32u", "A32u", "A32u", "A32u"])
+    | ("DZONE_U", "ZONE", "a", ["A32u", "A32u", "A32u", "A32u"])
+    | ("ZONE", "ZONE", "a", ["A16s", "A16s", "A16s", "A16s"])
+    | ("ZONEP", "ZONE", "p", ["A16s", "A16s", "A16s", "A16s"])
+    | ("ZONEP_U", "ZONE", "p", ["A16u", "A16u", "A16u", "A16u"])
+    | ("ZONE_U", "ZONE", "a", ["A16u", "A16u", "A16u", "A16u"]) => Some((Zone, "cpu_range", "ld-cpu-range-provisional-1")),
+    _ => None,
+}

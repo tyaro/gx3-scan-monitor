@@ -1,0 +1,757 @@
+//! ST conversion for direct and single-operator assignments confirmed by MIL.
+mod call_frame;
+mod conditional;
+mod expression;
+mod inline;
+#[cfg(all(test, gx3sim_private_regressions))]
+pub(crate) use inline::inline_worksheets;
+pub(crate) use inline::inline_worksheets_scoped;
+
+use crate::mil::{mil_entries, MilEntry};
+use crate::symbols::Symbols;
+use crate::Result;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
+
+pub(crate) const MODELS: [&str; 6] = [
+    "st-operators-provisional-1",
+    "st-control-provisional-1",
+    "st-calls-provisional-1",
+    "st-constants-provisional-1",
+    "st-empty-provisional-1",
+    "st-user-functions-provisional-1",
+];
+
+struct Source<'a> {
+    rest: &'a str,
+    offset: usize,
+}
+
+impl<'a> Source<'a> {
+    fn skip(&mut self, count: usize) {
+        self.offset += self.rest[..count].chars().count();
+        self.rest = &self.rest[count..];
+    }
+
+    fn spaces(&mut self) -> Result<()> {
+        loop {
+            let trimmed = self.rest.trim_start();
+            self.skip(self.rest.len() - trimmed.len());
+            if self.rest.starts_with("//") {
+                self.skip(self.rest.find('\n').unwrap_or(self.rest.len()));
+            } else if self.rest.starts_with("/*") || self.rest.starts_with("(*") {
+                let closing = if self.rest.starts_with("(*") {
+                    "*)"
+                } else {
+                    "*/"
+                };
+                let end = self.rest[2..]
+                    .find(closing)
+                    .ok_or("STコメントが閉じていない")?;
+                self.skip(end + 4);
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    fn punctuation(&mut self, chars: &str) -> Result<()> {
+        self.spaces()?;
+        if !self.rest.starts_with(chars) {
+            return Err(format!("ST位置{}で {chars} を確認できない", self.offset));
+        }
+        self.skip(chars.len());
+        Ok(())
+    }
+
+    fn operand(&mut self) -> Result<Span<'a>> {
+        self.spaces()?;
+        let start = self.offset;
+        let literal_sign = |index: usize| {
+            let prefix = &self.rest[..index];
+            if matches!(prefix, "" | "K" | "k" | "E" | "e") {
+                return true;
+            }
+            let Some(mantissa) = prefix.strip_suffix(['e', 'E']) else {
+                return false;
+            };
+            let mantissa = mantissa.trim_start_matches(['+', '-', 'e', 'E']);
+            mantissa.starts_with(|ch: char| ch.is_ascii_digit())
+                && mantissa.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && self
+                    .rest
+                    .as_bytes()
+                    .get(index + 1)
+                    .is_some_and(u8::is_ascii_digit)
+        };
+        let address_len = self
+            .rest
+            .char_indices()
+            .take_while(|&(i, ch)| {
+                ch.is_alphanumeric()
+                    || !ch.is_ascii() && !ch.is_whitespace()
+                    || matches!(ch, '.' | '_' | '#')
+                    || matches!(ch, '+' | '-') && literal_sign(i)
+            })
+            .map(|(i, ch)| i + ch.len_utf8())
+            .last()
+            .unwrap_or_default();
+        if address_len == 0 {
+            return Err(format!("ST位置{start}のオペランドが未対応"));
+        }
+        let mut length = address_len;
+        if let Some(rest) = self.rest[length..].strip_prefix(':') {
+            let suffix = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+            if suffix > 0 {
+                length += 1 + suffix;
+            }
+        }
+        if self.rest[length..].starts_with('[') {
+            let mut depth = 0;
+            let end = self.rest[length..]
+                .bytes()
+                .position(|c| {
+                    match c {
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => (),
+                    };
+                    depth == 0
+                })
+                .ok_or("unterminated ST array index")?;
+            length += end + 1;
+        }
+        let raw = &self.rest[..length];
+        self.skip(length);
+        Ok(Span::new(start, raw))
+    }
+
+    fn binary_operator(&mut self) -> Result<Option<(&'static str, &'static str)>> {
+        self.spaces()?;
+        for (source, mil) in [
+            ("**", "StPowerOp"),
+            ("+", "StAddOp"),
+            ("-", "StSubOp"),
+            ("*", "StMulOp"),
+            ("/", "StDivOp"),
+        ] {
+            if self.rest.starts_with(source) {
+                self.skip(source.len());
+                return Ok(Some((source, mil)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct Span<'a> {
+    start: usize,
+    raw: &'a str,
+}
+
+#[derive(Default)]
+struct Bindings<'a> {
+    monitor: Option<&'a mut Vec<crate::st_layout::Reference>>,
+    symbols: Option<&'a Symbols>,
+    table: &'a str,
+    names: HashMap<String, Vec<&'a crate::symbols::Declaration>>,
+    members: BTreeSet<(usize, usize, String)>,
+    folded: Vec<Value>,
+    shapes: std::collections::BTreeMap<String, Value>,
+    labels: BTreeSet<(usize, usize, String)>,
+    devices: BTreeSet<(usize, usize, String)>,
+}
+
+impl Span<'_> {
+    fn new(start: usize, raw: &str) -> Span<'_> {
+        Span { start, raw }
+    }
+
+    fn end(&self) -> usize {
+        self.start + self.raw.chars().count()
+    }
+
+    fn address(
+        &self,
+        saved: &str,
+        code: &str,
+        bindings: &mut Bindings<'_>,
+    ) -> Result<(Value, &'static str)> {
+        if let Some(symbols) = bindings.symbols {
+            if saved.starts_with("A{") {
+                return self.array_element(saved, code, bindings);
+            }
+            if saved.starts_with("M{") {
+                return self.word_bit(saved, code, bindings);
+            }
+            if saved.starts_with("I{") {
+                return self.member(saved, code, bindings);
+            }
+            if let Some(label) = symbols.declaration(saved) {
+                if !label.matches_code(code) || !bindings.resolves(self.raw, label) {
+                    return Err(format!(
+                        "STラベル {} とMIL {saved} ({code}) が不一致",
+                        self.raw
+                    ));
+                }
+                let id = format!("_lid/{}/{}", label.table, label.row);
+                bindings.labels.insert((self.start, self.end(), id));
+                return Ok((
+                    node("name", self.start, self.end(), self.raw, vec![]),
+                    "label",
+                ));
+            }
+        }
+        Ok((self.device(saved, code, bindings)?, "device"))
+    }
+
+    fn device(&self, saved: &str, code: &str, bindings: &mut Bindings<'_>) -> Result<Value> {
+        let (base, suffix) = self
+            .raw
+            .split_once(':')
+            .map_or((self.raw, None), |(base, suffix)| (base, Some(suffix)));
+        let name = base.to_ascii_uppercase();
+        let device = crate::device::parse(&name)
+            .ok_or_else(|| format!("STの直接デバイスが未対応 {}", self.raw))?;
+        let area = device.area;
+        let bit = device.bit;
+        let address = device.address;
+        let view = match (suffix.map(str::to_ascii_uppercase).as_deref(), code) {
+            (None, "Abl") if bit => "nn",
+            (None, "A16" | "A16s" | "A16u") if !bit => "nn",
+            (Some("E"), "Ar32") if matches!(area, "D" | "W") => "r",
+            (Some("ED"), "Ar64") if matches!(area, "D" | "W") => "lr",
+            (Some("D"), "A32s" | "A32") if matches!(area, "D" | "W") => "d",
+            (Some("U"), "A16") if matches!(area, "D" | "W") => "u",
+            (Some("UD"), "A32") if matches!(area, "D" | "W") => "ud",
+            _ => return Err(format!("STデバイス {} とMIL型 {code} が不一致", self.raw)),
+        };
+        let canonical = device.name();
+        let raw = format!("d{{s={area}:a={address}:vt={view}}}");
+        if saved != raw && !(view == "nn" && saved == canonical) {
+            return Err(format!("STデバイス {} とMIL {saved} が不一致", self.raw));
+        }
+        let bound_operand = if suffix.is_some() { raw } else { canonical };
+        bindings
+            .devices
+            .insert((self.start, self.start + base.len(), bound_operand.clone()));
+        if let Some(refs) = &mut bindings.monitor {
+            let watch = match (view, code) {
+                ("nn", "Abl") => Some(("", "bool")),
+                ("nn" | "u", "A16" | "A16u") => Some(("", "u16")),
+                ("nn", "A16s") => Some((":S", "i16")),
+                ("d", "A32s") => Some((":D", "i32")),
+                ("r", "Ar32") => Some((":E", "f32")),
+                _ => None,
+            };
+            if let Some((suffix, kind)) = watch {
+                refs.push(crate::st_layout::Reference {
+                    start: self.start as i64,
+                    end: self.end() as i64,
+                    device: format!("{}{suffix}", device.name()),
+                    kind,
+                    operand: bound_operand.clone(),
+                });
+            }
+        }
+        let name = node("name", self.start, self.start + base.len(), base, vec![]);
+        if let Some(suffix) = suffix {
+            bindings
+                .devices
+                .insert((self.start, self.end(), bound_operand));
+            Ok(node(
+                "device_type",
+                self.start,
+                self.end(),
+                suffix,
+                vec![name],
+            ))
+        } else {
+            Ok(name)
+        }
+    }
+
+    fn constant(&self, saved: &str, code: &str) -> Result<Value> {
+        let ordinary = self.raw;
+        let canonical = ordinary.to_ascii_uppercase();
+        if code == "Abl" && matches!(canonical.as_str(), "TRUE" | "FALSE" | "0" | "1") {
+            let (constant, shown) = match canonical.as_str() {
+                "1" => ("SM400", "TRUE"),
+                "0" => ("SM401", "FALSE"),
+                "TRUE" => ("SM400", ordinary),
+                _ => ("SM401", ordinary),
+            };
+            let address = constant.strip_prefix("SM").unwrap_or_default();
+            if saved != constant && saved != format!("d{{s=SM:a={address}:vt=nn}}") {
+                return Err(format!("ST真偽値 {ordinary} とMIL {saved} が不一致"));
+            }
+            return Ok(node("bool", self.start, self.end(), shown, vec![]));
+        }
+        let head = canonical.as_bytes()[0];
+        let (kind, value) = if matches!(head, b'K' | b'E') {
+            ("melsec_constant", &canonical[1..])
+        } else {
+            ("number", canonical.as_str())
+        };
+        let raw = saved
+            .strip_prefix("c{")
+            .and_then(|raw| raw.strip_suffix('}'))
+            .ok_or("ST定数のMIL形式が未対応")?;
+        let member = |key| raw.split(':').find_map(|item| item.strip_prefix(key));
+        let saved_kind = member("s=").ok_or("ST定数のMIL種別がない")?;
+        let saved_value = member("v=").ok_or("ST定数のMIL値がない")?;
+        let agrees = match code {
+            "A16" | "A16s" | "A32" | "A32s" if matches!(saved_kind, "K_1" | "K_2") => value
+                .parse::<i64>()
+                .ok()
+                .zip(saved_value.parse::<i64>().ok())
+                .is_some_and(|(a, b)| a == b),
+            "Ar32" if saved_kind == "E_2n" => value
+                .parse::<f32>()
+                .ok()
+                .zip(u32::from_str_radix(saved_value, 16).ok())
+                .is_some_and(|(a, b)| a.to_bits() == b),
+            "Ar64" if saved_kind == "E_4n" => value
+                .parse::<f64>()
+                .ok()
+                .zip(u64::from_str_radix(saved_value, 16).ok())
+                .is_some_and(|(a, b)| a.to_bits() == b),
+            _ => false,
+        };
+        if !agrees {
+            return Err(format!("ST定数 {ordinary} とMIL {saved} が不一致"));
+        }
+        Ok(node(kind, self.start, self.end(), ordinary, vec![]))
+    }
+
+    fn source(
+        &self,
+        saved: &str,
+        code: &str,
+        bindings: &mut Bindings<'_>,
+    ) -> Result<(Value, &'static str)> {
+        let bool_literal = code == "Abl"
+            && matches!(
+                self.raw.to_ascii_uppercase().as_str(),
+                "TRUE" | "FALSE" | "0" | "1"
+            );
+        if saved.starts_with("c{") || bool_literal {
+            if matches!(code, "Ar32" | "Ar64") && self.raw.starts_with('-') {
+                self.constant(saved, code)?;
+                let value = &self.raw[1..];
+                if !value.starts_with(|c: char| c.is_ascii_digit()) {
+                    return Err("unsupported negative ST literal".into());
+                }
+                bindings.folded.push(json!({"start":self.start,"end":self.end(),"operator":"-","arity":1,"status":"constant_folded","reason":"","position":0,"operation":"","operand_kinds":[],"result":"","operand_types":[]}));
+                return Ok((
+                    node(
+                        "unary",
+                        self.start,
+                        self.end(),
+                        "-",
+                        vec![node("number", self.start + 1, self.end(), value, vec![])],
+                    ),
+                    "constant",
+                ));
+            }
+            let kind = if bool_literal {
+                "bool_device"
+            } else {
+                "constant"
+            };
+            Ok((self.constant(saved, code)?, kind))
+        } else {
+            self.address(saved, code, bindings)
+        }
+    }
+}
+
+fn node(kind: &str, start: usize, end: usize, value: &str, children: Vec<Value>) -> Value {
+    json!({ "kind": kind, "start": start, "end": end, "value": value, "children": children })
+}
+
+pub(crate) enum CallArgument<'a> {
+    Named {
+        formal: &'a str,
+        output: bool,
+        value: &'a str,
+    },
+    Positional(&'a str),
+}
+
+pub(crate) enum CallSheetStatement<'a> {
+    Call {
+        name: &'a str,
+        args: Vec<CallArgument<'a>>,
+    },
+    Move {
+        target: &'a str,
+        source: &'a str,
+    },
+}
+
+/// Parse the subset in which a worksheet can use the common MIL call executor.
+pub(crate) fn call_sheet(source: &str) -> Result<Vec<CallSheetStatement<'_>>> {
+    let mut text = Source {
+        rest: source,
+        offset: 0,
+    };
+    let mut statements = Vec::new();
+    loop {
+        text.spaces()?;
+        if text.rest.is_empty() {
+            break;
+        }
+        if text.rest.starts_with(';') {
+            text.skip(1);
+            continue;
+        }
+        let name = text.operand()?.raw;
+        text.spaces()?;
+        if text.rest.starts_with('(') {
+            text.skip(1);
+            let mut args = Vec::new();
+            loop {
+                let argument = text.operand()?.raw;
+                text.spaces()?;
+                if text.rest.starts_with(":=") || text.rest.starts_with("=>") {
+                    let output = text.rest.starts_with("=>");
+                    text.skip(2);
+                    let value = text.operand()?.raw;
+                    args.push(CallArgument::Named {
+                        formal: argument,
+                        output,
+                        value,
+                    });
+                } else {
+                    args.push(CallArgument::Positional(argument));
+                }
+                text.spaces()?;
+                if !text.rest.starts_with(',') {
+                    break;
+                }
+                text.skip(1);
+            }
+            text.punctuation(")")?;
+            statements.push(CallSheetStatement::Call { name, args });
+        } else {
+            text.punctuation(":=")?;
+            let source = text.operand()?.raw;
+            statements.push(CallSheetStatement::Move {
+                target: name,
+                source,
+            });
+        }
+        text.punctuation(";")?;
+    }
+    Ok(statements)
+}
+
+pub(crate) fn worksheet(
+    name: &str,
+    source: &str,
+    raw_mil: &str,
+    table: &str,
+    symbols: Option<&Symbols>,
+) -> Result<Value> {
+    worksheet_entries(name, source, mil_entries(raw_mil)?, table, symbols, None)
+}
+
+pub(crate) fn scheduled_worksheet(
+    name: &str,
+    source: &str,
+    mut entries: Vec<MilEntry>,
+    member: &str,
+    table: &str,
+    symbols: &Symbols,
+    monitor: Option<&mut Vec<crate::st_layout::Reference>>,
+) -> Result<Value> {
+    if matches!(entries.first(),Some(MilEntry::Annotation{key,..}) if key=="@FE/BODYSTART") {
+        let source_id = member
+            .rsplit(['/', '\\'])
+            .next()
+            .and_then(|s| s.split_once('_'))
+            .and_then(|(id, _)| u64::from_str_radix(id, 16).ok())
+            .ok_or("invalid ST body member")?;
+        if !matches!(&entries[0],MilEntry::Annotation{parameters,..} if matches!(parameters.as_slice(),[(k,v)] if k=="ID" && v.parse::<u64>()==Ok(source_id)))
+        {
+            return Err("ST BODYSTART differs from source body ID".into());
+        }
+        let ends =
+            matches!(entries.last(), Some(MilEntry::Instruction{operation,..}) if operation=="END");
+        let end = entries
+            .len()
+            .checked_sub(1 + usize::from(ends))
+            .ok_or("missing ST BODYEND")?;
+        if !matches!(&entries[end],MilEntry::Annotation{key,parameters,..} if key=="@FE/BODYEND" && parameters.is_empty())
+        {
+            return Err("missing ST BODYEND".into());
+        }
+        entries.remove(end);
+        entries.remove(0);
+    }
+    worksheet_entries(name, source, entries, table, Some(symbols), monitor)
+}
+
+fn worksheet_entries(
+    name: &str,
+    source: &str,
+    entries: Vec<MilEntry>,
+    table: &str,
+    symbols: Option<&Symbols>,
+    monitor: Option<&mut Vec<crate::st_layout::Reference>>,
+) -> Result<Value> {
+    let mut text = Source {
+        rest: source,
+        offset: 0,
+    };
+    let has_temporaries = entries.iter().any(|entry| {
+        matches!(entry,
+        MilEntry::Annotation{key,..} if key=="@BE/DEF_TEMP")
+    });
+    let complex = has_temporaries
+        || entries.iter().any(|entry| {
+            matches!(entry,
+        MilEntry::Instruction{operation,..} if matches!(operation.as_str(),"StIf"|"StWhile"|"StCase"|"StFor"|"FUNCALL"|"OUT"))
+        });
+    let conditional_count=entries.iter().filter(|e|matches!(e,MilEntry::Instruction{kind,condition,operation,..} if kind=="cl" && condition=="a" && operation!="END")).count();
+    let ends = entries
+        .iter()
+        .filter(|e| matches!(e,MilEntry::Instruction{operation,..} if operation=="END"))
+        .count();
+    let mut mil = entries.into_iter().peekable();
+    let mut statements = Vec::new();
+    let mut assignments = Vec::new();
+    let mut operators = Vec::new();
+    let mut bindings = Bindings {
+        monitor,
+        symbols,
+        table,
+        names: Bindings::index(symbols),
+        ..Bindings::default()
+    };
+    text.spaces()?;
+    let mut control = Value::Null;
+    let mut constructs = Vec::new();
+    let mut calls = Value::Null;
+    if complex {
+        let mut structured = conditional::Statements::default();
+        statements = structured.parse(&mut text, &mut mil, &mut bindings)?;
+        operators = structured.operators();
+        assignments = structured.assignments;
+        constructs = structured.constructs;
+        structured
+            .conditions
+            .sort_by_key(|condition| condition["marker"].as_u64());
+        control = json!({"status":"bound","conditions":structured.conditions,"transfers":structured.transfers,
+            "accumulator":{"status":"on","instructions":conditional_count,"end_instructions":ends,"conditional":[]}});
+        let temp_flow = if !has_temporaries && structured.calls.is_empty() {
+            json!({"status":"traced","reason":"","values":[]})
+        } else {
+            Value::Null
+        };
+        calls = json!({"status":"bound","calls":structured.calls,"implicit_frames":[],"temporaries":temp_flow,"implicit_calls":[]});
+    }
+    let mut enabled = false;
+    loop {
+        text.spaces()?;
+        if text.rest.is_empty() {
+            break;
+        }
+        if text.rest.starts_with(';') {
+            text.skip(1);
+            continue;
+        }
+        let target = text.operand()?;
+        let start = target.start;
+        text.punctuation(":=")?;
+        let first = text.operand()?;
+        let binary = text
+            .binary_operator()?
+            .map(|(symbol, operation)| text.operand().map(|second| (symbol, operation, second)))
+            .transpose()?;
+        let statement_end = binary
+            .as_ref()
+            .map_or_else(|| first.end(), |(_, _, rhs)| rhs.end());
+        text.punctuation(";")?;
+        let mut condition_load = false;
+        if matches!(mil.peek(), Some(MilEntry::Instruction { operation, logic_type, condition, operands, operand_types, .. })
+            if operation == "A" && logic_type == "l" && condition == "a"
+                && operand_types == &["Abl"] && (operands == &["SM400"] || operands == &["d{s=SM:a=400:vt=nn}"]))
+        {
+            mil.next();
+            condition_load = true;
+            enabled = true;
+        }
+        let Some(MilEntry::Instruction {
+            position,
+            kind,
+            operation,
+            logic_type,
+            condition,
+            operands,
+            operand_types,
+        }) = mil.next()
+        else {
+            return Err(format!("ST位置{start}の代入に対応するMILがない"));
+        };
+        if !enabled || !logic_type.is_empty() {
+            return Err(format!("ST位置{start}のMIL {operation} の実行条件が未対応"));
+        }
+        let (target, value, status, source_kind) =
+            match (binary, operands.as_slice(), operand_types.as_slice()) {
+                (None, [saved_source, saved_dest], [code, dest_code])
+                    if kind == "cl"
+                        && operation == "MOV"
+                        && condition == "a"
+                        && code == dest_code =>
+                {
+                    let (target, _) = target.address(saved_dest, dest_code, &mut bindings)?;
+                    let (value, source_kind) = first.source(saved_source, code, &mut bindings)?;
+                    (target, value, "transfer", source_kind)
+                }
+                (Some((symbol, expected, second)), [left, right, dest], [a, b, out])
+                    if kind == "m"
+                        && operation == expected
+                        && condition.is_empty()
+                        && a == b
+                        && a == out
+                        && match a.as_str() {
+                            "Ar32" => true,
+                            "Ar64" => symbol != "**",
+                            "A16s" => matches!(symbol, "+" | "-" | "*"),
+                            "A32s" => symbol == "+",
+                            _ => false,
+                        } =>
+                {
+                    let (target, _) = target.address(dest, out, &mut bindings)?;
+                    let (left, left_kind) = first.source(left, a, &mut bindings)?;
+                    let (right, right_kind) = second.source(right, b, &mut bindings)?;
+                    let begin = first.start;
+                    let end = second.end();
+                    operators.push(json!({
+                        "start": begin, "end": end, "operator": symbol, "arity": 2,
+                        "status": "bound", "position": position, "operation": operation,
+                        "operand_kinds": [left_kind, right_kind], "result": "assignment_target",
+                        "operand_types": operand_types, "reason": "",
+                    }));
+                    (
+                        target,
+                        node("binary", begin, end, symbol, vec![left, right]),
+                        "fused",
+                        "",
+                    )
+                }
+                _ => {
+                    return Err(format!(
+                        "ST位置{start}の代入とMIL {operation} を照合できない"
+                    ))
+                }
+            };
+        statements.push(node(
+            "assign",
+            start,
+            statement_end,
+            ":=",
+            vec![target, value],
+        ));
+        assignments.push(
+            json!({ "start": start, "end": statement_end, "status": status,
+            "position": position, "operation": operation, "operand_types": operand_types,
+            "source_kind": source_kind, "condition_load": condition_load, "reason": "" }),
+        );
+    }
+    if let Some(entry) = mil.next() {
+        if !matches!(entry, MilEntry::Instruction { operation, operands, .. } if operation == "END" && operands.is_empty())
+            || mil.next().is_some()
+        {
+            return Err("STソースに対応しないMILがある".into());
+        }
+    }
+    operators.extend(bindings.folded);
+    operators.sort_by_key(|op| (op["start"].as_u64(), std::cmp::Reverse(op["end"].as_u64())));
+    Ok(json!({
+        "name": name, "table": table, "version": gx3sim_ir::st::BODY_VERSION,
+        "models": { "operator": MODELS[0], "control": MODELS[1], "call": MODELS[2],
+            "constant": MODELS[3], "empty": MODELS[4], "function": MODELS[5] },
+        "statements": statements, "operators": { "status": "bound", "operators": operators,
+            "construct_operations": [], "constructs": constructs, "assignments": assignments, "control": control },
+        "calls": calls, "labels": bindings.labels, "members": bindings.members, "devices": bindings.devices, "shapes": bindings.shapes,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{call_sheet, worksheet, CallArgument, CallSheetStatement, Source};
+
+    #[test]
+    fn distinguishes_subtraction_from_signed_real_literals() {
+        for (text, operand, rest) in [
+            ("CalcTime-1", "CalcTime", "-1"),
+            ("E-32768,temp", "E-32768", ",temp"),
+            ("E1.25E-3;", "E1.25E-3", ";"),
+            ("-2.5e+1;", "-2.5e+1", ";"),
+        ] {
+            let mut source = Source {
+                rest: text,
+                offset: 0,
+            };
+            assert_eq!(source.operand().unwrap().raw, operand);
+            assert_eq!(source.rest, rest);
+        }
+    }
+
+    #[cfg(gx3sim_private_regressions)]
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../private-regressions/gx3sim-reader/st-1.rs"));
+
+    #[test]
+    fn keeps_st_input_and_output_port_directions() {
+        let source = "積算器(入力 := D10, 出力 => 計測値); D11 := 計測値;";
+        let statements = call_sheet(source).unwrap();
+        assert!(matches!(
+            statements.as_slice(),
+            [CallSheetStatement::Call { name: "積算器", args },
+             CallSheetStatement::Move { target: "D11", source: "計測値" }]
+            if matches!(args.as_slice(),
+                [CallArgument::Named { formal: "入力", output: false, value: "D10" },
+                 CallArgument::Named { formal: "出力", output: true, value: "計測値" }])
+        ));
+    }
+
+    #[test]
+    fn compares_bool_contact_chain_and_target_to_source() {
+        let source = "M3 := M0 & M1 & M2;";
+        let mil = concat!(
+            "V1:0:ms{el=[mc{op=lct{op=A:lt=l:ct=a:as=[as{vt=Abl}]}:as=[SM400]}:",
+            "mc{op=lct{op=A:lt=l:ct=a:as=[as{vt=Abl}]}:as=[M0]}:",
+            "mc{op=lct{op=A:lt=a:ct=a:as=[as{vt=Abl}]}:as=[M1]}:",
+            "mc{op=lct{op=A:lt=a:ct=a:as=[as{vt=Abl}]}:as=[M2]}:",
+            "mc{op=cl{op=OUT:ct=a:as=[as{vt=Abl}]}:as=[M3]}]}"
+        );
+        let body = worksheet("contacts", source, mil, "", None).unwrap();
+        assert_eq!(body["operators"]["assignments"][0]["operation"], "OUT");
+        assert!(worksheet("contacts", &source.replace("M1", "M4"), mil, "", None).is_err());
+        assert!(worksheet(
+            "contacts",
+            source,
+            &mil.replace("as=[M3]", "as=[M7]"),
+            "",
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn validates_fused_real_assignment_against_its_saved_mil() {
+        let source = "D21586:E := D21232:E*E60.0;";
+        let mil = concat!(
+            "V1:0:ms{el=[mc{op=lct{op=A:lt=l:ct=a:as=[as{vt=Abl}]}:as=[SM400]}:",
+            "mc{op=m{op=StMulOp:as=[as{vt=Ar32}:as{vt=Ar32}:as{vt=Ar32}]}:",
+            "as=[d{s=D:a=21232:vt=r}:c{s=E_2n:v=42700000}:d{s=D:a=21586:vt=r}]}]}"
+        );
+        let result = worksheet("回転数", source, mil, "", None).unwrap();
+        assert_eq!(result["operators"]["assignments"][0]["status"], "fused");
+        assert!(worksheet("回転数", &source.replace('*', "+"), mil, "", None).is_err());
+        assert!(worksheet("回転数", &source.replace("E60.0", "E6.0"), mil, "", None).is_err());
+    }
+}

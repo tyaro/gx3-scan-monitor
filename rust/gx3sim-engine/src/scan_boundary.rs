@@ -1,0 +1,917 @@
+//! Offline scan and END boundary for external device access.
+
+use crate::memory::external::{area_is_bit, DeviceSnapshot, ExternalCell, RefreshRange};
+use crate::memory::Memory;
+use crate::{CpuState, Engine, Result};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub(crate) type Released = HashMap<String, HashSet<u32>>;
+
+/// Word access packs 16 consecutive points when the area is a bit device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccessUnit {
+    Word,
+    Bit,
+}
+
+#[derive(Clone)]
+pub struct DeviceRange {
+    pub area: String,
+    pub start: u32,
+    pub points: usize,
+    pub unit: AccessUnit,
+}
+
+impl DeviceRange {
+    fn read_values(
+        &self,
+        is_bit: bool,
+        mut read: impl FnMut(&(String, u32), bool) -> Result<u16>,
+    ) -> Result<Vec<u16>> {
+        let mut key = (self.area.clone(), self.start);
+        (0..self.points)
+            .map(|i| {
+                if self.unit == AccessUnit::Word && is_bit {
+                    let mut packed = 0;
+                    for bit in 0..16 {
+                        key.1 = self.start + i as u32 * 16 + bit;
+                        packed |= read(&key, true)? << bit;
+                    }
+                    Ok(packed)
+                } else {
+                    key.1 = self.start + i as u32;
+                    read(&key, is_bit)
+                }
+            })
+            .collect()
+    }
+}
+
+pub struct DeviceWrite {
+    pub area: String,
+    pub start: u32,
+    pub values: Vec<u16>,
+    pub unit: AccessUnit,
+}
+
+pub struct ModuleWordWrite {
+    pub unit: u32,
+    pub address: u64,
+    pub value: u16,
+}
+
+/// Replay events can be placed on either side of the END cutoff.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanPhase {
+    BeforeEnd,
+    EndCutoff,
+}
+
+#[derive(Debug)]
+pub struct ScanEnd {
+    pub scan: usize,
+    pub operation_warnings: crate::OperationWarnings,
+    pub applied_through: u64,
+    pub applied_requests: usize,
+    pub write_apply: Duration,
+    pub snapshot_copy: Duration,
+    pub lock_wait: Duration,
+    pub lock_held: Duration,
+}
+
+struct Shared {
+    // The last successful publication with all waiting requests overlaid.
+    visible: DeviceSnapshot,
+    pending: VecDeque<Arc<[ExternalCell]>>,
+    released: Arc<Released>,
+    sequence: u64,
+    stopped: bool,
+}
+
+/// Client handle. Each call observes or changes one generation atomically.
+#[derive(Clone)]
+pub struct ScanIo {
+    shared: Arc<Mutex<Shared>>,
+    cpu_model: Option<Arc<str>>,
+}
+
+impl ScanIo {
+    fn lock(&self) -> Result<MutexGuard<'_, Shared>> {
+        self.shared
+            .lock()
+            .map_err(|_| "scan I/O lock poisoned".into())
+    }
+
+    pub fn cpu_model(&self) -> Option<&str> {
+        self.cpu_model.as_deref()
+    }
+
+    /// Read all ranges from the same published snapshot and waiting writes.
+    pub fn read(&self, ranges: &[DeviceRange]) -> Result<Vec<Vec<u16>>> {
+        let bit_areas = ranges
+            .iter()
+            .map(|range| span(&range.area, range.start, range.unit, range.points))
+            .collect::<Result<Vec<_>>>()?;
+        let state = self.lock()?;
+        ranges
+            .iter()
+            .zip(bit_areas)
+            .map(|(range, is_bit)| {
+                range.read_values(is_bit, |key, bit| {
+                    if bit {
+                        Ok(u16::from(state.visible.bit(key)))
+                    } else {
+                        state.visible.word(key)
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Validate and accept one whole request. The sequence starts at one.
+    pub fn accept(&self, writes: &[DeviceWrite]) -> Result<u64> {
+        let cells = expand_writes(writes)?;
+        let mut state = self.lock()?;
+        if state.stopped {
+            return Err("scan runner stopped".into());
+        }
+        let sequence = state
+            .sequence
+            .checked_add(1)
+            .ok_or("write sequence exhausted")?;
+        for cell in &cells {
+            cell.apply_snapshot(&mut state.visible);
+            let (area, number) = cell.key();
+            Arc::make_mut(&mut state.released)
+                .entry(area.clone())
+                .or_default()
+                .insert(*number);
+        }
+        state.pending.push_back(cells.into());
+        state.sequence = sequence;
+        Ok(sequence)
+    }
+
+    fn stop(&self) {
+        if let Ok(mut state) = self.lock() {
+            state.stopped = true;
+        }
+    }
+}
+
+fn span(area: &str, start: u32, unit: AccessUnit, points: usize) -> Result<bool> {
+    let is_bit = area_is_bit(area)?;
+    if unit == AccessUnit::Bit && !is_bit {
+        return Err(format!("bit access requires a bit device: {area}"));
+    }
+    let stride = if unit == AccessUnit::Word && is_bit {
+        16
+    } else {
+        1
+    };
+    let last = points
+        .checked_mul(stride)
+        .and_then(|count| count.checked_sub(1))
+        .and_then(|offset| u32::try_from(offset).ok())
+        .and_then(|offset| start.checked_add(offset));
+    if last.is_none() {
+        return Err(format!("device range out of bounds: {area}"));
+    }
+    Ok(is_bit)
+}
+
+fn expand_writes(writes: &[DeviceWrite]) -> Result<Vec<ExternalCell>> {
+    let mut cells = Vec::new();
+    for write in writes {
+        let is_bit = span(&write.area, write.start, write.unit, write.values.len())?;
+        for (i, &value) in write.values.iter().enumerate() {
+            let key = |offset| (write.area.clone(), write.start + offset);
+            match (write.unit, is_bit) {
+                (AccessUnit::Word, false) => cells.push(ExternalCell::Word(key(i as u32), value)),
+                (AccessUnit::Bit, _) => {
+                    if value > 1 {
+                        return Err("bit write value must be zero or one".into());
+                    }
+                    cells.push(ExternalCell::Bit(key(i as u32), value == 1));
+                }
+                (AccessUnit::Word, true) => {
+                    cells.extend((0..16).map(|bit| {
+                        ExternalCell::Bit(key(i as u32 * 16 + bit), (value >> bit) & 1 != 0)
+                    }));
+                }
+            }
+        }
+    }
+    if cells.is_empty() {
+        return Err("empty external write request".into());
+    }
+    for cell in &cells {
+        cell.validate()?;
+    }
+    Ok(cells)
+}
+
+/// Owns one engine and publishes only successful ENDs to cloned client handles.
+pub struct ScanRunner {
+    engine: Engine,
+    io: ScanIo,
+}
+
+/// A calculated scan whose CPU is borrowed until END is published. Dropping
+/// this value stops the runner because its in-place calculation cannot be retried.
+#[must_use = "publish the calculated scan to complete END"]
+pub(crate) struct PendingEnd<'a> {
+    runner: &'a mut ScanRunner,
+    published: bool,
+}
+
+impl PendingEnd<'_> {
+    pub(crate) fn publish(
+        mut self,
+        mut event: impl FnMut(ScanPhase, &ScanIo) -> Result<()>,
+    ) -> Result<ScanEnd> {
+        let result = self.runner.publish_end(&mut event);
+        self.published = result.is_ok();
+        result
+    }
+}
+
+impl Drop for PendingEnd<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            self.runner.io.stop();
+        }
+    }
+}
+
+impl ScanRunner {
+    pub fn new(engine: Engine) -> Self {
+        let visible = engine.state.memory.device_snapshot();
+        let io = ScanIo {
+            cpu_model: engine.program.cpu_model.clone(),
+            shared: Arc::new(Mutex::new(Shared {
+                visible,
+                pending: VecDeque::new(),
+                released: Arc::default(),
+                sequence: 0,
+                stopped: false,
+            })),
+        };
+        Self { engine, io }
+    }
+
+    /// Number of successful scans, including the restored END.
+    pub fn scan_number(&self) -> usize {
+        self.engine.state.number
+    }
+
+    /// Capture a local runner after END. External SLMP sessions have separate
+    /// release and publication state, outside the single-CPU checkpoint format.
+    pub fn checkpoint(&self) -> Result<Vec<u8>> {
+        let shared = self.io.lock()?;
+        if shared.stopped
+            || shared.sequence != 0
+            || !shared.pending.is_empty()
+            || !shared.released.is_empty()
+        {
+            return Err(
+                "checkpoint requires a running local CPU without external SLMP writes".into(),
+            );
+        }
+        self.engine.export_end()
+    }
+
+    /// Restore against the same trial IR (the caller verifies project identity).
+    pub fn from_checkpoint(doc: &gx3sim_ir::TrialIr, bytes: &[u8]) -> Result<Self> {
+        Ok(Self::new(Engine::import_end(doc, bytes)?))
+    }
+
+    /// Restart the same trial at scan zero, carrying forward only latched devices
+    /// from the last successful END. Pending writes belong to the old runner.
+    pub fn restart(&self, doc: &gx3sim_ir::TrialIr) -> Result<Self> {
+        let ranges = doc
+            .latch_ranges
+            .as_deref()
+            .ok_or("CPU再起動にはラッチ範囲付きの試走設定が必要です")?;
+        if self.scan_number() == 0 {
+            return Err("確定ENDで一時停止してからCPUを再起動してください".into());
+        }
+        let previous = self.memory_at_end()?;
+        let mut engine = Engine::new(doc)?;
+        engine.state.memory.retain_latched_devices(previous, ranges);
+        Ok(Self::new(engine))
+    }
+
+    pub fn io(&self) -> ScanIo {
+        self.io.clone()
+    }
+
+    pub fn scan(&mut self) -> Result<ScanEnd> {
+        self.scan_with(|_, _| Ok(()))
+    }
+
+    /// Read selected ranges from the successful END's committed CPU memory.
+    /// A failed read belongs to its range and does not stop the runner.
+    pub fn scan_observed(
+        &mut self,
+        ranges: &[DeviceRange],
+    ) -> Result<(ScanEnd, Vec<Result<Vec<u16>>>)> {
+        self.scan_observed_with_inputs(&[], ranges)
+    }
+
+    /// Apply the batch once after scheduled inputs and before program execution.
+    /// Invalid input batches leave the current scan and its runner intact.
+    pub fn scan_observed_with_inputs(
+        &mut self,
+        inputs: &[DeviceWrite],
+        ranges: &[DeviceRange],
+    ) -> Result<(ScanEnd, Vec<Result<Vec<u16>>>)> {
+        self.scan_observed_with_field_inputs(inputs, &[], ranges)
+    }
+
+    pub fn scan_observed_with_field_inputs(
+        &mut self,
+        inputs: &[DeviceWrite],
+        module_inputs: &[ModuleWordWrite],
+        ranges: &[DeviceRange],
+    ) -> Result<(ScanEnd, Vec<Result<Vec<u16>>>)> {
+        for write in module_inputs {
+            self.engine.state.memory.units.check(write.unit)?;
+        }
+        let end = if inputs.is_empty() && module_inputs.is_empty() {
+            self.scan()?
+        } else {
+            let cells = expand_writes(inputs)?;
+            self.calculate_scan(|memory| {
+                for cell in &cells {
+                    cell.apply(memory);
+                }
+                for write in module_inputs {
+                    memory.units.write(write.unit, write.address, write.value);
+                }
+            })?
+            .publish(|_, _| Ok(()))?
+        };
+        Ok((end, self.committed_values(ranges)))
+    }
+
+    pub fn scan_with_fc_trace(
+        &mut self,
+        inputs: &[DeviceWrite],
+        ranges: &[DeviceRange],
+        pou: &str,
+    ) -> Result<(ScanEnd, Vec<Result<Vec<u16>>>, crate::fc_trace::Trace)> {
+        self.scan_with_fc_trace_and_field_inputs(inputs, &[], ranges, pou)
+    }
+
+    pub fn scan_with_fc_trace_and_field_inputs(
+        &mut self,
+        inputs: &[DeviceWrite],
+        module_inputs: &[ModuleWordWrite],
+        ranges: &[DeviceRange],
+        pou: &str,
+    ) -> Result<(ScanEnd, Vec<Result<Vec<u16>>>, crate::fc_trace::Trace)> {
+        let (result, trace) = crate::fc_trace::capture(pou, || {
+            self.scan_observed_with_field_inputs(inputs, module_inputs, ranges)
+        });
+        let (end, values) = result?;
+        Ok((end, values, trace))
+    }
+
+    pub fn module_word(&self, unit: u32, address: u64) -> Result<u16> {
+        let memory = &self.engine.state.memory;
+        memory.units.check(unit)?;
+        Ok(memory.units.read(unit, address))
+    }
+
+    fn committed_values(&self, ranges: &[DeviceRange]) -> Vec<Result<Vec<u16>>> {
+        ranges
+            .iter()
+            .map(|range| {
+                let is_bit = span(&range.area, range.start, range.unit, range.points)?;
+                range.read_values(is_bit, |key, bit| {
+                    self.engine.state.memory.link_value(key, bit)
+                })
+            })
+            .collect()
+    }
+
+    /// Read from the current successful END without advancing the scan.
+    pub fn observe_end(&self, ranges: &[DeviceRange]) -> Result<Vec<Result<Vec<u16>>>> {
+        if self.engine.state.number == 0 || self.io.lock()?.stopped {
+            return Err("参照できる確定ENDがありません".into());
+        }
+        Ok(self.committed_values(ranges))
+    }
+
+    /// Run a scan with deterministic hooks outside the client lock.
+    pub fn scan_with(
+        &mut self,
+        event: impl FnMut(ScanPhase, &ScanIo) -> Result<()>,
+    ) -> Result<ScanEnd> {
+        self.calculate_scan(|_| {})?.publish(event)
+    }
+
+    pub(crate) fn calculate_refreshed(
+        &mut self,
+        refresh: &[RefreshRange],
+    ) -> Result<PendingEnd<'_>> {
+        self.calculate_scan(|memory| apply_refresh(memory, refresh))
+    }
+
+    pub(crate) fn supports_parallel_scan(&self) -> bool {
+        Arc::strong_count(&self.io.shared) == 1 && self.engine.state.memory.redundancy.is_none()
+    }
+
+    pub(crate) fn calculate_candidate(&mut self, refresh: &[RefreshRange]) -> Result<CpuState> {
+        let released = self.released_inputs()?;
+        let mut state = self.engine.state.clone();
+        self.engine
+            .program
+            .run_scan(&mut state, Some(&released), |memory| {
+                apply_refresh(memory, refresh);
+            })?;
+        Ok(state)
+    }
+
+    pub(crate) fn publish_candidate(&mut self, state: Result<CpuState>) -> Result<ScanEnd> {
+        let pending = PendingEnd {
+            runner: self,
+            published: false,
+        };
+        pending.runner.engine.state = state?;
+        pending.publish(|_, _| Ok(()))
+    }
+
+    fn calculate_scan(&mut self, refresh: impl FnOnce(&mut Memory)) -> Result<PendingEnd<'_>> {
+        let result = PendingEnd {
+            runner: self,
+            published: false,
+        };
+        let released = result.runner.released_inputs()?;
+        let engine = &mut result.runner.engine;
+        engine
+            .program
+            .run_scan(&mut engine.state, Some(&released), refresh)?;
+        Ok(result)
+    }
+
+    fn released_inputs(&self) -> Result<Arc<Released>> {
+        let shared = self.io.lock()?;
+        if shared.stopped {
+            return Err("scan runner stopped".into());
+        }
+        Ok(Arc::clone(&shared.released))
+    }
+
+    fn publish_end(
+        &mut self,
+        event: &mut impl FnMut(ScanPhase, &ScanIo) -> Result<()>,
+    ) -> Result<ScanEnd> {
+        event(ScanPhase::BeforeEnd, &self.io)?;
+
+        let before_cutoff = Instant::now();
+        let state = self.io.lock()?;
+        let cutoff_locked = Instant::now();
+        let accepted: Vec<_> = state.pending.iter().cloned().collect();
+        let applied_through = state.sequence;
+        drop(state);
+        let cutoff_held = cutoff_locked.elapsed();
+        event(ScanPhase::EndCutoff, &self.io)?;
+
+        let started = Instant::now();
+        for cell in accepted.iter().flat_map(|request| request.iter()) {
+            cell.apply(&mut self.engine.state.memory);
+        }
+        let write_apply = started.elapsed();
+
+        let started = Instant::now();
+        let mut visible = self.engine.state.memory.device_snapshot();
+        let snapshot_copy = started.elapsed();
+
+        let before_publish = Instant::now();
+        let mut state = self.io.lock()?;
+        let publish_locked = Instant::now();
+        state.pending.drain(..accepted.len());
+        for cell in state.pending.iter().flat_map(|request| request.iter()) {
+            cell.apply_snapshot(&mut visible);
+        }
+        let previous = std::mem::replace(&mut state.visible, visible);
+        drop(state);
+        let publish_held = publish_locked.elapsed();
+        drop(previous);
+
+        let scan = self.engine.state.number;
+        self.engine.finish_scan();
+        Ok(ScanEnd {
+            scan,
+            operation_warnings: std::mem::take(&mut self.engine.state.memory.operation_warnings),
+            applied_through,
+            applied_requests: accepted.len(),
+            write_apply,
+            snapshot_copy,
+            lock_wait: (cutoff_locked - before_cutoff) + (publish_locked - before_publish),
+            lock_held: cutoff_held + publish_held,
+        })
+    }
+
+    pub(crate) fn unit_word_at_end(&self, unit: u32, address: u64) -> Result<u16> {
+        if self.engine.state.number == 0 || self.io.lock()?.stopped {
+            return Err("参照できる確定ENDがありません".into());
+        }
+        self.engine.state.memory.units.check(unit)?;
+        Ok(self.engine.state.memory.units.read(unit, address))
+    }
+
+    /// Compute the diagnostic digest after a successful scan.
+    pub fn end_digest(&self) -> Result<String> {
+        Ok(self.memory_at_end()?.digest())
+    }
+
+    pub(crate) fn memory_at_end(&self) -> Result<&Memory> {
+        if self.io.lock()?.stopped {
+            return Err("scan runner stopped".into());
+        }
+        Ok(&self.engine.state.memory)
+    }
+
+    /// Sample CPU memory from the last committed scan, before pending SLMP writes.
+    pub(crate) fn link_values(
+        &self,
+        area: &str,
+        numbers: std::ops::RangeInclusive<u32>,
+        bit: bool,
+    ) -> Result<Vec<u16>> {
+        let mut key = (area.to_owned(), 0);
+        numbers
+            .map(|number| {
+                key.1 = number;
+                self.engine.state.memory.link_value(&key, bit)
+            })
+            .collect()
+    }
+}
+
+impl Drop for ScanRunner {
+    fn drop(&mut self) {
+        self.io.stop();
+    }
+}
+
+fn apply_refresh(memory: &mut Memory, refresh: &[RefreshRange]) {
+    for range in refresh {
+        range.apply(memory);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{Arg, Scalar};
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn runner(name: &str) -> ScanRunner {
+        ScanRunner::new(Engine::new(&fixture(name)).unwrap())
+    }
+
+    fn fixture(name: &str) -> gx3sim_ir::TrialIr {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        gx3sim_ir::read_ir(path).unwrap()
+    }
+
+    fn words(start: u32, values: &[u16]) -> DeviceWrite {
+        DeviceWrite {
+            area: "D".into(),
+            start,
+            values: values.to_vec(),
+            unit: AccessUnit::Word,
+        }
+    }
+
+    fn read_words(io: &ScanIo, area: &str, start: u32, points: usize) -> Vec<u16> {
+        io.read(&[DeviceRange {
+            area: area.into(),
+            start,
+            points,
+            unit: AccessUnit::Word,
+        }])
+        .unwrap()
+        .pop()
+        .unwrap()
+    }
+
+    #[test]
+    fn run_pulse_and_clocks_are_published_at_end_and_survive_restore() {
+        let mut doc = fixture("relay.json");
+        doc.trial.scan_ms = 5.0;
+        doc.rows[0].instructions[0].operands[0].operand = "SM402".into();
+        let mut cpu = ScanRunner::new(Engine::new(&doc).unwrap());
+        let pulses = DeviceRange {
+            area: "SM".into(),
+            start: 402,
+            points: 2,
+            unit: AccessUnit::Bit,
+        };
+        let clocks = DeviceRange {
+            area: "SM".into(),
+            start: 409,
+            points: 5,
+            unit: AccessUnit::Bit,
+        };
+        let coil = DeviceRange {
+            area: "Y".into(),
+            start: 0,
+            points: 1,
+            unit: AccessUnit::Bit,
+        };
+        let ranges = [pulses, clocks, coil];
+        assert_eq!(
+            cpu.io().read(&ranges).unwrap(),
+            [vec![0, 1], vec![0; 5], vec![0]]
+        );
+        for scan in 0..=400 {
+            let (end, observed) = cpu.scan_observed(&ranges).unwrap();
+            let ms = scan * 5;
+            let first = u16::from(scan == 0);
+            let bits = [5, 50, 100, 500, 1000].map(|half| ((ms / half) % 2) as u16);
+            let expected = [vec![first, 1 - first], bits.to_vec(), vec![first]];
+            assert_eq!(end.scan, scan);
+            assert_eq!(observed, expected.clone().map(Ok), "scan {scan}");
+            assert_eq!(cpu.io().read(&ranges).unwrap(), expected);
+            if scan == 0 || scan == 200 {
+                cpu = ScanRunner::from_checkpoint(&doc, &cpu.checkpoint().unwrap()).unwrap();
+                assert_eq!(cpu.io().read(&ranges).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn sm412_clock_and_rising_contact_follow_virtual_time_across_restart() {
+        let mut doc = fixture("relay.json");
+        doc.trial.scan_ms = 250.0;
+        // The fixture's first row drives Y0 for one scan on a rising contact.
+        doc.rows[0].instructions[0].operands[0].operand = "SM412".into();
+        let mut cpu = ScanRunner::new(Engine::new(&doc).unwrap());
+        let ranges = [("SM", 412), ("Y", 0)].map(|(area, start)| DeviceRange {
+            area: area.into(),
+            start,
+            points: 1,
+            unit: AccessUnit::Bit,
+        });
+        let samples = [(0, 0), (0, 0), (1, 1), (1, 0), (0, 0), (0, 0), (1, 1)];
+        for (scan, (clock, pulse)) in samples.into_iter().enumerate() {
+            let expected = vec![vec![clock], vec![pulse]];
+            let (end, observed) = cpu.scan_observed(&ranges).unwrap();
+            assert_eq!(end.scan, scan);
+            assert_eq!(observed, [Ok(vec![clock]), Ok(vec![pulse])]);
+            assert_eq!(cpu.io().read(&ranges).unwrap(), expected);
+            if scan == 2 {
+                cpu = ScanRunner::from_checkpoint(&doc, &cpu.checkpoint().unwrap()).unwrap();
+                assert_eq!(cpu.io().read(&ranges).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn calculated_scans_publish_independently_and_apply_writes_at_end() {
+        let mut first = runner("relay.json");
+        let mut second = runner("relay.json");
+        let first_io = first.io();
+        let second_io = second.io();
+        let first_end = first.calculate_refreshed(&[]).unwrap();
+        let second_end = second.calculate_refreshed(&[]).unwrap();
+        assert_eq!(read_words(&first_io, "D", 0, 1), [0]);
+        assert_eq!(read_words(&second_io, "D", 0, 1), [0]);
+
+        first_end.publish(|_, _| Ok(())).unwrap();
+        assert_eq!(read_words(&first_io, "D", 0, 1), [(-5i16) as u16]);
+        assert_eq!(read_words(&second_io, "D", 0, 1), [0]);
+
+        assert_eq!(second_io.accept(&[words(40, &[77])]).unwrap(), 1);
+        let end = second_end.publish(|_, _| Ok(())).unwrap();
+        assert_eq!(
+            (end.scan, end.applied_through, end.applied_requests),
+            (0, 1, 1)
+        );
+        assert_eq!(read_words(&second_io, "D", 0, 1), [(-5i16) as u16]);
+        assert_eq!(
+            second.committed_values(&[DeviceRange {
+                area: "D".into(),
+                start: 40,
+                points: 1,
+                unit: AccessUnit::Word,
+            }]),
+            [Ok(vec![77])]
+        );
+    }
+
+    #[test]
+    fn dropping_a_calculated_scan_preserves_publication_and_stops_the_runner() {
+        let mut runner = runner("relay.json");
+        let io = runner.io();
+        runner.scan().unwrap();
+        let previous_elapsed = read_words(&io, "SD", 520, 2);
+        let pending = runner.calculate_refreshed(&[]).unwrap();
+        assert_eq!(io.accept(&[words(40, &[28])]).unwrap(), 1);
+        drop(pending);
+
+        assert_eq!(read_words(&io, "SD", 520, 2), previous_elapsed);
+        assert_eq!(read_words(&io, "D", 40, 1), [28]);
+        assert_eq!(runner.scan_number(), 1);
+        assert!(runner.end_digest().is_err());
+        assert!(runner.checkpoint().is_err());
+        assert!(runner.scan().is_err());
+        assert!(io.accept(&[words(40, &[30])]).is_err());
+    }
+
+    #[test]
+    fn a_request_after_cutoff_remains_visible_and_waits_for_the_next_end() {
+        let mut runner = runner("relay.json");
+        let io = runner.io();
+        assert_eq!(io.accept(&[words(40, &[0x12, 0x34])]).unwrap(), 1);
+        let end = runner
+            .scan_with(|phase, io| {
+                if phase == ScanPhase::BeforeEnd {
+                    assert_eq!(read_words(io, "D", 40, 3), [0x12, 0x34, 0]);
+                    assert_eq!(io.accept(&[words(40, &[0x3456])])?, 2);
+                } else {
+                    let io = io.clone();
+                    let (ready, done) = mpsc::channel();
+                    let writer = thread::spawn(move || {
+                        ready
+                            .send(io.accept(&[words(41, &[0x89ab, 0xcdef])]))
+                            .unwrap();
+                    });
+                    assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap()?, 3);
+                    writer.join().unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            (end.scan, end.applied_through, end.applied_requests),
+            (0, 2, 2)
+        );
+        assert_eq!(read_words(&io, "D", 40, 3), [0x3456, 0x89ab, 0xcdef]);
+        let watch = DeviceRange {
+            area: "D".into(),
+            start: 40,
+            points: 3,
+            unit: AccessUnit::Word,
+        };
+        assert_eq!(
+            runner.committed_values(&[watch]),
+            [Ok(vec![0x3456, 0x34, 0])]
+        );
+        let low = Arg::parse("D41", "A16", false).unwrap();
+        assert_eq!(
+            runner.engine.state.memory.read(&low).unwrap(),
+            Scalar::Int(0x34)
+        );
+        let end = runner.scan().unwrap();
+        assert_eq!(
+            (end.scan, end.applied_through, end.applied_requests),
+            (1, 3, 1)
+        );
+        let pair = Arg::parse("D41", "A32", false).unwrap();
+        assert_eq!(
+            runner.engine.state.memory.read(&pair).unwrap(),
+            Scalar::Int(0xcdef_89ab)
+        );
+        let bit = Arg::parse("M{b=d{s=D:a=41:vt=nn}:m=c{s=Dots:v=3}}", "Abl", false).unwrap();
+        assert_eq!(
+            runner.engine.state.memory.read(&bit).unwrap(),
+            Scalar::Bool(true)
+        );
+    }
+
+    #[test]
+    fn observation_and_bad_ranges_preserve_each_end_digest() {
+        let mut observed = runner("relay.json");
+        let mut plain = runner("relay.json");
+        let watch = |area: &str, start, unit| DeviceRange {
+            area: area.into(),
+            start,
+            unit,
+            points: 1,
+        };
+        let watches = [
+            watch("SM", 400, AccessUnit::Bit),
+            watch("SM", 399, AccessUnit::Word),
+            watch("D", 0, AccessUnit::Bit),
+        ];
+        assert!(observed.observe_end(&watches).is_err());
+        for _ in 0..4 {
+            let (end, values) = observed.scan_observed(&watches).unwrap();
+            assert_eq!(end.scan, plain.scan().unwrap().scan);
+            assert_eq!(values[0], Ok(vec![1]));
+            assert_eq!(values[1].as_ref().unwrap()[0] & 3, 2);
+            assert!(values[2].is_err());
+            assert_eq!(observed.observe_end(&watches).unwrap(), values);
+            assert_eq!(observed.end_digest().unwrap(), plain.end_digest().unwrap());
+        }
+    }
+
+    #[test]
+    fn scan_start_inputs_override_scheduled_inputs_once_and_validate_atomically() {
+        let mut runner = runner("relay.json");
+        let inputs = [words(0, &[123]), words(u32::MAX, &[1, 2])];
+        assert!(runner.scan_observed_with_inputs(&inputs, &[]).is_err());
+        assert_eq!(read_words(&runner.io(), "D", 0, 1), [0]);
+        let watch = [DeviceRange {
+            area: "D".into(),
+            start: 0,
+            points: 1,
+            unit: AccessUnit::Word,
+        }];
+        let (end, values) = runner
+            .scan_observed_with_inputs(&inputs[..1], &watch)
+            .unwrap();
+        assert_eq!((end.scan, end.applied_through), (0, 0));
+        assert_eq!(values, [Ok(vec![123])]);
+        assert_eq!(
+            runner.scan_observed(&watch).unwrap().1,
+            [Ok(vec![(-5i16) as u16])]
+        );
+    }
+
+    #[test]
+    fn rejected_request_changes_neither_published_values_nor_sequence() {
+        let mut runner = runner("relay.json");
+        let io = runner.io();
+        let rejected = io.accept(&[
+            words(40, &[42]),
+            DeviceWrite {
+                area: "SM".into(),
+                start: 399,
+                values: vec![1, 0],
+                unit: AccessUnit::Bit,
+            },
+        ]);
+        assert!(rejected.unwrap_err().contains("special_relay_write"));
+        assert!(io.accept(&[words(u32::MAX, &[1, 2])]).is_err());
+        assert_eq!(read_words(&io, "D", 40, 1), [0]);
+        assert_eq!(read_words(&io, "SM", 399, 1)[0] & 3, 2);
+        assert_eq!(io.accept(&[words(40, &[12])]).unwrap(), 1);
+        assert_eq!(runner.scan().unwrap().applied_requests, 1);
+        assert_eq!(read_words(&io, "D", 40, 1), [12]);
+    }
+
+    #[test]
+    fn a_failed_scan_keeps_the_last_end_and_accepted_readbacks() {
+        let mut runner = runner("fbd-divzero.json.gz");
+        let io = runner.io();
+        runner.scan().unwrap();
+        assert_eq!(read_words(&io, "SD", 520, 2), [0, 0]);
+        io.accept(&[words(40, &[28])]).unwrap();
+        let error = runner.scan().unwrap_err();
+        assert!(error.contains("division_by_zero"), "{error}");
+        assert_eq!(read_words(&io, "SD", 520, 2), [0, 0]);
+        assert_eq!(read_words(&io, "D", 40, 1), [28]);
+        assert_eq!(
+            io.accept(&[words(40, &[99])]).unwrap_err(),
+            "scan runner stopped"
+        );
+        assert!(runner.end_digest().is_err());
+        assert!(runner.observe_end(&[]).is_err());
+        assert!(runner.scan().is_err());
+    }
+
+    #[test]
+    fn zero_division_publishes_a_warning_and_keeps_the_destination() {
+        let mut ir = fixture("fbd-divzero.json.gz");
+        ir.trial.operation_error = "skip-zero".into();
+        let mut runner = ScanRunner::new(Engine::new(&ir).unwrap());
+        let io = runner.io();
+        let clean = runner.scan().unwrap();
+        assert_eq!(clean.operation_warnings.count, 0);
+
+        let warning = runner
+            .scan_observed_with_inputs(&[words(40, &[28])], &[])
+            .unwrap()
+            .0;
+        assert_eq!(warning.scan, 1);
+        assert_eq!(warning.operation_warnings.count, 1);
+        assert!(warning
+            .operation_warnings
+            .first
+            .unwrap()
+            .contains("division_by_zero"));
+        assert_eq!(read_words(&io, "D", 40, 1), [28]);
+        assert_eq!(read_words(&io, "SD", 0, 1), [0x3400]);
+
+        let restored = runner
+            .scan_observed_with_inputs(&[words(0, &[10, 2])], &[])
+            .unwrap()
+            .0;
+        assert_eq!(restored.scan, 2);
+        assert_eq!(restored.operation_warnings.count, 0);
+        assert_eq!(read_words(&io, "D", 40, 1), [5]);
+    }
+}

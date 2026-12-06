@@ -1,0 +1,1988 @@
+//! ST expressions whose source spans and MIL operand types were bound in the IR.
+mod strings;
+use crate::memory::{Arg, Code, Memory, Scalar, TransferValue, UnwrittenValue};
+use crate::real::Real32;
+use crate::st::{
+    frame::{readable, Address, FunctionCall, StMemory},
+    Compiler,
+};
+use gx3sim_ir::st::{ActualSource, StArgumentBinding, StCallBinding, StNode, StOperatorBinding};
+use std::collections::HashMap;
+
+type Result<T> = std::result::Result<T, String>;
+type Bindings<'a> = HashMap<(i64, i64), &'a StOperatorBinding>;
+type Calls<'a> = HashMap<(i64, i64), &'a StCallBinding>;
+
+pub(crate) enum Expression {
+    WordString(Arg),
+    StringLiteral(Vec<u8>),
+    StringCall(strings::Op, Vec<Expression>),
+    Address(Address),
+    Project(Box<FunctionCall>),
+    CompiledProject {
+        inputs: Vec<(Arg, Expression)>,
+        body: std::sync::Arc<crate::fb::FunctionBody>,
+        result: Arg,
+        consumer: Code,
+    },
+    Literal(Scalar),
+    Enabled {
+        name: String,
+        enable: Box<Expression>,
+        eno: Address,
+        call: Box<Expression>,
+    },
+    EnoCall(Box<Expression>, Box<EnoAction>),
+    Mux(Box<[Expression; 4]>),
+    Select(Box<[Expression; 3]>),
+    SignedLimit(Box<[Expression; 3]>),
+    SetBit(Box<[Expression; 2]>),
+    CopyBit(Box<[Expression; 3]>),
+    MoveValue(Box<Expression>),
+    Unary(UnaryCall, Box<Expression>),
+    Limit(Box<[Expression; 3]>),
+    WordLimit(Box<[Expression; 3]>),
+    Binary(BinaryOp, Box<Expression>, Box<Expression>),
+}
+
+pub(crate) enum EnoAction {
+    Bin(Expression, Address),
+    Exchange(Address, Address),
+    Swap(Address),
+}
+
+pub(crate) enum BinaryOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Less,
+    LessEqual,
+    Greater,
+    DintAdd,
+    Shift(Shift, u32),
+    WordFun(WordFun),
+    AmbiguousMax,
+    GetBit,
+    Exponent,
+    TimeArithmetic(TimeArithmetic),
+    IntAdd,
+    IntSubtract,
+    IntMultiply,
+    IntRemainder,
+    IntGreater,
+    IntLess,
+    IntLessEqual,
+    IntEqual,
+    IntNotEqual,
+    RealLess,
+    RealLessEqual,
+    RealGreater,
+    RealGreaterEqual,
+    RealEqual,
+    RealNotEqual,
+    RealAdd,
+    RealMultiply,
+    RealSubtract,
+    RealDivide,
+    RealPower,
+    Or,
+    Xor,
+    IntGreaterEqual,
+    And,
+    BoolEqual,
+}
+
+pub(crate) enum TimeArithmetic {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}
+
+pub(crate) enum WordFun {
+    And,
+    Or,
+    Xor,
+    Max,
+    Min,
+    Multiply,
+    Mod,
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+pub(crate) enum Shift {
+    Left,
+    Right,
+    RotateRight,
+    RotateLeft,
+}
+
+impl BinaryOp {
+    fn bound(binding: &StOperatorBinding) -> Result<Self> {
+        if let [left, right, out] = binding.operand_types.as_slice() {
+            if left == right {
+                let operation = match (binding.result.as_str(), binding.operation.as_str()) {
+                    ("condition", "GT")
+                        if matches!(left.as_str(), "Ar32" | "Ar64" | "A16s" | "A32s") =>
+                    {
+                        "StGtOp"
+                    }
+                    ("condition", "LE") if matches!(left.as_str(), "Ar32" | "A16s") => "StLeOp",
+                    ("condition", "LT") if matches!(left.as_str(), "Ar32" | "A16s") => "StLtOp",
+                    ("condition", "GE") if left == "Ar32" => "StGeOp",
+                    ("condition", "EQ") if matches!(left.as_str(), "A16s" | "Ar32") => "StEqOp",
+                    ("condition", "AND_CONTACTS") if left == "Abl" => "BitAndOp",
+                    (_, operation) => operation,
+                };
+                let key = (
+                    left.as_str(),
+                    out.as_str(),
+                    binding.operator.as_str(),
+                    operation,
+                );
+                match key {
+                    ("Ar64", "Ar64", "+", "StAddOp") => return Ok(Self::Add),
+                    ("Ar64", "Ar64", "-", "StSubOp") => return Ok(Self::Subtract),
+                    ("Ar64", "Ar64", "*", "StMulOp") => return Ok(Self::Multiply),
+                    ("Ar64", "Ar64", "/", "StDivOp") => return Ok(Self::Divide),
+                    ("Ar64", "Abl", "<", "StLtOp") => return Ok(Self::Less),
+                    ("Ar64", "Abl", "<=", "StLeOp") => return Ok(Self::LessEqual),
+                    ("Ar64", "Abl", ">", "StGtOp") => return Ok(Self::Greater),
+                    ("Ar32", "Ar32", "-", "StSubOp") => return Ok(Self::RealSubtract),
+                    ("Ar32", "Ar32", "/", "StDivOp") => return Ok(Self::RealDivide),
+                    ("Ar32", "Ar32", "+", "StAddOp") => return Ok(Self::RealAdd),
+                    ("Ar32", "Ar32", "*", "StMulOp") => return Ok(Self::RealMultiply),
+                    ("Ar32", "Ar32", "**", "StPowerOp") => return Ok(Self::RealPower),
+                    ("Ar32", "Abl", ">", "StGtOp") => return Ok(Self::RealGreater),
+                    ("Ar32", "Abl", ">=", "StGeOp") => return Ok(Self::RealGreaterEqual),
+                    ("Ar32", "Abl", "<", "StLtOp") => return Ok(Self::RealLess),
+                    ("Ar32", "Abl", "<=", "StLeOp") => return Ok(Self::RealLessEqual),
+                    ("Ar32", "Abl", "=", "StEqOp") => return Ok(Self::RealEqual),
+                    ("Ar32", "Abl", "<>", "StNeOp") => return Ok(Self::RealNotEqual),
+                    ("A32s", "A32s", "+", "StAddOp") => return Ok(Self::DintAdd),
+                    ("A16s", "A16s", "+", "StAddOp") => return Ok(Self::IntAdd),
+                    ("A16s", "A16s", "-", "StSubOp") => return Ok(Self::IntSubtract),
+                    ("A16s", "A16s", "*", "StMulOp") => return Ok(Self::IntMultiply),
+                    ("A16s", "A16s", "MOD", "StModOp") => return Ok(Self::IntRemainder),
+                    ("A16s" | "A32s", "Abl", ">", "StGtOp") => return Ok(Self::IntGreater),
+                    ("A16s", "Abl", "<", "StLtOp") => return Ok(Self::IntLess),
+                    ("A16s", "Abl", "<=", "StLeOp") => return Ok(Self::IntLessEqual),
+                    ("A16s", "Abl", "<>", "StNeOp") => return Ok(Self::IntNotEqual),
+                    ("A16s", "Abl", "=", "StEqOp") => return Ok(Self::IntEqual),
+                    ("A16s", "Abl", ">=", "StGeOp") => return Ok(Self::IntGreaterEqual),
+                    ("Abl", "Abl", "OR", "BitOrOp") => return Ok(Self::Or),
+                    ("Abl", "Abl", "XOR", "BitXorOp") => return Ok(Self::Xor),
+                    ("Abl", "Abl", "AND" | "&", "BitAndOp") => return Ok(Self::And),
+                    ("Abl", "Abl", "=", "StEqOp") => return Ok(Self::BoolEqual),
+                    _ => {}
+                }
+            }
+        }
+        Err(format!(
+            "unregistered ST operator {} {} {:?}",
+            binding.operator, binding.operation, binding.operand_types
+        ))
+    }
+
+    fn evaluate(&self, left: Scalar, right: Scalar) -> Result<Scalar> {
+        Ok(match self {
+            Self::TimeArithmetic(operation) => {
+                let left = left.integer()? as i32;
+                let right = right.integer()?;
+                let result = match operation {
+                    TimeArithmetic::Add => left.wrapping_add(right as i32),
+                    TimeArithmetic::Subtract => left.wrapping_sub(right as i32),
+                    TimeArithmetic::Multiply => left.wrapping_mul(i32::from(right as i16)),
+                    TimeArithmetic::Divide => {
+                        let divisor = i32::from(right as i16);
+                        if divisor == 0 {
+                            return Err("division_by_zero: StDivOp".into());
+                        }
+                        left.wrapping_div(divisor)
+                    }
+                };
+                Scalar::Int(i64::from(result as u32))
+            }
+            Self::AmbiguousMax => {
+                let (a, b) = (left.integer()? as u16, right.integer()? as u16);
+                if (a as i16).max(b as i16) as u16 != a.max(b) {
+                    return Err("signedness_unresolved: MAX".into());
+                }
+                Scalar::Int(i64::from(a.max(b)))
+            }
+            Self::WordFun(op) => {
+                let a = left.integer()? as i16;
+                let b = right.integer()? as i16;
+                match op {
+                    WordFun::Eq => Scalar::Bool(a == b),
+                    WordFun::Ne => Scalar::Bool(a != b),
+                    WordFun::Lt => Scalar::Bool(a < b),
+                    WordFun::Le => Scalar::Bool(a <= b),
+                    WordFun::Gt => Scalar::Bool(a > b),
+                    WordFun::Ge => Scalar::Bool(a >= b),
+                    other => {
+                        let value = match other {
+                            WordFun::And => a & b,
+                            WordFun::Or => a | b,
+                            WordFun::Xor => a ^ b,
+                            WordFun::Max => a.max(b),
+                            WordFun::Min => a.min(b),
+                            WordFun::Multiply => a.wrapping_mul(b),
+                            WordFun::Mod if b != 0 => a.wrapping_rem(b),
+                            WordFun::Mod => return Err("division_by_zero: StModOp".into()),
+                            _ => unreachable!(),
+                        };
+                        Scalar::Int(i64::from(value as u16))
+                    }
+                }
+            }
+            Self::GetBit => {
+                let position = right.integer()?;
+                if !(0..16).contains(&position) {
+                    return Err(format!("bit_index_range: {position}"));
+                }
+                Scalar::Bool(left.integer()? & (1 << position) != 0)
+            }
+            Self::Shift(operation, width) => {
+                let value = left.integer()? as u32;
+                let count = right.integer()? as u32 & (width - 1);
+                let mask = u32::MAX >> (32 - width);
+                let result = match operation {
+                    Shift::Left => value << count,
+                    Shift::Right => value >> count,
+                    Shift::RotateLeft => (value << count) | value.wrapping_shr(width - count),
+                    Shift::RotateRight => (value >> count) | value.wrapping_shl(width - count),
+                };
+                Scalar::Int(i64::from(result & mask))
+            }
+            Self::Exponent => {
+                let base = left.real()?.as_f64();
+                let exponent = right.integer()? as i16;
+                if base.to_bits() == (-0.0_f64).to_bits() || (base as f32).is_subnormal() {
+                    return Err(format!("real_operand_invalid: {base:?}"));
+                }
+                if base == 0.0 && exponent < 0 {
+                    return Err(format!("real_domain: EXPT {base:?}"));
+                }
+                let result = base.powf(f64::from(exponent));
+                if !result.is_finite() {
+                    return Err(format!("real_overflow: EXPT {base:?}"));
+                }
+                Scalar::Float(Real32::new(
+                    if result.abs() < f64::from(f32::MIN_POSITIVE) {
+                        0.0
+                    } else {
+                        result
+                    },
+                )?)
+            }
+            Self::IntGreaterEqual => Scalar::Bool(left.integer()? >= right.integer()?),
+            Self::Or => Scalar::Bool(left.bit()? | right.bit()?),
+            Self::Xor => Scalar::Bool(left.bit()? ^ right.bit()?),
+            Self::And => Scalar::Bool(left.bit()? & right.bit()?),
+            Self::BoolEqual => Scalar::Bool(left.bit()? == right.bit()?),
+            Self::DintAdd => Scalar::Int(i64::from(
+                (left.integer()? as i32).wrapping_add(right.integer()? as i32),
+            )),
+            Self::IntAdd => Scalar::Int(i64::from(
+                (left.integer()? as i16).wrapping_add(right.integer()? as i16),
+            )),
+            Self::IntSubtract => Scalar::Int(i64::from(
+                (left.integer()? as i16).wrapping_sub(right.integer()? as i16),
+            )),
+            Self::IntMultiply => Scalar::Int(i64::from(
+                (left.integer()? as i16).wrapping_mul(right.integer()? as i16),
+            )),
+            Self::IntRemainder => {
+                let divisor = right.integer()?;
+                if divisor == 0 {
+                    return Err("division_by_zero: StModOp".into());
+                }
+                Scalar::Int(left.integer()? % divisor)
+            }
+            Self::IntGreater => Scalar::Bool(left.integer()? > right.integer()?),
+            Self::IntLess => Scalar::Bool(left.integer()? < right.integer()?),
+            Self::IntLessEqual => Scalar::Bool(left.integer()? <= right.integer()?),
+            Self::IntNotEqual => Scalar::Bool(left.integer()? != right.integer()?),
+            Self::IntEqual => Scalar::Bool(left.integer()? == right.integer()?),
+            Self::RealLess => Scalar::Bool(left.real()? < right.real()?),
+            Self::RealLessEqual => Scalar::Bool(left.real()? <= right.real()?),
+            Self::RealGreater => Scalar::Bool(left.real()? > right.real()?),
+            Self::RealGreaterEqual => Scalar::Bool(left.real()? >= right.real()?),
+            Self::RealEqual => Scalar::Bool(left.real()? == right.real()?),
+            Self::RealNotEqual => Scalar::Bool(left.real()? != right.real()?),
+            Self::RealAdd => Scalar::Float(left.real()?.binary("AddOpe", right.real()?)?),
+            Self::RealSubtract => Scalar::Float(left.real()?.binary("SubOpe", right.real()?)?),
+            Self::RealDivide => {
+                let (a, b) = (left.real()?, right.real()?);
+                if b.as_f64() == 0.0 {
+                    return Err("division_by_zero: StDivOp".into());
+                }
+                Scalar::Float(Real32::new(a.as_f64() / b.as_f64())?)
+            }
+            Self::RealMultiply => Scalar::Float(left.real()?.binary("MulOpe", right.real()?)?),
+            Self::RealPower => {
+                // ST ** preserves subnormals. FBD POW has different operand
+                // and underflow rules. Python uses math.pow, then rounds once.
+                let a = left.real()?.as_f64();
+                let b = right.real()?.as_f64();
+                let result = a.powf(b);
+                if !result.is_finite() {
+                    return Err(format!("power_domain: {a:?} ** {b:?}"));
+                }
+                Scalar::Float(Real32::new(result)?)
+            }
+            Self::Add => finite(left.long_real()? + right.long_real()?)?,
+            Self::Subtract => finite(left.long_real()? - right.long_real()?)?,
+            Self::Multiply => finite(left.long_real()? * right.long_real()?)?,
+            Self::Divide => {
+                let (a, b) = (left.long_real()?, right.long_real()?);
+                if b == 0.0 {
+                    return Err("division_by_zero: StDivOp".into());
+                }
+                finite(a / b)?
+            }
+            Self::Less => Scalar::Bool(left.long_real()? < right.long_real()?),
+            Self::LessEqual => Scalar::Bool(left.long_real()? <= right.long_real()?),
+            Self::Greater => Scalar::Bool(left.long_real()? > right.long_real()?),
+        })
+    }
+}
+
+pub(crate) enum UnaryCall {
+    NegateReal,
+    NotBool,
+    BoolToInteger,
+    IntegerToBool,
+    LowWord,
+    SignExtendWord(Code),
+    FromSignedWord,
+    FromSignedDoubleWord,
+    RealToInt,
+    Widen,
+    Narrow,
+    LongRealToDint { signed_read: bool },
+    SquareRoot,
+    RealFunction(RealFunction),
+    DintToInt,
+    Identity,
+    NotWord,
+    AbsWord,
+    SignedToLreal(Code),
+    RealToInteger { wide: bool, result: Code },
+    CheckedReal(Code),
+    ToBcd { source: Code, digits: usize },
+    FromBcd { digits: usize },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RealFunction {
+    Ln,
+    Log,
+    Exp,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+}
+
+impl RealFunction {
+    fn evaluate(self, source: Real32) -> Result<Scalar> {
+        let value = source.as_f64();
+        let minimum = f64::from(f32::MIN_POSITIVE);
+        if (value == 0.0 && value.is_sign_negative())
+            || (matches!(self, Self::Log | Self::Exp) && value != 0.0 && value.abs() < minimum)
+        {
+            return Err(format!("real_operand_invalid: {value:?}"));
+        }
+        // SH081226AG specifies this five-decimal base for LN and EXP.
+        let base = 271828.0_f64 / 100000.0;
+        let result = match self {
+            Self::Ln => value.log(base),
+            Self::Log => value.log10(),
+            Self::Exp => base.powf(value),
+            Self::Sin => value.sin(),
+            Self::Cos => value.cos(),
+            Self::Tan => value.tan(),
+            Self::Asin => value.asin(),
+            Self::Acos => value.acos(),
+            Self::Atan => value.atan(),
+        };
+        if result.is_nan() || (matches!(self, Self::Ln | Self::Log) && value <= 0.0) {
+            let name = format!("{self:?}").to_uppercase();
+            return Err(format!("real_domain: {name} {value:?}"));
+        }
+        if !result.is_finite() {
+            return Err(format!("real_overflow: EXP {value:?}"));
+        }
+        Ok(Scalar::Float(Real32::new(if result.abs() < minimum {
+            0.0
+        } else {
+            result
+        })?))
+    }
+}
+
+fn checked_real_operand(value: f64, wide: bool) -> Result<()> {
+    let minimum = if wide {
+        f64::MIN_POSITIVE
+    } else {
+        f64::from(f32::MIN_POSITIVE)
+    };
+    if value.to_bits() == (-0.0f64).to_bits() || (value != 0.0 && value.abs() < minimum) {
+        return Err(format!("real_operand_invalid: {value:?}"));
+    }
+    Ok(())
+}
+
+impl UnaryCall {
+    fn evaluate(&self, source: Scalar) -> Result<Scalar> {
+        Ok(match self {
+            Self::NegateReal => Scalar::Float(Real32::new(-source.real()?.as_f64())?),
+            Self::NotBool => Scalar::Bool(!source.bit()?),
+            Self::BoolToInteger => Scalar::Int(i64::from(source.bit()?)),
+            Self::IntegerToBool => Scalar::Bool(source.integer()? != 0),
+            Self::LowWord => Scalar::Int(i64::from(source.integer()? as u16)),
+            Self::FromSignedWord => {
+                Scalar::Float(Real32::new(f64::from(source.integer()? as i16))?)
+            }
+            Self::FromSignedDoubleWord => {
+                Scalar::Float(Real32::new(f64::from(source.integer()? as i32))?)
+            }
+            Self::SignExtendWord(consumer) => {
+                consumer.normalize(Scalar::Int(i64::from(source.integer()? as i16)))?
+            }
+            Self::RealToInt => Scalar::Int(source.real()?.to_signed("A16s")?),
+            Self::Widen => Scalar::LongReal(source.real()?.as_f64()),
+            Self::Narrow => Scalar::Float(Real32::new(source.long_real()?)?),
+            Self::LongRealToDint { signed_read } => {
+                let value = source.long_real()?;
+                let rounded = value.round();
+                if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) {
+                    return Err(format!("conversion_out_of_range: {value} to A32"));
+                }
+                let signed = rounded as i32;
+                Scalar::Int(if *signed_read {
+                    i64::from(signed)
+                } else {
+                    i64::from(signed as u32)
+                })
+            }
+            Self::RealFunction(op) => op.evaluate(source.real()?)?,
+            Self::ToBcd {
+                source: signed,
+                digits,
+            } => {
+                let n = signed.normalize(source)?.integer()?;
+                if !(0..10_i64.pow(*digits as u32)).contains(&n) {
+                    return Err(format!("conversion_out_of_range: {n} to BCD{digits}"));
+                }
+                Scalar::Int(i64::from_str_radix(&n.to_string(), 16).map_err(|e| e.to_string())?)
+            }
+            Self::FromBcd { digits } => {
+                let digits = format!("{:0digits$X}", source.integer()?);
+                Scalar::Int(
+                    digits
+                        .parse()
+                        .map_err(|_| format!("bcd_digit_invalid: {digits}H"))?,
+                )
+            }
+            Self::SignedToLreal(code) => {
+                Scalar::LongReal(code.normalize(source)?.integer()? as f64)
+            }
+            Self::RealToInteger { wide, result } => {
+                let value = if *wide {
+                    source.long_real()?
+                } else {
+                    source.real()?.as_f64()
+                };
+                checked_real_operand(value, *wide)?;
+                let (lo, hi, width) = if matches!(result, Code::Word | Code::Signed16) {
+                    (i16::MIN as f64, i16::MAX as f64, 16)
+                } else {
+                    (i32::MIN as f64, i32::MAX as f64, 32)
+                };
+                if value < lo || value > hi {
+                    return Err(format!("conversion_out_of_range: {value:?} to INT{width}"));
+                }
+                result.normalize(Scalar::Int(value.round() as i64))?
+            }
+            Self::CheckedReal(result) => {
+                let wide = matches!(result, Code::Real32);
+                let value = if wide {
+                    source.long_real()?
+                } else {
+                    source.real()?.as_f64()
+                };
+                checked_real_operand(value, wide)?;
+                result.normalize(source)?
+            }
+            Self::Identity => source,
+            Self::NotWord => Scalar::Int(i64::from(!(source.integer()? as u16))),
+            Self::AbsWord => Scalar::Int(i64::from((source.integer()? as i16).unsigned_abs())),
+            Self::DintToInt => {
+                let signed = source.integer()? as i32;
+                let word = i16::try_from(signed)
+                    .map_err(|_| format!("conversion_out_of_range: {signed} to INT16"))?;
+                Scalar::Int(i64::from(word as u16))
+            }
+            Self::SquareRoot => {
+                let value = source.real()?.as_f64();
+                if value < 0.0 {
+                    return Err(format!("sqrt_domain: {value}"));
+                }
+                Scalar::Float(Real32::new(value.sqrt())?)
+            }
+        })
+    }
+}
+
+fn finite(value: f64) -> Result<Scalar> {
+    if value.is_nan() {
+        return Err("real_nan: Ar64".into());
+    }
+    if !value.is_finite() {
+        return Err("real_overflow: Ar64".into());
+    }
+    Ok(Scalar::LongReal(value))
+}
+
+pub(crate) fn strip_parens(mut node: &StNode) -> Result<&StNode> {
+    while node.kind == "paren" {
+        let [inner] = node.children.as_slice() else {
+            return Err("invalid ST parentheses".into());
+        };
+        node = inner;
+    }
+    Ok(node)
+}
+
+impl Expression {
+    pub fn compile(
+        node: &StNode,
+        code: &str,
+        source_kind: &str,
+        writer: Option<i64>,
+        bindings: &mut Bindings<'_>,
+        calls: &mut Calls<'_>,
+        scope: &Compiler<'_>,
+    ) -> Result<Self> {
+        let node = strip_parens(node)?;
+        if let ("index", "label", [base, index]) =
+            (node.kind.as_str(), source_kind, node.children.as_slice())
+        {
+            if index.kind == "binary" && writer.is_none() {
+                let index =
+                    Self::compile(index, "A16s", "temporary", None, bindings, calls, scope)?;
+                return Ok(Self::Address(scope.calculated_element(base, code, index)?));
+            }
+        }
+        if node.kind == "unary"
+            && node.value == "-"
+            && source_kind == "constant"
+            && matches!(code, "Ar32" | "Ar64")
+            && writer.is_none()
+        {
+            let [literal] = node.children.as_slice() else {
+                return Err("invalid folded ST literal".into());
+            };
+            let binding = bindings
+                .remove(&(node.start, node.end))
+                .ok_or("ST operator_unbound")?;
+            if binding.status != "constant_folded"
+                || binding.arity != 1
+                || binding.operator != "-"
+                || binding.position != 0
+                || !binding.operation.is_empty()
+                || !matches!(literal.kind.as_str(), "number" | "melsec_constant")
+            {
+                return Err("invalid folded ST literal binding".into());
+            }
+            return match Self::compile(literal, code, "constant", None, bindings, calls, scope)? {
+                Self::Literal(Scalar::Float(x)) => {
+                    Ok(Self::Literal(Scalar::Float(Real32::new(-x.as_f64())?)))
+                }
+                Self::Literal(Scalar::LongReal(x)) => Ok(Self::Literal(Scalar::LongReal(-x))),
+                _ => Err("invalid folded ST literal type".into()),
+            };
+        }
+        let unary = match (node.kind.as_str(), node.value.as_str(), code, source_kind) {
+            ("unary", "-", "Ar32", "temporary") => Some(UnaryCall::NegateReal),
+            ("unary", "NOT", "Abl", "temporary") => Some(UnaryCall::NotBool),
+            _ => None,
+        };
+        if let Some(unary) = unary {
+            let [input] = node.children.as_slice() else {
+                return Err("invalid ST negation".into());
+            };
+            let binding = bindings
+                .remove(&(node.start, node.end))
+                .ok_or("missing ST negation binding")?;
+            if binding.status != "bound"
+                || binding.arity != 1
+                || !binding.operator.eq_ignore_ascii_case(&node.value)
+                || binding.operation != "StNotOp"
+                || binding.result != source_kind
+                || binding.position <= 0
+                || writer.is_some_and(|p| p != binding.position)
+                || binding.operand_types != [code, code]
+                || binding.operand_kinds != ["label"]
+            {
+                return Err("invalid ST negation binding".into());
+            }
+            let value = Self::compile(input, code, "label", None, bindings, calls, scope)?;
+            return Ok(Self::Unary(unary, Box::new(value)));
+        }
+        if node.kind == "binary" {
+            let binding = bindings
+                .remove(&(node.start, node.end))
+                .ok_or("ST operator_unbound")?;
+            let [left, right] = node.children.as_slice() else {
+                return Err("invalid ST binary expression".into());
+            };
+            let [left_kind, right_kind] = binding.operand_kinds.as_slice() else {
+                return Err("invalid ST binary operand kinds".into());
+            };
+            if binding.status != "bound"
+                || binding.arity != 2
+                || !node.value.eq_ignore_ascii_case(&binding.operator)
+                || binding.position <= 0
+                || writer.is_some_and(|p| p != binding.position)
+                || !matches!(source_kind, "temporary" | "assignment_target" | "condition")
+                || binding.result != source_kind
+                || binding.operand_types.last().map(String::as_str) != Some(code)
+            {
+                return Err(format!(
+                    "invalid ST operator binding at {}..{}",
+                    node.start, node.end
+                ));
+            }
+            let op = BinaryOp::bound(binding)?;
+            let mut input = |child: &StNode, ty: &str, kind: &str| {
+                let child = strip_parens(child)?;
+                if bindings.get(&(child.start, child.end)).is_some_and(|b| {
+                    b.position > binding.position
+                        || (b.position == binding.position
+                            && !(source_kind == "condition" && kind == "condition"))
+                }) {
+                    return Err("ST operator input written after its consumer".into());
+                }
+                if let Some(call) = calls.get(&(child.start, child.end)) {
+                    if !matches!(call.result_uses.as_slice(), [(position, op, _, _)]
+                        if *position == binding.position && op == &binding.operation)
+                    {
+                        return Err("ST call result use differs from its consumer".into());
+                    }
+                }
+                Self::compile(child, ty, kind, None, bindings, calls, scope)
+            };
+            return Ok(Self::Binary(
+                op,
+                Box::new(input(left, &binding.operand_types[0], left_kind)?),
+                Box::new(input(right, &binding.operand_types[1], right_kind)?),
+            ));
+        }
+        if node.kind == "call" {
+            return Self::call(node, code, source_kind, writer, bindings, calls, scope);
+        }
+        if (!matches!(node.kind.as_str(), "index" | "member" | "device_type")
+            && !node.children.is_empty())
+            || writer.is_some_and(|p| p != 0)
+        {
+            return Err(format!(
+                "unsupported ST expression at {}..{}",
+                node.start, node.end
+            ));
+        }
+        match (node.kind.as_str(), code, source_kind) {
+            ("bool", "Abl", "bool_device" | "constant") => {
+                let value = match node.value.to_ascii_uppercase().as_str() {
+                    "TRUE" => true,
+                    "FALSE" => false,
+                    _ => return Err("invalid ST BOOL literal".into()),
+                };
+                Ok(Self::Literal(Scalar::Bool(value)))
+            }
+            ("number", "Abl", "bool_device") if matches!(node.value.as_str(), "0" | "1") => {
+                Ok(Self::Literal(Scalar::Bool(node.value == "1")))
+            }
+            ("number" | "melsec_constant", "A16" | "A16s", "constant") => {
+                let raw = if node.kind == "melsec_constant" {
+                    node.value
+                        .strip_prefix(['K', 'k'])
+                        .ok_or("unsupported ST INT literal")?
+                } else {
+                    node.value.as_str()
+                };
+                let value = raw
+                    .replace('_', "")
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid ST INT literal {}", node.value))?;
+                let upper = if code == "A16" { 65535 } else { 32767 };
+                if !(-32768..=upper).contains(&value) {
+                    return Err(format!("literal_out_of_range: {raw} as {code}"));
+                }
+                Ok(Self::Literal(
+                    Code::parse(code)?.normalize(Scalar::Int(value))?,
+                ))
+            }
+            ("number" | "melsec_constant", "A32", "constant") => {
+                let raw = if node.kind == "melsec_constant" {
+                    node.value
+                        .strip_prefix(['K', 'k'])
+                        .ok_or("unsupported ST integer literal")?
+                } else {
+                    node.value.as_str()
+                };
+                let digits = raw.replace('_', "");
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!("invalid ST integer literal {}", node.value));
+                }
+                let value = digits
+                    .parse::<u32>()
+                    .map_err(|_| format!("literal_out_of_range: {raw} as A32"))?;
+                Ok(Self::Literal(Scalar::Int(i64::from(value))))
+            }
+            ("number" | "melsec_constant", "Ar32" | "Ar64", "constant") => {
+                let raw = if node.kind == "melsec_constant" {
+                    node.value
+                        .strip_prefix(['E', 'e'])
+                        .ok_or("unsupported ST REAL literal")?
+                } else {
+                    node.value.as_str()
+                };
+                let value = raw
+                    .replace('_', "")
+                    .parse()
+                    .map_err(|_| format!("invalid ST real literal {}", node.value))?;
+                Ok(Self::Literal(if code == "Ar32" {
+                    Scalar::Float(Real32::new(value)?)
+                } else {
+                    finite(value)?
+                }))
+            }
+            ("name", _, "label" | "device")
+            | ("device_type", _, "device")
+            | ("member", _, "label")
+            | ("index", "Ar32" | "A32" | "A32s" | "A16" | "A16s", "label") => {
+                let (arg, kind) = scope.address(node, code, false, None)?;
+                if kind != source_kind {
+                    return Err(format!(
+                        "ST source kind {source_kind} differs from {kind} at {}..{}",
+                        node.start, node.end
+                    ));
+                }
+                Ok(Self::Address(arg))
+            }
+            _ => Err(format!(
+                "unsupported ST expression {} as {code} ({source_kind})",
+                node.kind
+            )),
+        }
+    }
+
+    fn call(
+        node: &StNode,
+        code: &str,
+        source_kind: &str,
+        writer: Option<i64>,
+        bindings: &mut Bindings<'_>,
+        calls: &mut Calls<'_>,
+        scope: &Compiler<'_>,
+    ) -> Result<Self> {
+        let call = calls
+            .remove(&(node.start, node.end))
+            .ok_or("ST call_unbound")?;
+        if !call.eno_reads.is_empty() && call.result_reads.is_empty() {
+            return Self::eno_call(
+                node,
+                (code, source_kind, writer),
+                call,
+                bindings,
+                calls,
+                scope,
+            );
+        }
+        let ([callee, arguments @ ..], [(read, temporary)], [result_types]) = (
+            node.children.as_slice(),
+            call.result_reads.as_slice(),
+            call.result_types.as_slice(),
+        ) else {
+            return Err("unsupported ST expression call frame".into());
+        };
+        if call.status != "bound"
+            || callee.kind != "name"
+            || !callee.children.is_empty()
+            || !callee.value.eq_ignore_ascii_case(&call.callee)
+            || !matches!(source_kind, "temporary" | "call_result")
+            || writer.is_some_and(|position| position != *read)
+            || (source_kind == "temporary") != temporary.starts_with("tl{")
+            || !call.eno_reads.is_empty()
+            || !call.eno_types.is_empty()
+            || call.arguments.len() != arguments.len()
+            || call.formal_rows.len() != arguments.len()
+            || !(0 < call.frame_start
+                && call.frame_start < call.funcall_position
+                && call.funcall_position < *read
+                && *read < call.frame_end)
+            || !(if source_kind == "call_result" {
+                call.result_uses.is_empty()
+            } else {
+                matches!(call.result_uses.as_slice(), [(position, _, _, _)] if *position > call.frame_end)
+            })
+        {
+            return Err("invalid ST expression call binding".into());
+        }
+        if call.callee_origin == "project" {
+            let [result, moved] = result_types.as_slice() else {
+                return Err("ST function result_types".into());
+            };
+            let (saved, consumer) = (Code::parse(result)?, Code::parse(code)?);
+            if result != moved || !readable(saved, consumer) || saved == Code::Unsigned16 {
+                return Err("ST function result_types".into());
+            }
+            let mut ordered: Vec<_> = call.arguments.iter().enumerate().collect();
+            ordered.sort_unstable_by_key(|(_, arg)| arg.move_position);
+            let mut previous_move = call.frame_start;
+            let mut seen = std::collections::HashSet::new();
+            let compiled = scope.compiled_function(&call.callee_pou);
+            let mut compiled_inputs = Vec::new();
+            let mut inputs = Vec::with_capacity(ordered.len());
+            for (index, arg) in ordered {
+                let syntax = &arguments[index];
+                let ([input], [src, dest]) =
+                    (syntax.children.as_slice(), arg.move_types.as_slice())
+                else {
+                    return Err("invalid ST project function argument".into());
+                };
+                let ty = Code::parse(src)?;
+                if arg.index != index as i64
+                    || call.formal_rows[index] != arg.formal_row
+                    || arg.formal_row <= 0
+                    || !seen.insert(arg.formal_row)
+                    || arg.formal_class != "VAR_INPUT"
+                    || arg.direction != "input"
+                    || arg.kind != syntax.kind
+                    || (arg.start, arg.end) != (syntax.start, syntax.end)
+                    || !(previous_move < arg.move_position
+                        && arg.move_position < call.funcall_position)
+                    || ty == Code::Unsigned16
+                    || src != dest
+                    || !match arg.kind.as_str() {
+                        "argument" => arg.formal_name_written.is_empty(),
+                        "input_argument" => {
+                            syntax.value == arg.formal_name_written
+                                && syntax.value.eq_ignore_ascii_case(&arg.formal_name)
+                        }
+                        _ => false,
+                    }
+                {
+                    return Err("invalid ST project function input binding".into());
+                }
+                previous_move = arg.move_position;
+                let source = Self::call_input(input, src, arg, bindings, calls, scope)?;
+                if compiled.is_some() {
+                    let target = format!("_lid/{}/{}", call.callee_table, arg.formal_row);
+                    compiled_inputs.push((Arg::parse(&target, dest, true)?, source));
+                } else {
+                    inputs.push((Address::Row(arg.formal_row, ty), source));
+                }
+            }
+            if let Some((table, body)) = compiled {
+                if table != &call.callee_table {
+                    return Err("project function table differs".into());
+                }
+                return Ok(Self::CompiledProject {
+                    inputs: compiled_inputs,
+                    body: body.clone(),
+                    result: Arg::parse(&format!("_lid/{table}/-1"), result, false)?,
+                    consumer,
+                });
+            }
+            return Ok(Self::Project(Box::new(FunctionCall {
+                function: scope.project_function(call)?,
+                inputs,
+                result: saved,
+                consumer,
+                site: format!("ST · 文字位置 {}", call.start + 1),
+            })));
+        }
+        let mut binary = None;
+        let name = call.callee.to_ascii_uppercase();
+        let base = name.strip_suffix("_E").unwrap_or(&name);
+        let (enable, offset) = if name != base {
+            if arguments.len() < 2 || call.formal_rows[..2] != [-2, -3] {
+                return Err("invalid ST EN/ENO signature".into());
+            }
+            let (en, eno) = (&call.arguments[0], &call.arguments[1]);
+            for (index, arg, row, formal, direction) in
+                [(0, en, -2, "EN", "input"), (1, eno, -3, "ENO", "output")]
+            {
+                let syntax = &arguments[index];
+                if arg.index != index as i64
+                    || arg.formal_row != row
+                    || arg.formal_name != formal
+                    || arg.direction != direction
+                    || !arg.formal_class.is_empty()
+                    || arg.kind != "argument"
+                    || syntax.kind != arg.kind
+                    || !arg.formal_name_written.is_empty()
+                    || (syntax.start, syntax.end) != (arg.start, arg.end)
+                    || syntax.children.len() != 1
+                    || arg.move_types.as_slice() != ["Abl", "Abl"]
+                {
+                    return Err("invalid ST EN/ENO argument binding".into());
+                }
+            }
+            if !(call.frame_start < en.move_position
+                && en.move_position < call.funcall_position
+                && call.funcall_position < eno.move_position
+                && eno.move_position < *read)
+                || !matches!(&eno.actual_source, ActualSource::Empty(_))
+            {
+                return Err("invalid ST EN/ENO move order".into());
+            }
+            let enable =
+                Self::call_input(&arguments[0].children[0], "Abl", en, bindings, calls, scope)?;
+            let (target, _) = scope.address(
+                &arguments[1].children[0],
+                "Abl",
+                true,
+                Some(&eno.actual_operand),
+            )?;
+            (Some((enable, target)), 2)
+        } else {
+            (None, 0)
+        };
+        if let Some(op) = strings::Op::named(base, code, &call.arguments[offset..]) {
+            let expression =
+                op.compile(code, call, &arguments[offset..], bindings, calls, scope)?;
+            return Ok(Self::with_enable(expression, name, enable));
+        }
+        let (conversion, src, dest, formals): (_, _, _, &[&str]) = match base {
+            "BOOL_TO_INT" | "BOOL_TO_WORD" => {
+                (Some(UnaryCall::BoolToInteger), "Abl", "A16", &["IN"])
+            }
+            "BOOL_TO_DINT" | "BOOL_TO_DWORD" | "BOOL_TO_TIME" => {
+                (Some(UnaryCall::BoolToInteger), "Abl", "A32", &["IN"])
+            }
+            "WORD_TO_DWORD" | "WORD_TO_DINT" | "INT_TO_DWORD" | "WORD_TO_TIME" => {
+                (Some(UnaryCall::LowWord), "A16", "A32", &["IN"])
+            }
+            "DWORD_TO_WORD" | "DINT_TO_WORD" | "TIME_TO_INT" | "TIME_TO_WORD" => {
+                (Some(UnaryCall::LowWord), "A32", "A16", &["IN"])
+            }
+            "DWORD_TO_BOOL" | "DINT_TO_BOOL" | "TIME_TO_BOOL" => {
+                (Some(UnaryCall::IntegerToBool), "A32", "Abl", &["IN"])
+            }
+            "GET_INT_ADDR" | "GET_WORD_ADDR" => (Some(UnaryCall::LowWord), "A32", "A16", &["s"]),
+            "WORD_TO_INT" | "INT_TO_WORD" => (Some(UnaryCall::LowWord), "A16", "A16", &["IN"]),
+            "INT_TO_DINT" | "INT_TO_TIME" => (
+                Some(UnaryCall::SignExtendWord(Code::parse(code)?)),
+                "A16",
+                "A32",
+                &["IN"],
+            ),
+            "WORD_TO_BOOL" | "INT_TO_BOOL" => {
+                (Some(UnaryCall::IntegerToBool), "A16", "Abl", &["IN"])
+            }
+            "INT_TO_REAL" => (Some(UnaryCall::FromSignedWord), "A16", "Ar32", &["IN"]),
+            "DINT_TO_REAL" => (
+                Some(UnaryCall::FromSignedDoubleWord),
+                "A32",
+                "Ar32",
+                &["IN"],
+            ),
+            "INT_TO_LREAL" => (
+                Some(UnaryCall::SignedToLreal(Code::Signed16)),
+                "A16",
+                "Ar64",
+                &["IN"],
+            ),
+            "DINT_TO_LREAL" => (
+                Some(UnaryCall::SignedToLreal(Code::Signed32)),
+                "A32",
+                "Ar64",
+                &["IN"],
+            ),
+            "LREAL_TO_INT" => (
+                Some(UnaryCall::RealToInteger {
+                    wide: true,
+                    result: Code::parse(code)?,
+                }),
+                "Ar64",
+                "A16",
+                &["IN"],
+            ),
+            "REAL_TO_INT" | "REAL_TO_DINT" | "LREAL_TO_DINT" if enable.is_some() => {
+                let wide = base == "LREAL_TO_DINT";
+                (
+                    Some(UnaryCall::RealToInteger {
+                        wide,
+                        result: Code::parse(code)?,
+                    }),
+                    if wide { "Ar64" } else { "Ar32" },
+                    if base == "REAL_TO_INT" { "A16" } else { "A32" },
+                    &["IN"],
+                )
+            }
+            "REAL_TO_LREAL" | "LREAL_TO_REAL" if enable.is_some() => {
+                let wide = base == "REAL_TO_LREAL";
+                (
+                    Some(UnaryCall::CheckedReal(Code::parse(code)?)),
+                    if wide { "Ar32" } else { "Ar64" },
+                    if wide { "Ar64" } else { "Ar32" },
+                    &["IN"],
+                )
+            }
+            "DWORD_TO_INT" if enable.is_some() => (Some(UnaryCall::LowWord), "A32", "A16", &["IN"]),
+            "DWORD_TO_DINT" if enable.is_some() => {
+                (Some(UnaryCall::Identity), "A32", "A32", &["IN"])
+            }
+            "REAL_TO_INT" => (Some(UnaryCall::RealToInt), "Ar32", "A16", &["IN"]),
+            "REAL_TO_LREAL" => (Some(UnaryCall::Widen), "Ar32", "Ar64", &["IN"]),
+            "LREAL_TO_REAL" => (Some(UnaryCall::Narrow), "Ar64", "Ar32", &["IN"]),
+            "LREAL_TO_DINT" => (
+                Some(UnaryCall::LongRealToDint {
+                    signed_read: code == "A32s",
+                }),
+                "Ar64",
+                "A32",
+                &["IN"],
+            ),
+            name @ ("LN" | "LOG" | "EXP" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN") => {
+                let op = match name {
+                    "LN" => RealFunction::Ln,
+                    "LOG" => RealFunction::Log,
+                    "EXP" => RealFunction::Exp,
+                    "SIN" => RealFunction::Sin,
+                    "COS" => RealFunction::Cos,
+                    "TAN" => RealFunction::Tan,
+                    "ASIN" => RealFunction::Asin,
+                    "ACOS" => RealFunction::Acos,
+                    _ => RealFunction::Atan,
+                };
+                (Some(UnaryCall::RealFunction(op)), "Ar32", "Ar32", &["IN"])
+            }
+            "DINT_TO_DWORD" | "DWORD_TO_TIME" | "TIME_TO_DWORD" | "DINT_TO_TIME"
+            | "TIME_TO_DINT" => (Some(UnaryCall::Identity), "A32", "A32", &["IN"]),
+            name @ ("ADD_TIME" | "SUB_TIME" | "MUL_TIME" | "DIV_TIME") => {
+                let op = match name {
+                    "ADD_TIME" => TimeArithmetic::Add,
+                    "SUB_TIME" => TimeArithmetic::Subtract,
+                    "MUL_TIME" => TimeArithmetic::Multiply,
+                    _ => TimeArithmetic::Divide,
+                };
+                binary = Some(BinaryOp::TimeArithmetic(op));
+                (None, "A32", "A32", &["IN1", "IN2"])
+            }
+            name @ ("INT_TO_BCD" | "DINT_TO_BCD") => {
+                let (src, signed) = if name == "INT_TO_BCD" {
+                    ("A16", Code::Signed16)
+                } else {
+                    ("A32", Code::Signed32)
+                };
+                let dest =
+                    if name == "DINT_TO_BCD" && result_types.first().is_some_and(|s| s == "A32") {
+                        "A32"
+                    } else {
+                        "A16"
+                    };
+                (
+                    Some(UnaryCall::ToBcd {
+                        source: signed,
+                        digits: if dest == "A32" { 8 } else { 4 },
+                    }),
+                    src,
+                    dest,
+                    &["IN"],
+                )
+            }
+            name @ ("BCD_TO_INT" | "BCD_TO_DINT") => {
+                let wide = name == "BCD_TO_DINT"
+                    && call.arguments[offset..]
+                        .first()
+                        .and_then(|a| a.move_types.first())
+                        .is_some_and(|s| s == "A32");
+                (
+                    Some(UnaryCall::FromBcd {
+                        digits: if wide { 8 } else { 4 },
+                    }),
+                    if wide { "A32" } else { "A16" },
+                    if name == "BCD_TO_INT" { "A16" } else { "A32" },
+                    &["IN"],
+                )
+            }
+            name @ ("AND" | "OR" | "XOR" | "MAX" | "MIN" | "MUL" | "MOD" | "GT" | "GE" | "LT"
+            | "LE" | "EQ" | "NE")
+                if enable.is_some() =>
+            {
+                let comp = matches!(name, "GT" | "GE" | "LT" | "LE" | "EQ" | "NE");
+                let op = match name {
+                    "AND" => WordFun::And,
+                    "OR" => WordFun::Or,
+                    "XOR" => WordFun::Xor,
+                    "MAX" => WordFun::Max,
+                    "MIN" => WordFun::Min,
+                    "MUL" => WordFun::Multiply,
+                    "MOD" => WordFun::Mod,
+                    "GT" => WordFun::Gt,
+                    "GE" => WordFun::Ge,
+                    "LT" => WordFun::Lt,
+                    "LE" => WordFun::Le,
+                    "EQ" => WordFun::Eq,
+                    _ => WordFun::Ne,
+                };
+                binary = Some(BinaryOp::WordFun(op));
+                (
+                    None,
+                    "A16",
+                    if comp { "Abl" } else { "A16" },
+                    &["IN1", "IN2"],
+                )
+            }
+            "NOT" if enable.is_some() => (Some(UnaryCall::NotWord), "A16", "A16", &["IN"]),
+            "SEL" if enable.is_some() => (None, "A16", "A16", &["G", "IN0", "IN1"]),
+            "SET_BIT_OF_INT" if source_kind == "call_result" => (None, "A16", "A16", &["s", "n"]),
+            "CPY_BIT_OF_INT" if source_kind == "call_result" => {
+                (None, "A16", "A16", &["s", "n1", "n2"])
+            }
+            "MUX" => (None, "A16", "A16", &["K", "IN0", "IN1", "IN2"]),
+            "MAX" => {
+                binary = Some(BinaryOp::AmbiguousMax);
+                (None, "A16", "A16", &["IN1", "IN2"])
+            }
+            "ABS" => (Some(UnaryCall::AbsWord), "A16", "A16", &["IN"]),
+            "MOVE" if enable.is_none() => (Some(UnaryCall::Identity), "A16", "A16", &["IN"]),
+            name @ ("SHL" | "SHR" | "ROR" | "ROL")
+                if matches!(code, "A16" | "A32") && (name != "ROL" || enable.is_some()) =>
+            {
+                let operation = match name {
+                    "SHL" => Shift::Left,
+                    "SHR" => Shift::Right,
+                    "ROL" => Shift::RotateLeft,
+                    _ => Shift::RotateRight,
+                };
+                binary = Some(BinaryOp::Shift(
+                    operation,
+                    if code == "A16" { 16 } else { 32 },
+                ));
+                (None, code, code, &["IN", "N"])
+            }
+            "GET_BIT_OF_INT" => {
+                binary = Some(BinaryOp::GetBit);
+                (None, "A16", "Abl", &["s", "n"])
+            }
+            "EXPT" => {
+                binary = Some(BinaryOp::Exponent);
+                (None, "Ar32", "Ar32", &["IN1", "IN2"])
+            }
+            "DINT_TO_INT" => (Some(UnaryCall::DintToInt), "A32", "A16", &["IN"]),
+            "SQRT" => (Some(UnaryCall::SquareRoot), "Ar32", "Ar32", &["IN"]),
+            "LIMIT" if code == "A16" => (None, "A16", "A16", &["MN", "IN", "MX"]),
+            "LIMIT" if enable.is_none() => (None, "Ar32", "Ar32", &["MN", "IN", "MX"]),
+            _ => return Err(format!("unsupported ST expression call {}", call.callee)),
+        };
+        if call.callee_origin != "external"
+            || !(code == dest || (dest == "A32" && code == "A32s"))
+            || result_types.as_slice() != [dest, dest]
+            || arguments.len() != formals.len() + offset
+        {
+            return Err("invalid ST expression call signature".into());
+        }
+        let mut previous_move = if offset == 0 {
+            call.frame_start
+        } else {
+            call.arguments[0].move_position
+        };
+        let mut inputs = Vec::with_capacity(formals.len());
+        for (index, (syntax, arg)) in arguments[offset..]
+            .iter()
+            .zip(&call.arguments[offset..])
+            .enumerate()
+        {
+            let [input] = syntax.children.as_slice() else {
+                return Err("invalid ST call argument".into());
+            };
+            let src = if matches!(
+                binary,
+                Some(
+                    BinaryOp::Exponent
+                        | BinaryOp::TimeArithmetic(
+                            TimeArithmetic::Multiply | TimeArithmetic::Divide
+                        )
+                )
+            ) && index == 1
+            {
+                "A16"
+            } else {
+                src
+            };
+            let src = if matches!(base, "SEL" | "SET_BIT_OF_INT") && index == 0 {
+                "Abl"
+            } else {
+                src
+            };
+            if enable.is_some()
+                && matches!(
+                    base,
+                    "MAX" | "MIN" | "LIMIT" | "MOD" | "GT" | "GE" | "LE" | "LT"
+                )
+                && !arg
+                    .actual_operand
+                    .strip_prefix('D')
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err("ST signed device FUN requires bare D inputs".into());
+            }
+            let row = index as i64 + 1;
+            if arg.index != (offset + index) as i64
+                || arg.formal_row != row
+                || call.formal_rows[offset + index] != row
+                || arg.formal_name != formals[index]
+                || arg.formal_class != "VAR_INPUT"
+                || arg.direction != "input"
+                || arg.kind != "argument"
+                || !arg.formal_name_written.is_empty()
+                || syntax.kind != arg.kind
+                || (arg.start, arg.end) != (syntax.start, syntax.end)
+                || arg.move_types.as_slice() != [src, src]
+                || !(previous_move < arg.move_position && arg.move_position < call.funcall_position)
+            {
+                return Err("invalid ST expression argument binding".into());
+            }
+            previous_move = arg.move_position;
+            inputs.push(Self::call_input(input, src, arg, bindings, calls, scope)?);
+        }
+        let expression = if let Some(op) = binary {
+            let [left, right] = inputs
+                .try_into()
+                .map_err(|_| "invalid ST binary call arity")?;
+            Self::Binary(op, Box::new(left), Box::new(right))
+        } else if let Some(op) = conversion {
+            let [input] = <[_; 1]>::try_from(inputs).map_err(|_| "invalid ST conversion arity")?;
+            if base == "MOVE" {
+                Self::MoveValue(Box::new(input))
+            } else {
+                Self::Unary(op, Box::new(input))
+            }
+        } else if base == "SET_BIT_OF_INT" {
+            Self::SetBit(Box::new(
+                inputs.try_into().map_err(|_| "invalid SET_BIT arity")?,
+            ))
+        } else if base == "CPY_BIT_OF_INT" {
+            Self::CopyBit(Box::new(
+                inputs.try_into().map_err(|_| "invalid CPY_BIT arity")?,
+            ))
+        } else if base == "SEL" {
+            Self::Select(Box::new(
+                inputs.try_into().map_err(|_| "invalid SEL arity")?,
+            ))
+        } else if base == "MUX" {
+            Self::Mux(Box::new(
+                inputs.try_into().map_err(|_| "invalid ST MUX arity")?,
+            ))
+        } else {
+            let inputs = Box::new(inputs.try_into().map_err(|_| "invalid ST LIMIT arity")?);
+            if src == "A16" && enable.is_some() {
+                Self::SignedLimit(inputs)
+            } else if src == "A16" {
+                Self::WordLimit(inputs)
+            } else {
+                Self::Limit(inputs)
+            }
+        };
+        Ok(Self::with_enable(expression, name, enable))
+    }
+
+    fn eno_call(
+        node: &StNode,
+        (code, source_kind, writer): (&str, &str, Option<i64>),
+        call: &StCallBinding,
+        bindings: &mut Bindings<'_>,
+        calls: &mut Calls<'_>,
+        scope: &Compiler<'_>,
+    ) -> Result<Self> {
+        let ([callee, syntax @ ..], [(read, temp)], [types]) = (
+            node.children.as_slice(),
+            call.eno_reads.as_slice(),
+            call.eno_types.as_slice(),
+        ) else {
+            return Err("invalid ST ENO frame".into());
+        };
+        if code != "Abl"
+            || source_kind != "temporary"
+            || writer.is_some_and(|w| w != *read)
+            || types.as_slice() != ["Abl", "Abl"]
+            || !temp.starts_with("tl{")
+            || call.status != "bound"
+            || call.callee_origin != "external"
+            || !call.result_types.is_empty()
+            || callee.kind != "name"
+            || !callee.children.is_empty()
+            || !callee.value.eq_ignore_ascii_case(&call.callee)
+            || !(0 < call.frame_start
+                && call.frame_start < call.funcall_position
+                && call.funcall_position < *read
+                && *read < call.frame_end)
+            || !matches!(call.result_uses.as_slice(), [(pos, _, _, _)] if *pos > call.frame_end)
+        {
+            return Err("invalid ST ENO result binding".into());
+        }
+        let name = call.callee.to_ascii_uppercase();
+        let formals: &[(&str, bool)] = match name.as_str() {
+            "BIN" => &[("EN", false), ("s", false), ("d", true)],
+            "XCH" => &[("EN", false), ("d1", true), ("d2", true)],
+            "SWAP" => &[("EN", false), ("d", true)],
+            _ => return Err(format!("unsupported ST ENO call {name}")),
+        };
+        if [syntax.len(), call.arguments.len(), call.formal_rows.len()] != [formals.len(); 3] {
+            return Err("invalid ST ENO call arity".into());
+        }
+        let mut previous = call.frame_start;
+        for (i, &(formal, output)) in formals.iter().enumerate() {
+            let arg = &call.arguments[i];
+            let row = if i == 0 { -2 } else { i as i64 };
+            let ty = if i == 0 { "Abl" } else { "A16" };
+            if arg.index != i as i64
+                || arg.formal_row != row
+                || call.formal_rows[i] != row
+                || arg.formal_name != formal
+                || arg.formal_class
+                    != (if i == 0 {
+                        ""
+                    } else if output {
+                        "VAR_OUTPUT"
+                    } else {
+                        "VAR_INPUT"
+                    })
+                || arg.direction != (if output { "output" } else { "input" })
+                || arg.kind != "argument"
+                || syntax[i].kind != arg.kind
+                || !arg.formal_name_written.is_empty()
+                || syntax[i].children.len() != 1
+                || (arg.start, arg.end) != (syntax[i].start, syntax[i].end)
+                || arg.move_types.as_slice() != [ty, ty]
+                || arg.move_position <= previous
+                || !(if output {
+                    matches!(arg.actual_source, ActualSource::Empty(_))
+                        && call.funcall_position < arg.move_position
+                        && arg.move_position < *read
+                } else {
+                    arg.move_position < call.funcall_position
+                })
+            {
+                return Err("invalid ST ENO argument binding".into());
+            }
+            previous = arg.move_position;
+        }
+        let enable = Self::call_input(
+            &syntax[0].children[0],
+            "Abl",
+            &call.arguments[0],
+            bindings,
+            calls,
+            scope,
+        )?;
+        let output = |i: usize| {
+            scope
+                .address(
+                    &syntax[i].children[0],
+                    "A16",
+                    true,
+                    Some(&call.arguments[i].actual_operand),
+                )
+                .map(|v| v.0)
+        };
+        let action = match name.as_str() {
+            "BIN" => EnoAction::Bin(
+                Self::call_input(
+                    &syntax[1].children[0],
+                    "A16",
+                    &call.arguments[1],
+                    bindings,
+                    calls,
+                    scope,
+                )?,
+                output(2)?,
+            ),
+            "XCH" => EnoAction::Exchange(output(1)?, output(2)?),
+            "SWAP" => EnoAction::Swap(output(1)?),
+            _ => unreachable!(),
+        };
+        Ok(Self::EnoCall(Box::new(enable), Box::new(action)))
+    }
+
+    fn with_enable(expression: Self, name: String, enable: Option<(Self, Address)>) -> Self {
+        if let Some((enable, eno)) = enable {
+            Self::Enabled {
+                name,
+                enable: Box::new(enable),
+                eno,
+                call: Box::new(expression),
+            }
+        } else {
+            expression
+        }
+    }
+
+    fn call_input(
+        input: &StNode,
+        src: &str,
+        arg: &StArgumentBinding,
+        bindings: &mut Bindings<'_>,
+        calls: &mut Calls<'_>,
+        scope: &Compiler<'_>,
+    ) -> Result<Self> {
+        let input = strip_parens(input)?;
+        match &arg.actual_source {
+            ActualSource::Empty(_) if src == "Ass" && input.kind == "string" => {
+                let digits = input
+                    .value
+                    .strip_prefix("'")
+                    .and_then(|s| s.strip_suffix("'"))
+                    .ok_or("invalid ST STRING literal")?;
+                if digits.contains('$')
+                    || digits.as_bytes().contains(&0)
+                    || arg.actual_operand != format!("c{{s=String:v={digits}}}")
+                {
+                    return Err("ST STRING literal differs from MIL".into());
+                }
+                Ok(Self::StringLiteral(crate::plc_string::encode_cp932(
+                    digits,
+                )?))
+            }
+            ActualSource::Empty(_) if src == "Awa" && input.kind == "name" => {
+                let (Address::Shared(base), "device") =
+                    scope.address(input, "A16", false, Some(&arg.actual_operand))?
+                else {
+                    return Err("invalid ST word string device".into());
+                };
+                base.word_at(0)?;
+                Ok(Self::WordString(base))
+            }
+            ActualSource::Empty(_) if src == "Ar32" && arg.actual_operand.starts_with("c{") => {
+                let literal = Self::compile(input, src, "constant", None, bindings, calls, scope)?;
+                let Self::Literal(Scalar::Float(expected)) = literal else {
+                    return Err("invalid ST REAL call literal".into());
+                };
+                let saved = Arg::parse(&arg.actual_operand, src, false)?;
+                if Memory::default().read(&saved)?.real()?.bits() != expected.bits() {
+                    return Err("ST REAL call literal differs from MIL".into());
+                }
+                Ok(literal)
+            }
+            ActualSource::Empty(_) if src == "A16" && arg.actual_operand.starts_with("c{") => {
+                let literal = Self::compile(input, src, "constant", None, bindings, calls, scope)?;
+                let saved = Arg::parse(&arg.actual_operand, src, false)?;
+                let mut memory = Memory::default();
+                if memory.read(&saved)? != literal.read(&mut memory)? {
+                    return Err("ST word call literal differs from MIL".into());
+                }
+                Ok(literal)
+            }
+            ActualSource::Empty(_)
+                if matches!(
+                    input.kind.as_str(),
+                    "name" | "index" | "device_type" | "member"
+                ) =>
+            {
+                let (arg, kind) = scope.address(input, src, false, Some(&arg.actual_operand))?;
+                if !matches!(kind, "label" | "device" | "member") {
+                    return Err("unsupported ST call input source".into());
+                }
+                Ok(Self::Address(arg))
+            }
+            ActualSource::Writer((position, op, start, end))
+                if *position < arg.move_position && arg.actual_operand.starts_with("tl{") =>
+            {
+                let span = (input.start, input.end);
+                let bound = if let Some(nested) = calls.get(&span) {
+                    input
+                        .children
+                        .first()
+                        .is_some_and(|callee| (callee.start, callee.end) == (*start, *end))
+                        && op == "MOV"
+                        && matches!(nested.result_reads.as_slice(), [(read, temp)] if read == position && temp == &arg.actual_operand)
+                        && matches!(nested.result_uses.as_slice(), [(used, operation, a, b)] if *used == arg.move_position && operation == "MOV" && (*a,*b) == (arg.start,arg.end))
+                } else {
+                    (*start, *end) == span
+                        && bindings.get(&span).is_some_and(|b| &b.operation == op)
+                };
+                if !bound {
+                    return Err("ST call input differs from its writer".into());
+                }
+                let expression_type = if src == "A16"
+                    && bindings.get(&span).is_some_and(|binding| {
+                        binding.operand_types.last().is_some_and(|ty| ty == "A16s")
+                    }) {
+                    "A16s"
+                } else {
+                    src
+                };
+                Self::compile(
+                    input,
+                    expression_type,
+                    "temporary",
+                    Some(*position),
+                    bindings,
+                    calls,
+                    scope,
+                )
+            }
+            _ => Err("unsupported ST call input source".into()),
+        }
+    }
+
+    pub fn read_transfer(&self, mem: &mut impl StMemory) -> Result<TransferValue> {
+        self.assignment_value(mem, None)
+    }
+
+    pub fn assign(&self, mem: &mut impl StMemory, destination: &Address) -> Result<()> {
+        if let Self::Enabled {
+            enable, eno, call, ..
+        } = self
+        {
+            if matches!(call.as_ref(), Self::SetBit(_) | Self::CopyBit(_)) {
+                // In these IN_OUT frames EN gates the direct result MOV.
+                if !enable.read(mem)?.bit()? {
+                    return mem.store(eno, Scalar::Bool(false));
+                }
+                let (value, normal) = call.call_result(mem, Some(destination))?;
+                mem.store(eno, Scalar::Bool(normal))?;
+                return mem.store_transfer(destination, value);
+            }
+        }
+        let value = self.assignment_value(mem, Some(destination))?;
+        mem.store_transfer(destination, value)
+    }
+
+    fn assignment_value(
+        &self,
+        mem: &mut impl StMemory,
+        destination: Option<&Address>,
+    ) -> Result<TransferValue> {
+        match self {
+            Self::Enabled {
+                name,
+                enable,
+                eno,
+                call,
+            } => {
+                let (value, normal) = if enable.read(mem)?.bit()? {
+                    call.call_result(mem, destination)?
+                } else {
+                    (
+                        TransferValue::Unknown(UnwrittenValue::whole(format!(
+                            "{name} EN is FALSE"
+                        ))),
+                        false,
+                    )
+                };
+                mem.store(eno, Scalar::Bool(normal))?;
+                Ok(value)
+            }
+            Self::Address(addr) => mem.load_transfer(addr),
+            Self::MoveValue(input) => input.read_transfer(mem),
+            Self::Mux(_) | Self::Select(_) | Self::SetBit(_) | Self::CopyBit(_) => {
+                Ok(self.call_result(mem, destination)?.0)
+            }
+            _ => Ok(TransferValue::Scalar(self.read(mem)?)),
+        }
+    }
+
+    fn call_result(
+        &self,
+        mem: &mut impl StMemory,
+        destination: Option<&Address>,
+    ) -> Result<(TransferValue, bool)> {
+        match self {
+            Self::SetBit(_) | Self::CopyBit(_) => {
+                let mask = |position: i64| {
+                    if (0..16).contains(&position) {
+                        Ok(1u16 << position)
+                    } else {
+                        Err(format!("bit_index_range: {position}"))
+                    }
+                };
+                let (bit, position) = match self {
+                    Self::SetBit(args) => {
+                        let [source, pos] = args.as_ref();
+                        (source.read(mem)?.bit()?, mask(pos.read(mem)?.integer()?)?)
+                    }
+                    Self::CopyBit(args) => {
+                        let [source, from, to] = args.as_ref();
+                        let value = source.read(mem)?.integer()? as u16;
+                        let source_mask = mask(from.read(mem)?.integer()?)?;
+                        (value & source_mask != 0, mask(to.read(mem)?.integer()?)?)
+                    }
+                    _ => unreachable!(),
+                };
+                let previous = mem
+                    .load(destination.ok_or("call_destination_missing")?)?
+                    .integer()? as u16;
+                Ok((
+                    TransferValue::Scalar(Scalar::Int(i64::from(
+                        (previous & !position) | if bit { position } else { 0 },
+                    ))),
+                    true,
+                ))
+            }
+            Self::Mux(inputs) => {
+                let [selector, a, b, c] = inputs.as_ref();
+                let select = selector.read(mem)?.integer()?;
+                let values = [
+                    a.read_transfer(mem)?,
+                    b.read_transfer(mem)?,
+                    c.read_transfer(mem)?,
+                ];
+                Ok(
+                    match usize::try_from(select).ok().and_then(|i| values.get(i)) {
+                        Some(value) => (value.clone(), true),
+                        None => (
+                            TransferValue::Unknown(UnwrittenValue::whole(
+                                "MUX selector out of range",
+                            )),
+                            false,
+                        ),
+                    },
+                )
+            }
+            Self::Select(inputs) => {
+                let [gate, a, b] = inputs.as_ref();
+                let select = gate.read(mem)?.bit()?;
+                let a = a.read_transfer(mem)?;
+                let b = b.read_transfer(mem)?;
+                Ok((if select { b } else { a }, true))
+            }
+            _ => Ok((self.read_transfer(mem)?, true)),
+        }
+    }
+
+    pub fn read(&self, mem: &mut impl StMemory) -> Result<Scalar> {
+        match self {
+            Self::StringLiteral(_) | Self::WordString(_) => {
+                Err("type_mismatch: word string as scalar".into())
+            }
+            Self::StringCall(op, args) => op.number(args, mem),
+            Self::Enabled { .. }
+            | Self::Mux(_)
+            | Self::Select(_)
+            | Self::MoveValue(_)
+            | Self::SetBit(_)
+            | Self::CopyBit(_) => self.read_transfer(mem)?.scalar(),
+            Self::Address(arg) => mem.load(arg),
+            Self::EnoCall(enable, action) => {
+                let enabled = enable.read(mem)?.bit()?;
+                match action.as_ref() {
+                    EnoAction::Bin(input, output) => {
+                        let value = input.read(mem)?;
+                        if enabled {
+                            mem.store(output, UnaryCall::FromBcd { digits: 4 }.evaluate(value)?)?;
+                        }
+                    }
+                    EnoAction::Exchange(a, b) => {
+                        let (left, right) = (mem.load(a)?, mem.load(b)?);
+                        if enabled {
+                            mem.store(a, right)?;
+                            mem.store(b, left)?;
+                        }
+                    }
+                    EnoAction::Swap(output) => {
+                        let value = mem.load(output)?.integer()? as u16;
+                        if enabled {
+                            mem.store(output, Scalar::Int(i64::from(value.swap_bytes())))?;
+                        }
+                    }
+                }
+                Ok(Scalar::Bool(enabled))
+            }
+            Self::Project(call) => call.read(mem),
+            Self::CompiledProject {
+                inputs,
+                body,
+                result,
+                consumer,
+            } => {
+                let memory = mem.shared_memory()?;
+                memory.with_function_scope(|memory| {
+                    for (target, source) in inputs {
+                        let value = source.read(memory)?;
+                        memory.write(target, value)?;
+                    }
+                    body.run(memory, &mut [])?;
+                    consumer.normalize(memory.read(result)?)
+                })
+            }
+            Self::Literal(value) => Ok(*value),
+            Self::SignedLimit(inputs) => {
+                let [lo, value, hi] = inputs.as_ref();
+                let lo = lo.read(mem)?.integer()? as i16;
+                let value = value.read(mem)?.integer()? as i16;
+                let hi = hi.read(mem)?.integer()? as i16;
+                if lo > hi {
+                    return Err(format!("limit_bounds_inverted: {lo} > {hi}"));
+                }
+                Ok(Scalar::Int(i64::from(value.clamp(lo, hi) as u16)))
+            }
+            Self::WordLimit(inputs) => {
+                let [low, value, high] = inputs.as_ref();
+                word_limit(
+                    low.read(mem)?.integer()? as u16,
+                    value.read(mem)?.integer()? as u16,
+                    high.read(mem)?.integer()? as u16,
+                )
+            }
+            Self::Limit(inputs) => {
+                let [low, value, high] = inputs.as_ref();
+                let low = low.read(mem)?.real()?;
+                let value = value.read(mem)?.real()?;
+                let high = high.read(mem)?.real()?;
+                if low > high {
+                    return Err(format!(
+                        "limit_bounds_inverted: {} > {}",
+                        low.as_f64(),
+                        high.as_f64()
+                    ));
+                }
+                // Ties keep the input's sign of zero, as Python min/max do.
+                Ok(Scalar::Float(if value < low {
+                    low
+                } else if value > high {
+                    high
+                } else {
+                    value
+                }))
+            }
+            Self::Unary(call, input) => call.evaluate(input.read(mem)?),
+            Self::Binary(op, left, right) => op.evaluate(left.read(mem)?, right.read(mem)?),
+        }
+    }
+}
+
+pub(crate) fn word_limit(low: u16, value: u16, high: u16) -> Result<Scalar> {
+    let [signed_low, signed_value, signed_high] = [low, value, high].map(|n| n as i16);
+    if low > high || signed_low > signed_high {
+        return Err("limit_bounds_inverted: LIMIT".into());
+    }
+    let unsigned = value.clamp(low, high);
+    let signed = signed_value.clamp(signed_low, signed_high) as u16;
+    if signed != unsigned {
+        return Err("signedness_unresolved: LIMIT".into());
+    }
+    Ok(Scalar::Int(i64::from(unsigned)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_function_domain_and_underflow_match_the_captured_model() {
+        let apply = |op: RealFunction, bits| op.evaluate(Real32::from_bits(bits).unwrap());
+        for op in [RealFunction::Ln, RealFunction::Sin, RealFunction::Exp] {
+            assert!(apply(op, (-0.0f32).to_bits())
+                .unwrap_err()
+                .starts_with("real_operand_invalid:"));
+        }
+        assert!(apply(RealFunction::Log, 1)
+            .unwrap_err()
+            .starts_with("real_operand_invalid:"));
+        assert_eq!(
+            apply(RealFunction::Sin, 1).unwrap().real().unwrap().bits(),
+            0
+        );
+        assert!(apply(RealFunction::Asin, 2.0f32.to_bits())
+            .unwrap_err()
+            .starts_with("real_domain: ASIN"));
+        assert!(apply(RealFunction::Ln, 0)
+            .unwrap_err()
+            .starts_with("real_domain: LN"));
+    }
+
+    #[test]
+    fn decimal_conversion_checks_all_digits_and_target_width() {
+        let word = UnaryCall::ToBcd {
+            source: Code::Signed32,
+            digits: 4,
+        };
+        for value in [-1, 10_000] {
+            assert_eq!(
+                word.evaluate(Scalar::Int(value)).unwrap_err(),
+                format!("conversion_out_of_range: {value} to BCD4")
+            );
+        }
+        assert_eq!(
+            word.evaluate(Scalar::Int(9999)).unwrap(),
+            Scalar::Int(0x9999)
+        );
+        assert_eq!(
+            UnaryCall::FromBcd { digits: 8 }
+                .evaluate(Scalar::Int(0x123a))
+                .unwrap_err(),
+            "bcd_digit_invalid: 0000123AH"
+        );
+    }
+
+    #[test]
+    fn time_division_wraps_and_truncates_toward_zero() {
+        let divide = |a, b| {
+            BinaryOp::TimeArithmetic(TimeArithmetic::Divide)
+                .evaluate(Scalar::Int(a), Scalar::Int(b))
+        };
+        assert_eq!(divide(0xfffffff9, 2).unwrap(), Scalar::Int(0xfffffffd));
+        assert_eq!(divide(0x80000000, 0xffff).unwrap(), Scalar::Int(0x80000000));
+        assert_eq!(divide(2, 0).unwrap_err(), "division_by_zero: StDivOp");
+    }
+
+    #[test]
+    fn signed_word_subtraction_wraps_and_remainder_follows_the_dividend() {
+        let int = Scalar::Int;
+        assert_eq!(
+            BinaryOp::IntSubtract.evaluate(int(-32768), int(1)).unwrap(),
+            int(32767)
+        );
+        assert_eq!(
+            BinaryOp::IntAdd.evaluate(int(32767), int(1)).unwrap(),
+            int(-32768)
+        );
+        for (left, right, expected) in [(-5, 3, -2), (5, -3, 2), (-32768, -1, 0)] {
+            assert_eq!(
+                BinaryOp::IntRemainder
+                    .evaluate(int(left), int(right))
+                    .unwrap(),
+                int(expected)
+            );
+        }
+        assert_eq!(
+            BinaryOp::IntRemainder.evaluate(int(1), int(0)).unwrap_err(),
+            "division_by_zero: StModOp"
+        );
+    }
+
+    #[test]
+    fn st_power_preserves_subnormals_and_signed_zero() {
+        let pow = |a, b| {
+            BinaryOp::RealPower.evaluate(
+                Scalar::Float(Real32::new(a).unwrap()),
+                Scalar::Float(Real32::new(b).unwrap()),
+            )
+        };
+        let bits = |value: Scalar| value.real().unwrap().bits();
+        assert_eq!(bits(pow(2.0, -149.0).unwrap()), 1);
+        assert_eq!(bits(pow(-0.0, 3.0).unwrap()), 0x8000_0000);
+        assert!(pow(0.0, -1.0).unwrap_err().starts_with("power_domain:"));
+        assert!(pow(-2.0, 0.5).unwrap_err().starts_with("power_domain:"));
+        assert!(pow(10.0, 50.0).unwrap_err().starts_with("real_overflow:"));
+    }
+
+    #[test]
+    fn expression_conversions_use_signed_int_and_round_at_real_boundaries() {
+        let int = UnaryCall::FromSignedWord
+            .evaluate(Scalar::Int(0xffff))
+            .unwrap();
+        assert_eq!(int.real().unwrap().as_f64(), -1.0);
+        let double_word = UnaryCall::FromSignedDoubleWord
+            .evaluate(Scalar::Int(0x8000_0000))
+            .unwrap();
+        assert_eq!(double_word.real().unwrap().as_f64(), f64::from(i32::MIN));
+        let narrowed = UnaryCall::Narrow
+            .evaluate(Scalar::LongReal(16_777_217.0))
+            .unwrap();
+        let widened = UnaryCall::Widen.evaluate(narrowed).unwrap();
+        assert_eq!(widened.long_real().unwrap(), 16_777_216.0);
+    }
+
+    #[test]
+    fn lreal_to_dint_rounds_at_binary64_precision_and_checks_signed_range() {
+        let convert = |value, signed_read| {
+            UnaryCall::LongRealToDint { signed_read }.evaluate(Scalar::LongReal(value))
+        };
+        assert_eq!(
+            convert(16_777_216.5, true).unwrap(),
+            Scalar::Int(16_777_217)
+        );
+        assert_eq!(convert(-1.5, true).unwrap(), Scalar::Int(-2));
+        assert_eq!(convert(-1.5, false).unwrap(), Scalar::Int(0xffff_fffe));
+        assert_eq!(
+            convert(-2_147_483_648.0, true).unwrap(),
+            Scalar::Int(-2_147_483_648)
+        );
+        for value in [2_147_483_647.5, -2_147_483_648.5] {
+            assert!(convert(value, true)
+                .unwrap_err()
+                .starts_with("conversion_out_of_range:"));
+        }
+        let sum = BinaryOp::DintAdd
+            .evaluate(Scalar::Int(i32::MAX.into()), Scalar::Int(1))
+            .unwrap();
+        assert_eq!(sum, Scalar::Int(i32::MIN.into()));
+    }
+
+    #[test]
+    fn word_limit_checks_both_saved_word_interpretations() {
+        assert_eq!(word_limit(0, 24, 23).unwrap(), Scalar::Int(23));
+        assert_eq!(
+            word_limit(0, 0xffff, 23).unwrap_err(),
+            "signedness_unresolved: LIMIT"
+        );
+        assert_eq!(
+            word_limit(0, 0, 0xffff).unwrap_err(),
+            "limit_bounds_inverted: LIMIT"
+        );
+    }
+
+    #[test]
+    fn real_limit_checks_bounds_and_preserves_equal_zero_bits() {
+        let limit = |low, value, high| {
+            let values = [low, value, high]
+                .map(|n| Expression::Literal(Scalar::Float(Real32::new(n).unwrap())));
+            Expression::Limit(Box::new(values)).read(&mut Memory::default())
+        };
+        for (value, expected) in [
+            (-1.0, 0.0_f32),
+            (321.5, 321.5),
+            (40000.0, 32000.0),
+            (-0.0, -0.0),
+        ] {
+            assert_eq!(
+                limit(0.0, value, 32000.0).unwrap().real().unwrap().bits(),
+                expected.to_bits()
+            );
+        }
+        assert!(limit(1.0, 0.0, -1.0)
+            .unwrap_err()
+            .starts_with("limit_bounds_inverted:"));
+    }
+
+    #[test]
+    fn lreal_division_rejects_zero_and_overflow_at_double_precision() {
+        let value = Scalar::LongReal(1.0 + f64::EPSILON);
+        assert_eq!(
+            BinaryOp::Divide
+                .evaluate(value, Scalar::LongReal(1.0))
+                .unwrap(),
+            value
+        );
+        assert_eq!(
+            BinaryOp::Divide
+                .evaluate(value, Scalar::LongReal(-0.0))
+                .unwrap_err(),
+            "division_by_zero: StDivOp"
+        );
+        assert_eq!(
+            BinaryOp::Multiply
+                .evaluate(Scalar::LongReal(f64::MAX), Scalar::LongReal(2.0))
+                .unwrap_err(),
+            "real_overflow: Ar64"
+        );
+    }
+}

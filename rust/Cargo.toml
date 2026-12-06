@@ -1,0 +1,16 @@
+[workspace]
+members = ["gx3sim-ir", "gx3sim-engine", "gx3sim-reader", "gx3sim"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[workspace.dependencies]
+flate2 = "1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+gx3sim-ir = { path = "gx3sim-ir" }
+gx3sim-engine = { path = "gx3sim-engine" }

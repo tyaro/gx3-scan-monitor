@@ -1,0 +1,209 @@
+//! Positional external procedure calls with uniquely declared scalar ports.
+use super::conditional::{enabled, Entries};
+use super::expression::{Arithmetic, Expr};
+use super::*;
+
+pub(super) fn move_entry(entries: &mut Entries) -> Result<(usize, Vec<String>, Vec<String>)> {
+    match entries.next() {
+        Some(MilEntry::Instruction {
+            position,
+            kind,
+            operation,
+            logic_type,
+            condition,
+            operands,
+            operand_types,
+        }) if kind == "cl"
+            && operation == "MOV"
+            && logic_type.is_empty()
+            && condition == "a"
+            && operands.len() == 2
+            && operand_types.len() == 2
+            && operand_types[0] == operand_types[1] =>
+        {
+            Ok((position, operands, operand_types))
+        }
+        other => Err(format!("expected typed scalar ST MOV, found {other:?}")),
+    }
+}
+
+pub(super) fn note(entries: &mut Entries, expected: &str) -> Result<usize> {
+    match entries.next() {
+        Some(MilEntry::Annotation {
+            key,
+            parameters,
+            position,
+        }) if key == expected && parameters.is_empty() => Ok(position),
+        _ => Err(format!("expected ST call annotation {expected}")),
+    }
+}
+
+fn expression_argument<'a>(
+    text: &mut Source<'a>,
+    entries: &mut Entries,
+    bindings: &mut Bindings<'_>,
+    arithmetic: &mut Arithmetic,
+) -> Result<(Span<'a>, Option<super::expression::Output>)> {
+    text.spaces()?;
+    let start = text.offset;
+    let source = text.rest;
+    let expression = Expr::parse(text, 0)?;
+    let length = source
+        .char_indices()
+        .nth(expression.range().1 - start)
+        .map_or(source.len(), |(i, _)| i);
+    let computed = if matches!(expression, Expr::Leaf(_)) {
+        None
+    } else {
+        Some(arithmetic.bind(&expression, entries, bindings, "temporary")?)
+    };
+    Ok((Span::new(start, &source[..length]), computed))
+}
+
+pub(super) fn statement(
+    callee: Span<'_>,
+    text: &mut Source<'_>,
+    entries: &mut Entries,
+    bindings: &mut Bindings<'_>,
+    arithmetic: &mut super::expression::Arithmetic,
+) -> Result<(Value, Value)> {
+    let symbols = bindings.symbols.ok_or("missing ST call declarations")?;
+    let signature = match callee.raw.to_ascii_uppercase().as_str() {
+        "UDINT2DBL" => (Some("A32"), "Ar64"),
+        "DBL2FLT" => (Some("Ar64"), "Ar32"),
+        "INT2FLT" => (Some("A16"), "Ar32"),
+        "FLT2INT" => (Some("Ar32"), "A16"),
+        "EMOVP" => (Some("Ar32"), "Ar32"),
+        "PLS" | "SET" | "RST" => (None, "Abl"),
+        _ => return Err(format!("未登録のST手続き {}", callee.raw)),
+    };
+    text.punctuation("(")?;
+    let (enable, enable_result) = expression_argument(text, entries, bindings, arithmetic)?;
+    text.punctuation(",")?;
+    let input = signature
+        .0
+        .map(|code| {
+            let (span, computed) = expression_argument(text, entries, bindings, arithmetic)?;
+            text.punctuation(",")?;
+            Ok::<_, String>((span, code, computed))
+        })
+        .transpose()?;
+    let output = text.operand()?;
+    text.punctuation(")")?;
+    let end = text.offset;
+    let first = note(entries, "@FE/FUN_START")?;
+    let mov_enable = move_entry(entries)?;
+    let input = input
+        .map(|(span, code, computed)| move_entry(entries).map(|mov| (span, mov, 1, code, computed)))
+        .transpose()?;
+    let Some(MilEntry::Instruction {
+        position,
+        kind,
+        operation,
+        logic_type,
+        condition,
+        operands,
+        operand_types,
+    }) = entries.next()
+    else {
+        return Err("missing ST FUNCALL".into());
+    };
+    let [pou] = operands.as_slice() else {
+        return Err("invalid ST FUNCALL operands".into());
+    };
+    let pou = pou
+        .strip_prefix("e{id=_pouid/")
+        .and_then(|p| p.strip_suffix('}'))
+        .filter(|p| p.parse::<u64>().is_ok())
+        .ok_or("invalid ST function ID")?;
+    if kind != "cl"
+        || operation != "FUNCALL"
+        || !logic_type.is_empty()
+        || condition != "a"
+        || operand_types != ["fun"]
+        || symbols.pou(pou).is_some()
+    {
+        return Err("expected external ST FUNCALL".into());
+    }
+    enabled(entries)?;
+    let mov_output = move_entry(entries)?;
+    let last = note(entries, "@FE/FUN_END")?;
+    let table = mov_enable.1[1]
+        .strip_prefix("_lid/")
+        .and_then(|r| r.strip_suffix("/-2"))
+        .ok_or("ST call has no EN")?
+        .to_owned();
+    let header = symbols
+        .declaration(&format!("_lid/{table}/-1"))
+        .ok_or("ST function table has no header")?;
+    if !header.name.eq_ignore_ascii_case(callee.raw) {
+        return Err("ST function header differs from source".into());
+    }
+    let mut args = vec![];
+    let mut nodes = vec![node("name", callee.start, callee.end(), callee.raw, vec![])];
+    let out_row = if input.is_some() { 2 } else { 1 };
+    let mut formal_rows = Vec::new();
+    for (i, (span, (at, ops, types), row, code, computed)) in
+        std::iter::once((enable, mov_enable, -2, "Abl", enable_result))
+            .chain(input)
+            .chain(std::iter::once((
+                output,
+                mov_output,
+                out_row,
+                signature.1,
+                None,
+            )))
+            .enumerate()
+    {
+        let writes = row == out_row;
+        formal_rows.push(row);
+        let formal = format!("_lid/{table}/{row}");
+        let (formal_name, class) = if row == -2 {
+            ("EN", "")
+        } else {
+            let f = symbols.declaration(&formal).ok_or("missing ST formal")?;
+            let typed = f.matches_code(code)
+                || matches!(
+                    (f.type_id, code),
+                    (225, "A32")
+                        | (216, "Ar64")
+                        | (217, "Ar32")
+                        | (221, "A16")
+                        | (207 | 211, "Abl")
+                );
+            if !typed || f.class != if writes { "VAR_OUTPUT" } else { "VAR_INPUT" } {
+                return Err("ST procedure formal class or type mismatch".into());
+            }
+            (f.name.as_str(), f.class.as_str())
+        };
+        let actual = &ops[usize::from(writes)];
+        if ops[usize::from(!writes)] != formal || types[0] != code {
+            return Err("ST procedure port MOV mismatch".into());
+        }
+        let (value, source) = if let Some(result) = computed {
+            if result.code != code || &result.operand != actual {
+                return Err("ST procedure input expression differs from its saved MOV".into());
+            }
+            arithmetic.used(&result, at, "MOV", span.start, span.end());
+            let source = json!([result.position, result.operation, span.start, span.end()]);
+            (result.node, source)
+        } else if writes {
+            (span.address(actual, code, bindings)?.0, json!([]))
+        } else {
+            (span.source(actual, code, bindings)?.0, json!([]))
+        };
+        nodes.push(node("argument", span.start, span.end(), "", vec![value]));
+        args.push(json!({"index":i,"kind":"argument","formal_name_written":"","start":span.start,"end":span.end(),"direction":if writes{"output"}else{"input"},"formal_row":row,"formal_name":formal_name,"formal_class":class,"move_position":at,"actual_operand":actual,"actual_source":source,"move_types":types}));
+    }
+    let binding = json!({"start":callee.start,"end":end,"callee":header.name,"status":"bound","reason":"","callee_table":table,"frame_start":first,"funcall_position":position,"frame_end":last,"arguments":args,"result_reads":[],"formal_rows":formal_rows,"result_uses":[],"result_types":[],"callee_pou":pou,"callee_origin":"external","eno_reads":[],"eno_types":[]});
+    Ok((
+        node(
+            "call_statement",
+            callee.start,
+            end,
+            "",
+            vec![node("call", callee.start, end, "", nodes)],
+        ),
+        binding,
+    ))
+}

@@ -1,0 +1,999 @@
+//! Prepared FB bodies and their instance-specific execution state.
+use crate::fbd::{CompileContext, FbdRow, UserFunction, MAX_CALL_DEPTH};
+use crate::fc_memory::Layout as FunctionLayout;
+use crate::ld::{resolve_targets, BodyLoop, Row, RowFlow, RowState, Step};
+use crate::library_fb::Prepared as LibraryFb;
+use crate::memory::Memory;
+use crate::st::StProgram;
+use gx3sim_ir::fbd::{FbCall, FbdSheet, MilEntry};
+use gx3sim_ir::{Instruction, Key, LdCall, TrialIr};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+type Result<T> = std::result::Result<T, String>;
+
+pub(crate) struct LdFb {
+    rows: Vec<Row>,
+    depth: usize,
+}
+
+pub(crate) struct LdFunction {
+    layout: Arc<FunctionLayout>,
+    rows: Vec<Row>,
+    trace: crate::fc_trace::SharedSite,
+}
+
+impl LdFunction {
+    #[cfg(test)]
+    pub fn run(&self, memory: &mut Memory) -> Result<()> {
+        self.run_at(memory, "ST · FC呼出し")
+    }
+
+    pub fn run_at(&self, memory: &mut Memory, site: &str) -> Result<()> {
+        memory.call_function(&self.layout, |memory| {
+            self.trace.run_at(memory, site, |memory, trace| {
+                crate::fc_trace::with_call(trace, || {
+                    for row in &self.rows {
+                        if !matches!(
+                            row.resume(memory, &mut [], &mut RowState::function(trace.is_some()))?,
+                            RowFlow::Next
+                        ) {
+                            return Err("unsupported control flow inside LD function".into());
+                        }
+                    }
+                    Ok(())
+                })
+            })
+        })
+    }
+}
+
+pub(crate) enum FunctionBody {
+    Fbd(UserFunction),
+    Ld(Arc<LdFunction>),
+}
+
+impl FunctionBody {
+    fn depth(&self) -> usize {
+        match self {
+            Self::Fbd(body) => body.depth(),
+            Self::Ld(_) => 1,
+        }
+    }
+
+    pub fn run(&self, memory: &mut Memory, edges: &mut [bool]) -> Result<()> {
+        self.run_at(memory, edges, "ST · FC呼出し")
+    }
+
+    pub fn run_at(&self, memory: &mut Memory, edges: &mut [bool], site: &str) -> Result<()> {
+        match self {
+            Self::Fbd(body) => body.run(memory, edges, site),
+            Self::Ld(body) => body.run_at(memory, site),
+        }
+    }
+}
+
+pub(crate) enum Body {
+    Ld(Arc<LdFb>),
+    Fbd(Arc<[FbdRow]>),
+    St(Arc<StProgram>),
+    Library(Box<LibraryFb>),
+}
+
+impl Body {
+    pub fn run_from_fbd(
+        &self,
+        memory: &mut Memory,
+        edges: &mut [bool],
+        key: &str,
+        position: usize,
+        site: Option<&crate::fc_trace::SharedSite>,
+    ) -> Result<()> {
+        if !crate::fc_trace::tracing() || matches!(self, Self::Library(_)) {
+            return self.run(memory, edges);
+        }
+        let label = format!("FBD · MIL {position}");
+        let mut execute = |memory: &mut Memory, index| match self {
+            Self::St(body) => body.run_traced(memory, edges, index),
+            _ => crate::fc_trace::with_call(index, || match self {
+                Self::Ld(body) => body.run_with_trace(memory, edges, index.is_some()),
+                Self::Fbd(rows) => FbdRow::run_body_traced(rows, memory, edges, index.is_some()),
+                _ => unreachable!(),
+            }),
+        };
+        if let Some(site) = site {
+            site.run_at(memory, &label, execute)
+        } else {
+            execute(memory, crate::fc_trace::begin(key, &label))
+        }
+    }
+
+    pub fn depth(&self) -> usize {
+        match self {
+            Self::Ld(body) => body.depth,
+            Self::Fbd(rows) => FbdRow::body_depth(rows),
+            Self::St(_) | Self::Library(_) => 0,
+        }
+    }
+
+    pub fn run(&self, memory: &mut Memory, edges: &mut [bool]) -> Result<()> {
+        crate::fc_trace::with_call(None, || match self {
+            Self::Ld(body) => body.run(memory, edges),
+            Self::Fbd(rows) => FbdRow::run_body(rows, memory, edges),
+            Self::St(body) => body.run(memory, edges),
+            Self::Library(body) => body.run(memory),
+        })
+    }
+}
+
+impl LdFb {
+    pub fn run(&self, memory: &mut Memory, edges: &mut [bool]) -> Result<()> {
+        self.run_with_trace(memory, edges, false)
+    }
+
+    fn run_with_trace(&self, memory: &mut Memory, edges: &mut [bool], trace: bool) -> Result<()> {
+        let frame = std::mem::take(&mut memory.frame);
+        let result = self.execute(memory, edges, trace);
+        memory.frame = frame;
+        result
+    }
+
+    fn execute(&self, memory: &mut Memory, edges: &mut [bool], trace: bool) -> Result<()> {
+        let mut index = 0;
+        let mut state = RowState::function(trace);
+        let mut loops = BodyLoop::default();
+        for _ in 0..100_000 {
+            let Some(row) = self.rows.get(index) else {
+                return loops.finish();
+            };
+            let flow = row.resume(memory, edges, &mut state)?;
+            if let Some(next) = loops.next(&flow, index, self.rows.len(), memory, false)? {
+                index = next;
+            } else if matches!(flow, RowFlow::End) {
+                return Ok(());
+            } else {
+                return Err("unsupported control flow inside LD FB body".into());
+            }
+            state.advance();
+        }
+        if index == self.rows.len() {
+            loops.finish()
+        } else {
+            Err("jump_loop_limit: 100000".into())
+        }
+    }
+}
+
+pub(crate) struct Compiler<'a> {
+    pub(crate) label_slots: crate::memory::LabelSlots,
+    initial_labels: Option<crate::initial::PreparedLabels>,
+    doc: &'a TrialIr,
+    rows: &'a BTreeMap<&'a Key, &'a gx3sim_ir::Row>,
+    instances: HashMap<String, Arc<LdFb>>,
+    fbd_instances: HashMap<String, Arc<[FbdRow]>>,
+    st_instances: HashMap<String, Arc<StProgram>>,
+    ld_functions: HashMap<String, Arc<LdFunction>>,
+}
+
+/// The declaration identifies the FB type; its enclosing instance identifies
+/// the live child whose members and edge memory the compiled body addresses.
+pub(crate) struct Caller<'a, 'ir> {
+    pub compiler: &'a mut Compiler<'ir>,
+    pub enclosing: Option<(&'a str, &'a str)>,
+}
+
+impl Caller<'_, '_> {
+    fn bind(&self, raw: &str) -> Result<String> {
+        match self.enclosing {
+            Some((table, owner)) => bind_operand(raw, table, owner),
+            None => Ok(raw.into()),
+        }
+    }
+
+    fn compile_ld_call(
+        &mut self,
+        row: &gx3sim_ir::Row,
+        call: &LdCall,
+        edge: &mut usize,
+        mut compile_grid: impl FnMut(&str, &[Instruction], &mut usize) -> Result<Vec<Step>>,
+        depth: usize,
+    ) -> Result<(Vec<Step>, usize)> {
+        let is_function = call.kind == "関数" && call.target_status == "function_table_equal";
+        if !is_function && (call.kind != "FB" || call.target_status != "fb_instance_equal") {
+            return Err(format!("unsupported FB/FC call: {}", call.type_name));
+        }
+        let mut nested_depth = 0;
+        let mut steps = Vec::with_capacity(call.segments.len());
+        let mut function = None;
+        for segment in &call.segments {
+            let step = match segment.kind.as_str() {
+                "input_grid" | "output_grid" => {
+                    let grid = segment.grid.as_ref().ok_or("fb_grid_missing")?;
+                    let site = format!("{}#{}", row.key.1, segment.formal);
+                    let steps = compile_grid(&site, grid, edge)?;
+                    Step::grid(
+                        Row {
+                            key: row.key.clone(),
+                            steps,
+                            pointers: vec![],
+                        },
+                        segment.formal.clone(),
+                    )
+                }
+                "input_value" | "output_value" => {
+                    let [MilEntry::Instruction(_), MilEntry::Instruction(mov)] =
+                        segment.instructions.as_slice()
+                    else {
+                        return Err("value_port_unobserved".into());
+                    };
+                    let ([source, target], [a, b]) =
+                        (mov.operands.as_slice(), mov.operand_types.as_slice())
+                    else {
+                        return Err("value_port_unobserved".into());
+                    };
+                    if mov.operation != "MOV"
+                        || a != b
+                        || !matches!(a.as_str(), "A" | "A16" | "A32" | "Ar32")
+                    {
+                        return Err(format!("value_port_unobserved: {}", mov.operation));
+                    }
+                    let source = self.bind(source)?;
+                    let target = self.bind(target)?;
+                    Step::copy_port(
+                        &source,
+                        &target,
+                        a,
+                        self.compiler.doc,
+                        segment.formal.clone(),
+                    )?
+                }
+                "call" if is_function => {
+                    let section = self.compiler.doc.fbd.as_ref().ok_or("fc_body_unresolved")?;
+                    let unresolved = || format!("fc_body_unresolved: {}", call.target);
+                    let id = call
+                        .target
+                        .strip_prefix("e{id=_pouid/")
+                        .and_then(|raw| raw.strip_suffix('}'))
+                        .ok_or_else(unresolved)?;
+                    if depth >= MAX_CALL_DEPTH {
+                        return Err(format!("function_call_depth: {}", call.type_name));
+                    }
+                    let compiled = if let Some(body) = section
+                        .functions
+                        .get(id)
+                        .filter(|body| body.name == call.type_name)
+                    {
+                        FunctionBody::Fbd(UserFunction::compile(
+                            id,
+                            body,
+                            &self.compiler.doc.labels,
+                            section,
+                            depth,
+                            &mut CompileContext::Site(Caller {
+                                compiler: self.compiler,
+                                enclosing: None,
+                            }),
+                        )?)
+                    } else {
+                        let body = section
+                            .ld_functions
+                            .get(id)
+                            .filter(|body| body.name == call.type_name)
+                            .ok_or_else(unresolved)?;
+                        FunctionBody::Ld(self.compiler.compile_ld_function(id, &body.table)?)
+                    };
+                    nested_depth = nested_depth.max(compiled.depth());
+                    function = Some((steps.len(), compiled));
+                    continue;
+                }
+                "call" => {
+                    self.compiler
+                        .check_declaration(&call.type_name, &call.target)?;
+                    let instance = self.bind(&call.target)?;
+                    let section = self.compiler.doc.fbd.as_ref().ok_or("fb_body_unresolved")?;
+                    let name = &call.type_name;
+                    let body = if section.ld_fbs.contains_key(name) {
+                        Body::Ld(
+                            self.compiler
+                                .compile_instance(name, &instance, edge, depth)?,
+                        )
+                    } else if section.fb_bodies.contains_key(name) {
+                        Body::Fbd(
+                            self.compiler
+                                .compile_fbd_instance(name, &instance, edge, depth)?,
+                        )
+                    } else if section.st.fb_bodies.contains_key(name) {
+                        Body::St(self.compiler.compile_st_instance(name, &instance, edge)?)
+                    } else {
+                        return Err(format!("fb_body_unresolved: {name}"));
+                    };
+                    nested_depth = nested_depth.max(body.depth());
+                    Step::invoke(body)
+                }
+                "input_unconnected"
+                | "output_unconnected"
+                | "input_grid_unconnected"
+                | "output_grid_unconnected" => continue,
+                kind => return Err(format!("unsupported FB/FC segment: {kind}")),
+            };
+            steps.push(step);
+        }
+        if let Some((at, body)) = function {
+            let outputs = Row {
+                key: row.key.clone(),
+                steps: steps.split_off(at),
+                pointers: Vec::new(),
+            };
+            steps.push(Step::function(body, outputs));
+        }
+        Ok((steps, nested_depth))
+    }
+
+    pub fn compile(
+        &mut self,
+        call: &FbCall,
+        operands: &[String],
+        edge: &mut usize,
+        depth: usize,
+    ) -> Result<Body> {
+        let instance = self.bind(&call.instance)?;
+        if operands != [instance.as_str()] {
+            return Err("fb_frame_unobserved".into());
+        }
+        self.compiler.compile(call, &instance, edge, depth)
+    }
+
+    pub fn fbd_trace_site(&self, call: &FbCall) -> Option<Box<crate::fc_trace::SharedSite>> {
+        let section = self.compiler.doc.fbd.as_ref()?;
+        let name = call.target.as_deref()?;
+        let table = match call.kind.as_deref()? {
+            "ld" => section.ld_fbs.get(name)?.table.as_str(),
+            "fbd" => section.fb_bodies.get(name)?.table.as_str(),
+            "st" => section.st.fb_bodies.get(name)?.get("table")?.as_str()?,
+            _ => return None,
+        };
+        let instance = self.bind(&call.instance).ok()?;
+        let classes = section
+            .table_classes
+            .get(table)
+            .map_or([].as_slice(), Vec::as_slice);
+        Some(Box::new(crate::fc_trace::SharedSite::instance(
+            &format!("fb/{name}"),
+            table,
+            &instance,
+            &self.compiler.doc.labels,
+            classes,
+        )))
+    }
+}
+
+impl<'a> Compiler<'a> {
+    pub fn new(doc: &'a TrialIr, rows: &'a BTreeMap<&'a Key, &'a gx3sim_ir::Row>) -> Self {
+        Self {
+            label_slots: Default::default(),
+            initial_labels: None,
+            doc,
+            rows,
+            instances: HashMap::new(),
+            fbd_instances: HashMap::new(),
+            st_instances: HashMap::new(),
+            ld_functions: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn with_initial_labels(mut self, labels: crate::initial::PreparedLabels) -> Self {
+        self.initial_labels = Some(labels);
+        self
+    }
+
+    pub(crate) fn bind_arg(&mut self, arg: &mut crate::memory::Arg) {
+        if let Some(initial) = &self.initial_labels {
+            arg.bind_label(self.doc, initial, &mut self.label_slots);
+        }
+    }
+
+    pub fn compile_ld_function(&mut self, pou_id: &str, table: &str) -> Result<Arc<LdFunction>> {
+        let section = self.doc.fbd.as_ref().ok_or("function_body_unresolved")?;
+        let body = section
+            .ld_functions
+            .get(pou_id)
+            .ok_or("function_body_unresolved")?;
+        if body.table != table || body.version != "ld-function-bodies-provisional-1" {
+            return Err(format!("LD function binding differs: {}", body.name));
+        }
+        if let Some(compiled) = self.ld_functions.get(pou_id) {
+            return Ok(compiled.clone());
+        }
+        let classes = section
+            .table_classes
+            .get(table)
+            .ok_or("LD function formal classes missing")?;
+        let mut saved = body
+            .rows
+            .iter()
+            .map(|key| {
+                self.rows
+                    .get(key)
+                    .copied()
+                    .ok_or("function_body_row_unresolved")
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        saved.sort_by(|a, b| {
+            a.position
+                .unwrap_or_default()
+                .total_cmp(&b.position.unwrap_or_default())
+                .then_with(|| a.key.1.cmp(&b.key.1))
+        });
+        let mut rows = Vec::with_capacity(saved.len());
+        for row in saved {
+            if row.stop.is_some() || row.call.is_some() {
+                return Err(format!("function_body_row_unavailable: {:?}", row.key));
+            }
+            let steps = row
+                .instructions
+                .iter()
+                .map(|inst| {
+                    Step::compile_function(inst, &self.doc.labels)
+                        .map_err(|e| format!("{} {:?} {}: {e}", body.name, row.key, inst.cell))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            rows.push(Row {
+                key: row.key.clone(),
+                steps,
+                pointers: Vec::new(),
+            });
+        }
+        let compiled = Arc::new(LdFunction {
+            layout: Arc::new(FunctionLayout::new(table, classes)),
+            rows,
+            trace: crate::fc_trace::SharedSite::diagram(pou_id, table, &self.doc.labels, classes),
+        });
+        self.ld_functions.insert(pou_id.into(), compiled.clone());
+        Ok(compiled)
+    }
+
+    fn check_declaration(&self, name: &str, declaration: &str) -> Result<()> {
+        let section = self.doc.fbd.as_ref().ok_or("fb_body_unresolved")?;
+        if section.fb_instances.get(declaration).map(String::as_str) != Some(name) {
+            return Err(format!("fb_instance_unresolved: {declaration}"));
+        }
+        Ok(())
+    }
+
+    fn compile(
+        &mut self,
+        call: &FbCall,
+        instance: &str,
+        edge: &mut usize,
+        depth: usize,
+    ) -> Result<Body> {
+        if let Some(reason) = &call.stop {
+            return Err(reason.clone());
+        }
+        let name = call.target.as_deref().ok_or("fb_body_unresolved")?;
+        self.check_declaration(name, &call.instance)?;
+        match call.kind.as_deref() {
+            Some("ld") => self
+                .compile_instance(name, instance, edge, depth)
+                .map(Body::Ld),
+            Some("fbd") => self
+                .compile_fbd_instance(name, instance, edge, depth)
+                .map(Body::Fbd),
+            Some("st") => self.compile_st_instance(name, instance, edge).map(Body::St),
+            Some("library") => {
+                let section = self.doc.fbd.as_ref().ok_or("fb_body_unresolved")?;
+                let definition = section.library_fbs.get(name).ok_or("fb_body_unresolved")?;
+                Ok(Body::Library(Box::new(LibraryFb::compile(
+                    name,
+                    definition,
+                    instance,
+                    &self.doc.labels,
+                )?)))
+            }
+            _ => Err(format!("unsupported FB call: {name} ({:?})", call.kind)),
+        }
+    }
+
+    fn compile_st_instance(
+        &mut self,
+        name: &str,
+        instance: &str,
+        edge: &mut usize,
+    ) -> Result<Arc<StProgram>> {
+        let section = self.doc.fbd.as_ref().ok_or("fb_body_unresolved")?;
+        if let Some(body) = self.st_instances.get(instance) {
+            return Ok(body.clone());
+        }
+        let body = section.st.fb_body(name)?.ok_or("fb_body_unresolved")?;
+        let prepared = Arc::new(StProgram::compile_instance(
+            &body,
+            &self.doc.labels,
+            instance,
+            edge,
+            Some(&section.st),
+        )?);
+        self.st_instances.insert(instance.into(), prepared.clone());
+        Ok(prepared)
+    }
+
+    fn compile_fbd_instance(
+        &mut self,
+        name: &str,
+        instance: &str,
+        edge: &mut usize,
+        depth: usize,
+    ) -> Result<Arc<[FbdRow]>> {
+        let section = self.doc.fbd.as_ref().ok_or("fb_body_unresolved")?;
+        if depth >= MAX_CALL_DEPTH {
+            return Err(format!("fb_call_depth: {name}"));
+        }
+        if let Some(body) = self.fbd_instances.get(instance) {
+            // A global instance may also be reached from a deeper caller.
+            if depth + FbdRow::body_depth(body) > MAX_CALL_DEPTH {
+                return Err(format!("fb_call_depth: {name}"));
+            }
+            return Ok(body.clone());
+        }
+        let body = section.fb_bodies.get(name).ok_or("fb_body_unresolved")?;
+        let mut prepared = Vec::with_capacity(body.rows.len());
+        for (index, row) in body.rows.iter().enumerate() {
+            let mut row = row.clone();
+            let bind = |operand: &mut String| -> Result<()> {
+                *operand = bind_operand(operand, &body.table, instance)?;
+                Ok(())
+            };
+            for entry in &mut row.entries {
+                if let MilEntry::Instruction(instruction) = entry {
+                    for operand in &mut instruction.operands {
+                        bind(operand)?;
+                    }
+                }
+            }
+            for frame in &mut row.binding.functions {
+                for (_, operand, _) in frame.sources.iter_mut().chain(&mut frame.targets) {
+                    bind(operand)?;
+                }
+            }
+            let sheet = FbdSheet {
+                key: (name.to_owned(), index.to_string()),
+                row,
+            };
+            prepared.push(FbdRow::compile_at_depth(
+                &sheet,
+                &self.doc.labels,
+                Some(section),
+                edge,
+                CompileContext::Site(Caller {
+                    compiler: self,
+                    enclosing: Some((&body.table, instance)),
+                }),
+                depth + 1,
+            )?);
+        }
+        let body: Arc<[_]> = prepared.into();
+        self.fbd_instances.insert(instance.into(), body.clone());
+        Ok(body)
+    }
+
+    pub fn compile_ld_call(
+        &mut self,
+        row: &gx3sim_ir::Row,
+        call: &LdCall,
+        edge: &mut usize,
+        compile_grid: impl FnMut(&str, &[Instruction], &mut usize) -> Result<Vec<Step>>,
+    ) -> Result<Vec<Step>> {
+        Caller {
+            compiler: self,
+            enclosing: None,
+        }
+        .compile_ld_call(row, call, edge, compile_grid, 0)
+        .map(|(steps, _)| steps)
+    }
+
+    fn compile_instance(
+        &mut self,
+        name: &str,
+        instance: &str,
+        edge: &mut usize,
+        depth: usize,
+    ) -> Result<Arc<LdFb>> {
+        let section = self.doc.fbd.as_ref().ok_or("fb_body_unresolved")?;
+        if depth >= MAX_CALL_DEPTH {
+            return Err(format!("fb_call_depth: {name}"));
+        }
+        if let Some(body) = self.instances.get(instance) {
+            if depth + body.depth > MAX_CALL_DEPTH {
+                return Err(format!("fb_call_depth: {name}"));
+            }
+            return Ok(body.clone());
+        }
+        let body = section.ld_fbs.get(name).ok_or("fb_body_unresolved")?;
+        let mut saved_rows = body
+            .rows
+            .iter()
+            .map(|key| self.rows.get(key).copied().ok_or("fb_body_row_unresolved"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        // The body table lists its rows, and the saved positions determine
+        // execution order. In particular, M+P_2PIDH_ has rows moved in GX Works3.
+        saved_rows.sort_by(|a, b| {
+            a.position
+                .unwrap_or_default()
+                .total_cmp(&b.position.unwrap_or_default())
+                .then_with(|| a.key.1.cmp(&b.key.1))
+        });
+        let mut rows = Vec::with_capacity(body.rows.len());
+        let mut sites = HashMap::new();
+        let mut body_depth = 1;
+        let labels = &self.doc.labels;
+        for row in saved_rows {
+            if let Some(reason) = &row.stop {
+                return Err(format!("{name} {:?}: {reason}", row.key));
+            }
+            let mut compile_steps =
+                |scope: &str, instructions: &[Instruction], edge: &mut usize| {
+                    let mut steps = Vec::with_capacity(instructions.len());
+                    for inst in instructions {
+                        let bound = bind_instruction(inst, &body.table, instance)?;
+                        let site = sites
+                            .entry((scope.to_owned(), inst.cell.clone()))
+                            .or_insert(*edge);
+                        if *site == *edge {
+                            *edge = edge.checked_add(1).ok_or("edge index overflow")?;
+                        }
+                        steps.push(
+                            Step::compile(&bound, *site, labels)
+                                .map_err(|e| format!("{name} {:?} {}: {e}", row.key, inst.cell))?,
+                        );
+                    }
+                    Ok(steps)
+                };
+            let steps = if let Some(call) = &row.call {
+                let (steps, nested_depth) = Caller {
+                    compiler: self,
+                    enclosing: Some((&body.table, instance)),
+                }
+                .compile_ld_call(row, call, edge, compile_steps, depth + 1)
+                .map_err(|error| format!("{name} {:?}: {error}", row.key))?;
+                body_depth = body_depth.max(1 + nested_depth);
+                steps
+            } else {
+                compile_steps(&row.key.1, &row.instructions, edge)?
+            };
+            rows.push(Row {
+                key: row.key.clone(),
+                steps,
+                pointers: row
+                    .pointers
+                    .iter()
+                    .map(|(pointer, _)| pointer.clone())
+                    .collect(),
+            });
+        }
+        resolve_targets(&mut rows);
+        let body = Arc::new(LdFb {
+            rows,
+            depth: body_depth,
+        });
+        self.instances.insert(instance.into(), body.clone());
+        Ok(body)
+    }
+}
+
+pub(crate) fn bind_instruction(
+    inst: &Instruction,
+    table: &str,
+    instance: &str,
+) -> Result<Instruction> {
+    let mut bound = inst.clone();
+    for operand in &mut bound.operands {
+        if operand.type_code != "p" {
+            operand.operand = bind_operand(&operand.operand, table, instance)?;
+        }
+    }
+    Ok(bound)
+}
+
+pub(crate) fn bind_operand(raw: &str, table: &str, instance: &str) -> Result<String> {
+    let prefix = format!("_lid/{table}/");
+    let member = |own: &str| format!("I{{b=l{{id={instance}}}:m=l{{id={own}}}}}");
+    if let Some(row) = raw.strip_prefix(&prefix) {
+        if row.parse::<i64>().is_ok() {
+            return Ok(member(raw));
+        }
+    }
+    if !raw.contains(&prefix) {
+        return Ok(raw.into());
+    }
+    let mut rest = raw;
+    let mut bound = String::with_capacity(raw.len());
+    let label_prefix = format!("l{{id={prefix}");
+    while let Some(index) = rest.find(&label_prefix) {
+        let (before, label) = rest.split_at(index);
+        let end = label.find('}').ok_or("instance_operand_unobserved")?;
+        let own = &label[5..end];
+        bound.push_str(before);
+        if before.ends_with(":m=") || before.ends_with('p') {
+            bound.push_str(&label[..=end]);
+        } else {
+            if own[prefix.len()..].parse::<i64>().is_err() {
+                return Err(format!("instance_operand_unobserved: {raw}"));
+            }
+            bound.push_str(&format!("l{{id={}}}", member(own)));
+        }
+        rest = &label[end + 1..];
+    }
+    if rest.contains(&prefix) {
+        return Err(format!("instance_operand_unobserved: {raw}"));
+    }
+    bound.push_str(rest);
+    Ok(bound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gx3sim_ir::fbd::FbBody;
+    use std::path::Path;
+
+    #[test]
+    fn ld_function_reads_current_formals_without_edge_state() {
+        use crate::memory::{Arg, Scalar};
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json");
+        let doc = gx3sim_ir::read_ir(path).unwrap();
+        assert!(Step::compile_function(&doc.rows[0].instructions[0], &doc.labels).is_err());
+        let mut contact = doc.rows[1].instructions[0].clone();
+        contact.operands[0].operand = "_lid/10/1".into();
+        let mut coil = doc.rows[0].instructions[1].clone();
+        coil.operands[0].operand = "_lid/10/-1".into();
+        let function = LdFunction {
+            layout: Arc::new(FunctionLayout::new("10", &[(1, "VAR_INPUT".into())])),
+            trace: crate::fc_trace::SharedSite::diagram("10", "10", &doc.labels, &[]),
+            rows: vec![Row {
+                key: doc.rows[0].key.clone(),
+                steps: vec![
+                    Step::compile_function(&contact, &doc.labels).unwrap(),
+                    Step::compile_function(&coil, &doc.labels).unwrap(),
+                ],
+                pointers: vec![],
+            }],
+        };
+        let input = Arg::parse("_lid/10/1", "Abl", true).unwrap();
+        let output = Arg::parse("_lid/10/-1", "Abl", false).unwrap();
+        let unwritten = Arg::parse("_lid/10/2", "Abl", true).unwrap();
+        let mut memory = Memory::default();
+        memory.write(&unwritten, Scalar::Bool(true)).unwrap();
+        memory
+            .with_function_scope(|memory| {
+                for value in [true, false, true] {
+                    let value = Scalar::Bool(value);
+                    memory.write(&input, value)?;
+                    function.run(memory)?;
+                    assert_eq!(memory.read(&output)?, value);
+                    assert!(memory.read(&unwritten).is_err());
+                }
+                Ok(())
+            })
+            .unwrap();
+        let (result, trace) = crate::fc_trace::capture("10", || {
+            memory.with_function_scope(|memory| {
+                for value in [true, false] {
+                    memory.write(&input, Scalar::Bool(value))?;
+                    function.run_at(memory, "LD test")?;
+                }
+                Ok(())
+            })
+        });
+        result.unwrap();
+        let trace = serde_json::to_value(trace).unwrap();
+        let calls = trace["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (call, value) in calls.iter().zip([true, false]) {
+            let events = call["events"].as_array().unwrap();
+            assert_eq!(events[0]["circuit"]["language"], "LD");
+            assert_eq!(events[0]["rail"], value);
+            assert_eq!(events[0]["reads"][0]["target"], "_lid/10/1");
+            assert_eq!(events[0]["reads"][0]["reading"]["value"], value);
+            assert_eq!(events[1]["target"], "_lid/10/-1");
+            assert_eq!(events[1]["after"]["value"], value);
+            assert_eq!(events[2]["rail"], value);
+        }
+    }
+
+    #[test]
+    fn ld_call_row_runs_an_ld_function_between_its_value_ports() {
+        use crate::memory::{Arg, Scalar};
+        use gx3sim_ir::fbd::LdFunctionBody;
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ld-call.json.gz");
+        let mut doc = gx3sim_ir::read_ir(path).unwrap();
+        let section = doc.fbd.as_mut().unwrap();
+        // The fixture's word row is MOV from formal 4 to formal 5.
+        section.ld_functions.insert(
+            "7".into(),
+            LdFunctionBody {
+                table: "2".into(),
+                name: "Copy".into(),
+                version: "ld-function-bodies-provisional-1".into(),
+                rows: vec![doc.rows.last().unwrap().key.clone()],
+            },
+        );
+        section.table_classes.insert(
+            "2".into(),
+            vec![(4, "VAR_INPUT".into()), (5, "VAR_OUTPUT".into())],
+        );
+        let call = doc.rows[0].call.as_mut().unwrap();
+        call.kind = "関数".into();
+        call.type_name = "Copy".into();
+        call.target = "e{id=_pouid/7}".into();
+        call.target_status = "function_table_equal".into();
+        call.segments
+            .retain(|s| matches!(s.kind.as_str(), "input_value" | "call" | "output_value"));
+        for segment in &mut call.segments {
+            if let Some(MilEntry::Instruction(mov)) = segment.instructions.last_mut() {
+                let formal_index = usize::from(segment.kind == "input_value");
+                mov.operands[formal_index] = segment.formal.clone();
+            }
+        }
+        let rows = doc.rows.iter().map(|row| (&row.key, row)).collect();
+        let mut compiler = Compiler::new(&doc, &rows);
+        let row = &doc.rows[0];
+        let steps = compiler
+            .compile_ld_call(
+                row,
+                row.call.as_ref().unwrap(),
+                &mut 0,
+                |_, _, _| unreachable!(),
+            )
+            .unwrap();
+        let caller = Row {
+            key: row.key.clone(),
+            steps,
+            pointers: vec![],
+        };
+        let mut memory = Memory::default();
+        let source = Arg::parse("D0", "A16", true).unwrap();
+        let target = Arg::parse("D10", "A16", false).unwrap();
+        for value in [13, 0, 29] {
+            memory.write(&source, Scalar::Int(value)).unwrap();
+            caller
+                .resume(&mut memory, &mut [], &mut RowState::default())
+                .unwrap();
+            assert_eq!(memory.read(&target).unwrap(), Scalar::Int(value));
+        }
+    }
+
+    #[test]
+    fn nested_ld_ports_and_timers_use_the_full_instance_path() {
+        use crate::memory::{Arg, Scalar};
+        use gx3sim_ir::fbd::LdFbBody;
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ld-call.json.gz");
+        let mut doc = gx3sim_ir::read_ir(path).unwrap();
+        let row = &doc.rows[0];
+        let section = doc.fbd.as_mut().unwrap();
+        section.ld_fbs.insert(
+            "Parent".into(),
+            LdFbBody {
+                table: "1".into(),
+                rows: vec![row.key.clone()],
+            },
+        );
+        let rows = doc.rows.iter().map(|row| (&row.key, row)).collect();
+        let mut compiler = Compiler::new(&doc, &rows);
+        let mut edge_count = 0;
+        let first = compiler
+            .compile_instance("Parent", "_lid/9/1", &mut edge_count, 14)
+            .unwrap();
+        let second = compiler
+            .compile_instance("Parent", "_lid/9/2", &mut edge_count, 0)
+            .unwrap();
+        assert_eq!(first.depth, 2);
+        assert_eq!(
+            compiler
+                .compile_instance("Parent", "_lid/9/1", &mut edge_count, 15)
+                .err()
+                .as_deref(),
+            Some("fb_call_depth: Parent")
+        );
+
+        let mut edges = vec![false; edge_count];
+        let mut memory = Memory::default();
+        memory.timer_units_ms = Some((100.0, 1.0));
+        let arg = |raw, code| Arg::parse(raw, code, true).unwrap();
+        for (body, now, enabled, word, contact) in [
+            (&first, 0.0, true, 13, false),
+            (&second, 100.0, true, 29, false),
+            (&first, 200.0, true, 42, true),
+            (&second, 200.0, true, 37, false),
+            (&first, 300.0, false, 7, false),
+            (&second, 300.0, true, 0, true),
+        ] {
+            memory.now_ms = now;
+            memory
+                .write(&arg("X0", "Abl"), Scalar::Bool(enabled))
+                .unwrap();
+            memory.write(&arg("D0", "A16"), Scalar::Int(word)).unwrap();
+            body.run(&mut memory, &mut edges).unwrap();
+            assert_eq!(
+                memory.read(&arg("Y0", "Abl")).unwrap(),
+                Scalar::Bool(contact)
+            );
+            assert_eq!(memory.read(&arg("D10", "A16")).unwrap(), Scalar::Int(word));
+        }
+    }
+
+    #[test]
+    fn nested_instances_share_edges_only_for_the_same_path_and_obey_depth_on_cache_hits() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ld-fb.json.gz");
+        let mut doc = gx3sim_ir::read_ir(path).unwrap();
+        let section = doc.fbd.as_mut().unwrap();
+        let error = FbdRow::compile_at_depth(
+            &section.sheets[0],
+            &doc.labels,
+            Some(section),
+            &mut 0,
+            CompileContext::Standalone(None),
+            1,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("function_edge_memory_not_modelled"));
+        // The fixture's worksheet calls two instances in table 1. Use it as
+        // an FB body so each parent owns both of those child declarations.
+        let mut outer = section.sheets[0].row.clone();
+        for call in &mut outer.binding.fb_calls {
+            call.kind = Some("fbd".into());
+            call.target = Some("Inner".into());
+            section
+                .fb_instances
+                .insert(call.instance.clone(), "Inner".into());
+        }
+        let mut inner = outer.clone();
+        inner.binding.fb_calls.clear();
+        inner.entries.truncate(1);
+        let MilEntry::Instruction(mut rising) = inner.entries[0].clone() else {
+            panic!("expected the fixture's initial SM400 load");
+        };
+        rising.position += 1;
+        rising.logic_type = "a".into();
+        rising.condition = "p".into();
+        inner.entries.push(MilEntry::Instruction(rising));
+        section.fb_bodies.insert(
+            "Inner".into(),
+            FbBody {
+                table: "20".into(),
+                rows: vec![inner],
+            },
+        );
+        section.fb_bodies.insert(
+            "Outer".into(),
+            FbBody {
+                table: "1".into(),
+                rows: vec![outer],
+            },
+        );
+        let rows = BTreeMap::new();
+        let mut compiler = Compiler::new(&doc, &rows);
+        let mut edges = 0;
+        let first = compiler
+            .compile_fbd_instance("Outer", "_lid/10/1", &mut edges, 14)
+            .unwrap();
+        let repeated = compiler
+            .compile_fbd_instance("Outer", "_lid/10/1", &mut edges, 0)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &repeated));
+        assert_eq!(edges, 2);
+        compiler
+            .compile_fbd_instance("Outer", "_lid/10/2", &mut edges, 0)
+            .unwrap();
+        assert_eq!(edges, 4);
+        assert_eq!(
+            compiler
+                .compile_fbd_instance("Outer", "_lid/10/1", &mut edges, 15)
+                .err()
+                .as_deref(),
+            Some("fb_call_depth: Outer")
+        );
+    }
+}

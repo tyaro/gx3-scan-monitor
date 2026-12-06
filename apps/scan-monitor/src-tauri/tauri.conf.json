@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SCAN-monitor",
+  "version": "0.1.0",
+  "identifier": "io.github.tyaro.gx3sim.scan-monitor",
+  "app": {
+    "windows": [],
+    "security": {
+      "capabilities": []
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "icon": ["icons/icon.png"],
+    "externalBin": ["binaries/gx3sim"],
+    "resources": {
+      "../dist/": "ui/"
+    }
+  }
+}

@@ -1,0 +1,1366 @@
+//! Loopback-only single-station monitor host for GX3 originals.
+mod checkpoint;
+mod demo_fan;
+mod fan;
+mod circuits;
+mod device_monitor;
+mod history;
+mod multi_host;
+mod multi_circuits;
+mod multi_session;
+mod session;
+mod valve;
+pub(crate) mod upload;
+
+use crate::project_input;
+use axum::extract::{DefaultBodyLimit, Multipart, Path as RoutePath, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use circuits::Circuits;
+use gx3sim_engine::scan_boundary::ScanIo;
+use gx3sim_reader::Options;
+use gx3sim_reader::{archive::Archive, project as saved_project, tree::Tree};
+use serde_json::{json, Value};
+use session::{Command, Point, Reply, Session, View};
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::ffi::OsString;
+use std::future::{Future, IntoFuture};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio_stream::wrappers::WatchStream;
+use tokio_stream::StreamExt;
+
+const USAGE: &str = "使い方: gx3sim --monitor 標準GX3 [--tree-from 圧縮GX3] [--initial 初期化方式] [--dm-member 保存メモリ] [--operation-error skip-zero|stop|skip] [--scan-ms 周期] [--set-file 入力] [--watch 番地] [--manual-input 番地] [--layout レイアウトJSON] [--assets 配信ディレクトリ] [--state-file 保存先.gx3state] [--resume 保存済み.gx3state] [--scan-timing] [--end-digests] [--slmp ポート [--slmp-write 番地]... [--slmp-remote-control]]\n       gx3sim --monitor --open --assets 配信ディレクトリ [--state-file 保存先.gx3state]";
+
+const EQUIPMENT_USAGE: &str = "設備の追加: gx3sim --monitor 標準GX3 --fan-model 設備設定.json [監視オプション...]\n       gx3sim --monitor --demo-fan --assets 配信ディレクトリ [--fan-analog] [--fan-delay-ms 始動遅れ] [--resume 保存済み.gx3state] [--slmp ポート [--slmp-write 番地]...]";
+const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct Config {
+    path: PathBuf,
+    demo_fan_delay_ms: Option<u64>,
+    demo_fan_analog: bool,
+    fan_model: Option<fan::Definition>,
+    valve_model: Option<valve::Definition>,
+    options: Options,
+    points: Vec<Point>,
+    manual: Vec<Point>,
+    layout: Option<PathBuf>,
+    assets: Option<PathBuf>,
+    state_file: Option<PathBuf>,
+    resume: Option<PathBuf>,
+    timing: bool,
+    end_digests: bool,
+    slmp_port: Option<u16>,
+    slmp_writes: Vec<Point>,
+    slmp_remote_control: bool,
+}
+
+impl Config {
+    fn add_watch(points: &mut Vec<Point>, name: &str, manual: bool) -> Result<(), String> {
+        let point = Point::parse(name)?;
+        if points.len() >= 512 || points.iter().any(|p| p.name == point.name) {
+            return Err(format!(
+                "監視点が上限を超えたか重複しています: {}",
+                point.name
+            ));
+        }
+        if manual {
+            if points.iter().any(|p| p.overlaps(&point)) {
+                return Err(format!("入力の割付範囲が重複しています: {}", point.name));
+            }
+            point.validate_input()?;
+        }
+        points.push(point);
+        Ok(())
+    }
+
+    fn parse(path: PathBuf, mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
+        let demo_fan_delay_ms = (path == Path::new("--demo-fan")).then_some(400);
+        let mut config = Self {
+            path,
+            demo_fan_delay_ms,
+            demo_fan_analog: false,
+            fan_model: None,
+            valve_model: None,
+            options: Options::default(),
+            points: vec![],
+            manual: vec![],
+            layout: None,
+            assets: None,
+            state_file: None,
+            resume: None,
+            timing: false,
+            end_digests: false,
+            slmp_port: None,
+            slmp_writes: Vec::new(),
+            slmp_remote_control: false,
+        };
+        while let Some(flag) = args.next() {
+            let flag = flag.to_str().ok_or(USAGE)?;
+            if config.demo_fan_delay_ms.is_some()
+                && !matches!(flag, "--fan-delay-ms" | "--fan-analog" | "--assets" | "--state-file" | "--resume" | "--slmp" | "--slmp-write" | "--slmp-remote-control")
+            {
+                return Err(format!("送風機サンプルでは未対応の設定です: {flag}"));
+            }
+            match flag {
+                "--fan-analog" if config.demo_fan_delay_ms.is_some() => config.demo_fan_analog = true,
+                "--fan-delay-ms" if config.demo_fan_delay_ms.is_some() => {
+                    config.demo_fan_delay_ms = Some(
+                        project_input::argument(flag, &mut args)?
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|delay| *delay <= 60_000)
+                            .ok_or("始動遅れは0〜60000 msで指定してください")?,
+                    );
+                }
+                "--fan-model" if config.fan_model.is_none() => {
+                    let path = PathBuf::from(args.next().ok_or(USAGE)?);
+                    config.fan_model = Some(fan::Definition::read(&path)?);
+                }
+                "--valve-model" if config.valve_model.is_none() => {
+                    let path = PathBuf::from(args.next().ok_or(USAGE)?);
+                    let text = std::fs::read_to_string(path).map_err(|error| format!("バルブ設定: {error}"))?;
+                    config.valve_model = Some(valve::Definition::parse(&text)?);
+                }
+                "--scan-timing" => config.timing = true,
+                "--end-digests" => config.end_digests = true,
+                "--slmp" if config.slmp_port.is_none() => {
+                    config.slmp_port = Some(
+                        project_input::argument(flag, &mut args)?
+                            .parse()
+                            .map_err(|_| "監視用SLMPのポートは0〜65535で指定してください")?,
+                    );
+                }
+                "--slmp-write" => Self::add_watch(
+                    &mut config.slmp_writes,
+                    &project_input::argument(flag, &mut args)?,
+                    true,
+                )?,
+                "--slmp-remote-control" => config.slmp_remote_control = true,
+                "--tree-from" => {
+                    config.options.tree_from = Some(PathBuf::from(args.next().ok_or(USAGE)?))
+                }
+                "--layout" => config.layout = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+                "--state-file" | "--resume" => {
+                    let path = checkpoint::state_path(PathBuf::from(args.next().ok_or(USAGE)?))?;
+                    if flag == "--state-file" {
+                        config.state_file = Some(path);
+                    } else {
+                        config.resume = Some(path);
+                    }
+                }
+                "--assets" => {
+                    config.assets = Some(
+                        PathBuf::from(args.next().ok_or(USAGE)?)
+                            .canonicalize()
+                            .map_err(|e| e.to_string())?,
+                    )
+                }
+                "--watch" | "--manual-input" => {
+                    let points = if flag == "--watch" {
+                        &mut config.points
+                    } else {
+                        &mut config.manual
+                    };
+                    Self::add_watch(
+                        points,
+                        &project_input::argument(flag, &mut args)?,
+                        flag == "--manual-input",
+                    )?;
+                }
+                "--initial" | "--dm-member" | "--scan-ms" | "--operation-error" | "--set"
+                | "--set-file" | "--set-at" => {
+                    let value = project_input::argument(flag, &mut args)?;
+                    project_input::setting(&mut config.options, flag, &value)?;
+                }
+                _ => return Err(format!("監視ホストの設定が未対応です: {flag}")),
+            }
+        }
+        if !config.manual.is_empty() && !config.options.timed_inputs.is_empty() {
+            return Err("手動入力と時刻指定入力は別々の試走として指定してください".into());
+        }
+        if config.resume.is_some() && config.path.as_os_str().is_empty() {
+            return Err("--resume には同じ標準GX3と試走設定を指定してください".into());
+        }
+        if (config.fan_model.is_some() || config.valve_model.is_some()) && config.path.as_os_str().is_empty() {
+            return Err("--fan-model には起動時の標準GX3を指定してください".into());
+        }
+        if config.slmp_port.is_none() && !config.slmp_writes.is_empty() {
+            return Err("--slmp-write には --slmp を指定してください".into());
+        }
+        if config.slmp_port.is_none() && config.slmp_remote_control {
+            return Err("--slmp-remote-control には --slmp を指定してください".into());
+        }
+        if config.slmp_port.is_some() && config.path.as_os_str().is_empty() {
+            return Err("SLMP試走には起動時の原本を指定してください".into());
+        }
+        if !config.slmp_writes.is_empty() && !config.options.timed_inputs.is_empty() {
+            return Err("時刻指定入力の試走ではSLMPを読取り専用にしてください".into());
+        }
+        if let Some(point) = config.manual.iter().find(|point| {
+            config
+                .slmp_writes
+                .iter()
+                .any(|external| point.overlaps(external))
+        }) {
+            return Err(format!(
+                "開始時入力とSLMP書込みの割付が重複しています: {}",
+                point.name
+            ));
+        }
+        Ok(config)
+    }
+}
+
+struct Prepared {
+    project: Value,
+    layout: Option<Value>,
+    circuits: Circuits,
+    session: Session,
+}
+
+fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Prepared, String> {
+    if let Some(delay_ms) = config.demo_fan_delay_ms {
+        return demo_fan::prepare(delay_ms, config.resume.as_deref(), config.demo_fan_analog, &config.slmp_writes);
+    }
+    let definition = config.fan_model.take();
+    let valve_definition = config.valve_model.take();
+    if definition.is_some() && valve_definition.is_some() {
+        return Err("送風機とバルブの設備設定は1試走につきどちらか一つを選んでください".into());
+    }
+    let valve = valve_definition.as_ref().map(valve::Valve::new).transpose()?;
+    let fan = definition.as_ref().map(fan::Fan::new).transpose()?;
+    if let Some(valve) = &valve {
+        for point in config.manual.iter().chain(&config.slmp_writes) {
+            valve.check_input(&point.range.area, point.range.start, point.range.points as u32)?;
+        }
+    }
+    if let Some(fan) = &fan {
+        for point in config.manual.iter().chain(&config.slmp_writes) {
+            fan.check_input(point)?;
+        }
+    }
+    let options = std::mem::take(&mut config.options);
+    let tree_path = options.tree_from.clone();
+    let (mut ir, mut doc) = project_input::convert(&config.path, options).map_err(|message| {
+        if let Some(suffix) = message.strip_prefix(config.path.to_string_lossy().as_ref()) {
+            format!("{name}{suffix}")
+        } else {
+            message
+        }
+    })?;
+    if let (Some(definition), Some(fan)) = (&definition, &fan) {
+        let scheduled = doc.trial.timed_inputs.iter().map(|timed| &timed.input);
+        for input in doc.trial.inputs.iter().chain(scheduled) {
+            fan.check_trial_input(&doc, input)?;
+        }
+        for name in definition.watch_names() {
+            if !config.points.iter().any(|point| point.name == name) {
+                Config::add_watch(&mut config.points, name, false)?;
+            }
+        }
+        ir["equipment_fan"] = serde_json::to_value(definition).map_err(|error| error.to_string())?;
+    }
+    if let (Some(definition), Some(valve)) = (&valve_definition, &valve) {
+        let scheduled = doc.trial.timed_inputs.iter().map(|timed| &timed.input);
+        for input in doc.trial.inputs.iter().chain(scheduled) {
+            let count = match input.type_code.as_str() {
+                "Ar64" => 4,
+                "Ar32" | "A32" | "A32s" => 2,
+                _ => 1,
+            };
+            if let Ok(point) = Point::parse(&input.operand) {
+                valve.check_input(&point.range.area, point.range.start, count)?;
+            } else if let Some((area, address)) = doc.label_device_aliases.get(&input.operand) {
+                valve.check_input(area, *address, count)?;
+            } else if !doc.labels.declarations.contains_key(&input.operand) {
+                return Err(format!("バルブと入力の割付を照合できません: {}", input.operand));
+            }
+        }
+        for name in definition.watch_names() {
+            if !config.points.iter().any(|point| point.name == name) {
+                Config::add_watch(&mut config.points, name, false)?;
+            }
+        }
+        ir["equipment_valve"] = json!(definition);
+    }
+    let profiles = config
+        .manual
+        .iter()
+        .map(|point| point.name.as_str())
+        .collect::<Vec<_>>();
+    let fingerprint = project_input::checkpoint_profile(&mut ir, &profiles)?;
+    drop(ir);
+    doc.source.name = name.to_owned();
+    // Native conversion emits fixed_scan/event here only after confirming that
+    // both their saved bodies and compiled rows consist solely of END.
+    let unsupported_programs: Vec<_> = doc
+        .plan
+        .skipped_programs
+        .iter()
+        .filter(|(_, _, mode)| !matches!(mode.as_str(), "standby" | "fixed_scan" | "event"))
+        .map(|(position, name, mode)| {
+            format!(
+                "{} {} ({mode})",
+                position,
+                name.as_deref().unwrap_or("未命名")
+            )
+        })
+        .collect();
+    if doc.plan.sheets.is_empty()
+        || !unsupported_programs.is_empty()
+        || !doc.plan.not_run.is_empty()
+    {
+        let unsupported_sheets = doc
+            .plan
+            .not_run
+            .iter()
+            .map(|(key, reason)| format!("{key:?} {reason}"));
+        let unsupported = unsupported_programs
+            .into_iter()
+            .chain(unsupported_sheets)
+            .collect::<Vec<_>>()
+            .join("、");
+        return Err(format!(
+            "{}: 実行シート {} 件、未実行プログラム {} 件、未実行シート {} 件。{}",
+            doc.source.name,
+            doc.plan.sheets.len(),
+            doc.plan.skipped_programs.len(),
+            doc.plan.not_run.len(),
+            unsupported
+        ));
+    }
+    let layout = config
+        .layout
+        .map(|path| {
+            let data =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let layout: Value =
+                serde_json::from_str(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+            if layout["project_sha256"].as_str() != Some(&doc.source.sha256) {
+                return Err("レイアウトとGX3原本のSHA-256が一致しません".to_owned());
+            }
+            Ok(layout)
+        })
+        .transpose()?
+        .or_else(|| {
+            layout
+                .filter(|value| value["project_sha256"].as_str() == Some(&doc.source.sha256))
+                .cloned()
+        });
+    let mut blocks = BTreeMap::new();
+    for sheet in &doc.plan.sheets {
+        blocks.entry((sheet.program_position, sheet.block_position)).or_insert_with(|| json!({
+            "program_position": sheet.program_position, "block_position": sheet.block_position,
+            "program_name": sheet.program_name, "block_name": sheet.block_name,
+        }));
+    }
+    let diagnostics: Vec<_> = doc
+        .plan
+        .skipped_programs
+        .iter()
+        .map(|(position, name, mode)| {
+            let mode = match mode.as_str() {
+                "fixed_scan" | "event" => format!("{mode}（保存本文・MILともにENDのみ）"),
+                other => other.to_owned(),
+            };
+            format!(
+                "{} {}: {mode}",
+                position,
+                name.as_deref().unwrap_or("未命名")
+            )
+        })
+        .collect();
+    let mut project = json!({
+        "name": doc.source.name, "sha256": doc.source.sha256, "tree_sha256": doc.source.tree_sha256,
+        "readiness": "ready", "diagnostics": diagnostics, "blocks": blocks.into_values().collect::<Vec<_>>(),
+        "scan_ms": doc.trial.scan_ms,
+        "cpu_restart_supported": doc.latch_ranges.is_some(),
+        "watch": config.points.iter().map(|point| &point.name).collect::<Vec<_>>(),
+    });
+    if let Some(definition) = definition {
+        project["equipment_fan"] = json!(definition);
+    }
+    if let Some(definition) = valve_definition {
+        project["equipment_valve"] = json!(definition);
+    }
+    let circuits = match read_circuits(&config.path, tree_path.as_deref(), &doc, &mut project) {
+        Ok(circuits) => circuits,
+        Err(error) => {
+            project["diagnostics"]
+                .as_array_mut()
+                .expect("project diagnostics")
+                .push(json!(format!("シート表示: {error}")));
+            Circuits::default()
+        }
+    };
+    if config.slmp_port.is_some() {
+        let watch_sheets: BTreeMap<_, _> = config
+            .points
+            .iter()
+            .filter_map(|point| {
+                circuits.sheets.iter().find_map(|(id, sheet)| {
+                    let devices = sheet["devices"].as_array()?;
+                    (sheet["language"] == "LD"
+                        && devices
+                            .iter()
+                            .any(|device| device.as_str() == Some(point.name.as_str())))
+                    .then_some((&point.name, id))
+                })
+            })
+            .collect();
+        project["watch_sheets"] = json!(watch_sheets);
+    }
+    let mut points = config.points;
+    if let Some(devices) = layout
+        .as_ref()
+        .and_then(|layout| layout["devices"].as_array())
+    {
+        for name in devices.iter().filter_map(Value::as_str) {
+            let point = Point::parse(name)?;
+            if !points.iter().any(|p| p.name == point.name) {
+                if points.len() == 512 {
+                    return Err("監視点の上限を超えています".into());
+                }
+                points.push(point);
+            }
+        }
+    }
+    if let Some(default) = project["default_sheet"]
+        .as_str()
+        .and_then(|id| circuits.sheets.get(id))
+    {
+        for name in default["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if points.len() == 512 {
+                break;
+            }
+            if let Ok(point) = Point::parse(name) {
+                if !points.iter().any(|p| p.name == point.name) {
+                    points.push(point);
+                }
+            }
+        }
+    }
+    let mut session = Session::new(
+        doc,
+        points,
+        config.manual,
+        &circuits,
+        fingerprint,
+        config.timing,
+        config.end_digests,
+    )?;
+    session.fan = fan;
+    session.valve = valve;
+    session.load_device_limits(&config.path);
+    if let Some(path) = config.resume {
+        session.restore_checkpoint(0, &checkpoint::read_file(&path)?)?;
+    }
+    Ok(Prepared {
+        project,
+        layout,
+        circuits,
+        session,
+    })
+}
+
+#[derive(Clone)]
+struct Project {
+    info: Value,
+    layout: Option<Value>,
+    sheets: Arc<BTreeMap<String, Value>>,
+}
+
+type SelectionReply = Result<Value, &'static str>;
+
+struct Selection {
+    name: String,
+    config: Config,
+    workspace: Option<(tempfile::TempDir, OwnedSemaphorePermit)>,
+    reply: Option<oneshot::Sender<SelectionReply>>,
+}
+
+enum Message {
+    Select(Box<Selection>),
+    Prepared(u64, Project, Option<Box<Session>>),
+    Command(Command, oneshot::Sender<Reply>),
+    SlmpControl(crate::slmp::RemoteControl, mpsc::Sender<Result<(), u16>>),
+    Observe(
+        u64,
+        String,
+        Vec<Point>,
+        oneshot::Sender<Result<Value, String>>,
+    ),
+    DeviceMonitor(u64, u64, device_monitor::Range, oneshot::Sender<Result<Value, String>>),
+    History(history::Request, oneshot::Sender<Result<Value, String>>),
+    SaveCheckpoint(
+        checkpoint::SaveRequest,
+        Option<(Arc<PathBuf>, watch::Sender<bool>)>,
+        oneshot::Sender<checkpoint::Saved>,
+    ),
+    RestoreCheckpoint(
+        u64,
+        axum::body::Bytes,
+        oneshot::Sender<checkpoint::Restored>,
+    ),
+    Shutdown,
+}
+
+fn reject_selection(selection: Box<Selection>, reason: &'static str) {
+    if let Some(reply) = selection.reply {
+        let _ = reply.send(Err(reason));
+    }
+}
+
+fn read_circuits(
+    path: &Path,
+    tree_path: Option<&Path>,
+    ir: &gx3sim_ir::TrialIr,
+    project: &mut Value,
+) -> Result<Circuits, String> {
+    let source = &ir.source;
+    let archive = Archive::open(path)?;
+    let tree = tree_path.map(Tree::open).transpose()?;
+    if archive.sha256() != source.sha256
+        || tree.as_ref().map(|tree| tree.sha256.as_str()) != source.tree_sha256.as_deref()
+    {
+        return Err("変換時と回路読込時の原本または補助ツリーの版が一致しません".into());
+    }
+    read_tag_fbs(&archive, project);
+    let plan = saved_project::schedule_with_tree(&archive, tree.as_ref())?;
+    Ok(Circuits::read(&archive, &plan, Some(ir), project))
+}
+
+fn inspect_failed(path: &Path, tree_path: Option<&Path>, project: &mut Value) -> Circuits {
+    let Ok(archive) = Archive::open(path) else {
+        return Circuits::default();
+    };
+    project["sha256"] = json!(archive.sha256());
+    read_tag_fbs(&archive, project);
+    let tree = tree_path.and_then(|path| Tree::open(path).ok());
+    let Ok(plan) = saved_project::schedule_with_tree(&archive, tree.as_ref()) else {
+        return Circuits::unassigned_ladder(&archive, project);
+    };
+    let mut blocks = BTreeMap::new();
+    for row in plan.rows.iter().chain(&plan.standby) {
+        blocks
+            .entry((row.program_position, row.block_position - 1))
+            .or_insert_with(|| {
+                json!({
+                    "program_position": row.program_position, "block_position": row.block_position - 1,
+                    "program_name": row.program_name, "block_name": row.block_name,
+                })
+            });
+    }
+    if !blocks.is_empty() {
+        project["readiness"] = json!("viewable");
+        project["tree_sha256"] = json!(tree.map(|tree| tree.sha256));
+        project["blocks"] = json!(blocks.into_values().collect::<Vec<_>>());
+    }
+    Circuits::read(&archive, &plan, None, project)
+}
+
+fn read_tag_fbs(archive: &Archive, project: &mut Value) {
+    match gx3sim_reader::tag_fbs::read(archive) {
+        Ok(tags) if !tags.is_empty() => project["tag_fbs"] = json!(tags),
+        Ok(_) => {}
+        Err(error) => project["diagnostics"]
+            .as_array_mut()
+            .expect("project diagnostics")
+            .push(json!(format!("タグFB設定の読取り: {error}"))),
+    }
+}
+
+struct SlmpMonitor {
+    address: SocketAddr,
+    current: watch::Sender<Option<ScanIo>>,
+    remote_control: bool,
+}
+
+struct OwnerOptions {
+    checkpoint_destination: bool,
+    slmp: Option<SlmpMonitor>,
+}
+
+fn run_owner(
+    commands: Receiver<Message>,
+    sender: SyncSender<Message>,
+    projects: watch::Sender<Project>,
+    updates: watch::Sender<View>,
+    shutdown: watch::Receiver<bool>,
+    runtime: tokio::runtime::Handle,
+    options: OwnerOptions,
+) {
+    let OwnerOptions {
+        checkpoint_destination,
+        slmp,
+    } = options;
+    let mut session: Option<Box<Session>> = None;
+    let mut known_layout = None;
+    while !*shutdown.borrow() {
+        let message = match &mut session {
+            Some(session) => session.run(
+                &commands,
+                &updates,
+                &shutdown,
+                slmp.as_ref().map(|slmp| &slmp.current),
+            ),
+            None => commands.recv().ok(),
+        };
+        if *shutdown.borrow() {
+            break;
+        }
+        match message {
+            Some(Message::Select(selection)) => {
+                let previous = updates.borrow().clone();
+                let (Some(id), Some(generation)) = (
+                    previous.project_id.unwrap_or(0).checked_add(1),
+                    previous.generation.checked_add(1),
+                ) else {
+                    reject_selection(selection, "原本または実行世代の番号が上限に達しました");
+                    continue;
+                };
+                let Selection {
+                    name,
+                    config,
+                    workspace,
+                    reply,
+                } = *selection;
+                session = None;
+                let info = json!({"id": id, "name": name, "readiness": "loading", "diagnostics": [], "blocks": []});
+                projects.send_replace(Project {
+                    info: info.clone(),
+                    layout: None,
+                    sheets: Arc::default(),
+                });
+                updates.send_replace(View::select(id, generation));
+                if let Some(reply) = reply {
+                    let _ = reply.send(Ok(info));
+                }
+
+                let sender = sender.clone();
+                let layout = known_layout.clone();
+                runtime.spawn_blocking(move || {
+                    let path = config.path.clone();
+                    let tree_path = config.options.tree_from.clone();
+                    let (mut project, layout, circuits, session) = match prepare(config, &name, layout.as_ref()) {
+                        Ok(prepared) => (prepared.project, prepared.layout, prepared.circuits, Some(Box::new(prepared.session))),
+                        Err(message) => {
+                            let mut project = json!({"name": name, "readiness": "unavailable", "diagnostics": [message], "blocks": []});
+                            let circuits = inspect_failed(&path, tree_path.as_deref(), &mut project);
+                            (project, None, circuits, None)
+                        }
+                    };
+                    project["id"] = json!(id);
+                    project["checkpoint_destination"] = json!(checkpoint_destination);
+                    drop(workspace);
+                    let _ = sender.send(Message::Prepared(id, Project { info: project, layout, sheets: Arc::new(circuits.sheets) }, session));
+                });
+            }
+            Some(Message::Prepared(id, mut project, next)) => {
+                let view = updates.borrow().clone();
+                if view.project_id != Some(id) {
+                    continue;
+                }
+                if let Some(layout) = &project.layout {
+                    known_layout = Some(layout.clone());
+                }
+                let diagnostic = project.info["diagnostics"][0].as_str().map(str::to_owned);
+                if let Some(slmp) = &slmp {
+                    slmp.current
+                        .send_replace(next.as_ref().map(|session| session.io()));
+                    if next.is_some() {
+                        project.info["slmp_address"] = json!(slmp.address.to_string());
+                        project.info["slmp_remote_control"] = json!(slmp.remote_control);
+                    }
+                }
+                projects.send_replace(project);
+                session = next;
+                if let Some(session) = &mut session {
+                    session.identify(&view);
+                } else {
+                    updates.send_replace(
+                        view.unavailable(
+                            diagnostic.unwrap_or_else(|| "原本を実行できません".into()),
+                        ),
+                    );
+                }
+            }
+            Some(Message::Command(_, reply)) => {
+                let _ = reply.send(Err(Box::new((
+                    "原本の準備が完了していません".into(),
+                    updates.borrow().clone(),
+                ))));
+            }
+            Some(Message::SlmpControl(_, reply)) => {
+                let _ = reply.send(Err(crate::slmp::REMOTE_STATE));
+            }
+            Some(Message::Observe(_, _, _, reply)) | Some(Message::History(_, reply))
+            | Some(Message::DeviceMonitor(_, _, _, reply)) => {
+                let _ = reply.send(Err("原本の試走が可能になっていません".into()));
+            }
+            Some(Message::SaveCheckpoint(_, _, reply)) => {
+                let _ = reply.send(Err("原本の準備が完了していません".into()));
+            }
+            Some(Message::RestoreCheckpoint(_, _, reply)) => {
+                let _ = reply.send(Err("原本の準備が完了していません".into()));
+            }
+            Some(Message::Shutdown) | None => break,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Host {
+    authority: String,
+    origin: String,
+    project: watch::Receiver<Project>,
+    updates: watch::Receiver<View>,
+    commands: SyncSender<Message>,
+    shutdown: watch::Sender<bool>,
+    assets: Option<PathBuf>,
+    checkpoint_destination: Option<Arc<PathBuf>>,
+    fixed_slmp_project: bool,
+    uploads: Arc<Semaphore>,
+}
+
+fn accepts_origin(host: &Host, headers: &HeaderMap, mutation: bool) -> bool {
+    accepts_local_origin(&host.authority, &host.origin, headers, mutation)
+}
+
+fn accepts_local_origin(
+    expected_authority: &str,
+    expected_origin: &str,
+    headers: &HeaderMap,
+    mutation: bool,
+) -> bool {
+    let authority = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    let origin = headers.get(header::ORIGIN);
+    authority == Some(expected_authority)
+        && if mutation || origin.is_some() {
+            origin.and_then(|h| h.to_str().ok()) == Some(expected_origin)
+        } else {
+            true
+        }
+}
+
+fn error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"error": message}))).into_response()
+}
+
+async fn project(State(host): State<Host>) -> Json<Value> {
+    Json(host.project.borrow().info.clone())
+}
+
+async fn project_by_id(State(host): State<Host>, RoutePath(id): RoutePath<u64>) -> Response {
+    let project = host.project.borrow();
+    if project.info["id"].as_u64() == Some(id) {
+        Json(project.info.clone()).into_response()
+    } else {
+        error(StatusCode::NOT_FOUND, "選択中の原本が変わりました")
+    }
+}
+
+async fn open_project(State(host): State<Host>, form: Multipart) -> Response {
+    if host.fixed_slmp_project {
+        return error(
+            StatusCode::CONFLICT,
+            "SLMP試走の原本を切り替えるにはホストを再起動してください",
+        );
+    }
+    let Ok(slot) = host.uploads.clone().try_acquire_owned() else {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "先に受け付けた原本を読み込み中です",
+        );
+    };
+    let directory = match tempfile::Builder::new().prefix("gx3-monitor-").tempdir() {
+        Ok(directory) => directory,
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("一時領域を作成できません: {e}"),
+            )
+        }
+    };
+    let mut shutdown = host.shutdown.subscribe();
+    let received = tokio::select! {
+        result = upload::receive(form, directory.path()) => result,
+        _ = shutdown.wait_for(|stopping| *stopping) => {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "アプリを終了しています");
+        }
+    };
+    let upload = match received {
+        Ok(upload) => upload,
+        Err((status, message)) => return error(status, &message),
+    };
+    let mut config = Config {
+        path: upload.project,
+        demo_fan_delay_ms: None,
+        demo_fan_analog: false,
+        fan_model: upload.fan_model,
+        valve_model: upload.valve_model,
+        options: Options {
+            tree_from: upload.tree,
+            ..Options::default()
+        },
+        points: vec![],
+        manual: vec![],
+        layout: None,
+        assets: None,
+        state_file: None,
+        resume: None,
+        timing: false,
+        end_digests: false,
+        slmp_port: None,
+        slmp_writes: Vec::new(),
+        slmp_remote_control: false,
+    };
+    if let Some(ms) = upload.scan_ms {
+        config.options.scan_ms = ms;
+    }
+    if let Some(initial) = upload.initial {
+        config.options.initial = initial;
+    }
+    for point in upload.watch {
+        if let Err(message) = Config::add_watch(&mut config.points, &point, false) {
+            return error(StatusCode::BAD_REQUEST, &message);
+        }
+    }
+    let (send, receive) = oneshot::channel();
+    if *host.shutdown.borrow()
+        || host
+            .commands
+            .try_send(Message::Select(Box::new(Selection {
+                name: upload.name,
+                config,
+                workspace: Some((directory, slot)),
+                reply: Some(send),
+            })))
+            .is_err()
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "原本の選択を受け付けられません",
+        );
+    }
+    match receive.await {
+        Ok(Ok(info)) => (StatusCode::ACCEPTED, Json(info)).into_response(),
+        Ok(Err(message)) => error(StatusCode::CONFLICT, message),
+        Err(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "原本の選択を受け付けられません",
+        ),
+    }
+}
+
+async fn layout(State(host): State<Host>) -> Response {
+    layout_response(host.project.borrow().layout.clone())
+}
+
+async fn layout_by_id(State(host): State<Host>, RoutePath(id): RoutePath<u64>) -> Response {
+    let project = host.project.borrow();
+    if project.info["id"].as_u64() != Some(id) {
+        return error(StatusCode::NOT_FOUND, "選択中の原本が変わりました");
+    }
+    layout_response(project.layout.clone())
+}
+
+async fn sheet(
+    State(host): State<Host>,
+    RoutePath((id, sheet_id)): RoutePath<(u64, String)>,
+) -> Response {
+    let current = host.project.borrow();
+    if current.info["id"].as_u64() != Some(id) {
+        return error(StatusCode::NOT_FOUND, "選択中の原本が変わりました");
+    }
+    match current.sheets.get(&sheet_id) {
+        Some(drawing) => Json(drawing.clone()).into_response(),
+        None => error(StatusCode::NOT_FOUND, "選択したシートを取得できません"),
+    }
+}
+
+async fn sheet_values(
+    State(host): State<Host>,
+    RoutePath((id, sheet_id)): RoutePath<(u64, String)>,
+) -> Response {
+    let points = {
+        let current = host.project.borrow();
+        if current.info["id"].as_u64() != Some(id) {
+            return error(StatusCode::NOT_FOUND, "選択中の原本が変わりました");
+        }
+        let Some(drawing) = current.sheets.get(&sheet_id) else {
+            return error(StatusCode::NOT_FOUND, "選択したシートを取得できません");
+        };
+        drawing["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(circuits::SHEET_WATCH_LIMIT)
+            .filter_map(|name| Point::parse(name).ok())
+            .collect()
+    };
+    let (send, receive) = oneshot::channel();
+    if host
+        .commands
+        .try_send(Message::Observe(id, sheet_id, points, send))
+        .is_err()
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "確定値の取得要求が混み合っています",
+        );
+    }
+    match receive.await {
+        Ok(Ok(values)) => Json(values).into_response(),
+        Ok(Err(message)) => error(StatusCode::CONFLICT, &message),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "試走を終了しました"),
+    }
+}
+
+async fn device_values(
+    State(host): State<Host>,
+    RoutePath((id, generation, first, count, format)): RoutePath<(u64, u64, String, usize, String)>,
+) -> Response {
+    let range = match device_monitor::Range::parse(&first, count, &format) {
+        Ok(range) => range,
+        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+    };
+    let (send, receive) = oneshot::channel();
+    if host.commands.try_send(Message::DeviceMonitor(id, generation, range, send)).is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "監視要求が混み合っています");
+    }
+    match receive.await {
+        Ok(Ok(values)) => Json(values).into_response(),
+        Ok(Err(message)) => error(StatusCode::CONFLICT, &message),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "試走を終了しました"),
+    }
+}
+
+fn layout_response(layout: Option<Value>) -> Response {
+    match layout {
+        Some(layout) => Json(layout).into_response(),
+        None => error(
+            StatusCode::NOT_FOUND,
+            "原本の回路レイアウトは登録されていません",
+        ),
+    }
+}
+
+async fn current(State(host): State<Host>) -> Json<View> {
+    Json(host.updates.borrow().clone())
+}
+
+async fn command(State(host): State<Host>, Json(command): Json<Command>) -> Response {
+    if !host.updates.borrow().is_available() || *host.shutdown.borrow() {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "現在は試走操作を受け付けていません",
+        );
+    }
+    let (send, receive) = oneshot::channel();
+    if let Err(error_value) = host.commands.try_send(Message::Command(command, send)) {
+        let message = match error_value {
+            TrySendError::Full(_) => "操作が混み合っています",
+            TrySendError::Disconnected(_) => "試走を開始できません",
+        };
+        return error(StatusCode::SERVICE_UNAVAILABLE, message);
+    }
+    match receive.await {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(failure)) => {
+            let (message, run) = *failure;
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"error": message, "run": run})),
+            )
+                .into_response()
+        }
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "試走を開始できません"),
+    }
+}
+
+async fn events(State(host): State<Host>) -> impl IntoResponse {
+    let stop = WatchStream::new(host.shutdown.subscribe());
+    let values = WatchStream::new(host.updates);
+    // Closing the sender's stream lets HTTP graceful shutdown reap browsers.
+    let stream = values.map(|value| {
+        let event = Event::default().event("run").json_data(&value);
+        Ok::<_, Infallible>(event.unwrap_or_else(|_| {
+            Event::default()
+                .event("diagnostic")
+                .data("frame_unavailable")
+        }))
+    });
+    Sse::new(EndStream { stream, stop }).keep_alive(KeepAlive::default())
+}
+
+struct EndStream<S> {
+    stream: S,
+    stop: WatchStream<bool>,
+}
+
+impl<S: tokio_stream::Stream + Unpin> tokio_stream::Stream for EndStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        ctx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::{pin::Pin, task::Poll};
+        loop {
+            match Pin::new(&mut self.stop).poll_next(ctx) {
+                Poll::Ready(None | Some(true)) => return Poll::Ready(None),
+                Poll::Ready(Some(false)) => {}
+                Poll::Pending => return Pin::new(&mut self.stream).poll_next(ctx),
+            }
+        }
+    }
+}
+
+async fn request_shutdown(State(host): State<Host>) -> StatusCode {
+    host.shutdown.send_replace(true);
+    StatusCode::NO_CONTENT
+}
+
+async fn serve_http(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let (started, draining) = oneshot::channel();
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            stop.await;
+            let _ = started.send(());
+        })
+        .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result,
+        Ok(()) = draining => {
+            // A backpressured connection may never poll its response body again.
+            // The host joins the PLC owner, then dropping its runtime closes those sockets.
+            tokio::time::timeout(HTTP_DRAIN_TIMEOUT, server).await.unwrap_or(Ok(()))
+        }
+    }
+}
+
+async fn index(State(host): State<Host>) -> Response {
+    file(host.assets.as_deref(), "index.html").await
+}
+
+async fn assets(State(host): State<Host>, RoutePath(path): RoutePath<String>) -> Response {
+    file(host.assets.as_deref(), &format!("assets/{path}")).await
+}
+
+async fn file(root: Option<&Path>, name: &str) -> Response {
+    let Some(root) = root else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "ブラウザ画面には --assets とビルド済みディレクトリを指定してください",
+        );
+    };
+    let path = root.join(name);
+    let root = root.to_owned();
+    let read = tokio::task::spawn_blocking(move || {
+        let path = path.canonicalize().ok().filter(|p| p.starts_with(root))?;
+        let mime = match path.extension().and_then(|ext| ext.to_str()) {
+            Some("html") => "text/html; charset=utf-8",
+            Some("js") => "text/javascript; charset=utf-8",
+            Some("css") => "text/css; charset=utf-8",
+            Some("svg") => "image/svg+xml",
+            Some("woff2") => "font/woff2",
+            _ => return None,
+        };
+        std::fs::read(path).ok().map(|body| (mime, body))
+    })
+    .await;
+    match read {
+        Ok(Some((mime, body))) => (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            body,
+        )
+            .into_response(),
+        _ => error(StatusCode::NOT_FOUND, "画面のファイルがありません"),
+    }
+}
+
+#[tokio::main]
+async fn serve(config: Config, attached: bool) -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|e| e.to_string())?;
+    let authority = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .to_string();
+    let origin = format!("http://{authority}");
+    let asset_root = config.assets.clone();
+    let (commands, receive) = mpsc::sync_channel(32);
+    let slmp = config
+        .slmp_port
+        .map(|port| -> Result<SlmpMonitor, String> {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+                .map_err(|e| format!("監視用SLMP: {e}"))?;
+            let address = listener.local_addr().map_err(|e| e.to_string())?;
+            let (current, io) = watch::channel(None);
+            let allowed = config
+                .slmp_writes
+                .iter()
+                .map(|point| point.range.clone())
+                .collect();
+            let control = config.slmp_remote_control.then(|| {
+                let commands = commands.clone();
+                move |operation| {
+                    let (reply, result) = mpsc::channel();
+                    commands
+                        .try_send(Message::SlmpControl(operation, reply))
+                        .map_err(|_| crate::slmp::REMOTE_STATE)?;
+                    result.recv().unwrap_or(Err(crate::slmp::REMOTE_STATE))
+                }
+            });
+            crate::slmp::serve_monitor(listener, io, allowed, control).map_err(|e| e.to_string())?;
+            Ok(SlmpMonitor { address, current, remote_control: config.slmp_remote_control })
+        })
+        .transpose()?;
+    let fixed_slmp_project = slmp.is_some();
+    let (shutdown, mut stop) = watch::channel(false);
+    let thread_shutdown = shutdown.subscribe();
+    let (updates, run) = watch::channel(View::idle());
+    let (project_updates, project_rx) = watch::channel(Project {
+        info: json!({"id": null, "name": "", "readiness": "idle", "diagnostics": [], "blocks": []}),
+        layout: None,
+        sheets: Arc::default(),
+    });
+    let checkpoint_path = config.state_file.clone().map(Arc::new);
+    let checkpoint_destination = checkpoint_path.is_some();
+    let sender = commands.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let engine = std::thread::spawn(move || {
+        run_owner(
+            receive,
+            sender,
+            project_updates,
+            updates,
+            thread_shutdown,
+            runtime,
+            OwnerOptions {
+                checkpoint_destination,
+                slmp,
+            },
+        );
+    });
+    if !config.path.as_os_str().is_empty() {
+        let name = config
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let name = if config.demo_fan_delay_ms.is_some() {
+            demo_fan::NAME.into()
+        } else {
+            name
+        };
+        commands
+            .try_send(Message::Select(Box::new(Selection {
+                name,
+                config,
+                workspace: None,
+                reply: None,
+            })))
+            .map_err(|_| "試走スレッドを起動できません")?;
+    }
+    let host = Host {
+        authority,
+        origin: origin.clone(),
+        project: project_rx,
+        updates: run,
+        commands: commands.clone(),
+        shutdown: shutdown.clone(),
+        assets: asset_root,
+        checkpoint_destination: checkpoint_path,
+        fixed_slmp_project,
+        uploads: Arc::new(Semaphore::new(2)),
+    };
+    let local = host.clone();
+    let app = Router::new()
+        .route("/", get(index))
+        .route("/assets/{*path}", get(assets))
+        .merge(crate::st_fb_transfer::api::routes(crate::st_fb_transfer::Service::new(
+            crate::st_fb_transfer::Service::default_root(),
+        )))
+        .route(
+            "/api/v1/projects",
+            post(open_project).layer(DefaultBodyLimit::max(257 * 1024 * 1024)),
+        )
+        .route("/api/v1/projects/current", get(project))
+        .route("/api/v1/projects/current/layout", get(layout))
+        .route("/api/v1/projects/{id}", get(project_by_id))
+        .route("/api/v1/projects/{id}/layout", get(layout_by_id))
+        .route("/api/v1/projects/{id}/sheets/{sheet_id}", get(sheet))
+        .route(
+            "/api/v1/projects/{id}/sheets/{sheet_id}/values",
+            get(sheet_values),
+        )
+        .route("/api/v1/runs/1", get(current))
+        .route("/api/v1/projects/{id}/devices/{generation}/{first}/{count}/{format}", get(device_values))
+        .route("/api/v1/runs/1/history", get(history::index))
+        .route("/api/v1/runs/1/history/{cursor}", get(history::detail))
+        .route("/api/v1/runs/1/commands", post(command))
+        .route("/api/v1/runs/1/events", get(events))
+        .route(
+            "/api/v1/runs/1/checkpoint",
+            post(checkpoint::save)
+                .put(checkpoint::restore)
+                .layer(DefaultBodyLimit::max(checkpoint::FILE_LIMIT)),
+        )
+        .route("/api/v1/shutdown", post(request_shutdown))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let local = local.clone();
+                async move {
+                    let mutation = *req.method() != axum::http::Method::GET
+                        && *req.method() != axum::http::Method::HEAD;
+                    if !accepts_origin(&local, req.headers(), mutation) {
+                        return error(
+                            StatusCode::FORBIDDEN,
+                            "同じローカルの画面から操作してください",
+                        );
+                    }
+                    next.run(req).await
+                }
+            },
+        ))
+        .with_state(host);
+    println!("SCAN-monitor {origin}");
+    let server = serve_http(listener, app, async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => (),
+            _ = stop.wait_for(|stop| *stop) => (),
+            _ = parent_closed(attached) => (),
+        }
+        shutdown.send_replace(true);
+        let _ = commands.try_send(Message::Shutdown);
+    })
+    .await;
+    let joined = tokio::task::spawn_blocking(move || engine.join())
+        .await
+        .map_err(|e| e.to_string())?;
+    joined.map_err(|_| String::from("試走スレッドが異常終了しました"))?;
+    server.map_err(|e| e.to_string())
+}
+
+async fn parent_closed(attached: bool) {
+    if !attached {
+        std::future::pending::<()>().await;
+        return;
+    }
+    let (closed, waiting) = oneshot::channel();
+    // Tokio must remain able to exit on API shutdown while stdin is open.
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = closed.send(());
+    });
+    let _ = waiting.await;
+}
+
+pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
+    let path = args.next().ok_or(USAGE)?;
+    if path == "--multi" {
+        return multi_host::run(args);
+    }
+    if path == "--help" || path == "-h" {
+        println!("{USAGE}\n{EQUIPMENT_USAGE}");
+        return Ok(());
+    }
+    let attached = path == "--open-attached";
+    let path = if path == "--open" || attached {
+        PathBuf::new()
+    } else {
+        PathBuf::from(path)
+    };
+    serve(Config::parse(path, args)?, attached)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_fan_only_exposes_the_selected_command_points_to_slmp() {
+        let points = [Point::parse("X0").unwrap(), Point::parse("D100:E").unwrap()];
+        let demo = demo_fan::prepare(400, None, true, &points).unwrap();
+        assert!(demo.project["equipment_fan"]["control"].is_null());
+        assert!(!demo.session.sample_controls);
+        let overlap = [Point::parse("D101").unwrap()];
+        assert!(demo_fan::prepare(400, None, true, &overlap).is_err());
+        let feedback = [Point::parse("X1").unwrap()];
+        assert!(demo_fan::prepare(400, None, true, &feedback).is_err());
+        assert!(demo_fan::prepare(400, None, false, &points).is_err());
+    }
+
+    #[test]
+    fn start_inputs_and_slmp_writes_must_have_disjoint_cells() {
+        let parse = |manual: &str, slmp: &str| {
+            Config::parse(
+                PathBuf::from("trial.gx3"),
+                [
+                    "--manual-input",
+                    manual,
+                    "--slmp",
+                    "0",
+                    "--slmp-write",
+                    slmp,
+                ]
+                .into_iter()
+                .map(OsString::from),
+            )
+        };
+        assert!(parse("X4F", "X58").is_ok());
+        assert!(parse("B1718", "B1719").is_ok());
+        assert!(parse("B1718", "B01718").err().unwrap().contains("重複"));
+        assert!(parse("X4F", "X04f").err().unwrap().contains("重複"));
+        assert!(parse("D10:E", "D11").err().unwrap().contains("重複"));
+        assert!(parse("ZR8331", "ZR8344:E").is_ok());
+        assert!(parse("ZR8344:E", "ZR8345").err().unwrap().contains("重複"));
+    }
+
+    #[test]
+    fn timed_inputs_allow_read_only_slmp() {
+        let parse = |writable| {
+            let mut args = vec!["--set-at", "0.8:D100:E=-45", "--slmp", "0"];
+            if writable {
+                args.extend(["--slmp-write", "D100:E"]);
+            }
+            Config::parse(
+                PathBuf::from("trial.gx3"),
+                args.into_iter().map(OsString::from),
+            )
+        };
+        assert!(parse(false).is_ok());
+        assert!(parse(true).err().unwrap().contains("読取り専用"));
+    }
+
+    #[cfg(gx3sim_private_regressions)]
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../private-regressions/gx3sim/monitor-1.rs"));
+}

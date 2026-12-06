@@ -1,0 +1,402 @@
+{
+  "format": "gx3reader.ld-trial",
+  "version": 1,
+  "model_versions": [
+    "ld-contacts-provisional-1"
+  ],
+  "source": {
+    "name": "test LD",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "tree_sha256": null
+  },
+  "trial": {
+    "initial": "zero",
+    "control_system": false,
+    "clock": [
+      2026,
+      11,
+      26,
+      12,
+      0,
+      0,
+      4
+    ],
+    "indeterminate": "stop",
+    "operation_error": "skip",
+    "scans": 8,
+    "scan_ms": 200,
+    "inputs": [
+      {
+        "operand": "X2",
+        "type": "Abl",
+        "value": {
+          "follow": "Y0",
+          "negate": true
+        }
+      },
+      {
+        "operand": "D0",
+        "type": "A16s",
+        "value": -5
+      }
+    ],
+    "timed_inputs": [
+      {
+        "start_ms": 200,
+        "operand": "X0",
+        "type": "Abl",
+        "value": true
+      },
+      {
+        "start_ms": 400,
+        "operand": "X0",
+        "type": "Abl",
+        "value": false
+      },
+      {
+        "start_ms": 800,
+        "operand": "X1",
+        "type": "Abl",
+        "value": true
+      },
+      {
+        "start_ms": 1000,
+        "operand": "D0",
+        "type": "A16s",
+        "value": 37
+      }
+    ]
+  },
+  "plan": {
+    "sheets": [
+      {
+        "program_position": 1,
+        "program_name": "TEST",
+        "block_name": "LD",
+        "key": [
+          "B",
+          "r0"
+        ],
+        "block_position": 0,
+        "language": "LD"
+      },
+      {
+        "program_position": 1,
+        "program_name": "TEST",
+        "block_name": "LD",
+        "key": [
+          "B",
+          "r1"
+        ],
+        "block_position": 0,
+        "language": "LD"
+      },
+      {
+        "program_position": 1,
+        "program_name": "TEST",
+        "block_name": "LD",
+        "key": [
+          "B",
+          "r2"
+        ],
+        "block_position": 0,
+        "language": "LD"
+      },
+      {
+        "program_position": 1,
+        "program_name": "TEST",
+        "block_name": "LD",
+        "key": [
+          "B",
+          "r3"
+        ],
+        "block_position": 0,
+        "language": "LD"
+      },
+      {
+        "program_position": 1,
+        "program_name": "TEST",
+        "block_name": "LD",
+        "key": [
+          "B",
+          "r4"
+        ],
+        "block_position": 0,
+        "language": "LD"
+      }
+    ],
+    "not_run": [],
+    "other_languages": {},
+    "skipped_programs": []
+  },
+  "rows": [
+    {
+      "key": [
+        "B",
+        "r0"
+      ],
+      "position": 0,
+      "mil_member": "",
+      "pointers": [],
+      "instructions": [
+        {
+          "kind": "data",
+          "operation": "A",
+          "cell": "0,0",
+          "ld_category": "ct",
+          "ld_operation": "a",
+          "logic_type": "l",
+          "condition": "p",
+          "operands": [
+            {
+              "operand": "X0",
+              "type": "Abl"
+            }
+          ],
+          "model": {
+            "name": "rising_contact",
+            "version": "ld-contacts-provisional-1",
+            "pulse": false
+          }
+        },
+        {
+          "kind": "data",
+          "operation": "OUT",
+          "cell": "1,0",
+          "ld_category": "cl",
+          "ld_operation": "c",
+          "logic_type": "",
+          "condition": "a",
+          "operands": [
+            {
+              "operand": "Y0",
+              "type": "Abl"
+            }
+          ],
+          "model": {
+            "name": "coil",
+            "version": "ld-contacts-provisional-1",
+            "pulse": false
+          }
+        }
+      ]
+    },
+    {
+      "key": [
+        "B",
+        "r1"
+      ],
+      "position": 1,
+      "mil_member": "",
+      "pointers": [],
+      "instructions": [
+        {
+          "kind": "data",
+          "operation": "A",
+          "cell": "0,0",
+          "ld_category": "ct",
+          "ld_operation": "a",
+          "logic_type": "l",
+          "condition": "a",
+          "operands": [
+            {
+              "operand": "X0",
+              "type": "Abl"
+            }
+          ],
+          "model": {
+            "name": "contact",
+            "version": "ld-contacts-provisional-1",
+            "pulse": false
+          }
+        },
+        {
+          "kind": "data",
+          "operation": "SET",
+          "cell": "1,0",
+          "ld_category": "cl",
+          "ld_operation": "SET",
+          "logic_type": "",
+          "condition": "a",
+          "operands": [
+            {
+              "operand": "M10",
+              "type": "Abl"
+            }
+          ],
+          "model": {
+            "name": "set",
+            "version": "ld-contacts-provisional-1",
+            "pulse": false
+          }
+        }
+      ]
+    },
+    {
+      "key": [
+        "B",
+        "r2"
+      ],
+      "position": 2,
+      "mil_member": "",
+      "pointers": [],
+      "instructions": [
+        {
+          "kind": "data",
+          "operation": "A",
+          "cell": "0,0",
+          "ld_category": "ct",
+          "ld_operation": "a",
+          "logic_type": "l",
+          "condition": "a",
+          "operands": [
+            {
+              "operand": "X1",
+              "type": "Abl"
+            }
+          ],
+          "model": {
+            "name": "contact",
+            "version": "ld-contacts-provisional-1",
+            "pulse": false
+          }
+        },
+        {
+          "kind": "data",
+          "operation": "RST",
+          "cell": "1,0",
+          "ld_category": "cl",
+          "ld_operation": "RST",
+          "logic_type": "",
+          "condition": "a",
+          "operands": [
+            {
+              "operand": "M10",
+              "type": "Abl"
+            }
+          ],
+          "model": {
+            "name": "reset",
+            "version": "ld-contacts-provisional-1",
+            "pulse": false
+          }
+        }
+      ]
+    },
+    {
+      "key": [
+        "B",
+        "r3"
+      ],
+      "position": 3,
+      "mil_member": "",
+      "pointers": [],
+      "instructions": [
+        {
+          "kind": "data",
+          "operation": "A",
+          "cell": "0,0",
+          "ld_category": "ct",
+          "ld_operation": "a",
+          "logic_type": "l",
+          "condition": "a",
+          "operands": [
+            {
+              "operand": "M10",
+              "type": "Abl"
+            }
+          ],
+          "model": {
+            "name": "contact",
+            "version": "ld-contacts-provisional-1",
+            "pulse": false
+          }
+        },
+        {
+          "kind": "data",
+          "operation": "OUT",
+          "cell": "1,0",
+          "ld_category": "cl",
+          "ld_operation": "c",
+          "logic_type": "",
+          "condition": "a",
+          "operands": [
+            {
+              "operand": "Y1",
+              "type": "Abl"
+            }
+          ],
+          "model": {
+            "name": "coil",
+            "version": "ld-contacts-provisional-1",
+            "pulse": false
+          }
+        }
+      ]
+    },
+    {
+      "key": [
+        "B",
+        "r4"
+      ],
+      "position": 4,
+      "mil_member": "",
+      "pointers": [],
+      "instructions": [
+        {
+          "kind": "data",
+          "operation": "A",
+          "cell": "0,0",
+          "ld_category": "ct",
+          "ld_operation": "a",
+          "logic_type": "l",
+          "condition": "a",
+          "operands": [
+            {
+              "operand": "SM400",
+              "type": "Abl"
+            }
+          ],
+          "model": {
+            "name": "contact",
+            "version": "ld-contacts-provisional-1",
+            "pulse": false
+          }
+        },
+        {
+          "kind": "data",
+          "operation": "MOV",
+          "cell": "1,0",
+          "ld_category": "cl",
+          "ld_operation": "MOV",
+          "logic_type": "",
+          "condition": "a",
+          "operands": [
+            {
+              "operand": "D0",
+              "type": "A16"
+            },
+            {
+              "operand": "D10",
+              "type": "A16"
+            }
+          ],
+          "model": {
+            "name": "transfer",
+            "version": "ld-contacts-provisional-1",
+            "pulse": false
+          }
+        }
+      ]
+    }
+  ],
+  "subroutines": null,
+  "timer_limits": null,
+  "units": null,
+  "labels": {
+    "declarations": {},
+    "fb_tables": [],
+    "member_locations": [],
+    "member_at": []
+  }
+}

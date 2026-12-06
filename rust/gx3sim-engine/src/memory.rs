@@ -1,0 +1,3961 @@
+use crate::address_cells::{Address, AddressRef, WordCell, WordValue};
+use crate::clock::CpuClock;
+use crate::fc_memory::{FunctionMemory, Layout as FunctionLayout};
+use crate::initial::{instance_member, PreparedLabels};
+use crate::real::Real32;
+use crate::subroutine::{function_slot, Frame};
+use crate::units::{fields as node_fields, BufferRef, UnitBuffers};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+mod bank;
+mod labels;
+mod word_block;
+pub(crate) use labels::LabelSlots;
+use labels::{Binding as LabelBinding, LabelBank, LabelRef};
+pub(crate) mod digest;
+pub(crate) mod external;
+use bank::DeviceBank;
+
+type Device = (String, u32);
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Scalar {
+    Bool(bool),
+    Int(i64),
+    Float(Real32),
+    LongReal(f64),
+}
+
+impl Scalar {
+    pub fn bit(self) -> Result<bool> {
+        match self {
+            Self::Bool(v) => Ok(v),
+            _ => Err("type_mismatch: expected BOOL".into()),
+        }
+    }
+
+    pub fn integer(self) -> Result<i64> {
+        match self {
+            Self::Int(v) => Ok(v),
+            _ => Err("type_mismatch: expected integer".into()),
+        }
+    }
+
+    pub fn real(self) -> Result<Real32> {
+        match self {
+            Self::Float(value) => Ok(value),
+            _ => Err("type_mismatch: expected REAL".into()),
+        }
+    }
+
+    pub fn long_real(self) -> Result<f64> {
+        match self {
+            Self::LongReal(value) if value.is_finite() => Ok(value),
+            Self::LongReal(value) => Err(format!("non_finite_real: {value}")),
+            _ => Err("type_mismatch: expected LREAL".into()),
+        }
+    }
+
+    fn word_pattern(self) -> Result<i64> {
+        match self {
+            Self::Float(value) => Ok(i64::from(value.bits())),
+            _ => self.integer(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Code {
+    Text,
+    Bool,
+    Word,
+    Unsigned16,
+    Unsigned32,
+    Signed16,
+    Double,
+    Signed32,
+    Real32,
+    Real64,
+}
+
+impl Code {
+    pub fn parse(code: &str) -> Result<Self> {
+        Ok(match code {
+            "Ass" => Self::Text,
+            "Abl" => Self::Bool,
+            "A16" => Self::Word,
+            "A16u" => Self::Unsigned16,
+            "A16s" => Self::Signed16,
+            "A32" => Self::Double,
+            "A32u" => Self::Unsigned32,
+            "A32s" => Self::Signed32,
+            "Ar32" => Self::Real32,
+            "Ar64" => Self::Real64,
+            _ => return Err(format!("unsupported_type: {code}")),
+        })
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Text => "Ass",
+            Self::Bool => "Abl",
+            Self::Word => "A16",
+            Self::Unsigned16 => "A16u",
+            Self::Signed16 => "A16s",
+            Self::Double => "A32",
+            Self::Unsigned32 => "A32u",
+            Self::Signed32 => "A32s",
+            Self::Real32 => "Ar32",
+            Self::Real64 => "Ar64",
+        }
+    }
+    fn double(self) -> bool {
+        matches!(
+            self,
+            Self::Double | Self::Unsigned32 | Self::Signed32 | Self::Real32
+        )
+    }
+    fn read_mask(self) -> u64 {
+        match self {
+            Self::Word | Self::Unsigned16 | Self::Signed16 => u16::MAX.into(),
+            Self::Double | Self::Unsigned32 | Self::Signed32 => u32::MAX.into(),
+            Self::Text | Self::Bool | Self::Real32 | Self::Real64 => u64::MAX,
+        }
+    }
+    pub(crate) fn normalize(self, v: Scalar) -> Result<Scalar> {
+        if self == Self::Bool {
+            return match v {
+                Scalar::Int(0) => Ok(Scalar::Bool(false)),
+                Scalar::Int(1) => Ok(Scalar::Bool(true)),
+                _ => Ok(Scalar::Bool(v.bit()?)),
+            };
+        }
+        if self == Self::Real32 {
+            return match v {
+                Scalar::Int(n) => Ok(Scalar::Float(Real32::new(n as f64)?)),
+                Scalar::LongReal(_) => Ok(Scalar::Float(Real32::new(v.long_real()?)?)),
+                _ => Ok(Scalar::Float(v.real()?)),
+            };
+        }
+        if self == Self::Real64 {
+            return Ok(Scalar::LongReal(match v {
+                Scalar::Int(n) => n as f64,
+                Scalar::Float(value) => value.as_f64(),
+                _ => v.long_real()?,
+            }));
+        }
+        let n = v.integer()?;
+        Ok(Scalar::Int(match self {
+            Self::Word | Self::Unsigned16 => n as u16 as i64,
+            Self::Signed16 => n as i16 as i64,
+            Self::Double | Self::Unsigned32 => n as u32 as i64,
+            Self::Signed32 => n as i32 as i64,
+            Self::Text => return Err("type_mismatch: scalar as STRING".into()),
+            Self::Bool | Self::Real32 | Self::Real64 => unreachable!(),
+        }))
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+enum Place {
+    Bit(Device),
+    Word(Device),
+    WordBit(Box<Arg>, u8),
+    Indirect(Box<Arg>, u32),
+    Digits(Device, u8),
+    Indexed {
+        base: Device,
+        register: u32,
+        word: bool,
+    },
+    IndexedElement(IndexedElement),
+    ArrayWordBlock {
+        label: String,
+        first: i16,
+        length: u32,
+    },
+    MemberWordBlock(Arc<[String]>),
+    Label(LabelRef),
+    MemberWord {
+        member: String,
+        storage: Code,
+        shift: u8,
+    },
+    Timer(String, TimedDevice),
+    Buffer(BufferRef),
+    Formal(usize, Option<u32>),
+    Constant(Scalar),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum TimedDevice {
+    Timer,
+    Counter,
+    Retentive,
+    LongTimer,
+    LongRetentive,
+    LongCounter,
+}
+
+impl TimedDevice {
+    pub fn long(self) -> bool {
+        matches!(
+            self,
+            Self::LongTimer | Self::LongRetentive | Self::LongCounter
+        )
+    }
+    fn counter(self) -> bool {
+        matches!(self, Self::Counter | Self::LongCounter)
+    }
+    fn retained(self) -> bool {
+        matches!(self, Self::Retentive | Self::LongRetentive)
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Arg {
+    place: Place,
+    pub code: Code,
+}
+
+const AREAS: &[&str] = &[
+    "DY", "SM", "SD", "ZR", "SW", "SB", "D", "R", "W", "Z", "X", "Y", "M", "L", "F", "V", "B",
+];
+
+fn word_area(area: &str) -> bool {
+    matches!(area, "D" | "SD" | "R" | "ZR" | "W" | "SW" | "Z")
+}
+
+enum SystemRelay {
+    Constant(bool),
+    FirstScan(bool),
+    ClockMs(u16),
+}
+
+fn system_relay(area: &str, number: u32) -> Option<SystemRelay> {
+    match (area, number) {
+        ("SM", 400) => Some(SystemRelay::Constant(true)),
+        ("SM", 401) => Some(SystemRelay::Constant(false)),
+        ("SM", 402) => Some(SystemRelay::FirstScan(true)),
+        ("SM", 403) => Some(SystemRelay::FirstScan(false)),
+        ("SM", 409) => Some(SystemRelay::ClockMs(10)),
+        ("SM", 410) => Some(SystemRelay::ClockMs(100)),
+        ("SM", 411) => Some(SystemRelay::ClockMs(200)),
+        ("SM", 412) => Some(SystemRelay::ClockMs(1000)),
+        ("SM", 413) => Some(SystemRelay::ClockMs(2000)),
+        _ => None,
+    }
+}
+
+fn check_writable_bit_range(area: &str, cells: std::ops::RangeInclusive<u32>) -> Result<()> {
+    if area == "SM" {
+        if let Some(number) =
+            (400..=413).find(|&n| cells.contains(&n) && system_relay(area, n).is_some())
+        {
+            return Err(format!("special_relay_write: {area}{number}"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+enum BitCell {
+    Known(bool),
+    Unknown(#[serde(with = "crate::checkpoint::sources")] Arc<str>),
+}
+impl From<bool> for BitCell {
+    fn from(value: bool) -> Self {
+        Self::Known(value)
+    }
+}
+impl std::fmt::Display for BitCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Known(value) => std::fmt::Display::fmt(value, f),
+            Self::Unknown(source) => write!(f, r#"["indeterminate","{source}"]"#),
+        }
+    }
+}
+fn device_bit(
+    bits: &DeviceBank<BitCell>,
+    key: &Device,
+    now_ms: f64,
+    first_scan: bool,
+) -> Result<bool> {
+    if let Some(relay) = system_relay(&key.0, key.1) {
+        return Ok(match relay {
+            SystemRelay::Constant(value) => value,
+            SystemRelay::FirstScan(polarity) => first_scan == polarity,
+            // Virtual power-on starts the OFF half of each period at 0 ms.
+            SystemRelay::ClockMs(period) => now_ms % f64::from(period) >= f64::from(period) / 2.0,
+        });
+    }
+    match bits.get(&key.0, key.1) {
+        None => Ok(false),
+        Some(BitCell::Known(value)) => Ok(*value),
+        Some(BitCell::Unknown(source)) => Err(format!("indeterminate_value_used: {source}")),
+    }
+}
+
+fn array_fields(raw: &str) -> Option<(&str, &str)> {
+    let node = node_fields(raw, "A").filter(|node| node.len() == 2)?;
+    let base = *node.get("a")?;
+    let index = node.get("i")?.strip_prefix('[')?.strip_suffix(']')?;
+    Some((base, index))
+}
+
+fn array_element(raw: &str) -> Option<(&str, i16)> {
+    let (base, index) = array_fields(raw)?;
+    let base = base.strip_prefix("l{id=")?.strip_suffix('}')?;
+    Some((base, constant_array_index(index)?))
+}
+
+fn constant_array_index(index: &str) -> Option<i16> {
+    let index = node_fields(index, "c").filter(|index| index.len() == 4)?;
+    let value = index.get("v")?.parse::<i16>().ok()?;
+    let text = value.to_string();
+    if index.get("s") != Some(&"K_1")
+        || index.get("si") != Some(&"s")
+        || index.get("v") != Some(&text.as_str())
+        || index.get("t") != Some(&text.as_str())
+    {
+        return None;
+    }
+    Some(value)
+}
+
+pub(crate) fn element_key(base: &str, index: i16) -> String {
+    format!("A{{a=l{{id={base}}}:i=[c{{s=K_1:v={index}:t={index}:si=s}}]}}")
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct IndexedElement {
+    label: String,
+    index: Box<Arg>,
+    first: i64,
+    count: i64,
+}
+
+impl IndexedElement {
+    fn current_index(&self, memory: &Memory) -> Result<i16> {
+        let index = memory.read(&self.index)?.integer()?;
+        if !index
+            .checked_sub(self.first)
+            .is_some_and(|i| (0..self.count).contains(&i))
+        {
+            return Err(format!("address_out_of_range: {}[{index}]", self.label));
+        }
+        i16::try_from(index).map_err(|_| format!("address_out_of_range: {}[{index}]", self.label))
+    }
+
+    fn resolve(&self, memory: &Memory, code: Code) -> Result<Arg> {
+        let index = self.current_index(memory)?;
+        Ok(Arg {
+            place: Place::Label(element_key(&self.label, index).into()),
+            code,
+        })
+    }
+}
+
+fn declared_array_place(raw: &str, code: &str, labels: &gx3sim_ir::LabelShapes) -> Option<Place> {
+    let (base, index) = array_fields(raw)?;
+    if base.starts_with("I{") {
+        let Some((Some(1), dims)) =
+            structure_member(base).and_then(|leaf| labels.declarations.get(leaf))
+        else {
+            return None;
+        };
+        let [(first, length)] = dims.as_slice() else {
+            return None;
+        };
+        return (code == "Abl"
+            && constant_array_index(index)
+                .and_then(|i| i64::from(i).checked_sub(*first))
+                .is_some_and(|offset| (0..*length).contains(&offset)))
+        .then(|| Place::Label(raw.into()));
+    }
+    let base = base.strip_prefix("l{id=")?.strip_suffix('}')?;
+    if code == "Abl" && scalar_label_id(base) {
+        let (Some(1), dims) = labels.declarations.get(base)? else {
+            return None;
+        };
+        let [(first, count)] = dims.as_slice() else {
+            return None;
+        };
+        let register = index.strip_prefix("d{s=Z:a=")?.strip_suffix(":vt=nn}")?;
+        if !register.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        return Some(Place::IndexedElement(IndexedElement {
+            label: base.into(),
+            index: Box::new(Arg {
+                place: Place::Word(("Z".into(), register.parse().ok()?)),
+                code: Code::Signed16,
+            }),
+            first: *first,
+            count: *count,
+        }));
+    }
+    let (owner, array) = member_fields(base)?;
+    let index = index.strip_prefix("l{id=")?.strip_suffix('}')?;
+    let (index_owner, index_label) = member_fields(index)?;
+    if owner != index_owner || array.rsplit_once('/')?.0 != index_label.rsplit_once('/')?.0 {
+        return None;
+    }
+    let index_code = match labels.declarations.get(index_label)? {
+        (Some(4), dims) if dims.is_empty() => Code::Signed16,
+        (Some(5), dims) if dims.is_empty() => Code::Signed32,
+        _ => return None,
+    };
+    let (declaration, dims) = labels.declarations.get(array)?;
+    let [(first, count)] = dims.as_slice() else {
+        return None;
+    };
+    if !matches!(
+        (declaration, code),
+        (Some(1), "Abl") | (Some(2), "A16") | (Some(5), "A32" | "A32s") | (Some(6), "Ar32")
+    ) {
+        return None;
+    }
+    Some(Place::IndexedElement(IndexedElement {
+        label: base.into(),
+        index: Box::new(Arg {
+            place: Place::Label(index.into()),
+            code: index_code,
+        }),
+        first: *first,
+        count: *count,
+    }))
+}
+
+fn member_key(owner: &str, leaf: &str) -> String {
+    format!("I{{b=l{{id={owner}}}:m=l{{id={leaf}}}}}")
+}
+
+pub(crate) fn member_fields(raw: &str) -> Option<(&str, &str)> {
+    let inner = raw.strip_prefix("I{b=l{id=")?.strip_suffix("}}")?;
+    let (owner, leaf) = inner.rsplit_once("}:m=l{id=")?;
+    if owner.starts_with("I{") {
+        structure_member(raw)?;
+        if !scalar_label_id(leaf) {
+            return None;
+        }
+    } else {
+        instance_member(raw)?;
+    }
+    Some((owner, leaf))
+}
+
+fn scalar_label_id(raw: &str) -> bool {
+    raw.strip_prefix("_lid/")
+        .and_then(|id| id.split_once('/'))
+        .is_some_and(|(table, row)| {
+            !table.is_empty()
+                && table.bytes().all(|b| b.is_ascii_digit())
+                && row.parse::<i64>().is_ok()
+        })
+}
+
+pub(crate) fn structure_member(mut raw: &str) -> Option<&str> {
+    let mut leaf = None;
+    while raw.starts_with("I{") {
+        let fields = node_fields(raw, "I").filter(|fields| fields.len() == 2)?;
+        let member = fields.get("m")?;
+        let id = member
+            .strip_prefix("l{id=")
+            .or_else(|| member.strip_prefix("pl{id="))?
+            .strip_suffix('}')
+            .filter(|id| scalar_label_id(id))?;
+        leaf.get_or_insert(id);
+        raw = fields.get("b")?;
+        if let Some(inner) = raw.strip_prefix("l{id=").and_then(|s| s.strip_suffix('}')) {
+            if inner.starts_with("I{") {
+                raw = inner;
+            }
+        }
+    }
+    raw.strip_prefix("l{id=")?
+        .strip_suffix('}')
+        .filter(|id| scalar_label_id(id))?;
+    leaf
+}
+
+fn scalar_storage(shape: &gx3sim_ir::LabelShape) -> Option<Code> {
+    match (&shape.0, shape.1.as_slice()) {
+        (Some(2 | 4), []) => Some(Code::Word),
+        (Some(3), []) => Some(Code::Double),
+        (Some(5), []) => Some(Code::Signed32),
+        (Some(6), []) => Some(Code::Real32),
+        _ => None,
+    }
+}
+
+/// Scalar WORD/INT members form a block only while consecutive declaration
+/// rows keep the exact same scalar type. Every key retains the original owner.
+fn member_word_block(raw: &str, labels: &gx3sim_ir::LabelShapes) -> Option<Arc<[String]>> {
+    let member = member_fields(raw);
+    let own = member.map_or(raw, |(_, own)| own);
+    let (table, row) = own.strip_prefix("_lid/")?.split_once('/')?;
+    if member.is_none() && !labels.fb_tables.iter().any(|fb_table| fb_table == table) {
+        return None;
+    }
+    let first: i64 = row.parse().ok()?;
+    let shape = labels.declarations.get(own)?;
+    if first < 1 || !matches!(shape, (Some(2 | 4), dims) if dims.is_empty()) {
+        return None;
+    }
+    let keys: Vec<_> = (first..=i64::MAX)
+        .map(|row| format!("_lid/{table}/{row}"))
+        .take_while(|key| labels.declarations.get(key) == Some(shape))
+        .map(|key| match member {
+            Some((owner, _)) => member_key(owner, &key),
+            None => key,
+        })
+        .collect();
+    (!keys.is_empty()).then(|| keys.into())
+}
+
+#[derive(Clone, Copy)]
+struct WordArray {
+    first: i16,
+    length: u32,
+}
+
+impl WordArray {
+    fn from_shape(shape: &gx3sim_ir::LabelShape) -> Option<Self> {
+        let (Some(2 | 4), dims) = shape else {
+            return None;
+        };
+        Self::from_dimensions(dims)
+    }
+
+    fn real_from_shape(shape: &gx3sim_ir::LabelShape) -> Option<Self> {
+        let (Some(6), dims) = shape else {
+            return None;
+        };
+        Self::from_dimensions(dims)
+    }
+
+    fn from_dimensions(dims: &[(i64, i64)]) -> Option<Self> {
+        let [(first, length)] = dims else {
+            return None;
+        };
+        Some(Self {
+            first: i16::try_from(*first).ok()?,
+            length: u32::try_from(*length).ok()?,
+        })
+    }
+
+    fn declared(raw: &str, labels: &gx3sim_ir::LabelShapes) -> Option<Self> {
+        let leaf = member_fields(raw).map_or(raw, |(_, leaf)| leaf);
+        Self::from_shape(labels.declarations.get(leaf)?)
+    }
+
+    fn allocated_member(raw: &str, labels: &gx3sim_ir::LabelShapes) -> Option<Self> {
+        let (owner, member) = member_fields(raw)?;
+        labels
+            .member_locations
+            .iter()
+            .any(|(i, m, _, _)| i == owner && m == member)
+            .then(|| Self::declared(member, labels))?
+    }
+
+    fn index(self, offset: u32, code: Code) -> Option<i16> {
+        let width = match code {
+            Code::Real64 => 4,
+            Code::Double | Code::Unsigned32 | Code::Signed32 | Code::Real32 => 2,
+            _ => 1,
+        };
+        let end = offset.checked_add(width)?;
+        if end > self.length {
+            return None;
+        }
+        i16::try_from(i64::from(self.first) + i64::from(offset)).ok()
+    }
+}
+
+fn alias_place(key: &str, device: &Device, code: Code, storage: Option<Code>) -> Result<Place> {
+    match (device.0.as_str(), code, storage == Some(Code::Real32)) {
+        ("B", Code::Bool, false) => Ok(Place::Bit(device.clone())),
+        ("W", Code::Word | Code::Signed16 | Code::Unsigned16, false)
+        | ("D" | "W", Code::Real32, true) => Ok(Place::Word(device.clone())),
+        _ => Err(format!("type_mismatch: {key} as {}", code.name())),
+    }
+}
+
+fn assigned_device<'a>(aliases: &'a BTreeMap<String, Device>, id: &str) -> Option<&'a Device> {
+    aliases.get(id).or_else(|| {
+        let (owner, member) = member_fields(id)?;
+        let key = format!("I{{b=l{{id={owner}}}:m=pl{{id={member}}}}}");
+        aliases.get(&key)
+    })
+}
+
+impl Arg {
+    pub(crate) fn trace_target(&self) -> Option<String> {
+        let device = |area: &str, address: u32| {
+            if matches!(area, "X" | "Y" | "B" | "W" | "SB" | "SW" | "DX" | "DY") {
+                format!("{area}{address:X}")
+            } else {
+                format!("{area}{address}")
+            }
+        };
+        match &self.place {
+            Place::Label(label) => Some(label.to_string()),
+            Place::MemberWord { member, .. } => Some(member.clone()),
+            Place::Word((area, address)) | Place::Bit((area, address)) => {
+                Some(device(area, *address))
+            }
+            Place::WordBit(base, bit) => base.trace_target().map(|name| format!("{name}.{bit:X}")),
+            Place::Indexed {
+                base: (area, address),
+                register,
+                ..
+            } => Some(format!("{}Z{register}", device(area, *address))),
+            Place::Timer(name, _) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// Bind a static access only when its single storage cell is known. A mismatch
+    /// is still checked when the instruction executes, including gated outputs.
+    pub(crate) fn bind_label(
+        &mut self,
+        doc: &gx3sim_ir::TrialIr,
+        initial: &PreparedLabels,
+        slots: &mut LabelSlots,
+    ) {
+        match &mut self.place {
+            Place::WordBit(base, _) | Place::Indirect(base, _) => {
+                base.bind_label(doc, initial, slots)
+            }
+            Place::IndexedElement(element) => element.index.bind_label(doc, initial, slots),
+            Place::Label(key) => {
+                let id = key
+                    .strip_prefix("l{id=")
+                    .and_then(|v| v.strip_suffix('}'))
+                    .unwrap_or(key);
+                if let Some(device) = assigned_device(&doc.label_device_aliases, id) {
+                    let storage = doc.labels.declarations.get(structure_member(id).unwrap_or(id))
+                        .and_then(scalar_storage);
+                    key.binding = Some(Arc::new(LabelBinding::Alias {
+                        device: device.clone(),
+                        storage,
+                    }));
+                    return;
+                }
+                // This spelling may span two allocated WORD cells if accessed as a DWORD.
+                if key.starts_with("A{a=l{id=I{") {
+                    return;
+                }
+                let next = slots.len();
+                let slot = *slots.entry(key.to_string()).or_insert(next);
+                key.binding = Some(Arc::new(LabelBinding::Scalar {
+                    slot,
+                    code: self.code,
+                    initial: initial.resolve(key, self.code).unwrap_or(Scalar::Int(0)),
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn clock_words<const N: usize>(
+        raw: &str,
+        labels: &gx3sim_ir::LabelShapes,
+        target: bool,
+    ) -> Result<[Self; N]> {
+        Self::block_words(raw, "A16s", target, labels, N as u32)?
+            .try_into()
+            .map_err(|_| "clock word count".into())
+    }
+
+    pub fn block_words(
+        raw: &str,
+        code: &str,
+        target: bool,
+        labels: &gx3sim_ir::LabelShapes,
+        count: u32,
+    ) -> Result<Vec<Self>> {
+        let (base, index) = array_element(raw).map_or((raw, None), |(base, i)| (base, Some(i)));
+        if let Some(shape) = WordArray::declared(base, labels) {
+            let start =
+                u32::try_from(i32::from(index.unwrap_or(shape.first)) - i32::from(shape.first))
+                    .map_err(|_| "word block out of range")?;
+            (0..count)
+                .map(|offset| {
+                    let index = start
+                        .checked_add(offset)
+                        .and_then(|offset| shape.index(offset, Code::Signed16))
+                        .ok_or("word block out of range")?;
+                    Self::parse(&element_key(base, index), code, target)
+                })
+                .collect()
+        } else {
+            let block = Self::word_block(raw, code, target, labels)?;
+            block.check_member_count(count)?;
+            (0..count).map(|offset| block.word_at(offset)).collect()
+        }
+    }
+
+    pub fn constant_word(raw: &str) -> Result<u32> {
+        match Self::parse(raw, "A16", false)?.place {
+            Place::Constant(Scalar::Int(value)) => Ok(value as u32),
+            _ => Err("count_not_constant".into()),
+        }
+    }
+
+    /// Single scalar word addressed by the mixed-width BMOV frames.
+    pub fn scalar_low_word(
+        raw: &str,
+        formal: &str,
+        target: bool,
+        labels: &gx3sim_ir::LabelShapes,
+    ) -> Result<Self> {
+        let leaf = member_fields(raw).map_or(raw, |(_, leaf)| leaf);
+        let declared = labels.declarations.get(leaf).and_then(scalar_storage);
+        let storage = match (formal, declared) {
+            ("A16", Some(Code::Word)) => Code::Word,
+            ("A32", Some(Code::Double | Code::Unsigned32 | Code::Signed32)) => Code::Double,
+            _ => return Err(format!("block_unresolved: {raw} as {formal}")),
+        };
+        let Place::Label(key) = Self::for_ld(raw, formal, target, labels)?.place else {
+            return Err(format!("block_unresolved: {raw}"));
+        };
+        Ok(Memory::scalar_word(key.to_string(), storage, 0, Code::Word))
+    }
+
+    pub fn dint_pair(
+        raw: &str,
+        labels: &gx3sim_ir::LabelShapes,
+        signed: bool,
+    ) -> Result<Option<Vec<Self>>> {
+        let leaf = member_fields(raw).map_or(raw, |(_, leaf)| leaf);
+        let Some((Some(code), dims)) = labels.declarations.get(leaf) else {
+            return Ok(None);
+        };
+        if *code != if signed { 5 } else { 3 } {
+            return Ok(None);
+        }
+        let [(first, length)] = dims.as_slice() else {
+            return Ok(None);
+        };
+        if *length < 2 {
+            return Ok(None);
+        }
+        let first = i16::try_from(*first).map_err(|_| "array origin out of range")?;
+        let next = first.checked_add(1).ok_or("array index out of range")?;
+        Ok(Some(
+            [first, next]
+                .into_iter()
+                .map(|index| Self {
+                    place: Place::Label(element_key(raw, index).into()),
+                    code: if signed {
+                        Code::Signed32
+                    } else {
+                        Code::Unsigned32
+                    },
+                })
+                .collect(),
+        ))
+    }
+
+    pub fn address_source(raw: &str, labels: &gx3sim_ir::LabelShapes) -> Result<Address> {
+        let (base, index) =
+            array_element(raw).map_or((raw, None), |(base, index)| (base, Some(index)));
+        if let Some(array) = WordArray::declared(base, labels) {
+            let offset = index.map_or(0, |index| i64::from(index) - i64::from(array.first));
+            if !(0..i64::from(array.length)).contains(&offset) {
+                return Err(format!("address_out_of_range: {raw}"));
+            }
+            return Ok(Address {
+                base: base.into(),
+                offset,
+            });
+        }
+        let leaf = member_fields(base).map_or(base, |(_, leaf)| leaf);
+        if let Some(array) = labels
+            .declarations
+            .get(leaf)
+            .and_then(WordArray::real_from_shape)
+        {
+            let offset = index.map_or(0, |index| i64::from(index) - i64::from(array.first));
+            if !(0..i64::from(array.length)).contains(&offset) {
+                return Err(format!("address_out_of_range: {raw}"));
+            }
+            return Ok(Address {
+                base: base.into(),
+                offset: 2 * offset,
+            });
+        }
+        let leaf = member_fields(raw).map_or(raw, |(_, leaf)| leaf);
+        if labels
+            .declarations
+            .get(leaf)
+            .and_then(scalar_storage)
+            .is_some()
+        {
+            return Ok(Address {
+                base: raw.into(),
+                offset: 0,
+            });
+        }
+        let source = Self::parse(raw, "A16", false)?;
+        if !matches!(source.place, Place::Word((ref area, _)) if area != "Z")
+            || raw.starts_with("d{")
+        {
+            return Err(format!("address_unresolved: {raw}"));
+        }
+        Ok(Address {
+            base: raw.into(),
+            offset: 0,
+        })
+    }
+
+    pub fn for_ld(
+        raw: &str,
+        code: &str,
+        target: bool,
+        labels: &gx3sim_ir::LabelShapes,
+    ) -> Result<Self> {
+        if raw.starts_with("A{") {
+            if let Some(place) = declared_array_place(raw, code, labels) {
+                return Ok(Self {
+                    place,
+                    code: Code::parse(code)?,
+                });
+            }
+        }
+        if code == "Ar64" {
+            let label = raw
+                .strip_prefix("l{id=")
+                .and_then(|s| s.strip_suffix('}'))
+                .unwrap_or(raw);
+            let label = member_fields(label).map_or(label, |(_, leaf)| leaf);
+            if labels
+                .declarations
+                .get(label)
+                .is_some_and(|(ty, dims)| !dims.is_empty() || matches!(ty, Some(12 | 13)))
+            {
+                return Err(format!("unsupported scalar LREAL label: {raw}"));
+            }
+            return Self::parse(raw, code, target);
+        }
+        if let Some(index) = function_slot(raw) {
+            return Ok(Self {
+                place: Place::Formal(index, None),
+                code: Code::parse(code)?,
+            });
+        }
+        let mut timed = [
+            ("T", TimedDevice::Timer),
+            ("C", TimedDevice::Counter),
+            ("ST", TimedDevice::Retentive),
+            ("LT", TimedDevice::LongTimer),
+            ("LST", TimedDevice::LongRetentive),
+            ("LC", TimedDevice::LongCounter),
+        ]
+        .into_iter()
+        .find_map(|(prefix, kind)| {
+            raw.strip_prefix(prefix)
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .map(|_| kind)
+        });
+        let leaf = member_fields(raw).map_or(raw, |(_, leaf)| leaf);
+        if let Some((declaration, dimensions)) = labels.declarations.get(leaf) {
+            if !dimensions.is_empty() && leaf == raw {
+                return Err(format!("unsupported LD label shape: {raw}"));
+            }
+            timed = match (declaration, dimensions.as_slice()) {
+                (Some(12), []) => Some(TimedDevice::Timer),
+                (Some(13), []) => Some(TimedDevice::Counter),
+                (Some(15), []) => Some(TimedDevice::Retentive),
+                (Some(17), []) => Some(TimedDevice::LongTimer),
+                _ => timed,
+            };
+        }
+        if let Some(kind) = timed {
+            let code = Code::parse(code)?;
+            if matches!(code, Code::Real32 | Code::Real64) {
+                return Err(format!("timer_read: {raw} as {code:?}"));
+            }
+            return Ok(Self {
+                place: Place::Timer(raw.into(), kind),
+                code,
+            });
+        }
+        if let Some(shape) = WordArray::allocated_member(raw, labels) {
+            return Self::parse(&element_key(raw, shape.first), code, target);
+        }
+        if leaf != raw && matches!(code, "A16" | "A16s" | "A16u") {
+            if let Some(shape) = WordArray::declared(raw, labels) {
+                return Self::parse(&element_key(raw, shape.first), code, target);
+            }
+        }
+        Self::parse(raw, code, target)
+    }
+
+    pub fn parse(raw: &str, type_code: &str, target: bool) -> Result<Self> {
+        let code = Code::parse(type_code)?;
+        let invalid = || format!("unsupported operand: {raw} as {type_code}");
+        let label = raw.strip_prefix("_lid/").or_else(|| {
+            raw.strip_prefix("l{id=_lid/")
+                .and_then(|s| s.strip_suffix('}'))
+        });
+        if code == Code::Text && label.is_none() && member_fields(raw).is_none() {
+            return Err(invalid());
+        }
+        let direct_word = || {
+            raw.starts_with("d{")
+                || AREAS.iter().any(|area| {
+                    word_area(area)
+                        && raw.strip_prefix(area).is_some_and(|address| {
+                            !address.is_empty() && address.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                })
+        };
+        if code == Code::Real64 && label.is_none() && member_fields(raw).is_none() && !direct_word()
+        {
+            return Err(invalid());
+        }
+        let place = if let Some(buffer) = BufferRef::parse(raw)? {
+            buffer.check_type(code == Code::Bool)?;
+            Place::Buffer(buffer)
+        } else if raw.starts_with("I{") {
+            structure_member(raw).ok_or_else(invalid)?;
+            Place::Label(raw.into())
+        } else if raw.starts_with("A{") {
+            let (base, _) = array_element(raw).ok_or_else(invalid)?;
+            if !base.starts_with("_lid/") && member_fields(base).is_none() {
+                return Err(invalid());
+            }
+            Self::parse(base, type_code, target)?;
+            Place::Label(raw.into())
+        } else if raw.starts_with("M{") {
+            let node = node_fields(raw, "M")
+                .filter(|fields| fields.len() == 2)
+                .ok_or_else(invalid)?;
+            let base = node.get("b").ok_or_else(invalid)?;
+            let modifier = node.get("m").ok_or_else(invalid)?;
+            if let Some(index) = node_fields(modifier, "d") {
+                if !base.starts_with("d{")
+                    || index.len() != 3
+                    || index.get("s") != Some(&"Zs")
+                    || index.get("vt") != Some(&"nn")
+                {
+                    return Err(invalid());
+                }
+                let register = index
+                    .get("a")
+                    .filter(|a| a.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|a| a.parse().ok())
+                    .ok_or_else(invalid)?;
+                let base = Self::parse(base, type_code, false)?;
+                let (base, word) = match base.place {
+                    Place::Word(base) => (base, true),
+                    Place::Bit(base) => (base, false),
+                    _ => return Err(invalid()),
+                };
+                return Ok(Self {
+                    place: Place::Indexed {
+                        base,
+                        register,
+                        word,
+                    },
+                    code,
+                });
+            }
+            let modifier = node_fields(modifier, "c")
+                .filter(|fields| fields.len() == 2)
+                .ok_or_else(invalid)?;
+            let number = modifier
+                .get("v")
+                .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|value| value.parse::<u8>().ok())
+                .ok_or_else(invalid)?;
+            match (modifier.get("s"), code) {
+                (Some(&"Dots"), Code::Bool) => {
+                    let direct = base.starts_with("d{");
+                    let indexed = node_fields(base, "M").is_some_and(|fields| {
+                        fields.get("m").is_some_and(|value| {
+                            value.starts_with("d{s=Zs:") || *value == "c{s=Ats:v=0}"
+                        })
+                    });
+                    let label = base.starts_with("A{")
+                        || base.starts_with("I{")
+                        || base.starts_with("l{id=");
+                    if !direct && !indexed && !label {
+                        return Err(invalid());
+                    }
+                    if number > if label { 31 } else { 15 } {
+                        return Err(invalid());
+                    }
+                    let raw_word = base
+                        .strip_prefix("l{id=")
+                        .and_then(|id| id.strip_suffix('}'))
+                        .unwrap_or(base);
+                    let word = Self::parse(raw_word, "A16", target)?;
+                    if !matches!(
+                        word.place,
+                        Place::Word(_)
+                            | Place::Indexed { word: true, .. }
+                            | Place::Indirect(..)
+                            | Place::Label(_)
+                    ) {
+                        return Err(invalid());
+                    }
+                    Place::WordBit(Box::new(word), number)
+                }
+                (Some(&"Ats"), code) if number == 0 && code != Code::Bool => {
+                    let pointer = Self::parse(base, "A32", false)?;
+                    if !matches!(&pointer.place, Place::Indexed { base: (area, _), word: true, .. }
+                        if area != "Z")
+                    {
+                        return Err(invalid());
+                    }
+                    Place::Indirect(Box::new(pointer), 0)
+                }
+                (Some(&"Ks"), code)
+                    if !matches!(code, Code::Bool | Code::Real32)
+                        && (1..=if code.double() { 8 } else { 4 }).contains(&number) =>
+                {
+                    if !base.starts_with("d{") {
+                        return Err(invalid());
+                    }
+                    let Place::Bit(key) = Self::parse(base, "Abl", target)?.place else {
+                        return Err(invalid());
+                    };
+                    let last = key
+                        .1
+                        .checked_add(u32::from(number) * 4 - 1)
+                        .ok_or_else(invalid)?;
+                    if target {
+                        check_writable_bit_range(&key.0, key.1..=last)?;
+                    }
+                    Place::Digits(key, number * 4)
+                }
+                _ => return Err(invalid()),
+            }
+        } else if let Some(text) = label {
+            let (table, row) = text.split_once('/').ok_or_else(invalid)?;
+            let number = row.strip_prefix('-').unwrap_or(row);
+            if table.is_empty()
+                || number.is_empty()
+                || !table
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                || !number.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(invalid());
+            }
+            Place::Label(raw.into())
+        } else if let Some(body) = raw.strip_prefix("c{").and_then(|s| s.strip_suffix('}')) {
+            let fields = fields(body).ok_or_else(invalid)?;
+            if code == Code::Real32 {
+                if target {
+                    return Err(invalid());
+                }
+                let value = Real32::from_constant(
+                    fields.get("s").ok_or_else(invalid)?,
+                    fields.get("v").ok_or_else(invalid)?,
+                )?;
+                return Ok(Self {
+                    place: Place::Constant(Scalar::Float(value)),
+                    code,
+                });
+            }
+            let width = match fields.get("s") {
+                Some(&"K_1" | &"H_1") => 16,
+                Some(&"K_2" | &"H_2") => 32,
+                _ => return Err(invalid()),
+            };
+            let n = fields
+                .get("v")
+                .and_then(|v| v.parse::<i64>().ok())
+                .ok_or_else(invalid)?;
+            if target
+                || code == Code::Bool
+                || (width == 32) != code.double()
+                || n < -(1i64 << (width - 1))
+                || n >= 1i64 << width
+            {
+                return Err(invalid());
+            }
+            Place::Constant(code.normalize(Scalar::Int(n))?)
+        } else {
+            let (area, address) =
+                if let Some(body) = raw.strip_prefix("d{").and_then(|s| s.strip_suffix('}')) {
+                    let f = fields(body).ok_or_else(invalid)?;
+                    if !f.keys().all(|key| matches!(*key, "s" | "a" | "t" | "vt"))
+                        || !(matches!(f.get("vt"), Some(&"nn" | &"d" | &"u" | &"ud" | &"r"))
+                            || (code == Code::Real64 && f.get("vt") == Some(&"lr")))
+                    {
+                        return Err(invalid());
+                    }
+                    let area = *f.get("s").ok_or_else(invalid)?;
+                    if !AREAS.contains(&area) {
+                        return Err(invalid());
+                    }
+                    (
+                        area,
+                        f.get("a")
+                            .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .ok_or_else(invalid)?,
+                    )
+                } else {
+                    let area = *AREAS
+                        .iter()
+                        .find(|&&a| raw.starts_with(a))
+                        .ok_or_else(invalid)?;
+                    let base = if matches!(area, "DY" | "X" | "Y" | "B" | "W" | "SB" | "SW") {
+                        16
+                    } else {
+                        10
+                    };
+                    let address = &raw[area.len()..];
+                    if address.is_empty()
+                        || !address.bytes().all(|c| {
+                            c.is_ascii_digit() || (base == 16 && (b'A'..=b'F').contains(&c))
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                    (
+                        area,
+                        u32::from_str_radix(address, base).map_err(|_| invalid())?,
+                    )
+                };
+            let word = word_area(area);
+            if word == (code == Code::Bool)
+                || (code.double() && address == u32::MAX)
+                || (code == Code::Real64 && address.checked_add(3).is_none())
+            {
+                return Err(invalid());
+            }
+            if target && system_relay(area, address).is_some() {
+                return Err(format!("special_relay_write: {raw}"));
+            }
+            let key = (area.to_owned(), address);
+            if word {
+                Place::Word(key)
+            } else {
+                Place::Bit(key)
+            }
+        };
+        Ok(Self { place, code })
+    }
+
+    pub fn rotation_width(&self, full: u32) -> u32 {
+        match self.place {
+            Place::Digits(_, width) => u32::from(width),
+            _ => full,
+        }
+    }
+
+    pub fn shift_width(&self) -> i64 {
+        match &self.place {
+            Place::Digits(_, width) => i64::from(*width),
+            _ => 16,
+        }
+    }
+
+    pub fn annunciator(&self) -> bool {
+        matches!(&self.place, Place::Bit((area, _)) if area == "F")
+    }
+
+    pub fn timer(&self) -> Option<(&str, TimedDevice)> {
+        match &self.place {
+            Place::Timer(raw, kind) => Some((raw, *kind)),
+            _ => None,
+        }
+    }
+
+    pub fn check_member_count(&self, count: u32) -> Result<()> {
+        if let Place::MemberWordBlock(keys) = &self.place {
+            if count == 0 || count as usize > keys.len() {
+                return Err(format!("block_unresolved: {}", keys[0]));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_digit_group(&self) -> bool {
+        matches!(self.place, Place::Digits(..))
+    }
+
+    /// BLKMOVB can span successive BOOL rows of one FB instance, or the bits
+    /// of one declared word/double word. Stop at the same declaration boundary
+    /// as the Python bit-block resolver, before touching any destination.
+    pub fn declared_bit_cells(&self, labels: &gx3sim_ir::LabelShapes) -> Result<Option<Vec<Self>>> {
+        let cells = match &self.place {
+            Place::Label(key) => {
+                let member = member_fields(key);
+                let own = member.map_or(&**key, |(_, leaf)| leaf);
+                let (table, first) = own
+                    .strip_prefix("_lid/")
+                    .and_then(|s| s.split_once('/'))
+                    .ok_or("bit_block_unresolved")?;
+                let first = first.parse::<i64>().map_err(|_| "bit_block_unresolved")?;
+                if !labels.fb_tables.iter().any(|fb| fb == table) {
+                    return Err(format!("bit_block_unresolved: {key}"));
+                }
+                (first..=i64::MAX).map(|row|format!("_lid/{table}/{row}"))
+                    .take_while(|leaf|matches!(labels.declarations.get(leaf),Some((Some(1),dims)) if dims.is_empty()))
+                    .map(|leaf|Self{place:Place::Label(match member{Some((owner,_))=>member_key(owner,&leaf),None=>leaf}.into()),code:Code::Bool}).collect()
+            }
+            Place::WordBit(word, first) => {
+                let Place::Label(key) = &word.place else {
+                    return Err("bit_block_unresolved".into());
+                };
+                let own = member_fields(key).map_or(&**key, |(_, leaf)| leaf);
+                let bits = match labels.declarations.get(own) {
+                    Some((Some(2 | 4), dims)) if dims.is_empty() => 16,
+                    Some((Some(3 | 5), dims)) if dims.is_empty() => 32,
+                    _ => return Err(format!("bit_block_unresolved: {key}")),
+                };
+                (*first..bits)
+                    .map(|i| Self {
+                        place: Place::WordBit(word.clone(), i),
+                        code: Code::Bool,
+                    })
+                    .collect()
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(cells))
+    }
+
+    pub fn bit_span_at(&self, offset: u32) -> Result<Self> {
+        match &self.place {
+            Place::Bit((area, first)) if matches!(area.as_str(), "M" | "L") => {
+                let address = first.checked_add(offset).ok_or("bit_block_unresolved")?;
+                Ok(Self {
+                    place: Place::Bit((area.clone(), address)),
+                    code: Code::Bool,
+                })
+            }
+            _ => Err("bit_block_unresolved: expected a decimal bit device".into()),
+        }
+    }
+
+    pub fn word_at(&self, offset: u32) -> Result<Self> {
+        if let Place::MemberWordBlock(keys) = &self.place {
+            let key = keys
+                .get(offset as usize)
+                .ok_or_else(|| format!("block_unresolved: {} at word {offset}", keys[0]))?;
+            return Ok(Self {
+                place: Place::Label(key.clone().into()),
+                code: self.code,
+            });
+        }
+        if let Place::Indirect(pointer, first) = &self.place {
+            let offset = first.checked_add(offset).ok_or("word address overflow")?;
+            return Ok(Self {
+                place: Place::Indirect(pointer.clone(), offset),
+                code: self.code,
+            });
+        }
+        if let Place::Digits((area, number), 16) = &self.place {
+            let first = offset
+                .checked_mul(16)
+                .and_then(|n| number.checked_add(n))
+                .filter(|n| n.checked_add(15).is_some())
+                .ok_or("digit group out of range")?;
+            return Ok(Self {
+                place: Place::Digits((area.clone(), first), 16),
+                code: self.code,
+            });
+        }
+        if let Place::Indexed {
+            base: (area, number),
+            register,
+            word: true,
+        } = &self.place
+        {
+            let address = number.checked_add(offset).ok_or("word address overflow")?;
+            return Ok(Self {
+                place: Place::Indexed {
+                    base: (area.clone(), address),
+                    register: *register,
+                    word: true,
+                },
+                code: self.code,
+            });
+        }
+        if let Place::ArrayWordBlock {
+            label,
+            first,
+            length,
+        } = &self.place
+        {
+            let index = i64::from(*first) + i64::from(offset);
+            if offset >= *length || index > i64::from(i16::MAX) {
+                return Err(format!("block_unresolved: {label} at word {offset}"));
+            }
+            let operand = element_key(label, index as i16);
+            return Ok(Self {
+                place: Place::Label(operand.into()),
+                code: self.code,
+            });
+        }
+        if let Place::Formal(index, base) = self.place {
+            let offset = base
+                .unwrap_or(0)
+                .checked_add(offset)
+                .ok_or("word address overflow")?;
+            return Ok(Self {
+                place: Place::Formal(index, Some(offset)),
+                code: self.code,
+            });
+        }
+        let Place::Word((area, number)) = &self.place else {
+            return Err("unsupported word block: expected a CPU word device".into());
+        };
+        let address = number.checked_add(offset).ok_or("word address overflow")?;
+        Ok(Self {
+            place: Place::Word((area.clone(), address)),
+            code: self.code,
+        })
+    }
+
+    pub fn dword_array_block(
+        raw: &str,
+        code: Code,
+        labels: &gx3sim_ir::LabelShapes,
+    ) -> Result<Option<Self>> {
+        let (label, element) = array_element(raw).map_or((raw, None), |(key, n)| (key, Some(n)));
+        if !scalar_label_id(label) {
+            return Ok(None);
+        }
+        let Some((Some(3 | 5), dims)) = labels.declarations.get(label) else {
+            return Err(format!("block_unresolved: {raw}"));
+        };
+        let shape =
+            WordArray::from_dimensions(dims).ok_or_else(|| format!("block_unresolved: {raw}"))?;
+        let first = element.unwrap_or(shape.first);
+        let offset = u32::try_from(i32::from(first) - i32::from(shape.first))
+            .ok()
+            .filter(|n| *n < shape.length)
+            .ok_or_else(|| format!("block_unresolved: {raw}"))?;
+        Ok(Some(Self {
+            place: Place::ArrayWordBlock {
+                label: label.into(),
+                first,
+                length: shape.length - offset,
+            },
+            code,
+        }))
+    }
+
+    pub fn word_block(
+        raw: &str,
+        type_code: &str,
+        target: bool,
+        labels: &gx3sim_ir::LabelShapes,
+    ) -> Result<Self> {
+        if type_code == "Ar64" {
+            return Err(format!("unsupported word block: {raw} as Ar64"));
+        }
+        let (label, element) =
+            array_element(raw).map_or((raw, None), |(label, i)| (label, Some(i)));
+        if let Some(shape) = WordArray::declared(label, labels) {
+            let first = element.unwrap_or(shape.first);
+            let offset = u32::try_from(i32::from(first) - i32::from(shape.first))
+                .ok()
+                .filter(|offset| *offset < shape.length)
+                .ok_or_else(|| format!("block_unresolved: {raw}"))?;
+            return Ok(Self {
+                place: Place::ArrayWordBlock {
+                    label: label.into(),
+                    first,
+                    length: shape.length - offset,
+                },
+                code: Code::parse(type_code)?,
+            });
+        }
+        if let Some(keys) = member_word_block(raw, labels) {
+            return Ok(Self {
+                place: Place::MemberWordBlock(keys),
+                code: Code::parse(type_code)?,
+            });
+        }
+        let base = Self::for_ld(raw, type_code, target, labels)?;
+        if !matches!(base.place, Place::IndexedElement(_)) {
+            base.word_at(0)?;
+        }
+        Ok(base)
+    }
+
+    pub(crate) fn resolve_word_block(
+        &self,
+        memory: &Memory,
+        count: u16,
+    ) -> Result<std::borrow::Cow<'_, Self>> {
+        if let Place::IndexedElement(element) = &self.place {
+            if count != 0 {
+                let first = element.current_index(memory)?;
+                let remaining = element.count - (i64::from(first) - element.first);
+                if i64::from(count) > remaining
+                    || i32::from(first) + i32::from(count) - 1 > i32::from(i16::MAX)
+                {
+                    return Err(format!("block_unresolved: {} from {first}", element.label));
+                }
+                return Ok(std::borrow::Cow::Owned(Self {
+                    place: Place::ArrayWordBlock {
+                        label: element.label.clone(),
+                        first,
+                        length: u32::from(count),
+                    },
+                    code: self.code,
+                }));
+            }
+        }
+        Ok(std::borrow::Cow::Borrowed(self))
+    }
+}
+
+fn fields(text: &str) -> Option<BTreeMap<&str, &str>> {
+    let mut result = BTreeMap::new();
+    for field in text.split(':') {
+        let (key, value) = field.split_once('=')?;
+        if result.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    Some(result)
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+enum LabelValue {
+    Bytes(Vec<u8>),
+    Scalar(Scalar),
+    Address(#[serde(with = "crate::checkpoint::addresses")] AddressRef),
+    Unknown(UnwrittenValue),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct UnwrittenValue {
+    #[serde(with = "crate::checkpoint::sources")]
+    source: Arc<str>,
+    mask: u64,
+    bits: u64,
+}
+
+impl UnwrittenValue {
+    pub(crate) fn partial(source: String, mask: u64, bits: u64) -> Self {
+        Self {
+            source: source.into(),
+            mask,
+            bits,
+        }
+    }
+
+    pub(crate) fn whole(source: impl Into<Arc<str>>) -> Self {
+        Self {
+            source: source.into(),
+            mask: 0,
+            bits: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TransferValue {
+    Scalar(Scalar),
+    Address(AddressRef),
+    Unknown(UnwrittenValue),
+}
+
+impl TransferValue {
+    pub fn scalar(&self) -> Result<Scalar> {
+        match self {
+            Self::Scalar(v) => Ok(*v),
+            Self::Address(_) => Err("type_mismatch: address used as number".into()),
+            Self::Unknown(v) => Err(format!("indeterminate_value_used: {}", v.source)),
+        }
+    }
+}
+
+impl LabelValue {
+    fn scalar(&self) -> Result<Scalar> {
+        match self {
+            Self::Scalar(value) => Ok(*value),
+            Self::Bytes(_) => Err("type_mismatch: STRING used as number".into()),
+            Self::Address(_) => Err("type_mismatch: address used as number".into()),
+            Self::Unknown(v) => Err(format!("indeterminate_value_used: {}", v.source)),
+        }
+    }
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum StorageKey {
+    Word(Device),
+    Label(LabelRef),
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LibraryDelay {
+    pub start: f64,
+    pub setting: f64,
+    pub paused_at: Option<f64>,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Memory {
+    words: DeviceBank<WordCell>,
+    has_stored_address: bool,
+    pub database: Option<Box<crate::ld::database::Runtime>>,
+    pub sort_runtime: crate::ld::sort::Runtime,
+    bits: DeviceBank<BitCell>,
+    labels: LabelBank,
+    #[serde(skip)]
+    pub(crate) label_device_aliases: BTreeMap<String, Device>,
+    #[serde(skip)]
+    declared_word_arrays: BTreeMap<String, WordArray>,
+    #[serde(skip)]
+    declared_real_arrays: BTreeMap<String, WordArray>,
+    #[serde(skip)]
+    allocated_word_arrays: BTreeMap<String, WordArray>,
+    #[serde(skip)]
+    scalar_storage: BTreeMap<String, Code>,
+    #[serde(skip)]
+    member_locations: BTreeMap<String, (i64, i64)>,
+    #[serde(skip)]
+    member_at: BTreeMap<(String, i64, i64), String>,
+    #[serde(skip)]
+    pub initial_labels: PreparedLabels,
+    timers: BTreeMap<String, Timer>,
+    annunciator_overflow: BTreeSet<u32>,
+    pub stop_requested: bool,
+    pub last_phase: Option<Arg>,
+    pub timer_units_ms: Option<(f64, f64)>,
+    pub long_timer_unit_ms: Option<f64>,
+    pub sfc: crate::ld::sfc::State,
+    #[serde(with = "crate::checkpoint::module_io")]
+    pub(crate) module_io: Option<gx3sim_ir::module_io::Image>,
+    pub library_delays: BTreeMap<String, LibraryDelay>,
+    pub(crate) qdr: Option<(String, u32)>,
+    pub(crate) watchdog_elapsed_ms: u64,
+    pub(crate) standalone_pid: BTreeMap<usize, crate::ld::standalone_pid::History>,
+    #[serde(skip)]
+    pub(crate) redundancy: Option<crate::ld::redundancy::Endpoint>,
+    pub(crate) cpu_pid: [crate::ld::cpu_pid::Bank; 2],
+    pub now_ms: f64,
+    pub(crate) hour_meter: BTreeMap<usize, (Option<f64>, f64)>,
+    pub(crate) pulse_io: crate::ld::pulse_io::Runtime,
+    pub(crate) sequence_clock: crate::ld::sequence_clock::Runtime,
+    pub(crate) service: Option<Box<crate::ld::service::ServiceImage>>,
+    pub(crate) ld_random_seed: Option<u32>,
+    pub clock: Option<CpuClock>,
+    pub units: UnitBuffers,
+    pub skip_operation_errors: bool,
+    #[serde(skip)]
+    pub(crate) skip_zero_only: bool,
+    #[serde(skip)]
+    pub(crate) operation_warnings: crate::OperationWarnings,
+    #[serde(skip)]
+    pub frame: Frame,
+    pub interrupts_enabled: bool,
+    pub control: crate::ld::control::Control,
+    pub scan_number: usize,
+    // False until the first scan starts. A checkpoint restores this from its committed END.
+    #[serde(skip)]
+    pub(crate) first_run_scan: bool,
+    pub scj: BTreeMap<usize, (usize, bool, bool)>,
+    pub send_attempts: usize,
+    #[serde(skip)]
+    functions: FunctionMemory,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Timer {
+    last_ms: Option<f64>,
+    elapsed_ms: f64,
+    current: u32,
+    contact: bool,
+    preset: bool,
+    setting_unknown: bool,
+    counter_on: bool,
+}
+
+impl Memory {
+    pub(crate) fn checkpoint_ready(&self) -> bool {
+        self.redundancy.is_none() && self.frame.is_empty() && self.functions.is_idle()
+    }
+
+    pub(crate) fn install_label_slots(&mut self, slots: LabelSlots) {
+        self.labels.install(slots);
+    }
+
+    pub(crate) fn restore_layout(&mut self, initial: Self) {
+        self.skip_zero_only = initial.skip_zero_only;
+        self.install_label_slots(initial.labels.into_slots());
+        self.label_device_aliases = initial.label_device_aliases;
+        self.declared_word_arrays = initial.declared_word_arrays;
+        self.declared_real_arrays = initial.declared_real_arrays;
+        self.allocated_word_arrays = initial.allocated_word_arrays;
+        self.scalar_storage = initial.scalar_storage;
+        self.member_locations = initial.member_locations;
+        self.member_at = initial.member_at;
+        self.initial_labels = initial.initial_labels;
+    }
+
+    pub fn with_function_scope<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.functions.push_scope();
+        let result = run(self);
+        self.functions.pop_scope();
+        result
+    }
+
+    pub fn call_function(
+        &mut self,
+        layout: &Arc<FunctionLayout>,
+        run: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        self.functions.begin_call(layout);
+        let result = self.with_function_scope(run);
+        self.functions.end_call(result.is_ok());
+        result
+    }
+
+    pub fn load_member_layout(&mut self, labels: &gx3sim_ir::LabelShapes) {
+        for (leaf, shape) in &labels.declarations {
+            if let Some(storage) = scalar_storage(shape) {
+                self.scalar_storage.insert(leaf.clone(), storage);
+            } else if let Some(array) = WordArray::from_shape(shape) {
+                self.declared_word_arrays.insert(leaf.clone(), array);
+            } else if let Some(array) = WordArray::real_from_shape(shape) {
+                self.declared_real_arrays.insert(leaf.clone(), array);
+            }
+        }
+        for (instance, member, register, first) in &labels.member_locations {
+            let key = member_key(instance, member);
+            if let Some(&shape) = self.declared_word_arrays.get(member) {
+                self.allocated_word_arrays.insert(key, shape);
+            } else {
+                self.member_locations.insert(key, (*register, *first));
+            }
+        }
+        for (instance, register, offset, member) in &labels.member_at {
+            self.member_at
+                .insert((instance.clone(), *register, *offset), member.clone());
+        }
+    }
+
+    fn packed_array_elements(&self, key: &LabelRef, code: Code) -> Result<Option<[String; 2]>> {
+        if key.slot().is_none() && code.double() && key.starts_with("A{a=l{id=I{") {
+            if let Some((base, first)) = array_element(key) {
+                if let Some(shape) = self.allocated_word_arrays.get(base) {
+                    let offset = u32::try_from(i32::from(first) - i32::from(shape.first))
+                        .map_err(|_| "block_unresolved")?;
+                    let second = offset
+                        .checked_add(1)
+                        .and_then(|offset| shape.index(offset, Code::Word))
+                        .ok_or_else(|| format!("block_unresolved: {key}"))?;
+                    return Ok(Some([key.to_string(), element_key(base, second)]));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn indexed_arg(&self, base: &Device, register: u32, word: bool, code: Code) -> Result<Arg> {
+        let value = self.read_words("Z", register, false)?.number()? as i16;
+        let address = base
+            .1
+            .checked_add_signed(i32::from(value))
+            .filter(|addr| !code.double() || *addr != u32::MAX)
+            .ok_or("device_out_of_range")?;
+        let key = (base.0.clone(), address);
+        Ok(Arg {
+            place: if word {
+                Place::Word(key)
+            } else {
+                Place::Bit(key)
+            },
+            code,
+        })
+    }
+
+    fn read_words(&self, area: &str, address: u32, double: bool) -> Result<WordValue> {
+        let empty = WordCell::default();
+        if double {
+            address.checked_add(1).ok_or("device_out_of_range")?;
+            let (low, high) = self.words.adjacent(area, address);
+            low.unwrap_or(&empty)
+                .read(Some(high.unwrap_or(&empty)), area, address)
+        } else {
+            self.words
+                .get(area, address)
+                .unwrap_or(&empty)
+                .read(None, area, address)
+        }
+    }
+
+    fn indirect_arg(&self, pointer: &Arg, extra: u32, code: Code) -> Result<Arg> {
+        let address = self.read_address(pointer)?.ok_or("pointer_not_address")?;
+        self.address_target(&address, extra, code)
+    }
+
+    pub fn resolve_word_address(&self, arg: &Arg) -> Result<Arg> {
+        match &arg.place {
+            Place::Indirect(pointer, offset) => self.indirect_arg(pointer, *offset, arg.code),
+            Place::Indexed {
+                base,
+                register,
+                word: true,
+            } => self.indexed_arg(base, *register, true, arg.code),
+            _ => Ok(arg.clone()),
+        }
+    }
+
+    fn address_target(&self, address: &Address, extra: u32, code: Code) -> Result<Arg> {
+        let offset = address
+            .offset
+            .checked_add(i64::from(extra))
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| format!("address_out_of_range: {}+{}", address.base, address.offset))?;
+        let member = member_fields(&address.base);
+        let leaf = member.map_or(address.base.as_str(), |(_, leaf)| leaf);
+        // The declaration locates elements inside a symbolic address. Only
+        // allocated instances also pack wider values into adjacent words.
+        if let Some(shape) = self.declared_word_arrays.get(leaf) {
+            let index = shape
+                .index(offset, code)
+                .ok_or_else(|| format!("address_out_of_range: {}+{offset}", address.base))?;
+            return Ok(Arg {
+                place: Place::Label(element_key(&address.base, index).into()),
+                code,
+            });
+        }
+        if let Some(shape) = self.declared_real_arrays.get(leaf) {
+            let invalid = || format!("address_out_of_range: {}+{offset}", address.base);
+            let index = shape.index(offset / 2, Code::Word).ok_or_else(invalid)?;
+            let element = element_key(&address.base, index);
+            if matches!(code, Code::Word | Code::Signed16 | Code::Unsigned16)
+                && self.member_locations.contains_key(&address.base)
+            {
+                return Ok(Self::scalar_word(
+                    element,
+                    Code::Real32,
+                    (offset % 2) as u8,
+                    code,
+                ));
+            }
+            if !offset.is_multiple_of(2) || code == Code::Real64 {
+                return Err(invalid());
+            }
+            return Ok(Arg {
+                place: Place::Label(element.into()),
+                code,
+            });
+        }
+        if let Some(&storage) = self.scalar_storage.get(leaf) {
+            if let Some((owner, _)) = member.filter(|_| !code.double() && code != Code::Bool) {
+                if let Some(&(register, first)) = self.member_locations.get(&address.base) {
+                    let target = first
+                        .checked_add(i64::from(offset))
+                        .ok_or("address_out_of_range")?;
+                    for within in 0..2u8 {
+                        let Some(start) = target.checked_sub(i64::from(within)) else {
+                            continue;
+                        };
+                        let location = (owner.into(), register, start);
+                        if let Some(next) = self.member_at.get(&location) {
+                            if let Some(&storage) = self.scalar_storage.get(next) {
+                                if within == 0 || storage.double() {
+                                    return Ok(Self::scalar_word(
+                                        member_key(owner, next),
+                                        storage,
+                                        within,
+                                        code,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                } else if offset == 0 || offset == 1 && storage.double() {
+                    return Ok(Self::scalar_word(
+                        address.base.clone(),
+                        storage,
+                        offset as u8,
+                        code,
+                    ));
+                }
+            }
+            if offset == 0 && (!code.double() || storage.double()) {
+                return Ok(Arg {
+                    place: Place::Label(address.base.clone().into()),
+                    code,
+                });
+            }
+            return Err(format!("address_out_of_range: {}+{offset}", address.base));
+        }
+        let mut start = Arg::parse(&address.base, "A16", false)?;
+        start.code = code;
+        start.word_at(offset)
+    }
+
+    fn scalar_word(member: String, storage: Code, within: u8, code: Code) -> Arg {
+        let place = if storage.double() {
+            Place::MemberWord {
+                member,
+                storage,
+                shift: within * 16,
+            }
+        } else {
+            Place::Label(member.into())
+        };
+        Arg { place, code }
+    }
+
+    pub fn validate_word_block(&self, base: &Arg, count: u32) -> Result<()> {
+        base.check_member_count(count)?;
+        if let Place::Indirect(pointer, first) = &base.place {
+            let address = self.read_address(pointer)?.ok_or("pointer_not_address")?;
+            for offset in 0..count {
+                let offset = first.checked_add(offset).ok_or("address_out_of_range")?;
+                self.address_target(&address, offset, Code::Word)?;
+            }
+        } else if count != 0 {
+            base.word_at(count - 1)?;
+        }
+        Ok(())
+    }
+
+    pub fn block_word_arg(&self, base: &Arg, offset: u32) -> Result<Arg> {
+        let word = base.word_at(offset)?;
+        if let Place::Indirect(pointer, offset) = &word.place {
+            return self.indirect_arg(pointer, *offset, Code::Word);
+        }
+        Ok(word)
+    }
+
+    pub fn block_real_arg(&self, base: &Arg, offset: u32) -> Result<Arg> {
+        let mut word = self.block_word_arg(base, offset)?;
+        word.code = Code::Real32;
+        Ok(word)
+    }
+
+    pub fn block_unsigned32_arg(&self, base: &Arg, offset: u32) -> Result<Arg> {
+        let mut word = self.block_word_arg(base, offset)?;
+        word.code = Code::Unsigned32;
+        Ok(word)
+    }
+
+    pub fn same_storage_cells(&self, left: &[Arg], right: &[Arg]) -> Result<bool> {
+        if left.len() != right.len() {
+            return Ok(false);
+        }
+        for (a, b) in left.iter().zip(right) {
+            match (self.storage_key(a)?, self.storage_key(b)?) {
+                (Some(a), Some(b)) if a == b => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn validate_disjoint_words(&self, left: &[Arg], right: &[Arg]) -> Result<()> {
+        let mut occupied = BTreeSet::new();
+        for word in left {
+            if let Some(key) = self.storage_key(word)? {
+                occupied.insert(key);
+            }
+        }
+        for word in right {
+            if let Some(key) = self.storage_key(word)? {
+                if occupied.contains(&key) {
+                    return Err(format!("block_overlap: 2821H: {word:?}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_disjoint_bits(
+        &self,
+        left: &Arg,
+        left_count: u32,
+        right: &Arg,
+        right_count: u32,
+    ) -> Result<()> {
+        if let (Place::Bit((left_area, start)), Place::Bit((right_area, end))) =
+            (&left.place, &right.place)
+        {
+            if left_area == right_area
+                && (*start as u64) < *end as u64 + right_count as u64
+                && (*end as u64) < *start as u64 + left_count as u64
+            {
+                return Err("block_overlap: 2821H: bit spans overlap".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_block_real(&self, base: &Arg, offset: u32) -> Result<Real32> {
+        self.read(&self.block_real_arg(base, offset)?)?.real()
+    }
+
+    /// Find INH eight words before a real-valued process tag MV.
+    pub fn upper_tracking_flag(&self, mv: &Arg) -> Result<(Arg, Scalar)> {
+        let target = (|| {
+            let resolved = match &mv.place {
+                Place::Indirect(pointer, offset) => {
+                    self.indirect_arg(pointer, *offset, Code::Real32)?
+                }
+                _ => mv.clone(),
+            };
+            let place = match self.storage_key(&resolved)? {
+                Some(StorageKey::Word((area, n))) => {
+                    Place::Word((area, n.checked_sub(8).ok_or("address_out_of_range")?))
+                }
+                Some(StorageKey::Label(member)) => {
+                    let (owner, _) = member_fields(&member).ok_or("unallocated upper loop")?;
+                    let &(register, mv_location) = self
+                        .member_locations
+                        .get(&*member)
+                        .ok_or("unallocated upper loop")?;
+                    let location = (
+                        owner.into(),
+                        register,
+                        mv_location.checked_sub(8).ok_or("address_out_of_range")?,
+                    );
+                    let leaf = self
+                        .member_at
+                        .get(&location)
+                        .ok_or("unallocated upper loop")?;
+                    Place::Label(member_key(owner, leaf).into())
+                }
+                None => return Err(String::from("unsupported upper-loop address")),
+            };
+            Ok(Arg {
+                place,
+                code: Code::Word,
+            })
+        })()
+        .map_err(|reason| format!("process_tracking_upper_loop: {reason}"))?;
+        let flags = self.read(&target)?.integer()? | 1 << 13;
+        Ok((target, Scalar::Int(flags)))
+    }
+
+    fn device_alias(&self, arg: &Arg) -> Result<Option<Arg>> {
+        let Place::Label(raw) = &arg.place else {
+            return Ok(None);
+        };
+        match raw.binding.as_deref() {
+            Some(LabelBinding::Scalar { .. }) => return Ok(None),
+            Some(LabelBinding::Alias { device, storage }) => {
+                let id = raw
+                    .strip_prefix("l{id=")
+                    .and_then(|s| s.strip_suffix('}'))
+                    .unwrap_or(raw);
+                let place = alias_place(id, device, arg.code, *storage)?;
+                return Ok(Some(Arg {
+                    place,
+                    code: arg.code,
+                }));
+            }
+            None => {}
+        }
+        let key = raw
+            .strip_prefix("l{id=")
+            .and_then(|key| key.strip_suffix('}'))
+            .unwrap_or(raw);
+        let Some(device) = assigned_device(&self.label_device_aliases, key) else {
+            return Ok(None);
+        };
+        let storage = self.scalar_storage.get(structure_member(key).unwrap_or(key)).copied();
+        let place = alias_place(key, device, arg.code, storage)?;
+        Ok(Some(Arg {
+            place,
+            code: arg.code,
+        }))
+    }
+
+    fn word_bit_key(&self, word: &Arg, bit: u8) -> Result<Option<StorageKey>> {
+        let key = self.storage_key(word)?;
+        // Label bit selectors allow 32 bits, while a device word holds 16.
+        if bit >= 16 && matches!(key, Some(StorageKey::Word(_))) {
+            return Err(format!("word_bit_out_of_range: {bit}"));
+        }
+        Ok(key)
+    }
+
+    fn storage_key(&self, arg: &Arg) -> Result<Option<StorageKey>> {
+        if let Some(device) = self.device_alias(arg)? {
+            return self.storage_key(&device);
+        }
+        Ok(match &arg.place {
+            Place::Word(key) => Some(StorageKey::Word(key.clone())),
+            Place::Label(key) => Some(StorageKey::Label(key.clone())),
+            Place::IndexedElement(element) => {
+                self.storage_key(&element.resolve(self, arg.code)?)?
+            }
+            Place::Indexed {
+                base,
+                register,
+                word: true,
+            } => self.storage_key(&self.indexed_arg(base, *register, true, arg.code)?)?,
+            Place::Indirect(pointer, offset) => {
+                self.storage_key(&self.indirect_arg(pointer, *offset, arg.code)?)?
+            }
+            Place::Formal(index, offset) => {
+                self.storage_key(&self.actual(*index, arg.code, *offset)?)?
+            }
+            _ => None,
+        })
+    }
+
+    pub fn read_address(&self, arg: &Arg) -> Result<Option<AddressRef>> {
+        if !self.has_stored_address
+            || !matches!(arg.code, Code::Double | Code::Unsigned32 | Code::Signed32)
+        {
+            return Ok(None);
+        }
+        match self.storage_key(arg)? {
+            Some(StorageKey::Word((area, address))) => {
+                match self.read_words(&area, address, true)? {
+                    WordValue::Address(address) => Ok(Some(address)),
+                    WordValue::Number(_) => Ok(None),
+                }
+            }
+            Some(StorageKey::Label(key)) => match self.labels.get(&key) {
+                Some((LabelValue::Address(address), _)) => {
+                    self.functions.read(&key, arg.code.read_mask())?;
+                    Ok(Some(Arc::clone(address)))
+                }
+                _ => Ok(None),
+            },
+            None => Ok(None),
+        }
+    }
+
+    pub fn write_address(&mut self, arg: &Arg, address: &AddressRef) -> Result<()> {
+        if !matches!(arg.code, Code::Double | Code::Unsigned32 | Code::Signed32) {
+            return Err("address_target_unsupported".into());
+        }
+        match self.storage_key(arg)? {
+            Some(StorageKey::Word(key)) => {
+                let next = key.1.checked_add(1).ok_or("device_out_of_range")?;
+                let [low, high] = WordCell::address_words(address);
+                self.words.insert(&key.0, next, high);
+                self.words.insert(&key.0, key.1, low);
+            }
+            Some(StorageKey::Label(key))
+                if self.packed_array_elements(&key, arg.code)?.is_none() =>
+            {
+                self.functions.write(&key, u64::MAX);
+                self.labels.insert(
+                    &key,
+                    (LabelValue::Address(Arc::clone(address)), Some(arg.code)),
+                );
+            }
+            _ => return Err("address_target_unsupported".into()),
+        }
+        self.has_stored_address = true;
+        Ok(())
+    }
+
+    pub fn store_address(&mut self, arg: &Arg, address: Address) -> Result<()> {
+        self.write_address(arg, &Arc::new(address))
+    }
+
+    pub fn transfer(&mut self, source: &Arg, dest: &Arg) -> Result<()> {
+        if let Some(address) = self.read_address(source)? {
+            return self.write_address(dest, &address);
+        }
+        self.write(dest, self.read(source)?)
+    }
+
+    pub(crate) fn skip_operation_error(
+        &mut self,
+        error: &str,
+        describe: impl FnOnce() -> String,
+    ) -> bool {
+        if !self.skip_operation_errors {
+            return false;
+        }
+        // Nested FB calls prefix an instruction location to the error.
+        let Some(code) = error.split(": ").find_map(|kind| {
+            Some(match kind {
+                "division_by_zero" | "process_division_by_zero" => 0x3400,
+                "gray_code_out_of_range"
+                | "cpu_conversion_out_of_range"
+                | "cpu_bcd_conversion_range" => 0x3401,
+                "cpu_real_operand_invalid" => 0x3402,
+                "cpu_real_result_overflow" => 0x3403,
+                "cpu_real_domain"
+                | "cpu_bcd_operand_invalid"
+                | "shift_block_range"
+                | "band_bounds_inverted" => 0x3405,
+                _ => return None,
+            })
+        }) else {
+            return false;
+        };
+        if self.skip_zero_only && code != 0x3400 {
+            return false;
+        }
+        self.bits.insert("SM", 0, true.into());
+        self.bits.insert("SM", 1, true.into());
+        self.words.insert("SD", 0, code.into());
+        self.operation_warnings.count = self.operation_warnings.count.saturating_add(1);
+        if self.operation_warnings.first.is_none() {
+            self.operation_warnings.first = Some(describe());
+        }
+        true
+    }
+
+    pub fn tick_clock(&mut self, elapsed_ms: f64) -> Result<()> {
+        self.clock
+            .as_mut()
+            .ok_or("clock_unavailable")?
+            .tick(elapsed_ms)
+    }
+
+    pub fn clock_fields(&self) -> Result<[i32; 7]> {
+        self.clock
+            .as_ref()
+            .map(CpuClock::read)
+            .ok_or_else(|| "clock_unavailable".into())
+    }
+
+    pub fn clock_milliseconds(&self) -> Result<i64> {
+        self.clock
+            .as_ref()
+            .map(CpuClock::milliseconds)
+            .ok_or_else(|| "clock_unavailable".into())
+    }
+
+    pub fn timing_image(&self, timer: &str) -> (u32, bool, bool) {
+        self.timers
+            .get(timer)
+            .map(|s| (s.current, s.contact, s.counter_on))
+            .unwrap_or_default()
+    }
+
+    pub fn set_timing_image(&mut self, timer: &str, current: u32, contact: bool, coil: bool) {
+        let state = self.timers.entry(timer.into()).or_default();
+        state.current = current;
+        state.contact = contact;
+        state.counter_on = coil;
+    }
+
+    pub(crate) fn apply_end_devices(&mut self) -> Result<()> {
+        crate::ld::sequence_clock::Runtime::finish(self)?;
+        crate::ld::service::ServiceImage::finish(self)?;
+        crate::ld::database::Runtime::finish(self)?;
+        crate::ld::sort::Runtime::finish(self)
+    }
+
+    pub fn clock_transfer(&mut self, read: bool, words: &[Arg; 7]) -> Result<()> {
+        if read {
+            let values = self.clock.as_ref().ok_or("clock_unavailable")?.read();
+            for (word, value) in words.iter().zip(values) {
+                self.write(word, Scalar::Int(i64::from(value)))?;
+            }
+        } else {
+            let mut values = [0; 7];
+            for (word, value) in words.iter().zip(&mut values) {
+                *value = self.read(word)?.integer()? as i32;
+            }
+            self.clock
+                .as_mut()
+                .ok_or("clock_unavailable")?
+                .write(values)?;
+        }
+        Ok(())
+    }
+
+    pub fn timer_coil(
+        &mut self,
+        raw: &str,
+        kind: TimedDevice,
+        on: bool,
+        setting: i64,
+        high: bool,
+    ) -> Result<(u32, bool)> {
+        self.timer_coil_initial(raw, kind, on, setting, high, (None, 0))
+    }
+
+    pub fn timer_coil_initial(
+        &mut self,
+        raw: &str,
+        kind: TimedDevice,
+        on: bool,
+        setting: i64,
+        high: bool,
+        initialization: (Option<f64>, i64),
+    ) -> Result<(u32, bool)> {
+        let (fixed_unit, initial) = initialization;
+        if kind.counter() && initial > 0 && !self.timers.contains_key(raw) {
+            self.timers.entry(raw.to_owned()).or_default().current = initial as u32;
+        }
+        if (kind.counter() || kind.long()) && high {
+            return Err(format!("high_speed_not_timer: {raw}"));
+        }
+        if !(0..=if kind.long() {
+            i64::from(u32::MAX)
+        } else {
+            32767
+        })
+            .contains(&setting)
+        {
+            return Err(format!("timer_setting_range: {setting}"));
+        }
+        if kind.counter() {
+            let setting = setting.max(1) as u32;
+            let state = self.timers.entry(raw.to_owned()).or_default();
+            if on && !state.counter_on && state.current < setting {
+                state.current += 1;
+            }
+            state.counter_on = on;
+            state.contact = state.current >= setting;
+            return Ok((state.current, state.contact));
+        }
+        if !on && !kind.retained() {
+            self.timers.remove(raw);
+            return Ok((0, false));
+        }
+        let state = self.timers.entry(raw.to_owned()).or_default();
+        if !on && !state.counter_on {
+            return Ok((state.current, state.contact));
+        }
+        let unit_ms = if fixed_unit.is_some() {
+            fixed_unit
+        } else if kind.long() {
+            self.long_timer_unit_ms
+                .filter(|v| (0.001..=1000.0).contains(v))
+        } else {
+            self.timer_units_ms
+                .map(|(lo, hi)| if high { hi } else { lo })
+        }
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| format!("timer_unit_unknown: {raw}"))?;
+        if let Some(previous) = state.last_ms.filter(|_| state.counter_on) {
+            state.elapsed_ms += self.now_ms - previous;
+        } else if state.preset {
+            state.elapsed_ms = f64::from(state.current) * unit_ms;
+        } else if !kind.retained() || state.last_ms.is_none() {
+            state.elapsed_ms = initial.max(0) as f64 * unit_ms;
+        }
+        state.counter_on = on;
+        state.last_ms = Some(self.now_ms);
+        state.preset = false;
+        // Recover the integral quotient from the floating-point remainder. This
+        // preserves Python's elapsed_ms // unit_ms at fractional unit boundaries.
+        let ticks = if high || kind.long() {
+            ((state.elapsed_ms * 1000.0).round_ties_even() / (unit_ms * 1000.0).round_ties_even())
+                .floor()
+        } else {
+            ((state.elapsed_ms - state.elapsed_ms % unit_ms) / unit_ms).round()
+        };
+        state.current = ticks.min(setting as f64) as u32;
+        state.contact = state.current as i64 >= setting;
+        Ok((state.current, state.contact))
+    }
+
+    pub fn load_cells(&mut self, state: &gx3sim_ir::InitialState) -> Result<()> {
+        // The IR loader has validated the device areas and run bounds. A numeric
+        // address here is already decoded, including for hexadecimal device areas.
+        fn load<T: Copy, Cell: From<T> + Clone>(
+            table: &mut DeviceBank<Cell>,
+            runs: &[gx3sim_ir::Run<T>],
+        ) -> Result<()> {
+            for (area, start, values) in runs {
+                for (offset, value) in values.iter().enumerate() {
+                    let address = u32::try_from(offset)
+                        .ok()
+                        .and_then(|n| start.checked_add(n))
+                        .ok_or("initial memory address overflow")?;
+                    table.insert(area, address, (*value).into());
+                }
+            }
+            Ok(())
+        }
+        load(&mut self.words, &state.words)?;
+        load(&mut self.bits, &state.bits)
+    }
+
+    pub(crate) fn retain_latched_devices(
+        &mut self,
+        previous: &Self,
+        ranges: &[gx3sim_ir::LatchRange],
+    ) {
+        let retained = |area, address| {
+            ranges.iter().any(|range| {
+                range.area == area && range.start <= address && u64::from(address) < range.end
+            })
+        };
+        for ((area, address), value) in previous.bits.iter() {
+            if retained(area, address) {
+                self.bits.insert(area, address, value.clone());
+            }
+        }
+        for ((area, address), value) in previous.words.iter() {
+            if retained(area, address) {
+                self.words.insert(area, address, value.clone());
+            }
+        }
+        self.has_stored_address |= previous.has_stored_address;
+    }
+
+    pub fn load_timer_presets(&mut self, state: &gx3sim_ir::InitialState) -> Result<()> {
+        use gx3sim_ir::TimerSetting;
+
+        for (raw, current, setting) in &state.timers {
+            let setting = match setting {
+                Some(TimerSetting::Constant(value)) => Some(*value),
+                Some(TimerSetting::Operand(raw, code)) => {
+                    let arg = Arg::parse(raw, code, false)?;
+                    match self.read(&arg)? {
+                        Scalar::Int(value) => Some(value),
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
+            self.timers.insert(
+                raw.clone(),
+                Timer {
+                    current: u32::from(*current),
+                    contact: setting.is_some_and(|v| i64::from(*current) >= v.max(0)),
+                    preset: true,
+                    setting_unknown: setting.is_none(),
+                    ..Timer::default()
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn actual(&self, index: usize, code: Code, offset: Option<u32>) -> Result<Arg> {
+        let arg = self
+            .frame
+            .get(index)
+            .ok_or_else(|| format!("function_device_unbound: {index}"))?
+            .operand(code)?;
+        match offset {
+            Some(n) => arg.word_at(n),
+            None => Ok(arg.clone()),
+        }
+    }
+
+    pub fn stop_cpu(&mut self) {
+        self.stop_requested = true;
+        self.bits.fill_existing("Y", false.into());
+    }
+
+    pub fn output_bit(&mut self, arg: &Arg, on: bool, reset: bool) -> Result<()> {
+        let Place::Bit((area, number)) = &arg.place else {
+            return self.write(arg, Scalar::Bool(on));
+        };
+        if area != "F" {
+            return self.write(arg, Scalar::Bool(on));
+        }
+        let previous = self.read(arg)?.bit()?;
+        self.write(arg, Scalar::Bool(on))?;
+        if !on {
+            self.annunciator_overflow.remove(number);
+        }
+        if !reset && (!on || previous) {
+            return Ok(());
+        }
+        let sd = |index| Arg::parse(&format!("SD{index}"), "A16", false);
+        let count = self.read(&sd(63)?)?.integer()?;
+        if !(0..=16).contains(&count) {
+            return Err(format!("annunciator_table_count: {count}"));
+        }
+        let mut numbers = (0..count)
+            .map(|i| Ok(self.read(&sd(64 + i)?)?.integer()? as u32))
+            .collect::<Result<Vec<_>>>()?;
+        if reset {
+            let Some(index) = numbers.iter().position(|n| n == number) else {
+                return Ok(());
+            };
+            numbers.remove(index);
+            if let Some(replacement) = self.annunciator_overflow.pop_first() {
+                numbers.push(replacement);
+            }
+        } else if numbers.contains(number) {
+            return Ok(());
+        } else if count == 16 {
+            self.annunciator_overflow.insert(*number);
+            return Ok(());
+        } else {
+            numbers.push(*number);
+        }
+        for i in 0..numbers.len().max(count as usize) {
+            self.write(
+                &sd(64 + i as i64)?,
+                Scalar::Int(i64::from(*numbers.get(i).unwrap_or(&0))),
+            )?;
+        }
+        self.write(
+            &sd(62)?,
+            Scalar::Int(i64::from(*numbers.first().unwrap_or(&0))),
+        )?;
+        self.write(&sd(63)?, Scalar::Int(numbers.len() as i64))?;
+        self.write(
+            &Arg::parse("SM62", "Abl", true)?,
+            Scalar::Bool(!numbers.is_empty()),
+        )
+    }
+
+    pub fn sequence_bit(&mut self, arg: &Arg, direct: bool) -> Result<()> {
+        match &arg.place {
+            Place::Bit((area, _)) if direct && area == "DY" => {
+                self.write(arg, Scalar::Bool(true))?;
+                self.write(arg, Scalar::Bool(false))
+            }
+            Place::Bit((area, n)) if !direct && *n > 0 => {
+                let source = Arg {
+                    place: Place::Bit((area.clone(), n - 1)),
+                    code: Code::Bool,
+                };
+                self.write(arg, self.read(&source)?)?;
+                self.write(&source, Scalar::Bool(false))
+            }
+            _ => Err(if direct {
+                "direct_output_unresolved"
+            } else {
+                "bit_predecessor_unresolved"
+            }
+            .into()),
+        }
+    }
+
+    pub fn reset_annunciator(&mut self) -> Result<()> {
+        if self.read(&Arg::parse("SM62", "Abl", false)?)?.bit()? {
+            self.annunciator_overflow.clear();
+            for n in 62..80 {
+                self.words.insert("SD", n, WordCell::default());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read(&self, arg: &Arg) -> Result<Scalar> {
+        if let Some(device) = self.device_alias(arg)? {
+            return self.read(&device);
+        }
+        let value = match &arg.place {
+            Place::IndexedElement(element) => return self.read(&element.resolve(self, arg.code)?),
+            Place::Indexed {
+                base,
+                register,
+                word,
+            } => {
+                return self.read(&self.indexed_arg(base, *register, *word, arg.code)?);
+            }
+            Place::Indirect(pointer, offset) => {
+                return self.read(&self.indirect_arg(pointer, *offset, arg.code)?);
+            }
+            Place::ArrayWordBlock { label, .. } => {
+                return Err(format!("block_requires_element: {label}"));
+            }
+            Place::MemberWordBlock(keys) => {
+                return Err(format!("block_requires_element: {}", keys[0]));
+            }
+            Place::Formal(index, offset) => {
+                return self.read(&self.actual(*index, arg.code, *offset)?);
+            }
+            Place::Constant(value) => *value,
+            Place::Buffer(buffer) => {
+                let value = buffer.read(self, arg.code.double())?;
+                if arg.code == Code::Real32 {
+                    Scalar::Float(Real32::from_bits(value.integer()? as u32)?)
+                } else {
+                    value
+                }
+            }
+            Place::Bit(key) => Scalar::Bool(device_bit(
+                &self.bits,
+                key,
+                self.now_ms,
+                self.first_run_scan,
+            )?),
+            Place::WordBit(word, bit) => match self.word_bit_key(word, *bit)? {
+                Some(StorageKey::Word(key)) => {
+                    let empty = WordCell::default();
+                    let cell = self.words.get(&key.0, key.1).unwrap_or(&empty);
+                    Scalar::Bool(cell.read_bit(*bit, &key.0, key.1)?)
+                }
+                Some(StorageKey::Label(key)) => {
+                    self.functions.read(&key, 1 << bit)?;
+                    if let Some((LabelValue::Unknown(value), _)) = self.labels.get(&key) {
+                        if value.mask & (1 << bit) != 0 {
+                            return Ok(Scalar::Bool(value.bits & (1 << bit) != 0));
+                        }
+                    }
+                    let value = self
+                        .labels
+                        .get(&key)
+                        .map_or(Ok(Scalar::Int(0)), |cell| cell.0.scalar())?;
+                    Scalar::Bool((value.integer()? >> bit) & 1 != 0)
+                }
+                None => Scalar::Bool((self.read(word)?.integer()? >> bit) & 1 != 0),
+            },
+            Place::Digits((area, address), width) => {
+                let mut value = 0;
+                for bit in 0..*width {
+                    let part = Arg {
+                        place: Place::Bit((area.clone(), address + u32::from(bit))),
+                        code: Code::Bool,
+                    };
+                    value |= i64::from(self.read(&part)?.bit()?) << bit;
+                }
+                Scalar::Int(value)
+            }
+            Place::Word((area, address)) if arg.code == Code::Real64 => {
+                let mut bits = 0u64;
+                for index in 0..4 {
+                    let word = self
+                        .read_words(
+                            area,
+                            address.checked_add(index).ok_or("device_out_of_range")?,
+                            false,
+                        )?
+                        .number()?;
+                    bits |= u64::from(word) << (index * 16);
+                }
+                Scalar::LongReal(f64::from_bits(bits))
+            }
+            Place::Word((area, address)) => {
+                let value = self
+                    .read_words(area, *address, arg.code.double())?
+                    .number()?;
+                if arg.code == Code::Real32 {
+                    Scalar::Float(Real32::from_bits(value)?)
+                } else {
+                    Scalar::Int(i64::from(value))
+                }
+            }
+            Place::MemberWord {
+                member,
+                storage,
+                shift,
+            } => {
+                let full = Arg {
+                    place: Place::Label(member.clone().into()),
+                    code: *storage,
+                };
+                let pattern = self.read(&full)?.word_pattern()?;
+                Scalar::Int((pattern >> shift) & 0xffff)
+            }
+            Place::Label(key) => {
+                if let Some([low, high]) = self.packed_array_elements(key, arg.code)? {
+                    let word = |key: String| {
+                        self.read(&Arg {
+                            place: Place::Label(key.into()),
+                            code: Code::Word,
+                        })?
+                        .integer()
+                    };
+                    let value = word(low)? | (word(high)? << 16);
+                    if arg.code == Code::Real32 {
+                        Scalar::Float(Real32::from_bits(value as u32)?)
+                    } else {
+                        Scalar::Int(value)
+                    }
+                } else {
+                    self.functions.read(key, arg.code.read_mask())?;
+                    match self
+                        .labels
+                        .get(key)
+                        .map(|cell| cell.0.scalar())
+                        .transpose()?
+                    {
+                        Some(Scalar::Float(value))
+                            if matches!(
+                                arg.code,
+                                Code::Double | Code::Unsigned32 | Code::Signed32
+                            ) =>
+                        {
+                            Scalar::Int(i64::from(value.bits()))
+                        }
+                        Some(value) => value,
+                        None => match key.binding.as_deref() {
+                            Some(LabelBinding::Scalar { code, initial, .. })
+                                if *code == arg.code =>
+                            {
+                                *initial
+                            }
+                            _ => self
+                                .initial_labels
+                                .resolve(key, arg.code)
+                                .unwrap_or(Scalar::Int(0)),
+                        },
+                    }
+                }
+            }
+            Place::Timer(raw, _) => {
+                let state = self.timers.get(raw);
+                if arg.code == Code::Bool {
+                    if state.is_some_and(|s| s.preset && s.setting_unknown) {
+                        return Err(format!(
+                            "indeterminate_value_used: timer_contact_unset:{raw}"
+                        ));
+                    }
+                    Scalar::Bool(state.is_some_and(|s| s.contact))
+                } else {
+                    Scalar::Int(state.map_or(0, |s| i64::from(s.current)))
+                }
+            }
+        };
+        arg.code.normalize(value)
+    }
+
+    /// A plain transfer can carry an unwritten FC output or one of its bits.
+    /// Arithmetic and conditions require a scalar and use read().
+    pub fn read_transfer(&self, arg: &Arg) -> Result<TransferValue> {
+        if let Some(device) = self.device_alias(arg)? {
+            return self.read_transfer(&device);
+        }
+        match &arg.place {
+            Place::Bit(key) if system_relay(&key.0, key.1).is_none() => {
+                if let Some(BitCell::Unknown(source)) = self.bits.get(&key.0, key.1) {
+                    return Ok(TransferValue::Unknown(UnwrittenValue::whole(
+                        source.clone(),
+                    )));
+                }
+            }
+            Place::IndexedElement(element) => {
+                return self.read_transfer(&element.resolve(self, arg.code)?);
+            }
+            Place::Indexed {
+                base,
+                register,
+                word,
+            } => {
+                return self.read_transfer(&self.indexed_arg(base, *register, *word, arg.code)?);
+            }
+            Place::Indirect(pointer, offset) => {
+                return self.read_transfer(&self.indirect_arg(pointer, *offset, arg.code)?);
+            }
+            Place::MemberWord {
+                member,
+                storage: Code::Double,
+                shift,
+            } => {
+                let whole = Arg {
+                    place: Place::Label(member.clone().into()),
+                    code: Code::Double,
+                };
+                if let TransferValue::Unknown(mut value) = self.read_transfer(&whole)? {
+                    value.mask = (value.mask >> shift) & u64::from(u16::MAX);
+                    value.bits = (value.bits >> shift) & value.mask;
+                    return Ok(if value.mask == u64::from(u16::MAX) {
+                        TransferValue::Scalar(Scalar::Int(value.bits as i64))
+                    } else {
+                        TransferValue::Unknown(value)
+                    });
+                }
+            }
+            _ => {}
+        }
+        if let Place::WordBit(base, bit) = &arg.place {
+            if let Some(StorageKey::Label(key)) = self.word_bit_key(base, *bit)? {
+                let flag = 1 << bit;
+                if self.functions.unwritten(&key, flag).is_some() {
+                    let source = format!("M{{b=l{{id={key}}}:m=c{{s=Dots:v={bit}}}}}");
+                    return Ok(TransferValue::Unknown(UnwrittenValue::whole(source)));
+                }
+                if let Some((LabelValue::Unknown(value), _)) = self.labels.get(&key) {
+                    if value.mask == 0 {
+                        return Ok(TransferValue::Unknown(value.clone()));
+                    }
+                    if value.mask & flag == 0 {
+                        return Ok(TransferValue::Unknown(UnwrittenValue::whole(format!(
+                            "{}.{bit:X}",
+                            value.source
+                        ))));
+                    }
+                    return Ok(TransferValue::Scalar(Scalar::Bool(value.bits & flag != 0)));
+                }
+            }
+        }
+        if let Place::Label(key) = &arg.place {
+            if let Some(mask) = self.functions.unwritten(key, arg.code.read_mask()) {
+                let mask = if key.starts_with("_lid/")
+                    && matches!(
+                        arg.code,
+                        Code::Word
+                            | Code::Double
+                            | Code::Signed16
+                            | Code::Signed32
+                            | Code::Unsigned16
+                            | Code::Unsigned32
+                    ) {
+                    mask
+                } else {
+                    0
+                };
+                let bits = if mask == 0 {
+                    0
+                } else {
+                    let stored = self.labels.get(key).ok_or("missing written FC bits")?;
+                    stored.0.scalar()?.integer()? as u64 & mask
+                };
+                return Ok(TransferValue::Unknown(UnwrittenValue {
+                    source: Arc::from(&**key),
+                    mask,
+                    bits,
+                }));
+            }
+            if let Some((LabelValue::Unknown(value), _)) = self.labels.get(key) {
+                return Ok(TransferValue::Unknown(value.clone()));
+            }
+        }
+        if let Place::Word(key) = &arg.place {
+            let count = if arg.code == Code::Real64 {
+                4
+            } else if arg.code.double() {
+                2
+            } else {
+                1
+            };
+            for offset in 0..count {
+                if let Some(WordCell::UnknownPiece { source, .. }) = self.words.get(
+                    &key.0,
+                    key.1.checked_add(offset).ok_or("device_index_overflow")?,
+                ) {
+                    return Ok(TransferValue::Unknown(UnwrittenValue::whole(
+                        source.clone(),
+                    )));
+                }
+            }
+            if !arg.code.double() {
+                if let Some(WordCell::PartialOutput { source, mask, bits }) =
+                    self.words.get(&key.0, key.1)
+                {
+                    return Ok(TransferValue::Unknown(UnwrittenValue {
+                        source: source.clone(),
+                        mask: u64::from(*mask),
+                        bits: u64::from(*bits),
+                    }));
+                }
+            }
+        }
+        if let Some(address) = self.read_address(arg)? {
+            return Ok(TransferValue::Address(address));
+        }
+        Ok(TransferValue::Scalar(self.read(arg)?))
+    }
+
+    pub fn write_transfer(&mut self, arg: &Arg, value: TransferValue) -> Result<()> {
+        if let Some(device) = self.device_alias(arg)? {
+            return self.write_transfer(&device, value);
+        }
+        let value = match value {
+            TransferValue::Scalar(value) => return self.write(arg, value),
+            TransferValue::Address(address) => return self.write_address(arg, &address),
+            TransferValue::Unknown(value) => value,
+        };
+        crate::fc_trace::observe_circuit_write(
+            self,
+            || arg.trace_target(),
+            |mem| crate::fc_trace::Reading::new(0, Some(arg.code), mem.read(arg)),
+            |mem| mem.write_unknown(arg, value),
+        )
+    }
+
+    fn write_unknown(&mut self, arg: &Arg, value: UnwrittenValue) -> Result<()> {
+        match &arg.place {
+            Place::Bit(key) if system_relay(&key.0, key.1).is_none() && value.mask == 0 => {
+                self.bits
+                    .insert(&key.0, key.1, BitCell::Unknown(value.source));
+            }
+            Place::IndexedElement(element) => {
+                return self.write_transfer(
+                    &element.resolve(self, arg.code)?,
+                    TransferValue::Unknown(value),
+                );
+            }
+            Place::Indexed {
+                base,
+                register,
+                word,
+            } => {
+                return self.write_transfer(
+                    &self.indexed_arg(base, *register, *word, arg.code)?,
+                    TransferValue::Unknown(value),
+                );
+            }
+            Place::Indirect(pointer, offset) => {
+                return self.write_transfer(
+                    &self.indirect_arg(pointer, *offset, arg.code)?,
+                    TransferValue::Unknown(value),
+                );
+            }
+            Place::Label(key) => {
+                self.functions.write(key, u64::MAX);
+                self.labels
+                    .insert(key, (LabelValue::Unknown(value), Some(arg.code)));
+            }
+            Place::Word((area, address)) if value.mask == 0 => {
+                let count: u8 = if arg.code == Code::Real64 {
+                    4
+                } else if arg.code.double() {
+                    2
+                } else {
+                    1
+                };
+                address
+                    .checked_add(u32::from(count) - 1)
+                    .ok_or("device_index_overflow")?;
+                for index in 0..count {
+                    self.words.insert(
+                        area,
+                        address + u32::from(index),
+                        WordCell::UnknownPiece {
+                            source: value.source.clone(),
+                            index,
+                            count,
+                        },
+                    );
+                }
+            }
+            Place::Word(key)
+                if matches!(arg.code, Code::Word | Code::Signed16 | Code::Unsigned16) =>
+            {
+                self.words.insert(
+                    &key.0,
+                    key.1,
+                    WordCell::PartialOutput {
+                        source: value.source,
+                        mask: value.mask as u16,
+                        bits: value.bits as u16,
+                    },
+                );
+            }
+            _ => {
+                return Err(format!(
+                    "indeterminate_transfer_unobserved: {}",
+                    value.source
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write(&mut self, arg: &Arg, value: Scalar) -> Result<()> {
+        if let Some(device) = self.device_alias(arg)? {
+            return self.write(&device, value);
+        }
+        let normalized = arg.code.normalize(value)?;
+        match &arg.place {
+            Place::IndexedElement(element) => {
+                return self.write(&element.resolve(self, arg.code)?, normalized);
+            }
+            Place::Indexed {
+                base,
+                register,
+                word,
+            } => {
+                return self.write(
+                    &self.indexed_arg(base, *register, *word, arg.code)?,
+                    normalized,
+                );
+            }
+            Place::Indirect(pointer, offset) => {
+                return self.write(&self.indirect_arg(pointer, *offset, arg.code)?, normalized);
+            }
+            _ => {}
+        }
+        crate::fc_trace::observe_circuit_write(
+            self,
+            || arg.trace_target(),
+            |mem| crate::fc_trace::Reading::new(0, Some(arg.code), mem.read(arg)),
+            |mem| mem.write_scalar_at(arg, value, normalized),
+        )
+    }
+
+    fn write_scalar_at(&mut self, arg: &Arg, value: Scalar, normalized: Scalar) -> Result<()> {
+        match &arg.place {
+            Place::IndexedElement(_) | Place::Indexed { .. } | Place::Indirect(..) => {
+                unreachable!("indexed write resolved before scalar storage")
+            }
+            Place::ArrayWordBlock { label, .. } => {
+                return Err(format!("block_requires_element: {label}"));
+            }
+            Place::MemberWordBlock(keys) => {
+                return Err(format!("block_requires_element: {}", keys[0]));
+            }
+            Place::Bit((area, address)) if system_relay(area, *address).is_some() => {
+                return Err(format!("special_relay_write: {area}{address}"));
+            }
+            Place::Bit(key) => {
+                self.bits.insert(&key.0, key.1, normalized.bit()?.into());
+            }
+            Place::WordBit(word, bit) => {
+                let on = normalized.bit()?;
+                match self.word_bit_key(word, *bit)? {
+                    Some(StorageKey::Word(key)) => self
+                        .words
+                        .get_or_insert(&key.0, key.1, WordCell::default)
+                        .write_bit(*bit, on),
+                    Some(StorageKey::Label(key)) => {
+                        let value = self.labels.word_value_mut(&key);
+                        *value = LabelValue::Scalar(Scalar::Int(
+                            (value.scalar()?.integer()? & !(1 << bit)) | (i64::from(on) << bit),
+                        ));
+                        self.functions.write(&key, 1 << bit);
+                    }
+                    None => {
+                        let before = self.read(word)?.integer()?;
+                        self.write(
+                            word,
+                            Scalar::Int((before & !(1 << bit)) | (i64::from(on) << bit)),
+                        )?;
+                    }
+                }
+            }
+            Place::Digits((area, address), width) => {
+                let pattern = normalized.integer()?;
+                check_writable_bit_range(area, *address..=*address + u32::from(*width - 1))?;
+                for bit in 0..*width {
+                    let part = Arg {
+                        place: Place::Bit((area.clone(), address + u32::from(bit))),
+                        code: Code::Bool,
+                    };
+                    self.write(&part, Scalar::Bool((pattern >> bit) & 1 != 0))?;
+                }
+            }
+            Place::Word((area, address)) if arg.code == Code::Real64 => {
+                let bits = normalized.long_real()?.to_bits();
+                address.checked_add(3).ok_or("device_out_of_range")?;
+                for index in 0..4 {
+                    self.words.insert(
+                        area,
+                        address + index,
+                        ((bits >> (16 * index)) as u16).into(),
+                    );
+                }
+            }
+            Place::Word(key) => {
+                let n = normalized.word_pattern()?;
+                if arg.code.double() {
+                    let next = key.1.checked_add(1).ok_or("device_out_of_range")?;
+                    self.words.insert(&key.0, next, ((n >> 16) as u16).into());
+                }
+                self.words.insert(&key.0, key.1, (n as u16).into());
+            }
+            Place::MemberWord {
+                member,
+                storage,
+                shift,
+            } => {
+                let full = Arg {
+                    place: Place::Label(member.clone().into()),
+                    code: *storage,
+                };
+                let before = self.read(&full)?.word_pattern()?;
+                let incoming = normalized.integer()? & 0xffff;
+                let pattern = (before & !(0xffff << shift)) | (incoming << shift);
+                let value = if *storage == Code::Real32 {
+                    Scalar::Float(Real32::from_bits(pattern as u32)?)
+                } else {
+                    Scalar::Int(pattern)
+                };
+                self.write(&full, value)?;
+            }
+            Place::Label(key) => {
+                if let Some([low, high]) = self.packed_array_elements(key, arg.code)? {
+                    let pattern = normalized.word_pattern()?;
+                    self.functions.write(&low, 0xffff);
+                    self.functions.write(&high, 0xffff);
+                    self.labels.insert(
+                        &low.into(),
+                        (
+                            LabelValue::Scalar(Scalar::Int(pattern & 0xffff)),
+                            Some(Code::Word),
+                        ),
+                    );
+                    self.labels.insert(
+                        &high.into(),
+                        (
+                            LabelValue::Scalar(Scalar::Int((pattern >> 16) & 0xffff)),
+                            Some(Code::Word),
+                        ),
+                    );
+                } else {
+                    self.labels
+                        .insert(key, (LabelValue::Scalar(normalized), Some(arg.code)));
+                    self.functions.write(key, u64::MAX);
+                }
+            }
+            Place::Constant(_) => return Err("constant_target".into()),
+            Place::Formal(index, offset) => {
+                return self.write(&self.actual(*index, arg.code, *offset)?, value);
+            }
+            Place::Buffer(buffer) => {
+                let value = if arg.code == Code::Real32 {
+                    Scalar::Int(normalized.word_pattern()?)
+                } else {
+                    normalized
+                };
+                buffer.write(self, arg.code.double(), value)?;
+            }
+            Place::Timer(raw, kind) => {
+                if kind.counter() {
+                    let state = self.timers.entry(raw.clone()).or_default();
+                    match normalized {
+                        Scalar::Bool(false) => {
+                            *state = Timer {
+                                counter_on: state.counter_on,
+                                ..Timer::default()
+                            };
+                        }
+                        Scalar::Int(value)
+                            if *kind == TimedDevice::Counter
+                                && matches!(
+                                    arg.code,
+                                    Code::Word | Code::Unsigned16 | Code::Signed16
+                                )
+                                && (0..=32767).contains(&value) =>
+                        {
+                            state.current = value as u32
+                        }
+                        _ => return Err(format!("timer_write: {raw}")),
+                    }
+                } else if normalized == Scalar::Bool(false) {
+                    self.timers.remove(raw);
+                } else {
+                    return Err(format!("timer_write: {raw}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_text(&self, arg: &Arg) -> Result<Vec<u8>> {
+        self.device_alias(arg)?;
+        let Place::Label(key) = &arg.place else {
+            return Err("STRING label required".into());
+        };
+        match self.labels.get(key) {
+            Some((LabelValue::Bytes(value), Some(Code::Text))) => Ok(value.clone()),
+            Some((LabelValue::Unknown(value), _)) => {
+                Err(format!("indeterminate_value_used: {}", value.source))
+            }
+            None => Ok(Vec::new()),
+            _ => Err(format!("type_mismatch: {key} as Ass")),
+        }
+    }
+
+    pub fn copy_text(&mut self, from: &Arg, to: &Arg) -> Result<()> {
+        let Place::Label(key) = &from.place else {
+            return Err("STRING label required".into());
+        };
+        if let Some((LabelValue::Unknown(value), Some(Code::Text))) = self.labels.get(key) {
+            return self.write_transfer(to, TransferValue::Unknown(value.clone()));
+        }
+        let value = self.read_text(from)?;
+        self.write_text(to, value)
+    }
+
+    pub fn write_text(&mut self, arg: &Arg, bytes: Vec<u8>) -> Result<()> {
+        self.device_alias(arg)?;
+        let Place::Label(key) = &arg.place else {
+            return Err("STRING label required".into());
+        };
+        if bytes.len() > 32 {
+            return Err(format!("string_too_long: {key}"));
+        }
+        if bytes.contains(&0) {
+            return Err("type_mismatch: NUL in STRING".into());
+        }
+        self.labels
+            .insert(key, (LabelValue::Bytes(bytes), Some(Code::Text)));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_fun_results_keep_piece_identity_and_survive_partial_overwrites() {
+        let mut mem = Memory::default();
+        let arg = |raw, code| Arg::parse(raw, code, true).unwrap();
+        let unknown = |reason| TransferValue::Unknown(UnwrittenValue::whole(reason));
+        mem.write_transfer(&arg("D10", "Ar32"), unknown("MUX selector out of range"))
+            .unwrap();
+        let high = mem.read_transfer(&arg("D11", "A16")).unwrap();
+        mem.write_transfer(&arg("D12", "A16"), high).unwrap();
+        let bit = arg("M10", "Abl");
+        mem.write_transfer(&bit, unknown("WORD_TO_BOOL_E EN is FALSE"))
+            .unwrap();
+        assert!(mem.read(&bit).is_err());
+        assert!(!mem.device_snapshot().bit(&("M".into(), 10)));
+        assert_eq!(mem.device_snapshot().word(&("D".into(), 10)).unwrap(), 0);
+        // DeviceMemory.end_digest over these same typed writes and transfers.
+        assert_eq!(
+            mem.digest(),
+            "c635bee5f7cd8dc4de557216b373f1faf6753ab2d21becc4425d1c16e71d27a7"
+        );
+        mem.write(
+            &arg("M{b=d{s=D:a=10:vt=nn}:m=c{s=Dots:v=1}}", "Abl"),
+            Scalar::Bool(true),
+        )
+        .unwrap();
+        mem.write(&bit, Scalar::Bool(false)).unwrap();
+        assert_eq!(
+            mem.digest(),
+            "4c75dae843f76aeb6ef34360026d317c0fc004ff95828bc825e9fef64c860b24"
+        );
+    }
+
+    #[test]
+    fn plain_transfers_preserve_written_output_bits_and_the_unknown_source() {
+        let mut memory = Memory::default();
+        let arg = |raw: &str, code: &str| Arg::parse(raw, code, true).unwrap();
+        let bit = |raw, number| {
+            arg(
+                &format!("M{{b=l{{id={raw}}}:m=c{{s=Dots:v={number}}}}}"),
+                "Abl",
+            )
+        };
+        let layout = Arc::new(FunctionLayout::new("10", &[]));
+        memory
+            .with_function_scope(|memory| {
+                memory.call_function(&layout, |memory| {
+                    memory.write(&bit("_lid/10/4", 4), Scalar::Bool(true))
+                })?;
+                let partial = memory.read_transfer(&arg("_lid/10/4", "A16"))?;
+                memory.write_transfer(&arg("_lid/20/1", "A16"), partial.clone())?;
+                memory.write_transfer(&arg("D21", "A16"), partial)?;
+                assert_eq!(memory.read(&bit("_lid/20/1", 4))?, Scalar::Bool(true));
+                assert!(memory.read(&bit("_lid/20/1", 11)).is_err());
+                let unknown_bit = memory.read_transfer(&bit("_lid/20/1", 11))?;
+                memory.write_transfer(&arg("_lid/20/2", "Abl"), unknown_bit)?;
+                Ok(())
+            })
+            .unwrap();
+        // Python DeviceMemory.end_digest for these same label/device writes.
+        assert_eq!(
+            memory.digest(),
+            "0fea314d78b453d7feaa0963640b837bb8641336c3eb2b0fb1536b2954cc5504"
+        );
+        for number in (0..16).filter(|n| *n != 4) {
+            assert!(memory.read(&arg("D21", "A16")).is_err());
+            let raw = format!("M{{b=d{{s=D:a=21:vt=nn}}:m=c{{s=Dots:v={number}}}}}");
+            memory
+                .write(&arg(&raw, "Abl"), Scalar::Bool(false))
+                .unwrap();
+        }
+        assert_eq!(memory.read(&arg("D21", "A16")).unwrap(), Scalar::Int(16));
+    }
+
+    #[test]
+    fn scalar_member_blocks_stop_at_a_different_type_or_a_missing_row() {
+        let labels = gx3sim_ir::LabelShapes {
+            declarations: [
+                ("_lid/30/-1".into(), (Some(2), vec![])),
+                ("_lid/30/1".into(), (Some(2), vec![])),
+                ("_lid/30/2".into(), (Some(2), vec![])),
+                ("_lid/30/3".into(), (Some(4), vec![])),
+                ("_lid/30/5".into(), (Some(4), vec![])),
+                ("_lid/90/1".into(), (Some(2), vec![])),
+            ]
+            .into(),
+            fb_tables: vec!["30".into()],
+            member_locations: vec![],
+            member_at: vec![],
+        };
+        let owner = member_key("_lid/10/3", "_lid/20/7");
+        let mut memory = Memory::default();
+        for (first, second) in [
+            ("_lid/30/1".into(), "_lid/30/2".into()),
+            (
+                member_key(&owner, "_lid/30/1"),
+                member_key(&owner, "_lid/30/2"),
+            ),
+        ] {
+            let block = Arg::word_block(&first, "A16", true, &labels).unwrap();
+            assert!(block.check_member_count(0).is_err());
+            assert!(block.check_member_count(2).is_ok());
+            memory
+                .write(&block.word_at(1).unwrap(), Scalar::Int(123))
+                .unwrap();
+            assert_eq!(memory.labels[&second].0.scalar().unwrap(), Scalar::Int(123));
+            assert!(block.word_at(2).is_err());
+        }
+        let gap = Arg::word_block("_lid/30/3", "A16", false, &labels).unwrap();
+        assert!(gap.word_at(1).is_err());
+        for raw in ["_lid/30/-1", "_lid/90/1"] {
+            assert!(Arg::word_block(raw, "A16", false, &labels).is_err());
+        }
+    }
+
+    #[test]
+    fn nested_own_members_preserve_the_complete_owner_path() {
+        let mut memory = Memory::default();
+        for (top, value) in [(1, 1.25), (2, 2.5)] {
+            let child = member_key(&format!("_lid/10/{top}"), "_lid/20/3");
+            let raw = member_key(&child, "_lid/30/1");
+            assert_eq!(member_fields(&raw), Some((child.as_str(), "_lid/30/1")));
+            assert!(
+                member_fields(&raw.replace(":m=l{id=_lid/30/1", ":m=pl{id=_lid/30/1")).is_none()
+            );
+            let real = Arg::parse(&raw, "Ar64", true).unwrap();
+            memory.write(&real, Scalar::LongReal(value)).unwrap();
+        }
+        for (top, value) in [(1, 1.25), (2, 2.5)] {
+            let child = member_key(&format!("_lid/10/{top}"), "_lid/20/3");
+            let real = Arg::parse(&member_key(&child, "_lid/30/1"), "Ar64", false).unwrap();
+            assert_eq!(memory.read(&real).unwrap(), Scalar::LongReal(value));
+        }
+    }
+
+    #[test]
+    fn a_low_word_transfer_keeps_only_known_bits_in_that_word() {
+        let key = "_lid/10/1";
+        let mut memory = Memory::default();
+        let source = Arg::parse(key, "A32", true).unwrap();
+        memory
+            .write_transfer(
+                &source,
+                TransferValue::Unknown(UnwrittenValue {
+                    source: key.into(),
+                    mask: 0x10006,
+                    bits: 0x10002,
+                }),
+            )
+            .unwrap();
+        let low = Memory::scalar_word(key.into(), Code::Double, 0, Code::Word);
+        assert_eq!(
+            memory.read_transfer(&low).unwrap(),
+            TransferValue::Unknown(UnwrittenValue {
+                source: key.into(),
+                mask: 0x0006,
+                bits: 0x0002,
+            })
+        );
+    }
+
+    #[test]
+    fn bool_array_member_cells_keep_their_owner_member_and_declared_index() {
+        let labels = gx3sim_ir::LabelShapes {
+            declarations: ["_lid/20/4", "_lid/20/5"]
+                .map(|key| (key.into(), (Some(1), vec![(-1, 2)])))
+                .into(),
+            fb_tables: vec![],
+            member_locations: vec![],
+            member_at: vec![],
+        };
+        let raw = |owner, member, i| {
+            let base = format!("I{{b=l{{id=_lid/10/{owner}}}:m=pl{{id=_lid/20/{member}}}}}");
+            format!("A{{a={base}:i=[c{{s=K_1:v={i}:t={i}:si=s}}]}}")
+        };
+        let mut memory = Memory::default();
+        let written = raw(1, 4, -1);
+        memory
+            .write(
+                &Arg::for_ld(&written, "Abl", true, &labels).unwrap(),
+                Scalar::Bool(true),
+            )
+            .unwrap();
+        for (key, value) in [
+            (written.clone(), true),
+            (raw(2, 4, -1), false),
+            (raw(1, 5, -1), false),
+            (raw(1, 4, 0), false),
+        ] {
+            let arg = Arg::for_ld(&key, "Abl", false, &labels).unwrap();
+            assert_eq!(memory.read(&arg).unwrap(), Scalar::Bool(value));
+        }
+        assert!(Arg::for_ld(&written, "A16", false, &labels).is_err());
+        for key in [
+            raw(1, 4, -2),
+            raw(1, 4, 1),
+            raw(1, 6, 0),
+            written.replace("t=-1", "t=1"),
+        ] {
+            assert!(Arg::for_ld(&key, "Abl", false, &labels).is_err());
+        }
+    }
+
+    #[test]
+    fn z_indexed_bool_array_selects_the_declared_element_on_each_access() {
+        let base = "_lid/30/14";
+        let labels = gx3sim_ir::LabelShapes {
+            declarations: [(base.into(), (Some(1), vec![(-1, 3)]))].into(),
+            fb_tables: vec![],
+            member_locations: vec![],
+            member_at: vec![],
+        };
+        let raw = format!("A{{a=l{{id={base}}}:i=[d{{s=Z:a=0:vt=nn}}]}}");
+        let indexed = Arg::for_ld(&raw, "Abl", true, &labels).unwrap();
+        let mut mem = Memory::default();
+        let z = Arg::parse("Z0", "A16s", true).unwrap();
+        mem.write(&indexed, Scalar::Bool(true)).unwrap();
+        mem.write(&z, Scalar::Int(-1)).unwrap();
+        assert_eq!(mem.read(&indexed).unwrap(), Scalar::Bool(false));
+        let first = Arg::parse(&element_key(base, 0), "Abl", false).unwrap();
+        assert_eq!(mem.read(&first).unwrap(), Scalar::Bool(true));
+        let lower = Arg::parse(&element_key(base, -1), "Abl", true).unwrap();
+        mem.write(&lower, Scalar::Bool(true)).unwrap();
+        assert_eq!(mem.read(&indexed).unwrap(), Scalar::Bool(true));
+        mem.write(&z, Scalar::Int(2)).unwrap();
+        assert!(mem
+            .write(&indexed, Scalar::Bool(false))
+            .unwrap_err()
+            .contains("address_out_of_range"));
+        assert_eq!(mem.read(&first).unwrap(), Scalar::Bool(true));
+        assert!(Arg::for_ld(&raw, "A16", false, &labels).is_err());
+        assert!(Arg::for_ld(&raw.replace("s=Z:", "s=D:"), "Abl", false, &labels).is_err());
+    }
+
+    #[test]
+    fn member_indexed_array_cells_follow_the_current_index_of_each_instance() {
+        let index_leaf = "_lid/30/1";
+        let labels = gx3sim_ir::LabelShapes {
+            declarations: [
+                (index_leaf.into(), (Some(4), vec![])),
+                ("_lid/30/3".into(), (Some(5), vec![(-1, 3)])),
+                ("_lid/30/4".into(), (Some(6), vec![(-1, 3)])),
+                ("_lid/30/5".into(), (Some(1), vec![(-1, 3)])),
+            ]
+            .into(),
+            fb_tables: vec!["30".into()],
+            member_locations: vec![],
+            member_at: vec![],
+        };
+        let first = "_lid/10/1";
+        let second = "_lid/10/2";
+        let mut mem = Memory::default();
+        let index = |owner| Arg::parse(&member_key(owner, index_leaf), "A16s", true).unwrap();
+        for (member, code, value) in [
+            ("_lid/30/3", "A32", Scalar::Int(7)),
+            (
+                "_lid/30/4",
+                "Ar32",
+                Scalar::Float(Real32::new(2.5).unwrap()),
+            ),
+            ("_lid/30/5", "Abl", Scalar::Bool(true)),
+        ] {
+            let own = format!("A{{a=l{{id={member}}}:i=[l{{id={index_leaf}}}]}}");
+            let bind = |owner| crate::fb::bind_operand(&own, "30", owner).unwrap();
+            let a = Arg::for_ld(&bind(first), code, true, &labels).unwrap();
+            let b = Arg::for_ld(&bind(second), code, true, &labels).unwrap();
+            let array = member_key(first, member);
+            let fixed = |i| Arg::for_ld(&element_key(&array, i), code, true, &labels).unwrap();
+            mem.write(&index(first), Scalar::Int(-1)).unwrap();
+            mem.write(&index(second), Scalar::Int(-1)).unwrap();
+            mem.write(&a, value).unwrap();
+            assert_eq!(mem.read(&fixed(-1)).unwrap(), value);
+            assert_ne!(mem.read(&b).unwrap(), value);
+
+            mem.write(&index(first), Scalar::Int(1)).unwrap();
+            assert_ne!(mem.read(&a).unwrap(), value);
+            let partial = TransferValue::Unknown(UnwrittenValue {
+                source: "unwritten".into(),
+                mask: 0xf,
+                bits: 7,
+            });
+            mem.write_transfer(&a, partial.clone()).unwrap();
+            assert_eq!(mem.read_transfer(&fixed(1)).unwrap(), partial);
+            assert_eq!(mem.read_transfer(&a).unwrap(), partial);
+            mem.write(&fixed(1), value).unwrap();
+            assert_eq!(mem.read(&a).unwrap(), value);
+
+            for outside in [-2, 2] {
+                mem.write(&index(first), Scalar::Int(outside)).unwrap();
+                let reason = format!("address_out_of_range: {array}[{outside}]");
+                assert_eq!(mem.read_transfer(&a).unwrap_err(), reason);
+                assert_eq!(mem.write(&a, value).unwrap_err(), reason);
+            }
+            assert_eq!(mem.read(&fixed(-1)).unwrap(), value);
+            let mixed = bind(first).replace(
+                &member_key(first, index_leaf),
+                &member_key(second, index_leaf),
+            );
+            assert!(Arg::for_ld(&mixed, code, false, &labels).is_err());
+            assert!(Arg::for_ld(&bind(first), "A16", false, &labels).is_err());
+        }
+    }
+
+    #[test]
+    fn signed_dword_member_index_does_not_wrap_at_word_width() {
+        let labels = gx3sim_ir::LabelShapes {
+            declarations: [
+                ("_lid/30/13".into(), (Some(5), vec![])),
+                ("_lid/30/16".into(), (Some(2), vec![(0, 2)])),
+            ]
+            .into(),
+            fb_tables: vec![],
+            member_locations: vec![],
+            member_at: vec![],
+        };
+        let owner = "_lid/10/1";
+        let index = member_key(owner, "_lid/30/13");
+        let array = member_key(owner, "_lid/30/16");
+        let operand = format!("A{{a=l{{id={array}}}:i=[l{{id={index}}}]}}");
+        let dynamic = Arg::for_ld(&operand, "A16", true, &labels).unwrap();
+        let fixed = Arg::for_ld(&element_key(&array, 1), "A16", false, &labels).unwrap();
+        let index = Arg::parse(&index, "A32s", true).unwrap();
+        let mut memory = Memory::default();
+        memory.write(&index, Scalar::Int(1)).unwrap();
+        memory.write(&dynamic, Scalar::Int(17)).unwrap();
+        assert_eq!(memory.read(&fixed).unwrap(), Scalar::Int(17));
+        let block = Arg::word_block(&operand, "A16", false, &labels).unwrap();
+        let resolved = block.resolve_word_block(&memory, 1).unwrap();
+        assert_eq!(
+            memory.read(&resolved.word_at(0).unwrap()).unwrap(),
+            Scalar::Int(17)
+        );
+        assert!(block.resolve_word_block(&memory, 2).is_err());
+        memory.write(&index, Scalar::Int(65537)).unwrap();
+        assert!(memory.read(&dynamic).unwrap_err().contains("[65537]"));
+    }
+
+    #[test]
+    fn symbolic_word_array_addresses_use_the_declaration_and_pack_only_allocated_members() {
+        let leaf = "_lid/30/14";
+        let direct = "_lid/10/1";
+        let nested = member_key("_lid/10/2", "_lid/20/1");
+        let labels = gx3sim_ir::LabelShapes {
+            declarations: [(leaf.into(), (Some(2), vec![(-2, 4)]))].into(),
+            fb_tables: vec!["30".into()],
+            member_locations: vec![(direct.into(), leaf.into(), 1, 20)],
+            member_at: vec![],
+        };
+        let mut mem = Memory::default();
+        mem.load_member_layout(&labels);
+        let pointer = Arg::parse("R2", "A32", true).unwrap();
+        let indirect = Arg::word_block(
+            "M{b=M{b=d{s=R:a=2:vt=nn}:m=d{s=Zs:a=0:vt=nn}}:m=c{s=Ats:v=0}}",
+            "A16",
+            true,
+            &labels,
+        )
+        .unwrap();
+        let real = Real32::new(1.5).unwrap();
+        for (owner, allocated) in [(direct, true), (nested.as_str(), false)] {
+            let base = member_key(owner, leaf);
+            let address = Arg::address_source(&element_key(&base, 0), &labels).unwrap();
+            assert_eq!(address.base, base);
+            assert_eq!(address.offset, 2);
+            assert!(mem.address_target(&address, 1, Code::Real32).is_err());
+            mem.store_address(&pointer, Arg::address_source(&base, &labels).unwrap())
+                .unwrap();
+            let output = mem.block_real_arg(&indirect, 2).unwrap();
+            mem.write(&output, Scalar::Float(real)).unwrap();
+            assert_eq!(mem.read_block_real(&indirect, 2).unwrap(), real);
+            let block = Arg::word_block(&base, "A16", false, &labels).unwrap();
+            assert_eq!(mem.read_block_real(&block, 2).unwrap(), real);
+            let low = element_key(&base, 0);
+            let high = element_key(&base, 1);
+            if allocated {
+                assert_eq!(
+                    mem.labels[&low],
+                    (LabelValue::Scalar(Scalar::Int(0)), Some(Code::Word))
+                );
+                assert_eq!(
+                    mem.labels[&high],
+                    (LabelValue::Scalar(Scalar::Int(0x3fc0)), Some(Code::Word))
+                );
+            } else {
+                assert_eq!(
+                    mem.labels[&low],
+                    (LabelValue::Scalar(Scalar::Float(real)), Some(Code::Real32))
+                );
+                assert!(!mem.labels.contains_key(&high));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_word_array_scalar_and_block_share_first_element() {
+        let leaf = "_lid/30/14";
+        let owner = member_key("_lid/10/2", "_lid/20/1");
+        let array = member_key(&owner, leaf);
+        let labels = gx3sim_ir::LabelShapes {
+            declarations: [(leaf.into(), (Some(2), vec![(-2, 5)]))].into(),
+            fb_tables: vec!["30".into()],
+            member_locations: vec![],
+            member_at: vec![],
+        };
+        let scalar = Arg::for_ld(&array, "A16", true, &labels).unwrap();
+        let block = Arg::word_block(&array, "A16", false, &labels).unwrap();
+        let mut memory = Memory::default();
+        memory.load_member_layout(&labels);
+        memory.write(&scalar, Scalar::Int(2)).unwrap();
+        assert_eq!(memory.read(&block.word_at(0).unwrap()), Ok(Scalar::Int(2)));
+        assert_eq!(memory.read(&block.word_at(1).unwrap()), Ok(Scalar::Int(0)));
+    }
+
+    #[test]
+    fn symbolic_address_roundtrips_through_a_nested_scalar_label() {
+        let member = member_key(&member_key("_lid/10/1", "_lid/20/2"), "_lid/30/5");
+        let label = Arg::parse(&member, "A32", true).unwrap();
+        let narrow = Arg::parse(&member, "A16", true).unwrap();
+        let bit = Arg::parse(&format!("M{{b={member}:m=c{{s=Dots:v=0}}}}"), "Abl", true).unwrap();
+        let source = Arg::parse("R10", "A32", false).unwrap();
+        let target = Arg::parse("R12", "A32s", true).unwrap();
+        let mut memory = Memory::default();
+        memory
+            .store_address(
+                &source,
+                Address {
+                    base: "D100".into(),
+                    offset: 4,
+                },
+            )
+            .unwrap();
+        memory.transfer(&source, &label).unwrap();
+        let held = memory.read_transfer(&label).unwrap();
+        memory.write_transfer(&target, held).unwrap();
+        let original = memory.read_address(&source).unwrap().unwrap();
+        assert!(Arc::ptr_eq(
+            &original,
+            &memory.read_address(&target).unwrap().unwrap()
+        ));
+        assert!(memory.read(&narrow).is_err());
+        assert!(memory.read(&bit).is_err());
+        assert!(memory.write(&bit, Scalar::Bool(true)).is_err());
+        // Python DeviceMemory.end_digest() for R10 -> member -> R12,
+        // then after writing 7 to the same label as A16.
+        assert_eq!(
+            memory.digest(),
+            "7b70d0670681411f26927a7d63741cf6fd90bc3f29beafaf97977adf3fef48ce"
+        );
+        memory.write(&narrow, Scalar::Int(7)).unwrap();
+        assert!(memory.read_address(&label).unwrap().is_none());
+        assert_eq!(memory.read(&label).unwrap(), Scalar::Int(7));
+        assert_eq!(
+            memory.digest(),
+            "c690da15ef0b1690e532b3fdc0ac5a714952261600165bdb5bd4bfee61944c42"
+        );
+    }
+
+    #[test]
+    fn lreal_scalar_labels_preserve_binary64_and_reject_nonfinite_writes() {
+        let mut mem = Memory::default();
+        let label = Arg::parse("_lid/1/1", "Ar64", true).unwrap();
+        assert_eq!(mem.read(&label).unwrap().long_real().unwrap(), 0.0);
+        let value = Scalar::LongReal(1.0000000000000002);
+        mem.write(&label, value).unwrap();
+        assert_eq!(mem.read(&label).unwrap(), value);
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(mem.write(&label, Scalar::LongReal(invalid)).is_err());
+        }
+        // DeviceMemory.end_digest() after writing the same LREAL label.
+        assert_eq!(
+            mem.digest(),
+            "631c959fa28d462af6e31677850f0f0807ccf70de001dfddb74f6f93e0bbc67e"
+        );
+        for raw in ["D0", "d{s=D:a=4:vt=lr}"] {
+            let addr = Arg::parse(raw, "Ar64", true).unwrap();
+            mem.write(&addr, value).unwrap();
+            assert_eq!(mem.read(&addr).unwrap(), value);
+        }
+        for raw in [
+            "D4294967293",
+            "M{b=d{s=D:a=1:vt=nn}:m=d{s=Zs:a=0:vt=nn}}",
+            "B{b=d{s=Us:a=14:vt=nn}:e=d{s=G:a=42:vt=nn}}",
+            &element_key("_lid/1/1", 0),
+        ] {
+            for target in [false, true] {
+                assert!(Arg::parse(raw, "Ar64", target).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn word_bit_writes_preserve_the_existing_label_type() {
+        let array = "I{b=l{id=_lid/1/1}:m=l{id=_lid/2/3}}";
+        let key = element_key(array, 6);
+        let flag = Arg::parse(&format!("M{{b={key}:m=c{{s=Dots:v=1}}}}"), "Abl", true).unwrap();
+        let word = Arg::parse(&key, "A16s", true).unwrap();
+        let mut memory = Memory::default();
+        memory.write(&flag, Scalar::Bool(true)).unwrap();
+        assert_eq!(
+            memory.labels[&key],
+            (LabelValue::Scalar(Scalar::Int(2)), None)
+        );
+        memory.write(&word, Scalar::Int(-1)).unwrap();
+        memory.write(&flag, Scalar::Bool(false)).unwrap();
+        assert_eq!(
+            memory.labels[&key],
+            (LabelValue::Scalar(Scalar::Int(-3)), Some(Code::Signed16))
+        );
+        assert!(!memory.read(&flag).unwrap().bit().unwrap());
+        let wrapped = Arg::parse("M{b=l{id=_lid/2/1}:m=c{s=Dots:v=20}}", "Abl", true).unwrap();
+        memory.write(&wrapped, Scalar::Bool(true)).unwrap();
+        assert_eq!(
+            memory.labels["_lid/2/1"],
+            (LabelValue::Scalar(Scalar::Int(1 << 20)), None)
+        );
+    }
+
+    #[test]
+    fn retained_and_long_coils_follow_the_captured_sequence() {
+        use TimedDevice::*;
+        let mut memory = Memory {
+            timer_units_ms: Some((10.0, 5.0)),
+            long_timer_unit_ms: Some(5.0),
+            ..Memory::default()
+        };
+        let targets = [
+            ("ST0", Retentive),
+            ("ST1", Retentive),
+            ("LT0", LongTimer),
+            ("LST0", LongRetentive),
+            ("LC0", LongCounter),
+        ];
+        for (time, power, counts) in [
+            (0.0, false, [0, 0, 0, 0, 0]),
+            (10.0, true, [0, 0, 0, 0, 1]),
+            (20.0, true, [1, 2, 2, 2, 1]),
+            (30.0, false, [2, 4, 0, 4, 1]),
+            (100.0, true, [2, 4, 0, 4, 2]),
+            (120.0, true, [4, 5, 4, 5, 2]),
+        ] {
+            memory.now_ms = time;
+            for ((device, kind), expected) in targets.into_iter().zip(counts) {
+                let (value, done) = memory
+                    .timer_coil(device, kind, power, 5, device == "ST1")
+                    .unwrap();
+                assert_eq!(
+                    (value, done),
+                    (expected, expected >= 5),
+                    "{device} at {time}"
+                );
+            }
+        }
+        memory.now_ms = 400_000.0;
+        assert_eq!(
+            memory
+                .timer_coil("LT0", LongTimer, true, 100_000, false)
+                .unwrap(),
+            (79_980, false)
+        );
+    }
+
+    #[test]
+    fn timer_tracks_scan_time_and_setting_and_clears_on_off() {
+        let mut memory = Memory {
+            timer_units_ms: Some((10.0, 0.1)),
+            ..Memory::default()
+        };
+        let current = Arg {
+            place: Place::Timer("T0".into(), TimedDevice::Timer),
+            code: Code::Word,
+        };
+        let contact = Arg {
+            place: Place::Timer("T0".into(), TimedDevice::Timer),
+            code: Code::Bool,
+        };
+        let initial_digest = memory.digest();
+        for (now, on, setting, high, expected_value, done) in [
+            (5.0, true, 2, false, 0, false),
+            (15.0, true, 2, false, 1, false),
+            (25.0, true, 2, false, 2, true),
+            (25.0, true, 3, false, 2, false),
+            (35.0, false, 2, false, 0, false),
+            (40.0, true, 20, true, 0, false),
+            (41.0, true, 20, true, 10, false), // 1 ms / 100 us
+            (42.0, true, 0, true, 0, true),
+        ] {
+            memory.now_ms = now;
+            memory
+                .timer_coil("T0", TimedDevice::Timer, on, setting, high)
+                .unwrap();
+            assert_eq!(memory.read(&current).unwrap(), Scalar::Int(expected_value));
+            assert_eq!(memory.read(&contact).unwrap(), Scalar::Bool(done));
+        }
+        assert_eq!(memory.digest(), initial_digest);
+        memory.write(&contact, Scalar::Bool(false)).unwrap();
+        assert_eq!(memory.read(&contact).unwrap(), Scalar::Bool(false));
+        assert!(memory
+            .timer_coil("T0", TimedDevice::Timer, false, 32768, false)
+            .is_err());
+    }
+
+    #[test]
+    fn counter_reset_preserves_coil_and_word_set_recomputes_on_out() {
+        let kind = TimedDevice::Counter;
+        let current = Arg {
+            place: Place::Timer("C0".into(), kind),
+            code: Code::Word,
+        };
+        let contact = Arg {
+            place: Place::Timer("C0".into(), kind),
+            code: Code::Bool,
+        };
+        let mut memory = Memory::default();
+        memory.timer_coil("C0", kind, true, 0, false).unwrap();
+        assert_eq!(memory.read(&current).unwrap(), Scalar::Int(1));
+        assert_eq!(memory.read(&contact).unwrap(), Scalar::Bool(true));
+        memory.write(&contact, Scalar::Bool(false)).unwrap();
+        memory.timer_coil("C0", kind, true, 2, false).unwrap();
+        assert_eq!(memory.read(&current).unwrap(), Scalar::Int(0));
+        memory.write(&current, Scalar::Int(2)).unwrap();
+        assert_eq!(memory.read(&contact).unwrap(), Scalar::Bool(false));
+        memory.timer_coil("C0", kind, false, 2, false).unwrap();
+        assert_eq!(memory.read(&contact).unwrap(), Scalar::Bool(true));
+    }
+
+    #[test]
+    fn special_relays_are_read_only_in_plain_and_mil_spelling() {
+        let mut memory = Memory::default();
+        for (raw, expected) in [
+            ("SM400", true),
+            ("d{s=SM:a=401:vt=nn}", false),
+            ("SM402", false),
+            ("SM403", true),
+            ("SM409", false),
+            ("SM410", false),
+            ("SM411", false),
+            ("d{s=SM:a=412:vt=nn}", false),
+            ("SM413", false),
+        ] {
+            assert!(Arg::parse(raw, "Abl", true)
+                .unwrap_err()
+                .contains("special_relay_write"));
+            let arg = Arg::parse(raw, "Abl", false).unwrap();
+            assert!(memory.write(&arg, Scalar::Bool(!expected)).is_err());
+            assert_eq!(memory.read(&arg).unwrap(), Scalar::Bool(expected));
+        }
+        // K1SM407 spans writable 407/408 and protected 409/410.
+        let group = "M{b=d{s=SM:a=407:vt=nn}:m=c{s=Ks:v=1}}";
+        assert!(Arg::parse(group, "A16", true)
+            .unwrap_err()
+            .contains("SM409"));
+        let group = Arg::parse(group, "A16", false).unwrap();
+        assert!(memory
+            .write(&group, Scalar::Int(15))
+            .unwrap_err()
+            .contains("SM409"));
+        assert_eq!(memory.read(&group).unwrap(), Scalar::Int(0));
+    }
+
+    #[test]
+    fn scalar_aliases_and_stored_zero_match_python_digest() {
+        let mut memory = Memory::default();
+        for (raw, code, value) in [
+            ("D10", "A32", Scalar::Int(0xfffe8000)),
+            ("D2", "A16", Scalar::Int(0)),
+            ("SWF", "A16", Scalar::Int(4)),
+            ("_lid/12/-1", "A16s", Scalar::Int(-5)),
+            ("X0A", "Abl", Scalar::Bool(true)),
+            ("B1", "Abl", Scalar::Bool(false)),
+        ] {
+            memory
+                .write(&Arg::parse(raw, code, true).unwrap(), value)
+                .unwrap();
+        }
+        for (raw, code, expected) in [
+            ("D10", "A16s", Scalar::Int(-32768)),
+            ("D11", "A16s", Scalar::Int(-2)),
+            ("d{s=X:a=10:vt=nn}", "Abl", Scalar::Bool(true)),
+            ("_lid/12/-1", "A16u", Scalar::Int(65531)),
+        ] {
+            assert_eq!(
+                memory.read(&Arg::parse(raw, code, false).unwrap()).unwrap(),
+                expected
+            );
+        }
+        // DeviceMemory.end_digest() after the same six writes.
+        assert_eq!(
+            memory.digest(),
+            "fd6d9c81f76f6a350776e7acfa41c9ea82cf910c3147ea61a8d6b6f1165fa038"
+        );
+    }
+
+    #[test]
+    fn assigned_labels_share_device_memory_inputs_and_snapshots() {
+        let mut memory = Memory::default();
+        let word_id = "_lid/5029598792347377494/1";
+        let bit_id = "_lid/10/2";
+        let word_key = ("W".to_owned(), 0x1100);
+        let bit_key = ("B".to_owned(), 0x12ab);
+        memory.label_device_aliases = BTreeMap::from([
+            (word_id.into(), word_key.clone()),
+            (bit_id.into(), bit_key.clone()),
+        ]);
+        let arg = |raw: &str, code: &str| Arg::parse(raw, code, true).unwrap();
+        let word = arg("W1100", "A16u");
+        let label = arg(word_id, "A16s");
+        let wrapped = arg(&format!("l{{id={word_id}}}"), "A16");
+        let bit = arg("B12AB", "Abl");
+        let flag = arg(bit_id, "Abl");
+        memory.write(&label, Scalar::Int(-2)).unwrap();
+        memory.write(&bit, Scalar::Bool(true)).unwrap();
+        assert_eq!(memory.read(&word), Ok(Scalar::Int(65534)));
+        assert_eq!(memory.read(&wrapped), Ok(Scalar::Int(65534)));
+        assert_eq!(memory.read(&flag), Ok(Scalar::Bool(true)));
+
+        let label_bit = |n| {
+            arg(
+                &format!("M{{b=l{{id={word_id}}}:m=c{{s=Dots:v={n}}}}}"),
+                "Abl",
+            )
+        };
+        memory.write(&label_bit(0), Scalar::Bool(true)).unwrap();
+        assert_eq!(memory.read(&label), Ok(Scalar::Int(-1)));
+        assert_eq!(memory.device_snapshot().word(&word_key), Ok(65535));
+        assert!(memory.device_snapshot().bit(&bit_key));
+        let mut direct = Memory::default();
+        direct.write(&word, Scalar::Int(65535)).unwrap();
+        direct.write(&bit, Scalar::Bool(true)).unwrap();
+        assert_eq!(memory.digest(), direct.digest());
+        assert_eq!(
+            memory.held_devices(&label_bit(0)),
+            Some(("W".into(), 0x1100, 0x1100))
+        );
+        assert_eq!(memory.held_devices(&wrapped), memory.held_devices(&word));
+        assert_eq!(memory.held_devices(&flag), memory.held_devices(&bit));
+        let mil_bit = "M{b=d{s=W:a=4352:vt=nn}:m=c{s=Dots:v=0}}";
+        assert_eq!(
+            memory.input_slot(&arg(mil_bit, "Abl"), mil_bit).unwrap(),
+            "W1100.0"
+        );
+        assert_eq!(memory.input_slot(&label_bit(0), "").unwrap(), "W1100.0");
+        assert_eq!(memory.input_slot(&label, word_id).unwrap(), "W1100");
+        assert_eq!(direct.input_slot(&label, word_id).unwrap(), word_id);
+        assert!(memory.read(&label_bit(16)).is_err());
+        assert!(memory.write(&label_bit(31), Scalar::Bool(true)).is_err());
+        for (id, code) in [(word_id, "Abl"), (word_id, "A32"), (bit_id, "A16")] {
+            let invalid = arg(id, code);
+            assert!(memory.read_transfer(&invalid).is_err());
+            assert!(memory.write(&invalid, Scalar::Int(1)).is_err());
+        }
+        assert_eq!(direct.read(&label), Ok(Scalar::Int(0)));
+        assert_eq!(
+            memory.read(&arg(&element_key(word_id, 0), "A16")),
+            Ok(Scalar::Int(0))
+        );
+        assert_eq!(
+            memory.read(&arg(&member_key("_lid/20/1", word_id), "A16")),
+            Ok(Scalar::Int(0))
+        );
+        assert_eq!(memory.digest(), direct.digest());
+    }
+
+    #[test]
+    fn assigned_real_uses_two_words_and_releases_on_either_word() {
+        let mut memory = Memory::default();
+        let id = "_lid/12/3";
+        let low = ("W".into(), 0x1100);
+        let high = ("W".into(), 0x1101);
+        memory.label_device_aliases.insert(id.into(), low.clone());
+        memory.scalar_storage.insert(id.into(), Code::Real32);
+        let label = Arg::parse(id, "Ar32", true).unwrap();
+        let physical = Arg::parse("W1100", "Ar32", true).unwrap();
+        let value = Scalar::Float(Real32::from_bits(0xc1bb_a76d).unwrap());
+        memory.write(&label, value).unwrap();
+        assert_eq!(memory.read(&physical), Ok(value));
+        assert_eq!(memory.device_snapshot().word(&low), Ok(0xa76d));
+        assert_eq!(memory.device_snapshot().word(&high), Ok(0xc1bb));
+        let low_word = Arg::parse("W1100", "A16", true).unwrap();
+        let high_word = Arg::parse("W1101", "A16", true).unwrap();
+        memory.write(&high_word, Scalar::Int(0x41bb)).unwrap();
+        assert_eq!(
+            memory.read(&label),
+            Ok(Scalar::Float(Real32::from_bits(0x41bb_a76d).unwrap()))
+        );
+        assert_eq!(
+            memory.held_devices(&label),
+            Some(("W".into(), 0x1100, 0x1101))
+        );
+        assert_eq!(
+            memory.input_slot(&label, id),
+            memory.input_slot(&physical, "W1100")
+        );
+        assert_ne!(
+            memory.input_slot(&label, id),
+            memory.input_slot(&low_word, "W1100")
+        );
+        assert!(memory.read(&Arg::parse(id, "A16", false).unwrap()).is_err());
+        assert!(memory.labels.is_empty());
+    }
+
+    #[test]
+    fn assigned_structure_real_shares_two_decimal_device_words() {
+        let mut memory = Memory::default();
+        let member = "_lid/20/5";
+        let path = "I{b=l{id=_lid/10/1}:m=pl{id=_lid/20/5}}";
+        memory.label_device_aliases.insert(path.into(), ("D".into(), 11008));
+        memory.scalar_storage.insert(member.into(), Code::Real32);
+        let named = Arg::parse(path, "Ar32", true).unwrap();
+        let member_copy = Arg::parse(&member_key("_lid/10/1", member), "Ar32", true).unwrap();
+        let physical = Arg::parse("D11008", "Ar32", true).unwrap();
+        let fifty = Scalar::Float(Real32::from_bits(50f32.to_bits()).unwrap());
+        memory.write(&member_copy, fifty).unwrap();
+        assert_eq!(memory.read(&physical), Ok(fifty));
+        assert_eq!(memory.read(&named), Ok(fifty));
+        assert_eq!(memory.device_snapshot().word(&("D".into(), 11009)), Ok(0x4248));
+        assert_eq!(memory.input_slot(&named, path).unwrap(), "D11008:32");
+        assert_eq!(memory.held_devices(&named), Some(("D".into(), 11008, 11009)));
+        assert!(memory.read(&Arg::parse(path, "A16", false).unwrap()).is_err());
+    }
+
+    #[test]
+    fn indeterminate_transfers_share_the_assigned_physical_cell() {
+        let mut memory = Memory::default();
+        for (label, area, code, raw) in [
+            ("_lid/20/1", "W", "A16s", "W1"),
+            ("_lid/20/2", "B", "Abl", "B1"),
+        ] {
+            memory
+                .label_device_aliases
+                .insert(label.into(), (area.into(), 1));
+            let physical = Arg::parse(raw, code, true).unwrap();
+            let assigned = Arg::parse(label, code, true).unwrap();
+            let unknown = TransferValue::Unknown(UnwrittenValue::whole("unset output"));
+            memory.write_transfer(&assigned, unknown.clone()).unwrap();
+            assert_eq!(memory.read_transfer(&physical), Ok(unknown.clone()));
+            memory.write_transfer(&physical, unknown.clone()).unwrap();
+            assert_eq!(memory.read_transfer(&assigned), Ok(unknown));
+            assert!(memory.read(&assigned).is_err());
+        }
+        let partial = TransferValue::Unknown(UnwrittenValue::partial("unset".into(), 2, 2));
+        let assigned = Arg::parse("_lid/20/1", "A16s", true).unwrap();
+        memory.write_transfer(&assigned, partial.clone()).unwrap();
+        let physical = Arg::parse("W1", "A16u", true).unwrap();
+        assert_eq!(memory.read_transfer(&physical), Ok(partial));
+        assert_eq!(memory.device_snapshot().word(&("W".into(), 1)), Ok(2));
+        assert!(memory.labels.is_empty());
+    }
+
+    #[test]
+    fn address_of_allocated_real_array_uses_word_offsets() {
+        let owner = "_lid/10/1";
+        let member = "_lid/20/1";
+        let base = member_key(owner, member);
+        let labels = gx3sim_ir::LabelShapes {
+            declarations: BTreeMap::from([(member.into(), (Some(6), vec![(-1, 3)]))]),
+            fb_tables: vec![],
+            member_locations: vec![(owner.into(), member.into(), 234, 38)],
+            member_at: vec![],
+        };
+        let element = element_key(&base, 0);
+        let address = Arg::address_source(&element, &labels).unwrap();
+        assert_eq!(address.base, base);
+        assert_eq!(address.offset, 2);
+        let mut memory = Memory::default();
+        memory.load_member_layout(&labels);
+        let real = memory.address_target(&address, 0, Code::Real32).unwrap();
+        let value = Scalar::Float(Real32::from_bits(0x3f99_1234).unwrap());
+        memory.write(&real, value).unwrap();
+        assert_eq!(memory.read(&real).unwrap(), value);
+        for (offset, expected) in [(0, 0x1234), (1, 0x3f99)] {
+            let word = memory.address_target(&address, offset, Code::Word).unwrap();
+            assert_eq!(memory.read(&word).unwrap(), Scalar::Int(expected));
+        }
+        assert!(memory.address_target(&address, 1, Code::Real32).is_err());
+        assert!(memory.address_target(&address, 4, Code::Word).is_err());
+    }
+}

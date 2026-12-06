@@ -1,0 +1,596 @@
+use gx3sim_engine::multi::{Endpoint, LinkArea, MultiPlc, Network, Route, Step};
+use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, DeviceWrite, ScanRunner};
+use gx3sim_engine::Engine;
+use std::time::Duration;
+
+#[test]
+fn station_ends_match_isolated_execution_on_a_shared_clock() {
+    let relay = include_str!("fixtures/relay.json");
+    let mut fast: gx3sim_ir::TrialIr = serde_json::from_str(relay).unwrap();
+    let mut slow: gx3sim_ir::TrialIr = serde_json::from_str(relay).unwrap();
+    fast.trial.scan_ms = 100.0;
+    slow.trial.scan_ms = 250.0;
+    let mut isolated = [
+        ScanRunner::new(Engine::new(&fast).unwrap()),
+        ScanRunner::new(Engine::new(&slow).unwrap()),
+    ];
+    let mut shared = MultiPlc::new(vec![
+        Engine::new(&fast).unwrap(),
+        Engine::new(&slow).unwrap(),
+    ])
+    .unwrap();
+    for (station, value) in [(0, 123), (1, 456)] {
+        let write = DeviceWrite {
+            area: "D".into(),
+            start: 0,
+            values: vec![value],
+            unit: AccessUnit::Word,
+        };
+        shared
+            .io(station)
+            .accept(std::slice::from_ref(&write))
+            .unwrap();
+        isolated[station].io().accept(&[write]).unwrap();
+    }
+    let mut seen = Vec::new();
+    while let Some(time) = shared
+        .next_time()
+        .filter(|time| *time < Duration::from_millis(600))
+    {
+        let ends = shared.advance().unwrap();
+        let digests = shared.end_digests(&ends);
+        assert_eq!(ends.len(), digests.len());
+        for ((station, end), digest) in ends.into_iter().zip(digests) {
+            let solo = &mut isolated[station];
+            assert_eq!(end.scan, solo.scan().unwrap().scan);
+            assert_eq!(digest.unwrap(), solo.end_digest().unwrap());
+            seen.push((time.as_millis(), station, end.scan));
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            (0, 0, 0),
+            (0, 1, 0),
+            (100, 0, 1),
+            (200, 0, 2),
+            (250, 1, 1),
+            (300, 0, 3),
+            (400, 0, 4),
+            (500, 0, 5),
+            (500, 1, 2),
+        ]
+    );
+    let read = DeviceRange {
+        area: "D".into(),
+        start: 0,
+        points: 1,
+        unit: AccessUnit::Word,
+    };
+    assert_eq!(
+        shared.io(0).read(std::slice::from_ref(&read)).unwrap(),
+        [[123]]
+    );
+    assert_eq!(shared.io(1).read(&[read]).unwrap(), [[456]]);
+}
+
+fn linked_pair() -> MultiPlc {
+    let engine = |period| {
+        let mut ir: gx3sim_ir::TrialIr =
+            serde_json::from_str(include_str!("fixtures/relay.json")).unwrap();
+        ir.trial.scan_ms = period;
+        Engine::new(&ir).unwrap()
+    };
+    MultiPlc::new(vec![engine(100.0), engine(150.0)]).unwrap()
+}
+
+fn route(area: LinkArea, cpu_area: &str, address: u32) -> Route {
+    let endpoint = |station| Endpoint {
+        station,
+        area: cpu_area.into(),
+        start: address,
+    };
+    Route {
+        area,
+        start: 0x1100,
+        points: 1,
+        source: endpoint(0),
+        receivers: vec![endpoint(1)],
+    }
+}
+
+fn network(number: u16, period_ms: u64, routes: Vec<Route>) -> Network {
+    Network {
+        number,
+        period: Duration::from_millis(period_ms),
+        routes,
+    }
+}
+
+#[test]
+fn station_failure_preserves_only_earlier_ends_at_the_same_time() {
+    check_station_failure(MultiPlc::step_into);
+    check_station_failure(MultiPlc::step_parallel_into);
+}
+
+fn check_station_failure(
+    advance: fn(&mut MultiPlc, &mut Step) -> Result<(), gx3sim_engine::multi::StationError>,
+) {
+    let mut relay: gx3sim_ir::TrialIr =
+        serde_json::from_str(include_str!("fixtures/relay.json")).unwrap();
+    relay.trial.scan_ms = 1.0;
+    let fault = gx3sim_ir::read_ir(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fbd-divzero.json.gz"),
+    )
+    .unwrap();
+    let mut route = route(LinkArea::Lw, "D", 0);
+    route.receivers[0].station = 2;
+    let mut plc = MultiPlc::new(vec![
+        Engine::new(&relay).unwrap(),
+        Engine::new(&fault).unwrap(),
+        Engine::new(&relay).unwrap(),
+    ])
+    .unwrap()
+    .with_networks(vec![network(1, 1, vec![route])])
+    .unwrap();
+    let mut step = Step::default();
+    advance(&mut plc, &mut step).unwrap();
+    assert_eq!((step.ends.len(), step.transfers.len()), (3, 1));
+    let last_station_end = plc.end_digest(2).unwrap();
+    let write = DeviceWrite {
+        area: "D".into(),
+        start: 40,
+        values: vec![77],
+        unit: AccessUnit::Word,
+    };
+    for station in 0..3 {
+        assert_eq!(
+            plc.io(station)
+                .accept(std::slice::from_ref(&write))
+                .unwrap(),
+            1
+        );
+    }
+
+    let error = advance(&mut plc, &mut step).unwrap_err();
+    assert_eq!(error.station, 1);
+    assert!(error.message.contains("division_by_zero"), "{error:?}");
+    let [(station, end)] = step.ends.as_slice() else {
+        panic!("only the first station should publish an END");
+    };
+    assert_eq!((*station, end.scan, end.applied_through), (0, 1, 1));
+    assert_eq!(plc.end_digests(&step.ends), [plc.end_digest(0)]);
+    assert!(step.transfers.is_empty());
+    assert_eq!([0, 1, 2].map(|station| plc.scan_number(station)), [2, 1, 1]);
+    let time = Duration::from_millis(1);
+    assert_eq!(
+        [0, 1, 2].map(|station| plc.station_end_time(station)),
+        [Some(time), Some(Duration::ZERO), Some(Duration::ZERO)]
+    );
+    assert_eq!(plc.next_time(), Some(time));
+    assert_eq!(plc.last_time(), None);
+    assert!(plc.checkpoint().is_err());
+    assert!(plc.io(1).accept(std::slice::from_ref(&write)).is_err());
+    assert_eq!(plc.io(2).accept(&[write]).unwrap(), 2);
+    assert_eq!(plc.end_digest(2).unwrap(), last_station_end);
+}
+
+#[test]
+fn parallel_rejects_live_io_without_advancing_or_invalidating_a_checkpoint() {
+    let mut pair = linked_pair();
+    pair.step().unwrap();
+    let before = pair.checkpoint().unwrap();
+    let io = pair.io(1);
+    let mut step = Step::default();
+    let error = pair.step_parallel_into(&mut step).unwrap_err();
+    assert_eq!(error.station, 1);
+    assert!(step.ends.is_empty());
+    assert_eq!(pair.checkpoint().unwrap(), before);
+    drop(io);
+    pair.step_parallel_into(&mut step).unwrap();
+    assert_eq!(step.ends[0].0, 0);
+}
+
+#[test]
+fn cyclic_refresh_uses_committed_senders_and_is_visible_at_next_receiver_scan() {
+    let mut pair = linked_pair()
+        .with_networks(vec![
+            network(2, 250, vec![route(LinkArea::Lw, "D", 1)]),
+            network(
+                1,
+                200,
+                vec![route(LinkArea::Lb, "X", 0), route(LinkArea::Lw, "D", 0)],
+            ),
+        ])
+        .unwrap();
+    let send = pair.io(0);
+    let receive = pair.io(1);
+    let write = |area: &str, start, value, unit| DeviceWrite {
+        area: area.into(),
+        start,
+        unit,
+        values: vec![value],
+    };
+    let read = |area: &str, start, unit| {
+        receive
+            .read(&[DeviceRange {
+                area: area.into(),
+                start,
+                points: 1,
+                unit,
+            }])
+            .unwrap()[0][0]
+    };
+    let bit = AccessUnit::Bit;
+    let word = AccessUnit::Word;
+    send.accept(&[
+        write("X", 0, 1, bit),
+        write("D", 0, 321, word),
+        write("D", 1, 9876, word),
+    ])
+    .unwrap();
+    let zero = pair.step().unwrap();
+    assert_eq!(
+        zero.ends.iter().map(|(plc, _)| *plc).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert_eq!(
+        zero.transfers
+            .iter()
+            .map(|t| (t.network, t.area, t.start, t.values[0]))
+            .collect::<Vec<_>>(),
+        [
+            (1, LinkArea::Lb, 0x1100, 1),
+            (1, LinkArea::Lw, 0x1100, 321),
+            (2, LinkArea::Lw, 0x1100, 9876)
+        ]
+    );
+    assert_eq!(read("X", 0, bit), 0);
+    assert_eq!(read("D", 1, word), 0);
+
+    let mut phases = Vec::new();
+    while let Some(now) = pair
+        .next_time()
+        .filter(|t| *t <= Duration::from_millis(300))
+    {
+        let step = pair.step().unwrap();
+        phases.push((now.as_millis(), step.ends.len(), step.transfers.len()));
+        match now.as_millis() {
+            100 => {
+                send.accept(&[write("X", 0, 0, bit), write("D", 0, 654, word)])
+                    .unwrap();
+            }
+            150 => {
+                assert_eq!(read("Y", 0, bit), 1);
+                assert_eq!(read("D", 10, word), 321);
+                assert_eq!(read("D", 1, word), 9876);
+            }
+            200 => {
+                assert_eq!(step.transfers[0].values, [0]);
+                assert_eq!(step.transfers[1].values, [654]);
+                assert_eq!(read("D", 0, word), 321);
+                send.accept(&[write("D", 1, 42, word)]).unwrap();
+            }
+            250 => {
+                assert_eq!(step.transfers[0].values, [9876]);
+            }
+            300 => {
+                assert_eq!(read("Y", 0, bit), 0);
+                assert_eq!(read("D", 10, word), 654);
+                assert_eq!(read("D", 1, word), 9876);
+            }
+            _ => (),
+        }
+    }
+    assert_eq!(
+        phases,
+        [
+            (100, 1, 0),
+            (150, 1, 0),
+            (200, 1, 2),
+            (250, 0, 1),
+            (300, 2, 0)
+        ]
+    );
+}
+
+#[test]
+fn rejects_overlapping_or_invalid_link_assignments() {
+    let fail = |networks| linked_pair().with_networks(networks).err().unwrap();
+    assert!(fail(vec![network(
+        1,
+        200,
+        vec![route(LinkArea::Lw, "D", 0), route(LinkArea::Lw, "W", 0),]
+    )])
+    .contains("重複"));
+    assert!(fail(vec![
+        network(1, 200, vec![route(LinkArea::Lw, "D", 0)]),
+        network(2, 200, vec![route(LinkArea::Lw, "D", 0)]),
+    ])
+    .contains("重複"));
+    assert!(fail(vec![network(1, 200, vec![route(LinkArea::Lb, "D", 0)])]).contains("デバイス幅"));
+    let mut unknown = route(LinkArea::Lw, "D", 0);
+    unknown.receivers[0].station = 2;
+    assert!(fail(vec![network(1, 200, vec![unknown])]).contains("未登録"));
+    let mut fixed = route(LinkArea::Lb, "SM", 399);
+    fixed.points = 3;
+    assert!(fail(vec![network(1, 200, vec![fixed])]).contains("special_relay_write: SM400"));
+}
+
+#[test]
+fn received_spans_cross_pages_and_are_reapplied_without_a_new_transfer() {
+    let span = |area, cpu, start, points| {
+        let mut span = route(area, cpu, start);
+        span.points = points;
+        span.receivers[0].start = start + 1;
+        span
+    };
+    let mut pair = linked_pair()
+        .with_networks(vec![network(
+            1,
+            500,
+            vec![
+                span(LinkArea::Lw, "D", 62, 4),
+                span(LinkArea::Lb, "B", 62, 3),
+            ],
+        )])
+        .unwrap();
+    let word = AccessUnit::Word;
+    let bit = AccessUnit::Bit;
+    let send = pair.io(0);
+    let receive = pair.io(1);
+    let write = |area: &str, start, unit, values: &[u16]| DeviceWrite {
+        area: area.into(),
+        start,
+        unit,
+        values: values.to_vec(),
+    };
+    send.accept(&[
+        write("D", 62, word, &[12, 0, 65535, 34]),
+        write("B", 62, bit, &[0, 1, 0]),
+    ])
+    .unwrap();
+    assert_eq!(pair.step().unwrap().transfers.len(), 2);
+
+    let ranges = [
+        DeviceRange {
+            area: "D".into(),
+            start: 63,
+            points: 4,
+            unit: word,
+        },
+        DeviceRange {
+            area: "B".into(),
+            start: 63,
+            points: 3,
+            unit: bit,
+        },
+    ];
+    assert_eq!(
+        receive.read(&ranges).unwrap(),
+        [vec![0, 0, 0, 0], vec![0, 0, 0]]
+    );
+    receive
+        .accept(&[write("D", 64, word, &[99]), write("B", 64, bit, &[0])])
+        .unwrap();
+    while pair.next_time().unwrap() <= Duration::from_millis(300) {
+        let time = pair.next_time().unwrap().as_millis();
+        assert!(pair.step().unwrap().transfers.is_empty());
+        if time == 150 {
+            assert_eq!(
+                receive.read(&ranges).unwrap(),
+                [vec![12, 99, 65535, 34], vec![0, 0, 0]]
+            );
+        }
+    }
+    assert_eq!(
+        receive.read(&ranges).unwrap(),
+        [vec![12, 0, 65535, 34], vec![0, 1, 0]]
+    );
+}
+
+#[test]
+fn checkpoint_preserves_pending_link_samples_cpu_ends_and_independent_clocks() {
+    let document = |period| {
+        let mut doc: gx3sim_ir::TrialIr =
+            serde_json::from_str(include_str!("fixtures/relay.json")).unwrap();
+        doc.trial.scan_ms = period;
+        doc
+    };
+    let stations = [document(100.0), document(450.0), document(475.0)];
+    let docs = stations.iter().collect::<Vec<_>>();
+    let mut bit = route(LinkArea::Lb, "X", 0);
+    bit.points = 2;
+    bit.receivers.push(Endpoint {
+        station: 2,
+        area: "X".into(),
+        start: 0,
+    });
+    let networks = [
+        network(2, 250, vec![bit]),
+        network(1, 350, vec![route(LinkArea::Lw, "D", 0)]),
+    ];
+    let mut original = MultiPlc::new(docs.iter().map(|doc| Engine::new(doc).unwrap()).collect())
+        .unwrap()
+        .with_networks(networks.to_vec())
+        .unwrap();
+    assert!(original.checkpoint().is_err());
+    let mut resumed: Option<MultiPlc> = None;
+    let range = |area: &str| DeviceRange {
+        area: area.into(),
+        unit: AccessUnit::Bit,
+        start: 0,
+        points: 1,
+    };
+    let mut tick = Step::default();
+    for _ in 0..35 {
+        let now = original.next_time().unwrap();
+        original.step_parallel_into(&mut tick).unwrap();
+        if let Some(copy) = &mut resumed {
+            assert_eq!(copy.next_time(), Some(now));
+            let observed = copy.step().unwrap();
+            let ends = |step: &gx3sim_engine::multi::Step| {
+                step.ends
+                    .iter()
+                    .map(|(station, end)| (*station, end.scan))
+                    .collect::<Vec<_>>()
+            };
+            let sends = |step: &gx3sim_engine::multi::Step| {
+                step.transfers
+                    .iter()
+                    .map(|t| (t.network, t.area, t.start, t.source, t.values.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ends(&tick), ends(&observed));
+            assert_eq!(sends(&tick), sends(&observed));
+            for station in 0..docs.len() {
+                assert_eq!(
+                    copy.end_digest(station).unwrap(),
+                    original.end_digest(station).unwrap()
+                );
+                assert_eq!(
+                    copy.station_end_time(station),
+                    original.station_end_time(station)
+                );
+                assert_eq!(copy.scan_number(station), original.scan_number(station));
+            }
+            // At 400 ms the sender cleared X0. Both slower receivers still
+            // consume the sample of X0=1 taken at 250 ms and pulse Y0 once.
+            if let 450 | 475 = now.as_millis() {
+                let station = if now.as_millis() == 450 { 1 } else { 2 };
+                assert_eq!(copy.io(0).read(&[range("X")]).unwrap(), [[0]]);
+                assert_eq!(copy.io(station).read(&[range("Y")]).unwrap(), [[1]]);
+            }
+        }
+        if let 250 | 400 = now.as_millis() {
+            let bytes = original.checkpoint().unwrap();
+            let restore = MultiPlc::from_checkpoint(&docs, &networks, &bytes).unwrap();
+            assert_eq!(restore.last_time(), Some(now));
+            assert_eq!(restore.next_time(), original.next_time());
+            resumed = Some(restore);
+            let mut wrong_routes = networks.clone();
+            wrong_routes[0].routes[0].receivers[0].start = 10;
+            assert!(MultiPlc::from_checkpoint(&docs, &wrong_routes, &bytes).is_err());
+            assert!(MultiPlc::from_checkpoint(&docs[..2], &networks, &bytes).is_err());
+            assert!(
+                MultiPlc::from_checkpoint(&docs, &networks, &bytes[..bytes.len() - 1]).is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn outage_holds_last_transmission_and_resumes_from_first_new_end_after_restore() {
+    use gx3sim_engine::multi::StationOutage;
+    use gx3sim_ir::{Input, InputValue, TimedInput};
+
+    let doc = |period| {
+        let mut doc: gx3sim_ir::TrialIr =
+            serde_json::from_str(include_str!("fixtures/relay.json")).unwrap();
+        doc.trial.scan_ms = period;
+        doc.trial.timed_inputs.clear();
+        doc.trial.inputs.clear();
+        doc
+    };
+    let input = |value| Input {
+        operand: "D0".into(),
+        type_code: "A16".into(),
+        value: InputValue::Integer(value),
+    };
+    let mut sender = doc(100.0);
+    sender.trial.inputs.push(input(13));
+    sender.trial.timed_inputs.push(TimedInput {
+        start_ms: 200.0,
+        input: input(24),
+    });
+    let receiver = doc(150.0);
+    let docs = [&sender, &receiver];
+    let ms = Duration::from_millis;
+    let mut reverse = route(LinkArea::Lw, "D", 1);
+    reverse.start = 0x1200;
+    reverse.source.station = 1;
+    reverse.receivers[0].station = 0;
+    let networks = [network(1, 70, vec![route(LinkArea::Lw, "D", 0), reverse])];
+    let outage = StationOutage {
+        station: 0,
+        start: ms(110),
+        end: ms(260),
+    };
+    let create = || {
+        MultiPlc::new(docs.iter().map(|doc| Engine::new(doc).unwrap()).collect())
+            .unwrap()
+            .with_networks(networks.to_vec())
+            .unwrap()
+    };
+    let mut overlapping = outage.clone();
+    overlapping.start = ms(200);
+    assert!(create()
+        .with_outages(vec![outage.clone(), overlapping])
+        .is_err());
+    let mut plc = create().with_outages(vec![outage]).unwrap();
+    let mut restored = None;
+    let mut received = Vec::new();
+    let mut sent = Vec::new();
+    let read = DeviceRange {
+        area: "D".into(),
+        start: 0,
+        points: 1,
+        unit: AccessUnit::Word,
+    };
+    while let Some(now) = plc.next_time().filter(|&now| now <= ms(450)) {
+        let mut step = Step::default();
+        plc.step_parallel_into(&mut step).unwrap();
+        let output = |step: &Step| {
+            step.transfers
+                .iter()
+                .map(|transfer| (transfer.source, transfer.values.clone()))
+                .collect::<Vec<_>>()
+        };
+        if let Some(copy) = &mut restored {
+            let copy: &mut MultiPlc = copy;
+            assert_eq!(copy.next_time(), Some(now));
+            let other = copy.step().unwrap();
+            assert_eq!(
+                other
+                    .ends
+                    .iter()
+                    .map(|(s, e)| (*s, e.scan))
+                    .collect::<Vec<_>>(),
+                step.ends
+                    .iter()
+                    .map(|(s, e)| (*s, e.scan))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(output(&other), output(&step));
+            for station in 0..docs.len() {
+                assert_eq!(
+                    copy.station_end_time(station),
+                    plc.station_end_time(station)
+                );
+                assert_eq!(copy.end_digest(station), plc.end_digest(station));
+            }
+        }
+        if now == ms(210) {
+            assert_eq!(plc.station_end_time(0), Some(ms(100)));
+            assert_eq!(plc.scan_number(0), 2);
+            let bytes = plc.checkpoint().unwrap();
+            assert!(bytes.starts_with(b"GX3MULTI\x02"));
+            restored = Some(MultiPlc::from_checkpoint(&docs, &networks, &bytes).unwrap());
+        }
+        if now == ms(280) {
+            // The link has a due cycle after rejoin but before the CPU's fresh END.
+            assert_eq!(output(&step), [(1, vec![0])]);
+        }
+        for transfer in &step.transfers {
+            if transfer.source == 0 {
+                sent.push((now.as_millis(), transfer.values[0]));
+            }
+        }
+        if step.ends.iter().any(|(station, _)| *station == 1) {
+            let word = plc.observe_end(1, std::slice::from_ref(&read)).unwrap();
+            received.push((now.as_millis(), word[0].as_ref().unwrap()[0]));
+        }
+    }
+    assert_eq!(sent, [(0, 13), (70, 13), (350, 24), (420, 24)]);
+    assert_eq!(received, [(0, 0), (150, 13), (300, 13), (450, 24)]);
+}

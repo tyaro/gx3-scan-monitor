@@ -1,0 +1,124 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, rm, rmdir, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const executable = process.argv[2];
+assert.ok(executable, 'Usage: node tools/check_public_sample.mjs <gx3sim.exe>');
+const runPath = '/api/v1/runs/1';
+
+function timeout(message) {
+  return delay(20_000, undefined, { ref: false }).then(() => {
+    throw new Error(message);
+  });
+}
+
+async function withHost(extraArgs, verify) {
+  const child = spawn(resolve(executable), [
+    '--monitor', 'samples/contact-coil.gx3',
+    '--watch', 'M0', '--watch', 'M1', '--manual-input', 'M0', '--scan-ms', '200',
+    '--assets', 'apps/scan-monitor/dist',
+    ...extraArgs,
+  ], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
+  const exited = once(child, 'close');
+  const lines = createInterface({ input: child.stdout });
+  const startup = (async () => {
+    for await (const line of lines) {
+      const match = /^SCAN-monitor (http:\/\/127\.0\.0\.1:\d+)$/.exec(line);
+      if (match) return match[1];
+    }
+    const [code, signal] = await exited;
+    throw new Error(`SCAN-MONITOR exited before startup (${code ?? signal})`);
+  })();
+  try {
+    const origin = await Promise.race([startup, timeout('SCAN-MONITOR startup timed out')]);
+    const request = async (path, options) => {
+      const response = await fetch(new URL(path, origin), {
+        signal: AbortSignal.timeout(5_000),
+        ...options,
+      });
+      if (!response.ok) {
+        throw new Error(`${path}: HTTP ${response.status} ${await response.text()}`);
+      }
+      return response;
+    };
+    const post = (path, data) => request(path, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+
+    let run;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      run = await (await request(runPath)).json();
+      if (run.state === 'paused' || run.diagnostic) break;
+      await delay(100);
+    }
+    assert.equal(run.state, 'paused', run.diagnostic ?? 'GX3 did not load');
+    const send = async (action, inputs = []) => {
+      const response = await post(`${runPath}/commands`, {
+        generation: run.generation,
+        expected_cursor: run.cursor,
+        op_id: randomUUID(),
+        action,
+        inputs,
+      });
+      run = await response.json();
+      return run;
+    };
+    const result = await verify({ request, post, send, run });
+    const [code, signal] = await Promise.race([exited, timeout('SCAN-MONITOR shutdown timed out')]);
+    assert.equal(code, 0, signal ?? 'SCAN-MONITOR did not exit cleanly');
+    return result;
+  } finally {
+    lines.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  }
+}
+
+function snapshot({ frame }) {
+  assert.ok(frame, 'A completed scan frame is required');
+  const bit = (name) => frame.points.find((point) => point.name === name)?.value;
+  return [frame.end, frame.virtual_time_ns, bit('M0'), bit('M1')];
+}
+
+const scratch = await mkdtemp(join(tmpdir(), 'gx3sim-sample-'));
+const state = join(scratch, 'contact-coil.gx3state');
+try {
+  const before = await withHost(['--state-file', state], async ({ request, post, send }) => {
+    const html = await (await request('/')).text();
+    const script = /<script\b[^>]*\bsrc="(\/assets\/[^"]+)"/.exec(html);
+    assert.ok(script, 'Built SCAN-MONITOR HTML has no script asset');
+    assert.ok((await (await request(script[1])).arrayBuffer()).byteLength > 0);
+
+    assert.deepEqual(snapshot(await send('step')), [0, 0, false, false]);
+    await send('reserve', [{ name: 'M0', value: true }]);
+    const run = await send('step');
+    assert.deepEqual(snapshot(run), [1, 200_000_000, true, true]);
+    const saved = await post(`${runPath}/checkpoint`, {
+      generation: run.generation,
+      expected_cursor: run.cursor,
+      save_and_exit: true,
+    });
+    assert.equal(saved.status, 204);
+    return snapshot(run);
+  });
+  assert.ok((await stat(state)).size > 0, 'Saved .gx3state is empty');
+
+  await withHost(['--resume', state], async ({ post, send, run }) => {
+    assert.deepEqual(snapshot(run), before);
+    await send('reserve', [{ name: 'M0', value: false }]);
+    assert.deepEqual(snapshot(await send('step')), [2, 400_000_000, false, false]);
+    assert.equal((await post('/api/v1/shutdown', {})).status, 204);
+  });
+  console.log('Public GX3 passed: loaded, stepped, saved to .gx3state, and resumed in a new host.');
+} finally {
+  await rm(state, { force: true });
+  await rmdir(scratch);
+}

@@ -1,0 +1,604 @@
+//! Bind a source expression to its typed MIL operations in postorder.
+use super::conditional::Entries;
+use super::*;
+use std::collections::BTreeMap;
+
+pub(super) enum Expr<'a> {
+    Leaf(Span<'a>),
+    Call(Span<'a>, usize, Vec<Expr<'a>>),
+    Op {
+        start: usize,
+        end: usize,
+        op: &'static str,
+        children: Vec<Expr<'a>>,
+    },
+    Paren(usize, usize, Box<Expr<'a>>),
+}
+
+impl<'a> Expr<'a> {
+    fn leaf(&self) -> Option<&Span<'a>> {
+        match self {
+            Self::Leaf(span) => Some(span),
+            Self::Paren(_, _, inner) => inner.leaf(),
+            _ => None,
+        }
+    }
+
+    fn wrap_leaf(&self, value: Value) -> Value {
+        match self {
+            Self::Paren(start, end, inner) => {
+                node("paren", *start, *end, "", vec![inner.wrap_leaf(value)])
+            }
+            _ => value,
+        }
+    }
+
+    pub(super) fn range(&self) -> (usize, usize) {
+        match self {
+            Self::Leaf(s) => (s.start, s.end()),
+            Self::Call(name, end, _) => (name.start, *end),
+            Self::Op { start, end, .. } | Self::Paren(start, end, _) => (*start, *end),
+        }
+    }
+    pub(super) fn parse(text: &mut Source<'a>, minimum: u8) -> Result<Self> {
+        text.spaces()?;
+        let start = text.offset;
+        let mut left = if text.rest.starts_with('(') {
+            text.skip(1);
+            let value = Self::parse(text, 0)?;
+            text.punctuation(")")?;
+            Self::Paren(start, text.offset, Box::new(value))
+        } else if text.word("NOT") {
+            text.skip("NOT".len());
+            let value = Self::parse(text, 6)?;
+            Self::Op {
+                start,
+                end: value.range().1,
+                op: "NOT",
+                children: vec![value],
+            }
+        } else if text.rest.starts_with('-')
+            && !text.rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+        {
+            text.skip(1);
+            let value = Self::parse(text, 5)?;
+            Self::Op {
+                start,
+                end: value.range().1,
+                op: "negate",
+                children: vec![value],
+            }
+        } else {
+            let span = text.operand()?;
+            text.spaces()?;
+            if text.rest.starts_with('(') {
+                text.skip(1);
+                let mut args = Vec::new();
+                loop {
+                    args.push(Self::parse(text, 0)?);
+                    text.spaces()?;
+                    if !text.rest.starts_with(',') {
+                        break;
+                    }
+                    text.skip(1);
+                }
+                text.punctuation(")")?;
+                Self::Call(span, text.offset, args)
+            } else {
+                Self::Leaf(span)
+            }
+        };
+        loop {
+            text.spaces()?;
+            let Some((op, precedence)) = [
+                ("AND", 1),
+                ("MOD", 4),
+                ("&", 1),
+                ("<>", 2),
+                ("<=", 2),
+                (">=", 2),
+                ("=", 2),
+                ("<", 2),
+                (">", 2),
+                ("+", 3),
+                ("-", 3),
+                ("**", 5),
+                ("*", 4),
+                ("/", 4),
+            ]
+            .into_iter()
+            .find(|(op, p)| {
+                *p >= minimum
+                    && (if matches!(*op, "AND" | "MOD") {
+                        text.word(op)
+                    } else {
+                        text.rest.starts_with(op)
+                    })
+            }) else {
+                break;
+            };
+            text.skip(op.len());
+            let right = Self::parse(
+                text,
+                if op == "**" {
+                    precedence
+                } else {
+                    precedence + 1
+                },
+            )?;
+            left = Self::Op {
+                start,
+                end: right.range().1,
+                op,
+                children: vec![left, right],
+            };
+        }
+        Ok(left)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Arithmetic {
+    types: BTreeMap<String, String>,
+    writers: BTreeMap<String, usize>,
+    pub operators: Vec<Value>,
+    pub calls: Vec<Value>,
+}
+
+pub(super) struct Output {
+    pub node: Value,
+    pub call: Option<usize>,
+    pub operand: String,
+    pub code: String,
+    pub position: usize,
+    pub operation: String,
+    pub types: Vec<String>,
+}
+
+impl Arithmetic {
+    pub fn is_bool_temp(&self, t: &str) -> bool {
+        self.types.get(t).is_some_and(|v| v == "Abl")
+    }
+    pub fn definitions(&mut self, entries: &mut Entries) -> Result<()> {
+        while matches!(entries.peek(),Some(MilEntry::Annotation{key,..}) if key=="@BE/DEF_TEMP") {
+            let Some(MilEntry::Annotation { parameters, .. }) = entries.next() else {
+                unreachable!()
+            };
+            let [(id, n), (ty, t), (allocate, no)] = parameters.as_slice() else {
+                return Err("invalid ST temporary declaration".into());
+            };
+            let code = match t.as_str() {
+                "BOOL" => "Abl",
+                "REAL" => "Ar32",
+                "LREAL" => "Ar64",
+                "WORD" => "A16",
+                "INT" => "A16s",
+                "DINT" => "A32s",
+                _ => return Err("unsupported ST temporary type".into()),
+            };
+            if id != "ID"
+                || ty != "TYPE"
+                || allocate != "ALLLOC"
+                || !matches!(no.as_str(), "NO" | "YES")
+                || n.parse::<u32>().is_err()
+                || self
+                    .types
+                    .insert(format!("tl{{id=_iid/{n}}}"), code.into())
+                    .is_some()
+            {
+                return Err("invalid or duplicate ST temporary".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn finish(&mut self, entries: &mut Entries) -> Result<()> {
+        while matches!(entries.peek(),Some(MilEntry::Annotation{key,..}) if key=="@BE/FREE_TEMP") {
+            let Some(MilEntry::Annotation { parameters, .. }) = entries.next() else {
+                unreachable!()
+            };
+            let [(key, id)] = parameters.as_slice() else {
+                return Err("invalid ST temporary release".into());
+            };
+            if key != "ID" || self.types.remove(&format!("tl{{id=_iid/{id}}}")).is_none() {
+                return Err("unknown ST temporary release".into());
+            }
+        }
+        if self.types.is_empty() {
+            Ok(())
+        } else {
+            Err("unreleased ST temporary".into())
+        }
+    }
+
+    pub fn used(&mut self, v: &Output, at: usize, op: &str, start: usize, end: usize) {
+        if let Some(i) = v.call {
+            self.calls[i]["result_uses"] = json!([[at, op, start, end]]);
+        }
+    }
+    fn bind_call(
+        &mut self,
+        callee: &Span<'_>,
+        end: usize,
+        result_kind: &str,
+        args: &[Expr<'_>],
+        entries: &mut Entries,
+        bindings: &mut Bindings<'_>,
+    ) -> Result<Output> {
+        use super::call_frame::{move_entry, note};
+        let symbols = bindings.symbols.ok_or("missing ST function declarations")?;
+        let mut inputs = Vec::new();
+        for arg in args {
+            inputs.push(if matches!(arg, Expr::Leaf(_)) {
+                None
+            } else {
+                Some(self.bind(arg, entries, bindings, "temporary")?)
+            });
+        }
+        let first = note(entries, "@FE/FUN_START")?;
+        let mut nodes = vec![Value::Null; args.len() + 1];
+        nodes[0] = node("name", callee.start, callee.end(), callee.raw, vec![]);
+        let mut arguments = vec![Value::Null; args.len()];
+        let mut rows = vec![0; args.len()];
+        let mut table: Option<&str> = None;
+        let mut enabled_procedure = false;
+        let mut outputs = Vec::new();
+        for (i, (arg, input)) in args.iter().zip(inputs).enumerate() {
+            if let Some(table) = table.filter(|_| enabled_procedure) {
+                let decl = symbols
+                    .declaration(&format!("_lid/{table}/{i}"))
+                    .ok_or("missing ST procedure argument declaration")?;
+                if decl.class == "VAR_OUTPUT" {
+                    let Expr::Leaf(actual) = arg else {
+                        return Err("ST output must be writable".into());
+                    };
+                    outputs.push((i, decl, actual));
+                    continue;
+                }
+            }
+            let (at, ops, types) = move_entry(entries)?;
+            let formal = symbols
+                .declaration(&ops[1])
+                .ok_or("unknown ST expression call formal")?;
+            if i == 0 && formal.row == -2 {
+                enabled_procedure = true;
+            }
+            let valid_input = match (enabled_procedure, i) {
+                (true, 0) => {
+                    formal.row == -2
+                        && formal.name == "EN"
+                        && formal.type_id == 1
+                        && formal.class.is_empty()
+                        && types[0] == "Abl"
+                }
+                (true, _) => {
+                    formal.row == i as i64
+                        && formal.class == "VAR_INPUT"
+                        && (formal.matches_code(&types[0])
+                            || formal.type_id == 220 && types[0] == "A16")
+                }
+                (false, _) => formal.row == i as i64 + 1 && formal.class == "VAR_INPUT",
+            };
+            if !valid_input
+                || table
+                    .replace(formal.table.as_str())
+                    .is_some_and(|t| t != formal.table)
+            {
+                return Err("unsupported or inconsistent ST function input order".into());
+            }
+            let (start, end) = arg.range();
+            let (value, source) = match (arg, input) {
+                (Expr::Leaf(s), None) => (s.source(&ops[0], &types[0], bindings)?.0, json!([])),
+                (_, Some(v))
+                    if v.operand == ops[0]
+                        && (v.code == types[0]
+                            || v.code == "A16s" && types[0] == "A16"
+                            || v.code == "A32s" && types[0] == "A32")
+                        && self.writers.get(&v.operand) == Some(&v.position) =>
+                {
+                    let (writer_start, writer_end) = if let Expr::Call(name, _, _) = arg {
+                        (name.start, name.end())
+                    } else {
+                        (
+                            v.node["start"].as_u64().unwrap() as usize,
+                            v.node["end"].as_u64().unwrap() as usize,
+                        )
+                    };
+                    self.used(&v, at, "MOV", start, end);
+                    let source = json!([v.position, v.operation, writer_start, writer_end]);
+                    (v.node, source)
+                }
+                _ => return Err("ST function argument differs from producing temporary".into()),
+            };
+            nodes[i + 1] = node("argument", start, end, "", vec![value]);
+            rows[i] = formal.row;
+            arguments[i] = json!({"index":i,"kind":"argument","formal_name_written":"","start":start,"end":end,"direction":"input","formal_row":formal.row,"formal_name":formal.name,"formal_class":formal.class,"move_position":at,"actual_operand":ops[0],"actual_source":source,"move_types":types});
+        }
+        let table = table.ok_or("ST expression function has no formal table")?;
+        let header = symbols
+            .declaration(&format!("_lid/{table}/-1"))
+            .ok_or("missing ST function header")?;
+        if !header.name.eq_ignore_ascii_case(callee.raw) {
+            return Err(format!(
+                "ST function name {} differs from {}",
+                callee.raw, header.name
+            ));
+        }
+        let Some(MilEntry::Instruction {
+            position: at,
+            kind,
+            operation,
+            condition,
+            logic_type,
+            operands,
+            operand_types,
+        }) = entries.next()
+        else {
+            return Err("missing expression FUNCALL".into());
+        };
+        let [id] = operands.as_slice() else {
+            return Err("invalid expression FUNCALL".into());
+        };
+        let pou = id
+            .strip_prefix("e{id=_pouid/")
+            .and_then(|i| i.strip_suffix('}'))
+            .filter(|n| n.parse::<u64>().is_ok())
+            .ok_or("invalid ST procedure id")?;
+        if kind != "cl"
+            || operation != "FUNCALL"
+            || condition != "a"
+            || !logic_type.is_empty()
+            || operand_types != ["fun"]
+        {
+            return Err("invalid ST FUNCALL".into());
+        }
+        let origin = if let Some(p) = symbols.pou(pou) {
+            if p.kind != crate::symbols::PouKind::Function || p.table.as_deref() != Some(table) {
+                return Err("ST project function formal table differs".into());
+            }
+            "project"
+        } else {
+            "external"
+        };
+        super::conditional::enabled(entries)?;
+        for (i, formal, span) in outputs {
+            let (at, ops, types) = move_entry(entries)?;
+            if ops[0] != format!("_lid/{table}/{}", formal.row)
+                || !(formal.matches_code(&types[0]) || (formal.type_id == 220 && types[0] == "A16"))
+            {
+                return Err("ST procedure output MOV differs from formal".into());
+            }
+            let (start, end) = (span.start, span.end());
+            let (value, _) = span.address(&ops[1], &types[1], bindings)?;
+            nodes[i + 1] = node("argument", start, end, "", vec![value]);
+            rows[i] = formal.row;
+            arguments[i] = json!({"index":i,"kind":"argument","formal_name_written":"","start":start,"end":end,"direction":"output","formal_row":formal.row,"formal_name":formal.name,"formal_class":formal.class,"move_position":at,"actual_operand":ops[1],"actual_source":[],"move_types":types});
+        }
+        let (position, ops, types) = move_entry(entries)?;
+        let result_row = if enabled_procedure {
+            let eno = symbols
+                .declaration(&format!("_lid/{table}/-3"))
+                .ok_or("ST procedure ENO missing")?;
+            if origin != "external"
+                || header.type_id != 290
+                || eno.name != "ENO"
+                || eno.type_id != 1
+                || types[0] != "Abl"
+            {
+                return Err("ST procedure ENO result differs from declaration".into());
+            }
+            -3
+        } else {
+            -1
+        };
+        if ops[0] != format!("_lid/{table}/{result_row}") {
+            return Err("ST function result reads wrong formal".into());
+        }
+        let operand = ops[1].clone();
+        let code = types[0].clone();
+        if let Some(declared) = self.types.get(&operand) {
+            if !(*declared == code
+                || declared == "A16s" && code == "A16"
+                || declared == "A32s" && code == "A32")
+            {
+                return Err("ST function result temporary type differs".into());
+            }
+            self.writers.insert(operand.clone(), position);
+        } else if result_kind != "assignment_target" {
+            return Err("ST function result temporary missing".into());
+        }
+        let last = note(entries, "@FE/FUN_END")?;
+        let call = self.calls.len();
+        let reads = json!([[position, operand]]);
+        let result_types = json!([types]);
+        let (results, result_types, enos, eno_types) = if enabled_procedure {
+            (json!([]), json!([]), reads, result_types)
+        } else {
+            (reads, result_types, json!([]), json!([]))
+        };
+        self.calls.push(json!({
+            "start":callee.start, "end":end, "callee":header.name, "status":"bound",
+            "reason":"", "callee_table":table, "frame_start":first, "funcall_position":at,
+            "frame_end":last, "arguments":arguments, "formal_rows":rows, "result_uses":[],
+            "callee_pou":pou, "callee_origin":origin, "result_reads":results,
+            "result_types":result_types, "eno_reads":enos, "eno_types":eno_types,
+        }));
+        Ok(Output {
+            node: node("call", callee.start, end, "", nodes),
+            call: Some(call),
+            operand,
+            code,
+            position,
+            operation: "MOV".into(),
+            types,
+        })
+    }
+    pub fn is_temporary(&self, operand: &str) -> bool {
+        self.types.contains_key(operand)
+    }
+    pub fn calculated_index(
+        &mut self,
+        span: &Span<'_>,
+        entries: &mut Entries,
+        bindings: &mut Bindings<'_>,
+    ) -> Result<Option<Output>> {
+        Ok(
+            if let Some((base, index)) = span.raw.strip_suffix(']').and_then(|s| s.split_once('['))
+            {
+                let mut source = Source {
+                    rest: index,
+                    offset: span.start + base.chars().count() + 1,
+                };
+                let inner = Expr::parse(&mut source, 0)?;
+                if !source.rest.is_empty() {
+                    return Err("invalid array index expression".into());
+                }
+                if matches!(inner, Expr::Op { .. }) {
+                    Some(self.bind(&inner, entries, bindings, "temporary")?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            },
+        )
+    }
+    pub fn bind(
+        &mut self,
+        expr: &Expr<'_>,
+        entries: &mut Entries,
+        bindings: &mut Bindings<'_>,
+        result_kind: &str,
+    ) -> Result<Output> {
+        if let Expr::Call(name, end, args) = expr {
+            return self.bind_call(name, *end, result_kind, args, entries, bindings);
+        }
+        if let Expr::Paren(start, end, inner) = expr {
+            let mut result = self.bind(inner, entries, bindings, result_kind)?;
+            result.node = node("paren", *start, *end, "", vec![result.node]);
+            return Ok(result);
+        }
+        let Expr::Op {
+            start,
+            end,
+            op,
+            children,
+        } = expr
+        else {
+            return Err("expected ST operator".into());
+        };
+        let mut inputs = Vec::new();
+        for child in children {
+            if let Some(span) = child.leaf() {
+                let calculated = self.calculated_index(span, entries, bindings)?;
+                inputs.push(calculated);
+            } else {
+                inputs.push(Some(self.bind(child, entries, bindings, "temporary")?));
+            }
+        }
+        let Some(MilEntry::Instruction {
+            position,
+            kind,
+            operation,
+            logic_type,
+            condition,
+            operands,
+            operand_types,
+        }) = entries.next()
+        else {
+            return Err("missing ST expression MIL".into());
+        };
+        let arity = children.len();
+        let ty = operand_types
+            .first()
+            .map(String::as_str)
+            .unwrap_or_default();
+        let (expected, out) = match (*op, ty) {
+            ("+", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StAddOp", ty),
+            ("-", "Ar32" | "Ar64" | "A16s") => ("StSubOp", ty),
+            ("**", "Ar32") => ("StPowerOp", ty),
+            ("*", "Ar32" | "Ar64" | "A16s") => ("StMulOp", ty),
+            ("/", "Ar32" | "Ar64") => ("StDivOp", ty),
+            ("=", "Ar32" | "A16s" | "Abl") => ("StEqOp", "Abl"),
+            ("<>", "Ar32" | "A16s") => ("StNeOp", "Abl"),
+            ("<", "Ar64" | "Ar32" | "A16s" | "A32s") => ("StLtOp", "Abl"),
+            ("<=", "Ar64" | "Ar32" | "A16s") => ("StLeOp", "Abl"),
+            (">", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StGtOp", "Abl"),
+            (">=", "Ar32" | "Ar64") => ("StGeOp", "Abl"),
+            ("AND" | "&", "Abl") => ("BitAndOp", "Abl"),
+            ("MOD", "A16s") => ("StModOp", ty),
+            ("negate", "Ar32") => ("StNotOp", ty),
+            ("NOT", "Abl") => ("StNotOp", ty),
+            _ => return Err(format!("unsupported ST operator {op} ({ty})")),
+        };
+        let (mil_kind, mil_condition) = if matches!(*op, "AND" | "&") {
+            ("cl", "a")
+        } else {
+            ("m", "")
+        };
+        if kind != mil_kind
+            || operation != expected
+            || !logic_type.is_empty()
+            || condition != mil_condition
+            || operands.len() != arity + 1
+            || operand_types.len() != arity + 1
+            || !operand_types[..arity].iter().all(|t| t == ty)
+            || operand_types[arity] != out
+        {
+            return Err(format!("ST位置{start}の {op} とMIL {operation} が不一致"));
+        }
+        let mut nodes = Vec::new();
+        let mut kinds = Vec::new();
+        for (i, (input, child)) in inputs.into_iter().zip(children).enumerate() {
+            let (n, k) = match (input, child.leaf()) {
+                (None, Some(leaf)) => {
+                    let (value, kind) = leaf.source(&operands[i], ty, bindings)?;
+                    (child.wrap_leaf(value), kind)
+                }
+                (Some(v), Some(leaf))
+                    if v.code == "A16s" && self.writers.get(&v.operand) == Some(&v.position) =>
+                {
+                    let (value, kind) =
+                        leaf.indexed_value(&operands[i], ty, bindings, Some((&v.operand, v.node)))?;
+                    (child.wrap_leaf(value), kind)
+                }
+                (Some(v), _)
+                    if (v.code == ty
+                        || v.code == "A32" && ty == "A32s"
+                        || v.code == "A16" && ty == "A16s")
+                        && v.operand == operands[i]
+                        && self.writers.get(&v.operand) == Some(&v.position) =>
+                {
+                    self.used(&v, position, &operation, *start, *end);
+                    (v.node, "temporary")
+                }
+                _ => return Err(format!("ST位置{start}の一時変数が生成元と不一致")),
+            };
+            nodes.push(n);
+            kinds.push(k);
+        }
+        let operand = operands[arity].clone();
+        if result_kind == "temporary" {
+            if self.types.get(&operand).map(String::as_str) != Some(out) {
+                return Err("ST temporary destination type mismatch".into());
+            }
+            self.writers.insert(operand.clone(), position);
+        }
+        let symbol = if *op == "negate" { "-" } else { *op };
+        self.operators.push(json!({"start":start,"end":end,"operator":symbol,"arity":arity,"status":"bound","position":position,"operation":operation,"operand_kinds":kinds,"result":result_kind,"operand_types":operand_types,"reason":""}));
+        Ok(Output {
+            call: None,
+            node: node(
+                if arity == 1 { "unary" } else { "binary" },
+                *start,
+                *end,
+                symbol,
+                nodes,
+            ),
+            operand,
+            code: out.into(),
+            position,
+            operation,
+            types: operand_types,
+        })
+    }
+}

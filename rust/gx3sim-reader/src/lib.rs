@@ -1,0 +1,540 @@
+//! Native GX Works3 standard-save reader and portable trial conversion.
+pub mod archive;
+mod callees;
+mod database;
+pub mod device;
+mod fbd;
+mod fbd_layout;
+pub use fbd_layout::FbdLayoutReader;
+mod initial;
+pub mod input_labels;
+mod ld;
+mod ld_layout;
+pub use ld_layout::LdLayoutReader;
+pub mod library_catalog;
+mod library_fb_ports;
+mod mil;
+pub mod network;
+pub mod project;
+mod settings;
+mod sfc;
+mod st;
+pub mod st_fb_transfer;
+mod st_layout;
+pub use st_layout::StLayoutReader;
+mod symbols;
+pub mod tag_fbs;
+pub mod tree;
+mod xml;
+
+use archive::Archive;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use symbols::Symbols;
+
+pub use mil::MilEntry;
+
+type Result<T> = std::result::Result<T, String>;
+
+pub struct Options {
+    pub scans: u64,
+    pub scan_ms: f64,
+    pub operation_error: String,
+    pub initial: String,
+    pub dm_member: Option<String>,
+    pub inputs: Vec<Value>,
+    pub timed_inputs: Vec<Value>,
+    pub tree_from: Option<PathBuf>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            scans: 3,
+            scan_ms: 1000.0,
+            operation_error: "skip-zero".into(),
+            initial: "zero".into(),
+            dm_member: None,
+            inputs: vec![],
+            timed_inputs: vec![],
+            tree_from: None,
+        }
+    }
+}
+
+pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::TrialIr)> {
+    if options.dm_member.is_some() && options.initial == "zero" {
+        return Err("--dm-member には dm または latch の初期状態が必要です".into());
+    }
+    let archive = Archive::open(path)?;
+    let symbols = Symbols::open(&archive)?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("GX3 ファイル名を UTF-8 として読み取れません")?;
+    let tree = options
+        .tree_from
+        .as_deref()
+        .map(tree::Tree::open)
+        .transpose()?;
+    let configured = project::schedule_with_tree(&archive, tree.as_ref())?;
+    convert_schedule(&archive, options, name, tree.as_ref(), &symbols, configured)
+}
+
+fn convert_schedule(
+    archive: &Archive,
+    options: &Options,
+    name: &str,
+    tree: Option<&tree::Tree>,
+    symbols: &Symbols,
+    configured: project::ProjectSchedule,
+) -> Result<(Value, gx3sim_ir::TrialIr)> {
+    use project::Language;
+    let mut scan = Vec::new();
+    let mut mixed = Vec::new();
+    let mut sfc_blocks = BTreeMap::new();
+    let mut sfc_keys = BTreeSet::new();
+    // An empty FBD editor sheet can accompany another language in a POU.
+    // A standalone FBD sheet compiled solely to END is itself scheduled.
+    let active_blocks: BTreeSet<_> = configured
+        .rows
+        .iter()
+        .filter(|s| !s.empty_companion)
+        .map(|s| (s.program_position, s.block_position))
+        .collect();
+    for sheet in configured.rows.into_iter().filter(|s| {
+        !s.empty_companion
+            || (s.language == Language::Fbd
+                && !active_blocks.contains(&(s.program_position, s.block_position)))
+    }) {
+        if sheet.language == Language::Sfc {
+            let block = sfc::load(archive, &sheet.body_member).map_err(|e| {
+                format!(
+                    "{} / {} / {}: {e}",
+                    sheet.program_name, sheet.block_name, sheet.body_member
+                )
+            })?;
+            if sfc_blocks.insert(block.number, block.graph).is_some() {
+                return Err(format!(
+                    "同じSFCブロック番号 {} が複数あります",
+                    block.number
+                ));
+            }
+            for row in block.zoom_rows {
+                if !configured.zoom.iter().any(|assigned| {
+                    assigned.body_member == row.body_member
+                        && assigned.mil_member == row.mil_member
+                        && assigned.row_id == row.row_id
+                        && assigned.pos == row.pos
+                        && assigned.program_position == sheet.program_position
+                        && assigned.block_position == sheet.block_position
+                }) {
+                    return Err(format!(
+                        "{} / {}: Zoom行がStepInfoに一致しない",
+                        row.body_member, row.row_id
+                    ));
+                }
+                sfc_keys.insert((row.body_member, row.row_id));
+            }
+        } else if !sfc_blocks.is_empty() {
+            return Err(format!(
+                "{} / {}: SFCの後に続く実行シートは未対応",
+                sheet.program_name, sheet.block_name
+            ));
+        } else if sheet.language == Language::Ld {
+            scan.push(sheet);
+        } else {
+            mixed.push(sheet);
+        }
+    }
+    let standby = project::ProjectSchedule::ld_rows(configured.standby)?;
+    let mut order = std::collections::BTreeMap::new();
+    for row in scan.iter().chain(&standby).chain(&mixed) {
+        order.insert(
+            (row.body_member.clone(), row.row_id.clone()),
+            row.sheet_position,
+        );
+    }
+    let mut plan = ld::convert(archive, &scan, &standby, &configured.zoom, symbols)?;
+    let zoom_bodies: BTreeSet<_> = configured
+        .zoom
+        .iter()
+        .map(|sheet| sheet.body_member.as_str())
+        .collect();
+    for row in &plan.rows {
+        let body = row["key"][0].as_str().unwrap();
+        let id = row["key"][1].as_str().unwrap();
+        if zoom_bodies.contains(body) && !sfc_keys.contains(&(body.into(), id.into())) {
+            return Err(format!(
+                "{body} / {id}: 所有ステップを確認できないSFC Zoom行"
+            ));
+        }
+    }
+    let skipped: Vec<_> = configured
+        .skipped_programs
+        .into_iter()
+        .filter(|(_, name, _)| !plan.standby.contains(name))
+        .collect();
+    let limits = settings::timer_limits(&archive.read("CPU.PRM")?)?;
+    let hardware = settings::hardware(archive)?;
+    let control_system = hardware.control_system;
+    let (labels, label_device_aliases) = settings::labels(archive)?;
+    let mut st_sheets = Vec::new();
+    let mut fbd = fbd::Section::default();
+    let mut callees = callees::Callees::default();
+    callees.ld_references(&plan.rows, symbols)?;
+    let mut has_fbd = false;
+    for sheet in &mixed {
+        let place = format!(
+            "{} / {} / {} / {}",
+            sheet.program_name, sheet.block_name, sheet.body_member, sheet.row_id
+        );
+        let raw_mil = saved_mil(archive, sheet).map_err(|e| format!("{place}: {e}"))?;
+        let entries = mil::mil_entries(&raw_mil).map_err(|e| format!("{place}: {e}"))?;
+        let table = symbols
+            .program_scope(&entries)
+            .map_err(|e| format!("{place}: {e}"))?;
+        let table = table.as_deref().unwrap_or_default();
+        let versioned_key;
+        let language = match sheet.language {
+            project::Language::St => {
+                let source = st_source(archive, sheet).map_err(|e| format!("{place}: {e}"))?;
+                let call_sheet = entries
+                    .iter()
+                    .any(|entry| {
+                        matches!(entry, mil::MilEntry::Instruction { operation, .. }
+                        if operation == "FBCALL" || operation == "FUNCALL")
+                    })
+                    .then(|| st::call_sheet(&source).ok())
+                    .flatten();
+                if let Some(statements) = call_sheet {
+                    versioned_key = mil_row_key(sheet)?;
+                    fbd.push_st_calls(
+                        (
+                            sheet.program_position as i64,
+                            sheet.block_position as i64 - 1,
+                        ),
+                        (&versioned_key.0, &versioned_key.1),
+                        &statements,
+                        &entries,
+                        (symbols, table, archive),
+                    )
+                    .map_err(|e| format!("{place}: {e}"))?;
+                    has_fbd = true;
+                    "FBD"
+                } else {
+                    versioned_key = (sheet.body_member.clone(), sheet.row_id.clone());
+                    let body = st::scheduled_worksheet(
+                        &sheet.block_name,
+                        &source,
+                        entries,
+                        &sheet.body_member,
+                        table,
+                        symbols,
+                        None,
+                    )
+                    .map_err(|e| format!("{place}: {e}"))?;
+                    callees
+                        .st_references(&body, symbols)
+                        .map_err(|e| format!("{place}: {e}"))?;
+                    st_sheets.push(json!({ "key": versioned_key, "body": body }));
+                    "ST"
+                }
+            }
+            project::Language::Fbd => {
+                let source = fbd_source(archive, sheet).map_err(|e| format!("{place}: {e}"))?;
+                versioned_key = mil_row_key(sheet)?;
+                let block = (
+                    sheet.program_position as i64,
+                    sheet.block_position as i64 - 1,
+                );
+                let key = (versioned_key.0.as_str(), versioned_key.1.as_str());
+                if sheet.generated_process {
+                    fbd.push_generated_process(block, key, &entries, &source)
+                } else {
+                    fbd.push_with_context(
+                        block,
+                        key,
+                        &raw_mil,
+                        &source,
+                        (symbols, table, archive),
+                        sheet,
+                    )
+                }
+                .map_err(|e| format!("{place}: {e}"))?;
+                has_fbd = true;
+                "FBD"
+            }
+            Language::Ld | Language::Sfc => {
+                unreachable!("mixed worksheets contain only FBD and ST")
+            }
+        };
+        order.insert(versioned_key.clone(), sheet.sheet_position);
+        plan.sheets.push(json!({
+            "program_position": sheet.program_position, "block_position": sheet.block_position - 1,
+            "program_name": sheet.program_name, "block_name": sheet.block_name,
+            "key": versioned_key, "language": language,
+        }));
+    }
+    if !st_sheets.is_empty() {
+        plan.versions.insert(gx3sim_ir::st::BODY_VERSION);
+    }
+    let has_fbd = has_fbd || callees.has_references();
+    let fbd_json = if has_fbd {
+        callees.load(archive, symbols, &mut fbd, &mut plan)?;
+        fbd.verify_temporaries()?;
+        Some(callees.finish(fbd.finish(), &mut plan, symbols, archive)?)
+    } else {
+        None
+    };
+    plan.sheets.sort_by_cached_key(|sheet| {
+        let key = (
+            sheet["key"][0].as_str().unwrap().to_owned(),
+            sheet["key"][1].as_str().unwrap().to_owned(),
+        );
+        (
+            sheet["program_position"].as_u64().unwrap(),
+            sheet["block_position"].as_u64().unwrap(),
+            order[&key],
+        )
+    });
+    let v2 = options.initial != "zero" || !mixed.is_empty() || !sfc_blocks.is_empty() || has_fbd;
+    let versions: BTreeSet<_> = plan
+        .versions
+        .iter()
+        .copied()
+        .chain(
+            fbd_json
+                .as_ref()
+                .and_then(|fbd| fbd["model_versions"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        )
+        .collect();
+    let mut doc = json!({
+        "format": if v2 { "gx3reader.trial" } else { "gx3reader.ld-trial" },
+        "version": if v2 { 2 } else { 1 },
+        "model_versions": versions,
+        "source": {"name": name, "sha256": archive.sha256(), "tree_sha256": tree.map(|tree| &tree.sha256),
+                   "cpu_model": hardware.cpu_model},
+        "trial": {
+            "initial": options.initial, "control_system": control_system,
+            "clock": [2026, 11, 26, 12, 0, 0, 4],
+            "indeterminate": "stop", "operation_error": options.operation_error,
+            "scans": options.scans, "scan_ms": options.scan_ms,
+            "inputs": options.inputs, "timed_inputs": options.timed_inputs,
+        },
+        "plan": { "sheets": plan.sheets, "not_run": [], "other_languages": {
+            "LD_nonoperational": plan.nonoperational }, "skipped_programs": skipped,
+            "standby_ld": plan.standby },
+        "rows": plan.rows,
+        "subroutines": { "depth": 16, "limit": 100_000, "targets": plan.targets },
+        "timer_limits": limits, "units": hardware.units, "labels": labels,
+    });
+    if !label_device_aliases.is_empty() {
+        doc["label_device_aliases"] = json!(label_device_aliases);
+    }
+    if v2 {
+        doc["initial_state"] = match options.initial.as_str() {
+            "zero" => {
+                json!({ "words": [], "bits": if control_system { json!([["SM", 1634, [true]]]) } else { json!([]) },
+                              "labels": null, "timers": [] })
+            }
+            "dm" | "dm+labels" => initial::initial_dm(
+                archive,
+                control_system,
+                &plan.rows,
+                options.dm_member.as_deref(),
+            )?,
+            "latch" | "latch+labels" => {
+                let (state, ranges) =
+                    initial::initial_latch(archive, control_system, options.dm_member.as_deref())?;
+                doc["latch_ranges"] = json!(ranges);
+                state
+            }
+            mode => return Err(format!("初期状態が未対応 {mode}")),
+        };
+        if options.initial.ends_with("+labels") {
+            doc["initial_state"]["labels"] = initial::label_initial(archive)?;
+        }
+        if !st_sheets.is_empty() {
+            doc["st"] = json!(st_sheets);
+        }
+        if let Some(fbd) = fbd_json {
+            doc["fbd"] = fbd;
+        }
+        if !sfc_blocks.is_empty() {
+            doc["sfc"] = json!({
+                "auto_start_block0": true,
+                "blocks": sfc_blocks.into_values().collect::<Vec<_>>(),
+            });
+        }
+    }
+    let parsed = decode(&doc)?;
+    Ok((doc, parsed))
+}
+
+/// Identity shared by the saved worksheet and its executable MIL row.
+pub fn mil_row_key(sheet: &project::LdBlock) -> Result<(String, String)> {
+    let basename = sheet
+        .body_member
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    let (prefix, _) = basename.split_once('_').ok_or("本文IDが不正")?;
+    Ok((prefix.to_owned(), project::guid(&sheet.row_id)?))
+}
+
+fn st_source(archive: &Archive, sheet: &project::LdBlock) -> Result<String> {
+    use database::{Database, Value};
+    let rows = Database::member(archive, &sheet.body_member)?.query_params(
+        "SELECT data FROM StBlocks WHERE lower(id)=lower(?) AND pos=?",
+        &[Value::Text(sheet.row_id.clone()), Value::Real(sheet.pos)],
+    )?;
+    let [row] = rows.as_slice() else {
+        return Err("STの本文行が一意に対応しない".into());
+    };
+    Ok(row[0].text().ok_or("ST本文がTEXT以外")?.to_owned())
+}
+
+fn fbd_source(archive: &Archive, sheet: &project::LdBlock) -> Result<Vec<u8>> {
+    fbd_sheet_xml(archive, &sheet.body_member, &sheet.row_id)
+}
+
+fn fbd_sheet_xml(archive: &Archive, body_member: &str, row_id: &str) -> Result<Vec<u8>> {
+    use database::{Database, Value};
+    let rows = Database::member(archive, body_member)?.query_params(
+        "SELECT data FROM worksheet WHERE lower(id)=lower(?)",
+        &[Value::Text(row_id.into())],
+    )?;
+    let [row] = rows.as_slice() else {
+        return Err("FBDの本文行が一意に対応しない".into());
+    };
+    Ok(row[0].blob().ok_or("FBD本文がUTF-16 BLOB以外")?.to_vec())
+}
+
+fn saved_mil(archive: &Archive, sheet: &project::LdBlock) -> Result<String> {
+    converted_mil(
+        archive,
+        &sheet.mil_member,
+        &sheet.row_id,
+        database::Value::Real(sheet.mil_pos),
+    )
+}
+
+fn converted_mil(
+    archive: &Archive,
+    member: &str,
+    row_id: &str,
+    pos: database::Value,
+) -> Result<String> {
+    let rows = database::Database::member(archive, member)?.query_params(
+        "SELECT ConvTarget=1, quote(ConvTarget), CASE WHEN ConvTarget=1 THEN data END
+         FROM MIL WHERE lower(id)=lower(?) AND pos=?",
+        &[database::Value::Text(row_id.to_owned()), pos],
+    )?;
+    select_converted_mil(&rows)
+}
+
+fn select_converted_mil(rows: &[Vec<database::Value>]) -> Result<String> {
+    let mut converted = rows.iter().filter(|row| row[0].integer() == Some(1));
+    match (converted.next(), converted.next()) {
+        (Some(row), None) => Ok(row[2].text().ok_or("MIL本文がTEXT以外")?.to_owned()),
+        (None, None) if rows.len() == 1 => {
+            let flag = rows[0][1]
+                .text()
+                .ok_or("MILのConvTargetの値を取得できない")?;
+            Err(format!(
+                "本文と行ID・Posが一致するMILは1件ですが、ConvTarget={flag} です（Rust変換の受入値は1）。\
+                 GX Works3で作業コピーを全変換し、標準形式で保存して再試行してください。\
+                 --tree-from を使う場合は、同じ全変換後のコピーから保存した圧縮GX3を指定してください。"
+            ))
+        }
+        _ => Err("本文とMILの行ID・Posが一意に対応しない".into()),
+    }
+}
+
+pub fn decode(doc: &Value) -> Result<gx3sim_ir::TrialIr> {
+    let ir = gx3sim_ir::TrialIr::deserialize(doc).map_err(|e| e.to_string())?;
+    ir.validate()?;
+    Ok(ir)
+}
+
+/// Read saved MIL rows in database order for source inspection.
+pub fn inspect_mil(archive: &Archive, member: &str) -> Result<Value> {
+    let db = database::Database::member(archive, member)?;
+    let mut output = Vec::new();
+    for row in db.query("SELECT id,pos,data FROM MIL ORDER BY pos,id")? {
+        let id = row[0].text().ok_or("MIL行IDがTEXT以外")?;
+        let pos = match &row[1] {
+            database::Value::Integer(n) => json!(n),
+            database::Value::Real(n) if n.is_finite() => json!(n),
+            _ => return Err(format!("{member} / {id}: MIL行位置が不正")),
+        };
+        let data = row[2]
+            .text()
+            .ok_or_else(|| format!("{member} / {id}: MIL本文がTEXT以外"))?;
+        let entries = mil::mil_entries(data).map_err(|e| format!("{member} / {id}: {e}"))?;
+        output.push(json!({ "id": id, "position": pos, "entries": entries }));
+    }
+    Ok(json!({ "member": member, "rows": output }))
+}
+
+
+#[cfg(test)]
+mod converted_mil_tests {
+    use super::select_converted_mil;
+    use crate::database::Value;
+
+    fn enabled() -> Vec<Value> {
+        vec![
+            Value::Integer(1),
+            Value::Text("1".into()),
+            Value::Text("saved".into()),
+        ]
+    }
+
+    fn disabled(flag: &str) -> Vec<Value> {
+        vec![Value::Integer(0), Value::Text(flag.into()), Value::Null]
+    }
+
+    #[test]
+    fn reports_flag_only_for_a_unique_ineligible_row() {
+        for flag in ["0", "2", "NULL"] {
+            let message = select_converted_mil(&[disabled(flag)]).unwrap_err();
+            assert!(message.contains(&format!("ConvTarget={flag}")));
+            assert!(message.contains("作業コピーを全変換"));
+        }
+        for rows in [
+            vec![],
+            vec![disabled("0"), disabled("0")],
+            vec![enabled(), enabled()],
+        ] {
+            assert_eq!(
+                select_converted_mil(&rows).unwrap_err(),
+                "本文とMILの行ID・Posが一意に対応しない"
+            );
+        }
+    }
+
+    #[test]
+    fn still_requires_one_eligible_row_with_text() {
+        assert_eq!(select_converted_mil(&[enabled()]).unwrap(), "saved");
+        assert_eq!(
+            select_converted_mil(&[disabled("0"), enabled()]).unwrap(),
+            "saved"
+        );
+        let mut row = enabled();
+        row[2] = Value::Null;
+        assert_eq!(
+            select_converted_mil(&[row]).unwrap_err(),
+            "MIL本文がTEXT以外"
+        );
+    }
+}
+
+#[cfg(all(test, gx3sim_private_regressions))]
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../private-regressions/gx3sim-reader/lib.rs"));

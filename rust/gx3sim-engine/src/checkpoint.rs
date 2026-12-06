@@ -1,0 +1,202 @@
+//! Versioned, local single-CPU state at a committed END. Compiled instructions,
+//! label layouts and scheduled writes are reconstructed from the same trial IR.
+use crate::{address_cells::Address, memory::Memory, Engine, Result};
+use bincode::Options;
+use gx3sim_ir::TrialIr;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
+
+const MAGIC: &[u8] = b"GX3END\x01";
+const MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+fn codec() -> impl Options {
+    bincode::DefaultOptions::new()
+        .with_limit(MAX_BYTES)
+        .reject_trailing_bytes()
+}
+
+impl Engine {
+    pub(crate) fn export_end(&self) -> Result<Vec<u8>> {
+        if self.state.number.checked_sub(1) != Some(self.state.memory.scan_number)
+            || !self.state.memory.checkpoint_ready()
+        {
+            return Err("checkpoint requires a committed single-CPU END".into());
+        }
+        let mut bytes = MAGIC.to_vec();
+        with_origins(|| {
+            codec().serialize_into(
+                &mut bytes,
+                &(self.state.number, &self.state.edges, &self.state.memory),
+            )
+        })?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn import_end(doc: &TrialIr, bytes: &[u8]) -> Result<Self> {
+        let data = bytes
+            .strip_prefix(MAGIC)
+            .ok_or("unsupported engine checkpoint")?;
+        if data.len() as u64 > MAX_BYTES {
+            return Err("engine checkpoint exceeds size limit".into());
+        }
+        let (number, edges, mut memory): (usize, Vec<bool>, Memory) =
+            with_origins(|| codec().deserialize(data))?;
+        let mut engine = Self::new(doc)?;
+        if number == 0
+            || number == usize::MAX
+            || memory.scan_number != number - 1
+            || edges.len() != engine.state.edges.len()
+        {
+            return Err("inconsistent engine checkpoint".into());
+        }
+        memory.restore_layout(engine.state.memory);
+        memory.first_run_scan = memory.scan_number == 0;
+        engine.state.memory = memory;
+        engine.state.edges = edges;
+        engine.state.number = number;
+        Ok(engine)
+    }
+}
+
+// serde's default Arc representation duplicates equal values. The CPU compares
+// address allocations by identity and its digest also distinguishes unknown-word
+// origins. Share one reference table across device cells and labels for one codec call.
+#[derive(Default)]
+struct Origins {
+    ids: HashMap<*const (), usize>,
+    addresses: HashMap<usize, Arc<Address>>,
+    sources: HashMap<usize, Arc<str>>,
+}
+thread_local! {
+    static ORIGINS: RefCell<Origins> = RefCell::default();
+}
+
+fn with_origins<T>(run: impl FnOnce() -> bincode::Result<T>) -> Result<T> {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            ORIGINS.with(|table| table.take());
+        }
+    }
+    let _clear = Clear;
+    run().map_err(|error| format!("engine checkpoint: {error}"))
+}
+
+macro_rules! shared_origin {
+    ($module:ident, $value:ty) => {
+        pub(crate) mod $module {
+            use super::*;
+            pub(crate) fn serialize<S: Serializer>(
+                value: &Arc<$value>,
+                out: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let id = ORIGINS.with(|table| {
+                    let mut table = table.borrow_mut();
+                    let next = table.ids.len();
+                    *table
+                        .ids
+                        .entry(Arc::as_ptr(value).cast::<()>())
+                        .or_insert(next)
+                });
+                (id, value).serialize(out)
+            }
+            pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+                input: D,
+            ) -> std::result::Result<Arc<$value>, D::Error> {
+                let (id, value) = <(usize, Arc<$value>)>::deserialize(input)?;
+                ORIGINS.with(|table| {
+                    let mut table = table.borrow_mut();
+                    let origin = table
+                        .$module
+                        .entry(id)
+                        .or_insert_with(|| Arc::clone(&value));
+                    if origin != &value {
+                        return Err(serde::de::Error::custom("conflicting checkpoint origins"));
+                    }
+                    Ok(Arc::clone(origin))
+                })
+            }
+        }
+    };
+}
+shared_origin!(addresses, Address);
+shared_origin!(sources, str);
+
+pub(crate) mod masks {
+    use super::*;
+    pub(crate) fn serialize<S: Serializer>(
+        value: &[u16; 64],
+        out: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        value.as_slice().serialize(out)
+    }
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        input: D,
+    ) -> std::result::Result<[u16; 64], D::Error> {
+        Vec::<u16>::deserialize(input)?
+            .try_into()
+            .map_err(|_| serde::de::Error::custom("invalid interrupt masks"))
+    }
+}
+
+// ModelName has an untagged IR encoding and requires a self-describing codec.
+pub(crate) mod module_io {
+    use super::*;
+    use gx3sim_ir::module_io::Image;
+    pub(crate) fn serialize<S: Serializer>(
+        value: &Option<Image>,
+        out: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serde_json::to_vec(value)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(out)
+    }
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        input: D,
+    ) -> std::result::Result<Option<Image>, D::Error> {
+        let bytes = Vec::<u8>::deserialize(input)?;
+        serde_json::from_slice(&bytes).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::TimedDevice;
+
+    #[test]
+    fn fractional_timer_and_clock_carries_continue_after_end() {
+        let doc = gx3sim_ir::read_ir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
+        )
+        .unwrap();
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.scan().unwrap();
+        cpu.state.memory.timer_units_ms = Some((10.0, 0.1));
+        for time in [0.0, 9.75] {
+            cpu.state.memory.now_ms = time;
+            cpu.state
+                .memory
+                .timer_coil("T20", TimedDevice::Timer, true, 2, false)
+                .unwrap();
+        }
+        cpu.state.memory.tick_clock(999.75).unwrap();
+        let mut restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+        for (time, expected) in [(10.0, 1), (20.0, 2)] {
+            for state in [&mut cpu, &mut restored] {
+                state.state.memory.now_ms = time;
+                state
+                    .state
+                    .memory
+                    .timer_coil("T20", TimedDevice::Timer, true, 2, false)
+                    .unwrap();
+                assert_eq!(state.state.memory.timing_image("T20").0, expected);
+                state.state.memory.tick_clock(0.25).unwrap();
+            }
+            assert_eq!(
+                cpu.state.memory.clock.as_ref().unwrap().read(),
+                restored.state.memory.clock.as_ref().unwrap().read()
+            );
+        }
+    }
+}

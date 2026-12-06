@@ -1,0 +1,22 @@
+{
+  "reads": [
+    {"area":"D","start":4,"unit":"word","points":4},
+    {"area":"D","start":34,"unit":"word","points":4},
+    {"area":"D","start":42,"unit":"word","points":4},
+    {"area":"D","start":50,"unit":"word","points":2}
+  ],
+  "events": [
+    {"scan":1,"phase":"before_scan","writes":[
+      {"area":"D","start":5,"unit":"word","values":[1]}
+    ]},
+    {"scan":1,"phase":"before_end","writes":[
+      {"area":"D","start":6,"unit":"word","values":[3]}
+    ]},
+    {"scan":3,"phase":"before_end","writes":[
+      {"area":"D","start":4,"unit":"word","values":[65534,65535]}
+    ]},
+    {"scan":6,"phase":"before_scan","writes":[
+      {"area":"D","start":5,"unit":"word","values":[0,7]}
+    ]}
+  ]
+}

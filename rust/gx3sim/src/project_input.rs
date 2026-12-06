@@ -1,0 +1,335 @@
+//! Settings and exports for the native GX3 input path.
+use gx3sim_reader::Options;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
+
+pub(crate) fn checkpoint_profile(
+    ir: &mut serde_json::Value,
+    manual: &[&str],
+) -> Result<[u8; 32], String> {
+    struct HashWriter(Sha256);
+    impl Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    // A name assigned during upload is display-only. The original SHA-256,
+    // companion SHA-256, effective run settings and bindings are in the IR.
+    ir["source"]["name"] = serde_json::Value::Null;
+    // The model is derived from the same GX3, and older checkpoints predate it.
+    if let Some(source) = ir["source"].as_object_mut() {
+        source.remove("cpu_model");
+    }
+    // Latch ranges are derived from the already hashed GX3. They apply to a
+    // CPU restart, while checkpoint resume restores the entire saved state.
+    if let Some(root) = ir.as_object_mut() {
+        root.remove("latch_ranges");
+    }
+    fn strip_trace(rows: &mut Value) {
+        for row in rows.as_array_mut().into_iter().flatten() {
+            if let Some(binding) = row.get_mut("binding").and_then(Value::as_object_mut) {
+                binding.remove("trace_logic");
+            }
+        }
+    }
+    // Diagram pin identities are observation metadata, so older run states can
+    // still be opened with the same executable project and trial settings.
+    if let Some(fbd) = ir.get_mut("fbd").and_then(Value::as_object_mut) {
+        if let Some(sheets) = fbd.get_mut("sheets") {
+            strip_trace(sheets);
+        }
+        for section in ["functions", "fb_bodies"] {
+            if let Some(bodies) = fbd.get_mut(section).and_then(Value::as_object_mut) {
+                for body in bodies.values_mut() {
+                    if let Some(rows) = body.get_mut("rows") {
+                        strip_trace(rows);
+                    }
+                }
+            }
+        }
+    }
+    let mut hasher = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut hasher, &(ir, manual)).map_err(|error| error.to_string())?;
+    Ok(hasher.0.finalize().into())
+}
+
+pub(crate) fn argument(
+    flag: &str,
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<String, String> {
+    args.next()
+        .and_then(|word| word.into_string().ok())
+        .ok_or_else(|| format!("{flag} の値を指定してください"))
+}
+
+pub(crate) fn setting(options: &mut Options, flag: &str, value: &str) -> Result<(), String> {
+    match flag {
+        "--scans" => options.scans = value.parse().map_err(|_| "スキャン回数が不正")?,
+        "--scan-ms" => options.scan_ms = value.parse().map_err(|_| "スキャン周期が不正")?,
+        "--operation-error" => {
+            if !matches!(value, "stop" | "skip" | "skip-zero") {
+                return Err("演算エラーは skip-zero、stop、skip のいずれかを指定".into());
+            }
+            options.operation_error = value.to_owned();
+        }
+        "--dm-member" => options.dm_member = Some(value.to_owned()),
+        "--initial" => {
+            if !matches!(
+                value,
+                "zero" | "dm" | "dm+labels" | "latch" | "latch+labels"
+            ) {
+                return Err("初期状態は zero、dm、dm+labels、latch、latch+labels を指定".into());
+            }
+            options.initial = value.to_owned();
+        }
+        "--set" => options.inputs.push(input(value)?),
+        "--set-file" => read_inputs(options, Path::new(value))?,
+        "--set-at" => {
+            let (time, assignment) = value.split_once(':').ok_or("--set-at は 秒:デバイス=値")?;
+            let time: f64 = time.parse().map_err(|_| "--set-at の時刻が不正")?;
+            if !time.is_finite() || time < 0.0 || !(time * 1000.0).is_finite() {
+                return Err("--set-at の時刻が範囲外".into());
+            }
+            let mut assignment = input(assignment)?;
+            assignment["start_ms"] = json!(time * 1000.0);
+            options.timed_inputs.push(assignment);
+        }
+        _ => return Err(format!("GX3の試走設定が未対応 {flag}")),
+    }
+    Ok(())
+}
+
+pub(crate) fn read_inputs(options: &mut Options, path: &Path) -> Result<(), String> {
+    let contents = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    for (index, line) in contents.lines().enumerate() {
+        let assignment = line.split('#').next().unwrap_or_default().trim();
+        if !assignment.is_empty() {
+            let timed = assignment
+                .split_once(':')
+                .is_some_and(|(prefix, _)| prefix.trim().parse::<f64>().is_ok());
+            setting(
+                options,
+                if timed { "--set-at" } else { "--set" },
+                assignment,
+            )
+            .map_err(|e| format!("{}:{}: {e}", path.display(), index + 1))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn convert(
+    path: &Path,
+    mut options: Options,
+) -> Result<(Value, gx3sim_ir::TrialIr), String> {
+    resolve_labels(path, &mut options)?;
+    gx3sim_reader::convert(path, &options).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn input(text: &str) -> Result<Value, String> {
+    let (target, value) = text.rsplit_once('=').ok_or("入力は デバイス=値 で指定")?;
+    let target = target.trim();
+    let value = value.trim();
+    if target.starts_with("I{") {
+        // Preserve the saved MIL spelling of scoped structure members.
+        let (operand, suffix) = target
+            .rsplit_once(':')
+            .ok_or("構造体メンバーには型指定が必要")?;
+        if !operand.ends_with('}') {
+            return Err("構造体メンバーには型指定が必要".into());
+        }
+        let code = input_type(suffix)?;
+        return Ok(
+            json!({"operand": operand, "type": code, "value": input_value(target, code, value)?}),
+        );
+    }
+    let target = target.to_ascii_uppercase();
+    if let Some((unit, number)) = target.strip_prefix('U').and_then(|s| s.split_once("\\G")) {
+        let unit =
+            u16::from_str_radix(unit, 16).map_err(|_| format!("ユニット番号が不正 {target}"))?;
+        let number = number
+            .parse::<u32>()
+            .map_err(|_| format!("バッファメモリ番地が不正 {target}"))?;
+        let operand = format!("B{{b=d{{s=Us:a={unit}:vt=nn}}:e=d{{s=G:a={number}:vt=nn}}}}");
+        return Ok(
+            json!({"operand":operand, "type":"A16s", "value":input_value(&target, "A16s", value)?}),
+        );
+    }
+    let base = target.split(':').next().unwrap_or_default();
+    let device = gx3sim_reader::device::parse(base);
+    if device.is_none() && !target.contains(':') {
+        return Ok(json!({"label_name": target, "literal":value}));
+    }
+    let code = match target.split_once(':').map(|(_, suffix)| suffix) {
+        Some(suffix) => input_type(suffix)?,
+        None if device.as_ref().is_some_and(|dev| dev.bit) => "Abl",
+        None => "A16",
+    };
+    let value = input_value(&target, code, value)?;
+    let operand = match code {
+        "Ar32" | "Ar64" | "A32s" | "A32" | "A16" if target.contains(':') => {
+            if !device.is_some_and(|dev| matches!(dev.area, "D" | "W" | "ZR")) {
+                return Err(format!("型付き直接デバイスが未対応 {target}"));
+            }
+            // Explicit type goes in the input type field. The portable
+            // operand itself uses the unqualified CPU word address.
+            base.to_owned()
+        }
+        _ => target,
+    };
+    Ok(json!({ "operand": operand, "type": code, "value": value }))
+}
+
+fn input_type(suffix: &str) -> Result<&'static str, String> {
+    match suffix {
+        "E" => Ok("Ar32"),
+        "ED" => Ok("Ar64"),
+        "D" => Ok("A32s"),
+        "UD" => Ok("A32"),
+        "U" => Ok("A16"),
+        _ => Err(format!("入力の型指定が未対応 {suffix}")),
+    }
+}
+
+fn input_value(target: &str, code: &str, value: &str) -> Result<Value, String> {
+    Ok(match code {
+        "Abl" => match value.to_ascii_uppercase().as_str() {
+            "1" | "TRUE" => json!(true),
+            "0" | "FALSE" => json!(false),
+            other => {
+                let mut operands = other.split_whitespace();
+                let first = operands.next().unwrap_or_default();
+                let (referent, negate) = if first == "NOT" {
+                    (operands.next().unwrap_or_default(), true)
+                } else {
+                    (first, false)
+                };
+                if operands.next().is_some()
+                    || !gx3sim_reader::device::parse(referent).is_some_and(|dev| dev.bit)
+                {
+                    return Err(format!("ビット入力の値が不正 {target}={other}"));
+                }
+                json!({ "follow": referent, "negate": negate })
+            }
+        },
+        "Ar32" | "Ar64" => {
+            let number: f64 = value
+                .parse()
+                .map_err(|_| format!("実数入力が不正 {target}"))?;
+            if !number.is_finite() {
+                return Err(format!("実数入力が範囲外 {target}"));
+            }
+            json!(number)
+        }
+        _ => json!(value
+            .parse::<i64>()
+            .map_err(|_| format!("整数入力が不正 {target}"))?),
+    })
+}
+
+pub(crate) fn resolve_labels(path: &Path, options: &mut Options) -> Result<(), String> {
+    let mut labels = None;
+    for input in options.inputs.iter_mut().chain(&mut options.timed_inputs) {
+        let Some(name) = input["label_name"].as_str() else {
+            continue;
+        };
+        if labels.is_none() {
+            labels = Some(gx3sim_reader::input_labels::InputLabels::open(path)?);
+        }
+        let (operand, code) = labels.as_ref().unwrap().resolve(name)?;
+        let value = input_value(
+            name,
+            code,
+            input["literal"].as_str().ok_or("ラベル入力値が不正")?,
+        )?;
+        let mut resolved = json!({"operand":operand,"type":code,"value":value});
+        if let Some(time) = input.get("start_ms") {
+            resolved["start_ms"] = time.clone();
+        }
+        *input = resolved;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_ir(path: &Path, doc: &Value) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let result = if path.extension().is_some_and(|ext| ext == "gz") {
+        let mut writer = flate2::write::GzEncoder::new(&mut file, flate2::Compression::default());
+        serde_json::to_writer(&mut writer, doc)
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                writer
+                    .finish()
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            })
+    } else {
+        serde_json::to_writer(&mut file, doc)
+            .map_err(|error| error.to_string())
+            .and_then(|()| file.write_all(b"\n").map_err(|error| error.to_string()))
+    };
+    if let Err(error) = result {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("{}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derived_cpu_model_preserves_the_checkpoint_profile() {
+        let mut original = json!({"source": {"name": "test.gx3", "sha256": "original"}});
+        let mut with_model = original.clone();
+        with_model["source"]["cpu_model"] = json!("R08PCPU");
+        let old = checkpoint_profile(&mut original, &[]).unwrap();
+        assert_eq!(checkpoint_profile(&mut with_model, &[]).unwrap(), old);
+        with_model["source"]["sha256"] = json!("different");
+        assert_ne!(checkpoint_profile(&mut with_model, &[]).unwrap(), old);
+    }
+
+    #[test]
+    fn diagram_pin_bindings_preserve_the_checkpoint_profile() {
+        let mut original = json!({"source":{"name":"test.gx3"},
+            "fbd":{"functions":{"1":{"rows":[{"binding":{"functions":[]}}]}}}});
+        let mut with_pins = original.clone();
+        with_pins["fbd"]["functions"]["1"]["rows"][0]["binding"]["trace_logic"] =
+            json!([{"node":7,"result":10}]);
+        let old = checkpoint_profile(&mut original, &[]).unwrap();
+        assert_eq!(checkpoint_profile(&mut with_pins, &[]).unwrap(), old);
+        with_pins["fbd"]["functions"]["1"]["rows"][0]["binding"]["functions"] =
+            json!([{"position":20}]);
+        assert_ne!(checkpoint_profile(&mut with_pins, &[]).unwrap(), old);
+    }
+
+    #[test]
+    fn accepts_typed_zr_and_saved_structure_member_inputs() {
+        let member = "I{b=l{id=I{b=l{id=_lid/1/2}:m=l{id=_lid/3/4}}}:m=pl{id=_lid/5/6}}";
+        assert_eq!(
+            input(&format!("{member}:E=100")),
+            Ok(json!({"operand": member, "type": "Ar32", "value": 100.0}))
+        );
+        assert!(input(&format!("{member}=100")).is_err());
+        assert_eq!(
+            input("zr11602:E=100"),
+            Ok(json!({"operand": "ZR11602", "type": "Ar32", "value": 100.0}))
+        );
+        assert!(input("B12:E=100").is_err());
+    }
+}

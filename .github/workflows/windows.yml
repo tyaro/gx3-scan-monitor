@@ -1,0 +1,113 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 build and GX3 smoke test
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PUBLIC_SOURCE: ${{ github.workspace }}/.public-build
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Stage only the public files
+        run: |
+          $files = Get-Content -LiteralPath 'docs/00_計画/public-release-files.txt' -Encoding utf8
+          if (($files | Sort-Object -Unique).Count -ne $files.Count) {
+            throw 'Duplicate entries in the public file list'
+          }
+          foreach ($file in $files) {
+            if ($file -notmatch '^[\p{L}\p{N}._/-]+$' -or
+                [IO.Path]::IsPathRooted($file) -or ($file -split '[/\\]') -contains '..') {
+              throw "Invalid public file path: $file"
+            }
+            $source = Get-Item -LiteralPath $file -Force
+            if ($source.PSIsContainer -or ($source.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw "Expected a regular file: $file"
+            }
+            $destination = Join-Path $env:PUBLIC_SOURCE $file
+            New-Item -ItemType Directory -Force -Path (Split-Path $destination) | Out-Null
+            Copy-Item -LiteralPath $source.FullName -Destination $destination -Force
+          }
+          Write-Host "Staged $($files.Count) public files"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install Rust and pnpm
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.100.0-x86_64-pc-windows-msvc --profile minimal
+          rustup default 1.100.0-x86_64-pc-windows-msvc
+          $package = Get-Content -LiteralPath apps/scan-monitor/package.json -Raw | ConvertFrom-Json
+          npm.cmd install --global $package.packageManager
+          pnpm.cmd --version
+
+      - name: Install libxml2 and SQLite
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vcpkg = Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe'
+          & $vcpkg version
+          & $vcpkg install 'libxml2[core]:x64-windows' 'sqlite3[core]:x64-windows'
+          & $vcpkg list
+          $installed = Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed/x64-windows'
+          $library = Join-Path $installed 'lib'
+          $binary = Join-Path $installed 'bin'
+          # Rust links xml2.lib. MSVC's CMake build can prefix the import library with "lib".
+          $xmlImport = Join-Path $library 'xml2.lib'
+          if (-not (Test-Path -LiteralPath $xmlImport)) {
+            Copy-Item -LiteralPath (Join-Path $library 'libxml2.lib') -Destination $xmlImport
+          }
+          Get-Item -LiteralPath $xmlImport, (Join-Path $library 'sqlite3.lib') | Out-Host
+          "LIB=$library;$env:LIB" >> $env:GITHUB_ENV
+          $binary >> $env:GITHUB_PATH
+
+      - name: Build and test the Rust simulator
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --manifest-path rust/Cargo.toml --workspace
+          cargo build --locked --manifest-path rust/Cargo.toml --release -p gx3sim
+
+      - name: Build and test SCAN-MONITOR
+        working-directory: ${{ env.PUBLIC_SOURCE }}/apps/scan-monitor
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm.cmd install --frozen-lockfile
+          pnpm.cmd run build
+          node --test tests/fan-settings.test.js tests/fc-replay.test.js
+
+      - name: Open the sample, single step, save and restart
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_public_sample.mjs rust/target/release/gx3sim.exe
+
+      - name: Build the Windows desktop app
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: |
+          $desktop = 'apps/scan-monitor/src-tauri'
+          $sidecars = Join-Path $desktop 'binaries'
+          New-Item -ItemType Directory -Force -Path $sidecars | Out-Null
+          Copy-Item -LiteralPath 'rust/target/release/gx3sim.exe' -Destination (Join-Path $sidecars 'gx3sim-x86_64-pc-windows-msvc.exe')
+          cargo build --locked --manifest-path (Join-Path $desktop 'Cargo.toml')
