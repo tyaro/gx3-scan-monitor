@@ -792,8 +792,13 @@
       {#if (historyPick && tabs.length && !currentDraft?.editing) || (sheet && !sheet.read_error && !currentDraft?.editing) ||
         activeDocument === ladderOverview && layout?.rungs?.length}
         <div class="document-actions" role="group" aria-label="文書操作">
-          <button type="button" aria-expanded={fanPanel} onclick={toggleFanPanel}>送風機を割り付け</button>
-          <button type="button" aria-expanded={valvePanel} onclick={() => { valvePanel = !valvePanel; fanPanel = false; fanPick = null; }}>バルブを割り付け</button>
+          <details class="equipment-actions">
+            <summary>設備シミュレーション</summary>
+            <div>
+              <button type="button" aria-expanded={fanPanel} onclick={toggleFanPanel}>送風機を割り付け</button>
+              <button type="button" aria-expanded={valvePanel} onclick={() => { valvePanel = !valvePanel; fanPanel = false; fanPick = null; }}>バルブを割り付け</button>
+            </div>
+          </details>
           {#if historyPick && !currentDraft?.editing}
             <span class="historical-mode">スキャン {historyPick.end} を表示中</span>
             <ActionButton action="live" label="最新スキャンに戻る" onclick={followLive}/>

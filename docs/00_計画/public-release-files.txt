@@ -43,6 +43,7 @@ apps/scan-monitor/tests/fan-settings.test.js
 apps/scan-monitor/tests/fc-replay.test.js
 apps/scan-monitor/vite.config.js
 docs/00_計画/public-release-files.txt
+docs/images/windows-equipment-settings.jpg
 docs/images/windows-open-gx3.jpg
 docs/images/windows-scan-and-state.jpg
 rust/Cargo.lock

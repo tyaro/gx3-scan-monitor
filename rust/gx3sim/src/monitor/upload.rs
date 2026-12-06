@@ -50,6 +50,32 @@ pub(super) struct Upload {
     pub watch: Vec<String>,
 }
 
+impl Upload {
+    fn apply_equipment(&mut self, key: &str, data: &str) -> Result<(), Error> {
+        let kind = if key == "equipment_model" {
+            let model: serde_json::Value = serde_json::from_str(data)
+                .map_err(|error| bad(&format!("設備設定のJSONが不正です: {error}")))?;
+            match (model.get("feedback"), model.get("opening")) {
+                (Some(_), None) => "fan_model",
+                (None, Some(_)) => "valve_model",
+                _ => return Err(bad("設備設定の種類を特定できません")),
+            }
+        } else {
+            key
+        };
+        match kind {
+            "fan_model" if self.fan_model.is_none() => {
+                self.fan_model = Some(super::fan::Definition::parse(data).map_err(|e| bad(&e))?);
+            }
+            "valve_model" if self.valve_model.is_none() => {
+                self.valve_model = Some(super::valve::Definition::parse(data).map_err(|e| bad(&e))?);
+            }
+            _ => return Err(bad("同じ種類の設備設定が重複しています")),
+        }
+        Ok(())
+    }
+}
+
 pub(super) const MAX_STATIONS: usize = 16;
 pub(super) struct MultiStationUpload {
     pub name: String,
@@ -296,15 +322,9 @@ pub(super) async fn receive(mut form: Multipart, dir: &Path) -> Result<Upload, E
                 save(field, &path, true, &mut remaining).await?;
                 upload.tree = Some(path);
             }
-            "fan_model" if field.file_name().is_some() => {
+            "equipment_model" | "fan_model" | "valve_model" if field.file_name().is_some() => {
                 let data = bounded_text(field, PARAM_LIMIT).await?;
-                upload.fan_model = Some(super::fan::Definition::parse(&data)
-                    .map_err(|message| (StatusCode::BAD_REQUEST, message))?);
-            }
-            "valve_model" if field.file_name().is_some() => {
-                let data = bounded_text(field, PARAM_LIMIT).await?;
-                upload.valve_model = Some(super::valve::Definition::parse(&data)
-                    .map_err(|message| (StatusCode::BAD_REQUEST, message))?);
+                upload.apply_equipment(&key, &data)?;
             }
             "scan_ms" => {
                 let value = parameter(field)

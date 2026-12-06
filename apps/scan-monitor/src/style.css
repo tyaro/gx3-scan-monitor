@@ -70,6 +70,10 @@ ul { margin:6px 0;padding-left:22px }
 .document-actions {grid-area:1/2;display:flex;align-items:center;gap:3px;padding:0 5px 0 8px;
   border-bottom:1px solid var(--banto-border);white-space:nowrap}
 .document-actions .historical-mode {margin:0}
+.equipment-actions {position:relative;margin:0}
+.equipment-actions summary {padding:4px 6px}
+.equipment-actions > div {position:absolute;right:0;top:100%;z-index:2;display:grid;gap:4px;padding:4px;
+  background:var(--banto-surface);border:1px solid var(--banto-border);border-radius:4px}
 .scan-icon-button {display:inline-grid;place-items:center;flex:none;width:30px;height:30px;min-height:0;padding:0;
   border-color:transparent;background:transparent;color:var(--banto-text)}
 .scan-icon-button:not(.primary):hover:enabled {background:var(--banto-surface-hover)}

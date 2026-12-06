@@ -1,6 +1,6 @@
 <script>
   let { disabled, uploading, idle, onopen } = $props();
-  let projectFiles = $state(), treeFiles = $state(), fanFiles = $state(), valveFiles = $state();
+  let projectFiles = $state(), treeFiles = $state(), equipmentFiles = $state();
   let period = $state(10), initial = $state('zero'), watch = $state('');
   let expanded = $state(false);
 
@@ -12,8 +12,7 @@
     const data = new FormData();
     data.append('project', projectFiles[0]);
     if (treeFiles?.length) data.append('tree', treeFiles[0]);
-    if (fanFiles?.length) data.append('fan_model', fanFiles[0]);
-    if (valveFiles?.length) data.append('valve_model', valveFiles[0]);
+    if (equipmentFiles?.length) data.append('equipment_model', equipmentFiles[0]);
     data.append('scan_ms', String(period));
     data.append('initial', initial);
     const devices = watch.trim().split(/[,\s]+/).filter(Boolean);
@@ -27,8 +26,6 @@
   <form onsubmit={submit}>
     <label>標準 GX3<input type="file" accept=".gx3" bind:files={projectFiles} required></label>
     <label>対応する圧縮 GX3（任意）<input type="file" accept=".gx3" bind:files={treeFiles}></label>
-    <label>送風機の設定ファイル（任意）<input type="file" accept=".json" bind:files={fanFiles}></label>
-    <label>バルブの設定ファイル（任意）<input type="file" accept=".json" bind:files={valveFiles}></label>
     <label>スキャン周期（ms）<input type="number" min="0" step="any" required bind:value={period}></label>
     <label>初期化方式
       <select aria-label="初期化方式" bind:value={initial}>
@@ -39,6 +36,13 @@
     </label>
     <label>監視点（任意）<input bind:value={watch} placeholder="X58, X59, Y71" aria-describedby="watch-hint"></label>
     <small id="watch-hint">複数の番地はカンマまたは空白で区切ります。</small>
+    <details class="equipment-settings">
+      <summary>設備シミュレーション（任意）</summary>
+      <label>設備設定ファイル<input type="file" accept=".json" bind:files={equipmentFiles}></label>
+      {#if equipmentFiles?.length}
+        <button type="button" onclick={() => equipmentFiles = new DataTransfer().files}>選択を解除</button>
+      {/if}
+    </details>
     <button class="primary" disabled={disabled || !projectFiles?.length || !(period > 0)}>{uploading ? '送信中…' : 'この原本を開く'}</button>
   </form>
 </details>
@@ -46,5 +50,6 @@
 <style>
   form {margin:14px 0}
   small {margin:-5px 0 12px}
+  .equipment-settings {margin:0 0 12px}
   input[type=file] {font-size:12px}
 </style>

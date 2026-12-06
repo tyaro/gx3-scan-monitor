@@ -62,7 +62,7 @@
     </div>
     <button class="primary" disabled={saving}>バルブ設定を保存</button>
     {#if error}<p role="alert">{error}</p>{/if}
-    {#if saved}<p role="status">原本を開くときに保存したバルブ設定を指定してください。</p>{/if}
+    {#if saved}<p role="status">原本を開く画面の「設備シミュレーション」で保存した設定を選んでください。</p>{/if}
   </form>
 </section>
 

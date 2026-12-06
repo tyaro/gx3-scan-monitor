@@ -13,7 +13,7 @@
       const text = JSON.stringify(fanDefinition(draft), null, 2) + '\n';
       saving = true;
       if (await downloadFile(new Blob([text], {type: 'application/json'}), 'fan.json')) {
-        status = 'fan.json を保存しました。原本を開くときに送風機の設定ファイルとして選んでください。';
+        status = 'fan.json を保存しました。原本を開く画面の「設備シミュレーション」で選んでください。';
       }
     } catch (reason) {
       error = reason.message;
