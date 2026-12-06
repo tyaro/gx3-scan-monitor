@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "gx3sim-engine"
-version = "0.1.1"
+version = "0.1.0"
 dependencies = [
  "bincode",
  "encoding_rs",
