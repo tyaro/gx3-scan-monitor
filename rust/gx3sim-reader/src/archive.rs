@@ -2,7 +2,7 @@
 
 use flate2::bufread::DeflateDecoder;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::fs::{self, File, Metadata};
 use std::io::Read;
@@ -187,6 +187,7 @@ impl Archive {
             return Err(format!("差し替えるメンバーが一意に定まりません: {name}"));
         };
         let entry = &self.entries[*index];
+        self.read_entry(entry, &self.members[*index])?;
         let (central, central_size, _) = directory(&self.bytes)?;
         let end = central + central_size;
         if !self
@@ -216,6 +217,9 @@ impl Archive {
         out.extend_from_slice(&compressed);
         out.extend_from_slice(&self.bytes[data_end..]);
         let shift = |offset: usize| offset - entry.compressed_size + compressed.len();
+        if u32::try_from(shift(end)).is_err() || u32::try_from(data.len()).is_err() {
+            return Err("差し替え後のZIPは通常形式のサイズ上限を超えました".into());
+        }
         let fields = [
             crc32fast::hash(data),
             compressed.len() as u32,
@@ -251,6 +255,17 @@ impl Archive {
         }
         put(&mut out, shift(end) + 16, shift(central) as u32);
         Ok(out)
+    }
+
+    pub(crate) fn replace_sheet_members(
+        &self, data: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Vec<u8>, String> {
+        let mut current = None;
+        for (name, body) in data {
+            let archive = current.as_ref().unwrap_or(self);
+            current = Some(Self::from_bytes(archive.replace_template_member(name, body)?)?);
+        }
+        current.map(|archive| archive.bytes).ok_or_else(|| "差し替える本文がありません".into())
     }
 
     fn read_entry(&self, entry: &Entry, member: &Member) -> Result<Vec<u8>, String> {

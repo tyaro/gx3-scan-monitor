@@ -533,6 +533,7 @@ impl Statements {
                     if output.code != "Abl" || output.operand != saved {
                         return Err("ST条件の結果と接点が不一致".into());
                     }
+                    self.arithmetic.used(&output, load, "A", begin, finish);
                     (load, output.node, "temporary", output.position)
                 }
             };

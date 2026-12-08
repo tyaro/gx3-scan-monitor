@@ -1,0 +1,679 @@
+//! Read the supported IEC 61131-10 source subset without opening a GX3.
+mod diagram;
+mod gx3_write;
+mod gx3_names;
+mod skeleton;
+mod lower;
+mod syntax;
+mod st_diagrams;
+pub use st_diagrams::generate_st_diagrams;
+pub use gx3_write::{readback, write_standard, Readback, ReadbackError, ReadbackHashes};
+pub use skeleton::build_skeleton;
+
+use crate::{
+    tree::{Reader, XmlEvent},
+    Options, Result,
+};
+use gx3sim_ir::plcopen::Type;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::CString,
+    io::Read,
+    path::Path,
+};
+use syntax::{Expr, Statement};
+
+const NAMESPACE: &str = "www.iec.ch/public/TC65SC65BWG7TF10";
+const LIMIT: u64 = 8 * 1024 * 1024;
+
+struct Node {
+    tag: String,
+    attrs: BTreeMap<String, String>,
+    text: String,
+    children: Vec<Node>,
+}
+
+impl Node {
+    fn metadata(&self) -> bool {
+        matches!(
+            self.tag.as_str(),
+            "AddData" | "Documentation" | "RelPosition" | "Size"
+        )
+    }
+
+    fn all<'a>(&'a self, tag: &'a str) -> impl Iterator<Item = &'a Node> {
+        self.children.iter().filter(move |child| child.tag == tag)
+    }
+
+    fn one(&self, tag: &str) -> Result<Option<&Node>> {
+        let mut matches = self.children.iter().filter(|child| child.tag == tag);
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(format!("{}: {tag} が重複しています", self.tag));
+        }
+        Ok(first)
+    }
+
+    fn required(&self, tag: &str) -> Result<&Node> {
+        self.one(tag)?
+            .ok_or_else(|| format!("{}: {tag} がありません", self.tag))
+    }
+
+    fn elements(&self, tag: &str) -> Result<Vec<&Node>> {
+        self.children
+            .iter()
+            .filter(|child| !child.metadata())
+            .map(|child| {
+                if child.tag != tag {
+                    return Err(format!("{}: 未対応の要素 {}", self.tag, child.tag));
+                }
+                Ok(child)
+            })
+            .collect()
+    }
+
+    fn attr(&self, key: &str) -> Result<&str> {
+        self.attrs
+            .get(key)
+            .map(String::as_str)
+            .ok_or_else(|| format!("{}: {key} がありません", self.tag))
+    }
+
+    fn number(&self, key: &str) -> Result<u64> {
+        self.attr(key)?
+            .parse()
+            .map_err(|_| format!("{}: {key} が不正です", self.tag))
+    }
+
+    fn flag(&self, key: &str) -> Result<bool> {
+        match self.attrs.get(key).map(String::as_str) {
+            None | Some("false" | "0") => Ok(false),
+            Some("true" | "1") => Ok(true),
+            _ => Err(format!("{}: {key} が不正です", self.tag)),
+        }
+    }
+
+    fn variant(&self) -> &str {
+        self.attrs
+            .get("xsi:type")
+            .map_or(self.tag.as_str(), |value| value.rsplit(':').next().unwrap())
+    }
+
+    fn no_modifiers(&self) -> Result<()> {
+        for key in ["edge", "latch", "storage"] {
+            if self.attrs.get(key).is_some_and(|value| value != "none") {
+                return Err(format!("{}: {key} は未対応です", self.variant()));
+            }
+        }
+        Ok(())
+    }
+
+    fn negate(&self, value: Expr) -> Result<Expr> {
+        Ok(if self.flag("negated")? {
+            Expr::Not(Box::new(value))
+        } else {
+            value
+        })
+    }
+}
+
+fn xml(raw: &[u8]) -> Result<Node> {
+    let attributes = [
+        "name",
+        "typeName",
+        "xsi:type",
+        "type",
+        "evaluationOrder",
+        "orderWithinParamSet",
+        "dimensionNumber",
+        "lower",
+        "upper",
+        "instanceName",
+        "parameterName",
+        "identifier",
+        "operand",
+        "negated",
+        "edge",
+        "latch",
+        "storage",
+        "connectionPointOutId",
+        "refConnectionPointOutId",
+        "resourceTypeName",
+        "taskName",
+        "address",
+        "retain",
+    ]
+    .map(|name| (name, CString::new(name).unwrap()));
+    let mut reader = Reader::new(raw, None, "PLCopen XML")?;
+    let mut stack: Vec<Node> = Vec::new();
+    while let Some((event, depth)) = reader.next(true)? {
+        let depth = depth as usize;
+        if depth >= 32 {
+            return Err("PLCopen XMLの要素が深すぎます".into());
+        }
+        match event {
+            XmlEvent::Element(name) => {
+                let tag = name.rsplit(':').next().unwrap().to_owned();
+                if depth == 0 && (tag != "Project" || reader.namespace_uri()? != NAMESPACE) {
+                    return Err("IEC 61131-10 の Project が必要です".into());
+                }
+                while stack.len() > depth && stack.len() > 1 {
+                    close_node(&mut stack);
+                }
+                if stack.len() != depth {
+                    return Err("PLCopen XMLの構造が不正です".into());
+                }
+                let mut attrs = BTreeMap::new();
+                for (name, key) in &attributes {
+                    let value = if *name == "xsi:type" {
+                        reader
+                            .attribute_ns(c"type", c"http://www.w3.org/2001/XMLSchema-instance")?
+                    } else {
+                        reader.attribute(key)?
+                    };
+                    if let Some(value) = value {
+                        attrs.insert((*name).to_owned(), value);
+                    }
+                }
+                stack.push(Node {
+                    tag,
+                    attrs,
+                    text: String::new(),
+                    children: vec![],
+                });
+            }
+            XmlEvent::Text(text) if !text.trim().is_empty() || depth == stack.len() => {
+                while stack.len() > depth && stack.len() > 1 {
+                    close_node(&mut stack);
+                }
+                stack
+                    .last_mut()
+                    .ok_or("PLCopen XML: 予期しないテキスト")?
+                    .text
+                    .push_str(text);
+            }
+            XmlEvent::Text(_) => {}
+        }
+    }
+    while stack.len() > 1 {
+        close_node(&mut stack);
+    }
+    stack.pop().ok_or("PLCopen XMLが空です".into())
+}
+
+fn close_node(stack: &mut Vec<Node>) {
+    let child = stack.pop().unwrap();
+    stack.last_mut().unwrap().children.push(child);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Program,
+    Fb,
+    Function,
+}
+
+#[derive(PartialEq, Eq)]
+enum DeclType {
+    Scalar(Type),
+    Array { element: Type, lower: i32, count: u32 },
+    Fb(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Input,
+    Output,
+    InOut,
+    Local,
+    Temp,
+    Result,
+}
+
+struct Decl {
+    name: String,
+    class: Class,
+    ty: DeclType,
+}
+
+struct Pou {
+    name: String,
+    kind: Kind,
+    language: &'static str,
+    declarations: Vec<Decl>,
+    body: Vec<Statement>,
+}
+
+fn elementary(value: &str) -> Option<Type> {
+    match value {
+        "BOOL" => Some(Type::Bool),
+        "INT" => Some(Type::Int),
+        "DINT" => Some(Type::Dint),
+        "REAL" => Some(Type::Real),
+        _ => None,
+    }
+}
+
+fn parse_pou(node: &Node, kind: Kind, parse_body: bool) -> Result<Pou> {
+    let name = syntax::ident(node.attr("name")?)?;
+    let mut declarations = Vec::new();
+    let mut parameter_order = BTreeSet::new();
+    let mut params = Vec::new();
+    if let Some(group) = node.one("Parameters")? {
+        for section in group.children.iter().filter(|child| !child.metadata()) {
+            let class = match section.tag.as_str() {
+                "InputVars" => Class::Input,
+                "OutputVars" => Class::Output,
+                "InoutVars" => Class::InOut,
+                tag => return Err(format!("宣言区分 {tag} は未対応です")),
+            };
+            for var in section.elements("Variable")? {
+                let order = var.number("orderWithinParamSet")?;
+                if !parameter_order.insert(order) {
+                    return Err("orderWithinParamSet が重複しています".into());
+                }
+                params.push((order, declaration(var, class)?));
+            }
+        }
+    }
+    params.sort_by_key(|(order, _)| *order);
+    declarations.extend(params.into_iter().map(|(_, decl)| decl));
+    for section in node.children.iter().filter(|n| !n.metadata()) {
+        let class = match section.tag.as_str() {
+            "Vars" => Class::Local,
+            "TempVars" => Class::Temp,
+            "MainBody" | "Parameters" => continue,
+            "ResultType" if kind == Kind::Function => continue,
+            tag => return Err(format!("POU要素 {tag} は未対応です")),
+        };
+        if section.flag("retain")? {
+            return Err("RETAIN は未対応です".into());
+        }
+        for var in section.elements("Variable")? {
+            declarations.push(declaration(var, class)?);
+        }
+    }
+    if let Some(result) = node.one("ResultType")? {
+        let ty = result
+            .required("TypeName")?
+            .text
+            .trim()
+            .to_ascii_uppercase();
+        if ty != "VOID" {
+            declarations.push(Decl {
+                name: name.clone(),
+                class: Class::Result,
+                ty: DeclType::Scalar(
+                    elementary(&ty).ok_or_else(|| format!("未対応の戻り値型 {ty}"))?,
+                ),
+            });
+        }
+    }
+    let mut labels = BTreeSet::new();
+    if !declarations.iter().all(|decl| labels.insert(&decl.name)) {
+        return Err("変数の宣言が重複しています".into());
+    }
+    let main = node.required("MainBody")?;
+    main.elements("BodyContent")?;
+    let content = main.required("BodyContent")?;
+    let language = match content.variant() {
+        "ST" => "ST",
+        "LD" => "LD",
+        "FBD" => "FBD",
+        lang => return Err(format!("本文言語 {lang} は未対応です")),
+    };
+    if (kind != Kind::Fb || language != "ST")
+        && declarations.iter().any(|decl| decl.class == Class::InOut)
+    {
+        return Err("VAR_IN_OUTの宣言はSTのFBに対応しています".into());
+    }
+    if kind == Kind::Function
+        && declarations.iter().any(|decl| matches!(decl.ty, DeclType::Array { .. }))
+    {
+        return Err("配列の宣言はプログラムとFBに対応しています".into());
+    }
+    let body = match (parse_body, language) {
+        (false, _) => Vec::new(),
+        (true, "ST") => {
+            content.elements("ST")?;
+            let source = content.required("ST")?;
+            if !source.children.is_empty() {
+                return Err("ST 本文に未対応の子要素があります".into());
+            }
+            syntax::st(&source.text)?
+        }
+        (true, _) => diagram::parse(content, language, &declarations)?,
+    };
+    Ok(Pou {
+        name,
+        kind,
+        language,
+        declarations,
+        body,
+    })
+}
+
+fn declaration_type(ty: &Node, class: Class) -> Result<DeclType> {
+    let name = if let Some(spec) = ty.one("InstantlyDefinedType")? {
+        ty.elements("InstantlyDefinedType")?;
+        if spec.variant() != "ArrayTypeSpec"
+            || spec.children.iter().any(|child| {
+                !child.metadata() && !matches!(child.tag.as_str(), "BaseType" | "DimensionSpec")
+            })
+        {
+            return Err("未対応の配列型指定です".into());
+        }
+        let dimension = spec.required("DimensionSpec")?;
+        if dimension.number("dimensionNumber")? != 1 {
+            return Err("1次元の配列が必要です".into());
+        }
+        dimension.elements("IndexRange")?;
+        let range = dimension.required("IndexRange")?;
+        let base = spec.required("BaseType")?;
+        base.elements("TypeName")?;
+        return array_type(
+            class,
+            base.required("TypeName")?.text.trim(),
+            range.attr("lower")?,
+            range.attr("upper")?,
+        );
+    } else {
+        ty.elements("TypeName")?;
+        ty.required("TypeName")?.text.trim().to_ascii_uppercase()
+    };
+    if let Some(raw) = name.strip_prefix("ARRAY") {
+        if let Some(raw) = raw.trim_start().strip_prefix('[') {
+            let (bounds, trailing) = raw.split_once(']').ok_or("配列型の ] がありません")?;
+            let (lower, upper) = bounds.split_once("..").ok_or("配列の添字範囲が不正です")?;
+            let mut parts = trailing.split_whitespace();
+            if let (Some("OF"), Some(base), None) = (parts.next(), parts.next(), parts.next()) {
+                return array_type(class, base, lower.trim(), upper.trim());
+            }
+            return Err("配列の要素型を指定してください".into());
+        }
+    }
+    let name = syntax::ident(&name)?;
+    if let Some(ty) = elementary(&name) {
+        Ok(DeclType::Scalar(ty))
+    } else if class == Class::Local {
+        Ok(DeclType::Fb(name))
+    } else {
+        Err(format!("未対応の宣言型 {name}"))
+    }
+}
+
+fn array_type(class: Class, base: &str, lower: &str, upper: &str) -> Result<DeclType> {
+    if !matches!(class, Class::Local | Class::InOut) {
+        return Err("配列はローカルVARとVAR_IN_OUTに対応しています".into());
+    }
+    let element = elementary(&base.to_ascii_uppercase()).ok_or("配列の要素型が未対応です")?;
+    let lower = lower.parse::<i32>().map_err(|_| "配列の下限が不正です")?;
+    let upper = upper.parse::<i32>().map_err(|_| "配列の上限が不正です")?;
+    let count = u32::try_from(i64::from(upper) - i64::from(lower) + 1)
+        .ok()
+        .filter(|count| *count > 0)
+        .ok_or("配列の要素数が表現できる範囲にありません")?;
+    Ok(DeclType::Array { element, lower, count })
+}
+
+fn declaration(node: &Node, class: Class) -> Result<Decl> {
+    node.elements("Type")?;
+    if node.attrs.contains_key("address") || node.flag("retain")? {
+        return Err("変数の絶対割付・RETAIN は未対応です".into());
+    }
+    let ty = node.required("Type")?;
+    let ty = declaration_type(ty, class)?;
+    Ok(Decl {
+        name: syntax::ident(node.attr("name")?)?,
+        class,
+        ty,
+    })
+}
+
+fn schedule(root: &Node) -> Result<Vec<(&str, String)>> {
+    let instances = root.required("Instances")?;
+    instances.elements("Configuration")?;
+    let configuration = instances.required("Configuration")?;
+    let mut result = Vec::new();
+    for resource in configuration.elements("Resource")? {
+        let name = resource.attr("name")?;
+        let data = resource.required("AddData")?;
+        let settings = data
+            .all("Data")
+            .filter(|node| {
+                node.attrs.get("name").is_some_and(|key| {
+                    key == "http://www.mitsubishielectric.com/xml/ResourceExecutionType"
+                })
+            })
+            .collect::<Vec<_>>();
+        let [setting] = settings.as_slice() else {
+            return Err(format!("{name}: スキャン実行設定が必要です"));
+        };
+        if setting.required("ResourceExecutionType")?.attr("type")? != "scan" {
+            return Err(format!("{name}: スキャン以外の実行種別は未対応です"));
+        }
+        let mut programs = resource
+            .elements("ProgramInstance")?
+            .into_iter()
+            .map(|instance| {
+                let instance_name = instance.attr("name")?;
+                let type_name = instance.attr("typeName")?;
+                let program = if type_name == "pou" {
+                    instance_name
+                } else {
+                    type_name
+                };
+                Ok((instance.number("evaluationOrder")?, syntax::ident(program)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        programs.sort_by_key(|(order, _)| *order);
+        if programs.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(format!("{name}: プログラムの実行順が重複しています"));
+        }
+        result.extend(programs.into_iter().map(|(_, program)| (name, program)));
+    }
+    if result.is_empty() {
+        return Err("PLCopen XMLにスキャン実行する ProgramInstance がありません".into());
+    }
+    Ok(result)
+}
+
+fn read_xml(path: &Path) -> Result<(Node, Vec<u8>)> {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut raw = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut raw)
+        .map_err(|error| error.to_string())?;
+    if raw.len() as u64 > LIMIT {
+        return Err("PLCopen XML は8 MiBまでです".into());
+    }
+    Ok((xml(&raw)?, raw))
+}
+
+/// Check declaration names before sending a PLCopen XML project to GX Works3.
+pub fn check_gx3_names(path: &Path) -> Result<()> {
+    read_xml_for_gx3(path).map(|_| ())
+}
+
+fn read_xml_for_gx3(path: &Path) -> Result<(Node, Vec<u8>)> {
+    let (root, raw) = read_xml(path)?;
+    gx3_names::check(&root)?;
+    Ok((root, raw))
+}
+
+fn parse_pous(root: &Node, parse_body: bool) -> Result<BTreeMap<String, Pou>> {
+    let namespace = root.required("Types")?.required("GlobalNamespace")?;
+    let mut pous = BTreeMap::new();
+    for node in namespace.children.iter().filter(|node| !node.metadata()) {
+        let kind = match node.tag.as_str() {
+            "Program" => Kind::Program,
+            "FunctionBlock" => Kind::Fb,
+            "Function" => Kind::Function,
+            tag => return Err(format!("未対応のPOU定義 {tag}")),
+        };
+        let name = node.attr("name")?;
+        let pou = parse_pou(node, kind, parse_body).map_err(|error| format!("{name}: {error}"))?;
+        if pous.insert(pou.name.clone(), pou).is_some() {
+            return Err(format!("POU名 {name} が重複しています"));
+        }
+    }
+    Ok(pous)
+}
+
+// GX Works3 stores EN/ENO visibility on the FB type, so each graphical
+// call site of a generated EN-enabled type must use the same interface.
+fn ld_enabled_fbs(root: &Node) -> Result<BTreeSet<String>> {
+    let namespace = root.required("Types")?.required("GlobalNamespace")?;
+    let mut enabled = BTreeSet::new();
+    let mut unconditional = BTreeSet::new();
+    for pou in namespace.children.iter().filter(|node| !node.metadata()) {
+        let body = pou.required("MainBody")?.required("BodyContent")?;
+        let network = match body.variant() {
+            "LD" => "Rung",
+            "FBD" => "Network",
+            _ => continue,
+        };
+        for block in body.all(network).flat_map(|network| network.all("FbdObject")) {
+            if block.variant() != "Block" || !block.attrs.contains_key("instanceName") {
+                continue;
+            }
+            let name = block.attr("typeName")?.to_ascii_uppercase();
+            let has_enable = block
+                .one("InputVariables")?
+                .into_iter()
+                .flat_map(|inputs| inputs.all("InputVariable"))
+                .any(|pin| pin.attrs.get("parameterName").is_some_and(|name| name == "EN"));
+            if body.variant() == "LD" && has_enable {
+                enabled.insert(name);
+            } else {
+                unconditional.insert(name);
+            }
+        }
+    }
+    if let Some(name) = enabled.intersection(&unconditional).next() {
+        return Err(format!("{name}: EN付きLD呼出しとENなしの図面呼出しには別々のFB型を使ってください"));
+    }
+    Ok(enabled)
+}
+
+pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::TrialIr)> {
+    if options.initial != "zero" || options.dm_member.is_some() || options.tree_from.is_some() {
+        return Err(
+            "PLCopen XML ではゼロ初期化を指定し、GX3の圧縮ツリー・保存メモリは指定しないでください"
+                .into(),
+        );
+    }
+    let (root, raw) = read_xml(path)?;
+    let pous = parse_pous(&root, true)?;
+    let mut lower = lower::Lower::new(&pous);
+    let mut plan = Vec::new();
+    let mut sheets = Vec::new();
+    for (index, (resource, name)) in schedule(&root)?.into_iter().enumerate() {
+        let pou = pous
+            .get(&name)
+            .filter(|pou| pou.kind == Kind::Program)
+            .ok_or_else(|| format!("スキャン対象プログラム {name} がありません"))?;
+        let key = (resource.to_owned(), (index + 1).to_string());
+        plan.push(
+            json!({"program_position":index + 1,"block_position":0,"program_name":resource,
+                         "block_name":name,"key":key,"language":pou.language}),
+        );
+        let steps = lower
+            .program(pou)
+            .map_err(|error| format!("{resource}/{name}: {error}"))?;
+        sheets.push(gx3sim_ir::plcopen::Sheet { key, steps });
+    }
+    let doc = json!({
+        "format": "gx3reader.trial", "version": 2, "model_versions": [],
+        "source": {"name":path.file_name().and_then(|name| name.to_str()).ok_or("XMLファイル名が不正です")?,
+                   "sha256":hex::encode(Sha256::digest(&raw)), "cpu_model":null},
+        "trial": {"initial":"zero","control_system":false,"clock":[2026,11,26,12,0,0,4],
+                  "indeterminate":"stop","operation_error":options.operation_error,"scans":options.scans,
+                  "scan_ms":options.scan_ms,"inputs":options.inputs,"timed_inputs":options.timed_inputs},
+        "plan": {"sheets":plan,"not_run":[],"other_languages":{},"skipped_programs":[]},
+        "labels":{"declarations":{},"fb_tables":[],"member_at":[],"member_locations":[]},
+        "initial_state":{"words":[],"bits":[],"labels":null,"timers":[]},
+        "rows":[], "plcopen":sheets
+    });
+    let decoded = crate::decode(&doc)?;
+    Ok((doc, decoded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_set_and_reset_coils_in_direct_trial() {
+        let ordinary = generate_st_diagrams("M110 := M100 AND M101;", 10, 20).unwrap();
+        assert!(parse_pous(&xml(ordinary.as_bytes()).unwrap(), true).is_ok());
+        for modifier in ["set", "reset"] {
+            let source = ordinary.replace(
+                "xsi:type=\"Coil\"",
+                &format!("xsi:type=\"Coil\" storage=\"{modifier}\""),
+            );
+            let error = match parse_pous(&xml(source.as_bytes()).unwrap(), true) {
+                Ok(_) => panic!("accepted unsupported {modifier} coil"),
+                Err(error) => error,
+            };
+            assert!(error.contains("Coil: storage"), "{error}");
+        }
+    }
+
+    #[test]
+    fn enabled_ladder_fb_infers_dint_and_real_device_sources() {
+        use gx3sim_ir::plcopen::{Step, Type, Value};
+        let project = br#"<Project xmlns="www.iec.ch/public/TC65SC65BWG7TF10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<Types><GlobalNamespace>
+  <FunctionBlock name="CopyValues">
+    <Parameters>
+      <InputVars>
+        <Variable name="WideIn" orderWithinParamSet="1"><Type><TypeName>DINT</TypeName></Type></Variable>
+        <Variable name="RealIn" orderWithinParamSet="2"><Type><TypeName>REAL</TypeName></Type></Variable>
+      </InputVars>
+      <OutputVars>
+        <Variable name="WideOut" orderWithinParamSet="3"><Type><TypeName>DINT</TypeName></Type></Variable>
+        <Variable name="RealOut" orderWithinParamSet="4"><Type><TypeName>REAL</TypeName></Type></Variable>
+      </OutputVars>
+    </Parameters>
+    <MainBody><BodyContent xsi:type="ST"><ST>WideOut := WideIn; RealOut := RealIn;</ST></BodyContent></MainBody>
+  </FunctionBlock>
+  <Program name="EnableTrial">
+    <Vars accessSpecifier="private"><Variable name="CopyUnit"><Type><TypeName>CopyValues</TypeName></Type></Variable></Vars>
+    <MainBody><BodyContent xsi:type="LD"><Rung evaluationOrder="1">
+      <LdObject xsi:type="LeftPowerRail"><ConnectionPointOut connectionPointOutId="1" /></LdObject>
+      <LdObject xsi:type="Contact" operand="M0">
+        <ConnectionPointIn><Connection refConnectionPointOutId="1" /></ConnectionPointIn>
+        <ConnectionPointOut connectionPointOutId="2" />
+      </LdObject>
+      <FbdObject xsi:type="DataSource" identifier="D0"><ConnectionPointOut connectionPointOutId="3" /></FbdObject>
+      <FbdObject xsi:type="DataSource" identifier="D2"><ConnectionPointOut connectionPointOutId="4" /></FbdObject>
+      <FbdObject xsi:type="Block" typeName="CopyValues" instanceName="CopyUnit">
+        <InputVariables>
+          <InputVariable parameterName="EN"><ConnectionPointIn><Connection refConnectionPointOutId="2" /></ConnectionPointIn></InputVariable>
+          <InputVariable parameterName="WideIn"><ConnectionPointIn><Connection refConnectionPointOutId="3" /></ConnectionPointIn></InputVariable>
+          <InputVariable parameterName="RealIn"><ConnectionPointIn><Connection refConnectionPointOutId="4" /></ConnectionPointIn></InputVariable>
+        </InputVariables>
+        <OutputVariables>
+          <OutputVariable parameterName="WideOut"><ConnectionPointOut connectionPointOutId="5" /></OutputVariable>
+          <OutputVariable parameterName="RealOut"><ConnectionPointOut connectionPointOutId="6" /></OutputVariable>
+        </OutputVariables>
+      </FbdObject>
+      <FbdObject xsi:type="DataSink" identifier="D20"><ConnectionPointIn><Connection refConnectionPointOutId="5" /></ConnectionPointIn></FbdObject>
+      <FbdObject xsi:type="DataSink" identifier="D22"><ConnectionPointIn><Connection refConnectionPointOutId="6" /></ConnectionPointIn></FbdObject>
+    </Rung></BodyContent></MainBody>
+  </Program>
+</GlobalNamespace></Types></Project>"#;
+        let pous = parse_pous(&xml(project).unwrap(), true).unwrap();
+        let steps = lower::Lower::new(&pous).program(&pous["ENABLETRIAL"]).unwrap();
+        let sources = steps.iter().filter_map(|step| match step {
+            Step::Assign { value: Value::Read(place), .. } if place.name.starts_with('D') => {
+                Some((place.name.as_str(), place.ty))
+            }
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(sources, [("D0", Type::Dint), ("D2", Type::Real)]);
+    }
+}

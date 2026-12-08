@@ -109,6 +109,10 @@ jobs:
           pnpm.cmd run build
           node --test tests/fan-settings.test.js tests/fc-replay.test.js
 
+      - name: Compare generated ST, ladder and FBD with the converted GX3
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: pwsh -NoProfile -File tools/check_st_diagrams.ps1 -Simulator rust/target/release/gx3sim.exe
+
       - name: Open the sample, single step, save and restart
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_public_sample.mjs rust/target/release/gx3sim.exe

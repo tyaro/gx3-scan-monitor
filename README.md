@@ -61,6 +61,10 @@ pwsh -File tools/build_scan_monitor_windows.ps1
 
 </details>
 
+## STからラダー・FBDを生成する試作
+
+短いSTをCLIでLD・FBDに変換し、同じ入力で試走できます。[使い方と合成サンプル](samples/st-diagrams/README.md)
+
 ## 配布用ZIPの作成
 
 GitHubの [Actions → Windows CI](https://github.com/tyaro/gx3-scan-monitor/actions/workflows/windows.yml) で **Run workflow** を実行します。成功した実行の **Artifacts → scan-monitor-windows-x64** に配布用ZIPとSHA-256ファイルが入ります。 `v<バージョン>` タグをプッシュした場合も同じビルドが走り、タグとデスクトップ版のバージョンを照合します。

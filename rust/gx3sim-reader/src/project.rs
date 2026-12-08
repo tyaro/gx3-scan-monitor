@@ -1,6 +1,6 @@
 //! Resolve CPU scan settings to the saved conversion groups and current LD rows.
 pub(crate) mod inline;
-mod parameters;
+pub(crate) mod parameters;
 pub(crate) mod pou_mil;
 mod sfc;
 

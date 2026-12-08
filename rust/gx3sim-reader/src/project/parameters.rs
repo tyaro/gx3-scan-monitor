@@ -15,7 +15,7 @@ fn u16le(data: &mut &[u8]) -> Result<u16, String> {
 fn u32le(data: &mut &[u8]) -> Result<u32, String> {
     Ok(u32::from_le_bytes(take(data, 4)?.try_into().unwrap()))
 }
-pub(super) fn utf16(data: &[u8]) -> Result<String, String> {
+pub(crate) fn utf16(data: &[u8]) -> Result<String, String> {
     if !data.len().is_multiple_of(2) {
         return Err("odd UTF-16 length".into());
     }
@@ -119,7 +119,7 @@ fn table_rows(record: &[u8]) -> Result<Vec<(String, u16)>, String> {
     }
     Ok(settings)
 }
-pub(super) fn settings(archive: &Archive) -> Result<Vec<(String, u16)>, String> {
+pub(crate) fn settings(archive: &Archive) -> Result<Vec<(String, u16)>, String> {
     let cpu = cpu_rows(&archive.read("CPU.PRM")?)?;
     let mut table = None;
     for name in archive

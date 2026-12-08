@@ -1,6 +1,7 @@
 mod monitor;
 mod multi;
 mod project_input;
+mod plcopen_compare;
 mod slmp;
 mod st_fb_transfer;
 #[cfg(gx3sim_private_regressions)]
@@ -13,8 +14,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "使い方: gx3sim <IR_FILE|標準GX3> [--inspect | --instruction-status | [--end-digests] [--scan-timing | --scan-profile]]
-監視: gx3sim --monitor 標準GX3 [--help]
+const USAGE: &str = "使い方: gx3sim <IR_FILE|標準GX3|PLCopen XML> [--inspect | --instruction-status | [--end-digests] [--scan-timing | --scan-profile]]
+監視: gx3sim --monitor <標準GX3|PLCopen XML> [--help]
 多局監視: gx3sim --monitor --multi 局1.gx3 局2.gx3 [--help]
 通信: --slmp [HOST:]PORT [--scans N] [--slmp-fast] [--end-digests]
 複数PLC: gx3sim --multi 設定.json [--until-ms N] [--fast] [--parallel] [--end-digests] [--link-trace] [--scan-timing] [--station-outage 局:開始ms:復帰ms] [--watch-end 局:番地]
@@ -22,6 +23,11 @@ const USAGE: &str = "使い方: gx3sim <IR_FILE|標準GX3> [--inspect | --instru
 CC-Link IE Control自動復元: gx3sim --multi 局1.gx3 [局1の試走設定] 局2.gx3 [局2の試走設定] [--links-only] [--cycle-ms N]
 ライブラリ: gx3sim --library-instruction <MlibDB.db|SlibDB.db> <命令名>
 計装タグ割付照合: gx3sim --check-tag-fadb <標準GX3> <展開したTAGMAP.csv> [--scada-read]
+PLCopen XML予約名検査: gx3sim --check-plcopen-names <PLCopen XML>
+ST図面試作: gx3sim --generate-st-diagrams <ST本文> <試走XML> <LD出力オフセット> <FBD出力オフセット>
+PLCopen XML本文生成: gx3sim --write-plcopen-bodies <PLCopen XML> <標準GX3> <圧縮GX3> <出力GX3>
+PLCopen XML骨組み生成: gx3sim --build-plcopen-skeleton <PLCopen XML> <標準テンプレート> <圧縮テンプレート> <標準書式見本> <圧縮書式見本> <出力GX3>
+PLCopen XML照合: gx3sim --compare-plcopen <PLCopen XML> <全変換済み標準GX3> <対応する圧縮GX3> <試験定義.json>
 標準GX3: --export-ir <出力.json[.gz]> / --list-members / --mil-member <メンバー> / --dm-member <保存メモリ> / --gx3-order / --tree-from <対応する圧縮GX3> / --scans N / --scan-ms MS / --set D0=値 / --set-file <入力.txt> / --set-at 秒:X0=1 / --operation-error skip-zero|stop|skip / --initial zero|dm|dm+labels|latch|latch+labels";
 
 fn run() -> Result<(), String> {
@@ -46,6 +52,66 @@ fn run() -> Result<(), String> {
     if args.peek().is_some_and(|arg| arg == "--st-fb") {
         args.next();
         return st_fb_transfer::run(args);
+    }
+    if args.peek().is_some_and(|arg| arg == "--compare-plcopen") {
+        args.next();
+        return plcopen_compare::run(args);
+    }
+    if args.peek().is_some_and(|arg| arg == "--check-plcopen-names") {
+        args.next();
+        let source = PathBuf::from(args.next().ok_or(USAGE)?);
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        gx3sim_reader::plcopen::check_gx3_names(&source)?;
+        println!("事前検査の対象となる予約名との衝突はありません。");
+        return Ok(());
+    }
+    if args.peek().is_some_and(|arg| arg == "--generate-st-diagrams") {
+        use std::io::Read;
+        args.next();
+        let paths = args.map(PathBuf::from).collect::<Vec<_>>();
+        let [source, output, ld, fbd] = paths.as_slice() else {
+            return Err(USAGE.into());
+        };
+        let offset = |arg: &PathBuf| arg.to_str()
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or("出力オフセットには非負整数を指定してください");
+        let mut text = String::new();
+        std::fs::File::open(source).map_err(|err| format!("STを開けません: {err}"))?
+            .take(128 * 1024 + 1).read_to_string(&mut text)
+            .map_err(|err| format!("STを読み取れません: {err}"))?;
+        if text.len() > 128 * 1024 {
+            return Err("STは128 KiBまでです".into());
+        }
+        let xml = gx3sim_reader::plcopen::generate_st_diagrams(&text, offset(ld)?, offset(fbd)?)?;
+        return save_plcopen(output, xml.as_bytes(), &serde_json::json!({"state":"xml_generated"}));
+    }
+    if args.peek().is_some_and(|arg| arg == "--write-plcopen-bodies") {
+        args.next();
+        let source = PathBuf::from(args.next().ok_or(USAGE)?);
+        let standard = PathBuf::from(args.next().ok_or(USAGE)?);
+        let compressed = PathBuf::from(args.next().ok_or(USAGE)?);
+        let output = PathBuf::from(args.next().ok_or(USAGE)?);
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        let (bytes, report) =
+            gx3sim_reader::plcopen::write_standard(&source, &standard, &compressed)?;
+        return save_plcopen(&output, &bytes, &report);
+    }
+    if args.peek().is_some_and(|arg| arg == "--build-plcopen-skeleton") {
+        args.next();
+        let paths = args.map(PathBuf::from).collect::<Vec<_>>();
+        let [source, standard, compressed, format_standard, format_compressed, output] =
+            paths.as_slice()
+        else {
+            return Err(USAGE.into());
+        };
+        let (bytes, report) = gx3sim_reader::plcopen::build_skeleton(
+            source, standard, compressed, format_standard, format_compressed,
+        )?;
+        return save_plcopen(output, &bytes, &report);
     }
     if args.peek().is_some_and(|arg| arg == "--monitor") {
         args.next();
@@ -185,11 +251,15 @@ fn run() -> Result<(), String> {
     let gx3 = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gx3"));
+    let xml = project_input::is_plcopen(&path);
     let diagnostics = [list_members, gx3_order, mil_member.is_some()]
         .into_iter()
         .filter(|enabled| *enabled)
         .count();
-    if !gx3
+    if xml && (diagnostics > 0 || instruction_status) {
+        return Err("GX3のメンバー・MILの診断には標準GX3を指定してください".into());
+    }
+    if !(gx3 || xml)
         && (diagnostics > 0
             || has_options
             || export_ir.is_some()
@@ -272,7 +342,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     let preparation_started = measure_scans.then(Instant::now);
-    let document = if gx3 {
+    let document = if gx3 || xml {
         let (converted, document) = project_input::convert(&path, options)?;
         #[cfg(gx3sim_private_regressions)]
         let (converted, document) = if private_warm_start {
@@ -408,6 +478,23 @@ fn run() -> Result<(), String> {
         println!("通信命令の送信試行（相手局なし） {sends} 回");
     }
     println!("試走 {scans} スキャン完了");
+    Ok(())
+}
+
+fn save_plcopen(
+    output: &std::path::Path,
+    bytes: &[u8],
+    report: &impl serde::Serialize,
+) -> Result<(), String> {
+    use std::io::Write;
+    let directory = output.parent().filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)
+        .map_err(|err| format!("一時ファイルを作成できません: {err}"))?;
+    temporary.write_all(bytes).map_err(|err| format!("GX3を書き込めません: {err}"))?;
+    temporary.as_file().sync_all().map_err(|err| format!("GX3を保存できません: {err}"))?;
+    temporary.persist_noclobber(output).map_err(|err| format!("GX3出力先 {output:?}: {err}"))?;
+    println!("{}", serde_json::to_string_pretty(report).map_err(|err| err.to_string())?);
     Ok(())
 }
 

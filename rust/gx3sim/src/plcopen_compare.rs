@@ -1,0 +1,358 @@
+//! Compare the two executable representations against one scan definition.
+use crate::{monitor::Point, project_input};
+use gx3sim_engine::{scan_boundary::ScanRunner, Engine};
+use gx3sim_ir::{plcopen::Step, TrialIr};
+use gx3sim_reader::{
+    device,
+    plcopen::{self, ReadbackHashes},
+    Options,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const DEFINITION_LIMIT: u64 = 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Definition {
+    sha256: ReadbackHashes,
+    scans: u64,
+    scan_ms: f64,
+    #[serde(default)]
+    set: Vec<String>,
+    #[serde(default)]
+    set_at: Vec<String>,
+    watches: Vec<Watch>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Watch {
+    point: String,
+    expected: Option<Vec<Value>>,
+}
+
+struct Failure {
+    stage: &'static str,
+    detail: Value,
+}
+
+impl Failure {
+    fn message(stage: &'static str, reason: impl AsRef<str>) -> Self {
+        Self {
+            stage,
+            detail: json!({"reason":reason.as_ref()}),
+        }
+    }
+}
+
+pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
+    let paths = args.map(PathBuf::from).collect::<Vec<_>>();
+    let [xml, standard, compressed, definition] = paths.as_slice() else {
+        return Err(crate::USAGE.into());
+    };
+    let report = trial_report(xml, standard, compressed, definition);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
+    );
+    if report["status"] == "matched" {
+        Ok(())
+    } else {
+        Err(format!(
+            "PLCopen XML照合に失敗しました（{}）",
+            report["first_failure"]["stage"].as_str().unwrap_or("不明")
+        ))
+    }
+}
+
+pub(crate) fn trial_report(
+    xml: &Path,
+    standard: &Path,
+    compressed: &Path,
+    definition: &Path,
+) -> Value {
+    let mut report = json!({"format":"gx3sim.plcopen-compare","version":1,"ends":[]});
+    let result = compare(xml, standard, compressed, definition, &mut report);
+    match result {
+        Ok(()) => report["status"] = json!("matched"),
+        Err(ref failure) => {
+            report["status"] = json!(if failure.stage == "compare" {
+                "mismatch"
+            } else {
+                "failed"
+            });
+            report["first_failure"] = json!({"stage":failure.stage,"detail":failure.detail});
+        }
+    }
+    report
+}
+
+fn read_definition(path: &Path) -> Result<(Definition, String), String> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(DEFINITION_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > DEFINITION_LIMIT {
+        return Err("試験定義は1 MiBまでです".into());
+    }
+    let definition = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    Ok((
+        definition,
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    ))
+}
+
+fn compare(
+    xml: &Path,
+    standard: &Path,
+    compressed: &Path,
+    definition: &Path,
+    report: &mut Value,
+) -> Result<(), Failure> {
+    let (case, digest) =
+        read_definition(definition).map_err(|e| Failure::message("definition", e))?;
+    report["definition_sha256"] = json!(digest);
+    let (options, period, points) =
+        settings(&case).map_err(|e| Failure::message("definition", e))?;
+    report["conditions"] = json!({
+        "initial":options.initial, "operation_error":options.operation_error,
+        "scans":options.scans, "scan_ms":options.scan_ms, "inputs":options.inputs,
+        "timed_inputs":options.timed_inputs, "watch":points.iter().map(|point| &point.name).collect::<Vec<_>>()
+    });
+
+    let readback =
+        plcopen::readback(xml, standard, compressed, &case.sha256).map_err(|error| Failure {
+            stage: "readback",
+            detail: json!(error),
+        })?;
+    report["readback"] = json!(readback);
+    let (source_json, source) =
+        plcopen::convert(xml, &options).map_err(|e| Failure::message("xml_prepare", e))?;
+    let target_options = Options {
+        tree_from: Some(compressed.to_owned()),
+        ..options
+    };
+    let (target_json, target) = gx3sim_reader::convert(standard, &target_options)
+        .map_err(|e| Failure::message("gx3_prepare", e))?;
+    if source.source.sha256 != readback.sha256.xml
+        || target.source.sha256 != readback.sha256.standard
+        || target.source.tree_sha256.as_deref() != Some(&readback.sha256.compressed)
+    {
+        return Err(Failure::message(
+            "prepare",
+            "読戻し後に入力ファイルが変更されました",
+        ));
+    }
+    for field in [
+        "initial",
+        "clock",
+        "scan_ms",
+        "scans",
+        "operation_error",
+        "inputs",
+        "timed_inputs",
+    ] {
+        if source_json["trial"][field] != target_json["trial"][field] {
+            return Err(Failure::message(
+                "prepare",
+                format!("試走条件が一致しません: {field}"),
+            ));
+        }
+    }
+    if !target.plan.not_run.is_empty() || !target.plan.skipped_programs.is_empty() {
+        return Err(Failure {
+            stage: "gx3_prepare",
+            detail: json!({"reason":"未実行のプログラムがあります",
+                "not_run":target.plan.not_run,"skipped_programs":target.plan.skipped_programs}),
+        });
+    }
+    let ranges = points.iter().map(|p| p.range.clone()).collect::<Vec<_>>();
+    let pou_names = points
+        .iter()
+        .map(|point| writers(&source, point))
+        .collect::<Vec<_>>();
+    report["watch_pou_candidates"] = json!(points
+        .iter()
+        .zip(&pou_names)
+        .map(|(point, names)| (&point.name, names))
+        .collect::<std::collections::BTreeMap<_, _>>());
+    let start = |ir, stage| {
+        Engine::new(ir)
+            .map(ScanRunner::new)
+            .map_err(|e| Failure::message(stage, e))
+    };
+    let mut source = start(&source, "xml_prepare")?;
+    let mut target = start(&target, "gx3_prepare")?;
+
+    let ends = report["ends"]
+        .as_array_mut()
+        .expect("initialized ends array");
+    let mut first_failure = None;
+    for scan in 0..case.scans {
+        let time_ns = period.as_nanos() as u64 * scan;
+        let observe = |runner: &mut ScanRunner, stage| {
+            runner.scan_observed(&ranges).map_err(|error| Failure {
+                stage,
+                detail: json!({"end":scan,"virtual_time_ns":time_ns,"reason":error}),
+            })
+        };
+        let observed = observe(&mut source, "xml_scan")
+            .and_then(|xml| observe(&mut target, "gx3_scan").map(|gx3| (xml, gx3)));
+        let ((xml_end, xml_values), (gx3_end, gx3_values)) = match observed {
+            Ok(pair) => pair,
+            Err(error) => return Err(first_failure.unwrap_or(error)),
+        };
+        let end_of =
+            |end: usize| json!({"end":end,"virtual_time_ns":period.as_nanos() as u64 * end as u64});
+        if xml_end.scan as u64 != scan || gx3_end.scan as u64 != scan {
+            return Err(Failure {
+                stage: "compare",
+                detail: json!({"reason":"ENDが一致しません","xml":end_of(xml_end.scan),"gx3":end_of(gx3_end.scan)}),
+            });
+        }
+        let mut values = Vec::with_capacity(points.len());
+        for (index, ((point, xml), gx3)) in
+            points.iter().zip(xml_values).zip(gx3_values).enumerate()
+        {
+            let xml = point.value(xml);
+            let gx3 = point.value(gx3);
+            let expected = case.watches[index]
+                .expected
+                .as_ref()
+                .map(|v| &v[scan as usize]);
+            let reason = if xml.get("reason").is_some() || gx3.get("reason").is_some() {
+                Some("watch_error")
+            } else if xml != gx3 {
+                Some("xml_gx3_difference")
+            } else if expected.is_some_and(|value| !same_expected(point, &xml["value"], value)) {
+                Some("unexpected_value")
+            } else {
+                None
+            };
+            if let Some(reason) = reason.filter(|_| first_failure.is_none()) {
+                first_failure = Some(Failure {
+                    stage: "compare",
+                    detail: json!({
+                        "reason":reason,"end":scan,"virtual_time_ns":time_ns,"point":point.name,
+                        "pou_candidates":pou_names[index],"xml":xml,"gx3":gx3,"expected":expected
+                    }),
+                });
+            }
+            values.push(json!({"xml":xml,"gx3":gx3,"expected":expected}));
+        }
+        ends.push(json!({
+            "end":scan,"virtual_time_ns":time_ns,"reads":values,
+            "xml_operation_warnings":xml_end.operation_warnings,"gx3_operation_warnings":gx3_end.operation_warnings
+        }));
+        if first_failure.is_none()
+            && (xml_end.operation_warnings.count > 0 || gx3_end.operation_warnings.count > 0)
+        {
+            first_failure = Some(Failure {
+                stage: "compare",
+                detail: json!({
+                    "reason":"operation_warnings","end":scan,"virtual_time_ns":time_ns,
+                    "xml":xml_end.operation_warnings,"gx3":gx3_end.operation_warnings
+                }),
+            });
+        }
+    }
+    first_failure.map_or(Ok(()), Err)
+}
+
+fn settings(case: &Definition) -> Result<(Options, Duration, Vec<Point>), String> {
+    let period = Duration::try_from_secs_f64(case.scan_ms / 1000.0)
+        .ok()
+        .filter(|d| !d.is_zero())
+        .ok_or("スキャン周期が範囲外です")?;
+    if !(1..=1000).contains(&case.scans)
+        || period.as_nanos().saturating_mul(case.scans.into()) > u64::MAX.into()
+        || !(1..=128).contains(&case.watches.len())
+    {
+        return Err(
+            "スキャン数は1～1000、監視点は1～128点とし、仮想時刻をu64の範囲内にしてください".into(),
+        );
+    }
+    let mut options = Options {
+        scans: case.scans,
+        scan_ms: case.scan_ms,
+        operation_error: "stop".into(),
+        ..Options::default()
+    };
+    for (flag, inputs) in [("--set", &case.set), ("--set-at", &case.set_at)] {
+        for input in inputs {
+            project_input::setting(&mut options, flag, input)?;
+        }
+    }
+    for input in options.inputs.iter().chain(&options.timed_inputs) {
+        let operand = input["operand"].as_str().unwrap_or_default();
+        if device::parse(operand).is_none()
+            || input
+                .get("start_ms")
+                .and_then(Value::as_f64)
+                .is_some_and(|ms| ms > case.scan_ms * (case.scans - 1) as f64)
+        {
+            return Err(format!(
+                "共通入力には試走範囲内のデバイス番地を指定してください: {operand}"
+            ));
+        }
+    }
+    let mut names = BTreeSet::new();
+    let mut points = Vec::new();
+    for watch in &case.watches {
+        let point = Point::parse(&watch.point)?;
+        if !names.insert(point.name.clone()) {
+            return Err(format!("監視点が重複しています: {}", point.name));
+        }
+        if let Some(values) = &watch.expected {
+            if values.len() as u64 != case.scans || values.iter().any(|v| point.write(v).is_err()) {
+                return Err(format!("期待値の件数または型が不正です: {}", point.name));
+            }
+        }
+        points.push(point);
+    }
+    Ok((options, period, points))
+}
+
+fn same_expected(point: &Point, actual: &Value, expected: &Value) -> bool {
+    point
+        .write(expected)
+        .is_ok_and(|write| point.value(Ok(write.values))["value"] == *actual)
+}
+
+fn writers(source: &TrialIr, point: &Point) -> Vec<String> {
+    fn writes(steps: &[Step], point: &Point) -> bool {
+        steps.iter().any(|step| match step {
+            Step::Assign { target, .. } => device::parse(&target.name).is_some_and(|dev| {
+                dev.area == point.range.area
+                    && dev
+                        .address
+                        .checked_sub(point.range.start)
+                        .is_some_and(|offset| (offset as usize) < point.range.points)
+            }),
+            Step::If { yes, no, .. } => writes(yes, point) || writes(no, point),
+        })
+    }
+    source
+        .plcopen
+        .iter()
+        .flatten()
+        .zip(&source.plan.sheets)
+        .filter(|(sheet, _)| writes(&sheet.steps, point))
+        .filter_map(|(_, plan)| plan.block_name.clone())
+        .collect()
+}

@@ -14,6 +14,7 @@ mod ld;
 pub use ld::redundancy::RedundantPair;
 mod library_fb;
 mod memory;
+mod plcopen;
 pub mod multi;
 mod plc_string;
 mod process;
@@ -68,6 +69,7 @@ enum Action {
         return_to_next_block: bool,
     },
     St(st::StProgram),
+    PlcOpen(plcopen::Program, &'static str),
 }
 
 struct Scheduled {
@@ -82,6 +84,7 @@ impl Scheduled {
             Action::Ld(_) => "LD",
             Action::Fbd { .. } => "FBD",
             Action::St(_) => "ST",
+            Action::PlcOpen(_, language) => language,
         };
         (self.block.0, language)
     }
@@ -191,7 +194,7 @@ impl Engine {
         let mut blocks = Vec::<Vec<&gx3sim_ir::Row>>::new();
         let mut block_index = HashMap::new();
         for sheet in &doc.plan.sheets {
-            if sheet.language != "LD" {
+            if doc.plcopen.is_some() || sheet.language != "LD" {
                 continue;
             }
             let row = *by_key
@@ -305,17 +308,30 @@ impl Engine {
             .flatten()
             .map(|sheet| (&sheet.key, sheet))
             .collect();
-        for sheet in &doc.plan.sheets {
+        for (index, sheet) in doc.plan.sheets.iter().enumerate() {
             let block = (sheet.program_position, sheet.block_position);
-            let action = match sheet.language.as_str() {
-                "LD" => {
+            let action = match (&doc.plcopen, sheet.language.as_str()) {
+                (Some(source), language) => {
+                    let language = match language {
+                        "LD" => "LD",
+                        "FBD" => "FBD",
+                        "ST" => "ST",
+                        other => return Err(format!("unsupported PLCopen XML sheet: {other}")),
+                    };
+                    let source = source
+                        .get(index)
+                        .filter(|source| source.key == sheet.key)
+                        .ok_or("missing PLCopen XML sheet")?;
+                    Action::PlcOpen(plcopen::Program::compile(&source.steps)?, language)
+                }
+                (None, "LD") => {
                     let index = block_index[&block];
                     if std::mem::replace(&mut ld_added[index], true) {
                         continue;
                     }
                     Action::Ld(index)
                 }
-                "FBD" => {
+                (None, "FBD") => {
                     let prepared = fbd_rows
                         .get(&sheet.key)
                         .ok_or_else(|| format!("missing FBD sheet {:?}", sheet.key))?;
@@ -333,7 +349,7 @@ impl Engine {
                         return_to_next_block: returns.get(&block) == Some(&"after_last_sheet"),
                     }
                 }
-                "ST" => {
+                (None, "ST") => {
                     let prepared = st_sheets
                         .get(&sheet.key)
                         .ok_or_else(|| format!("missing ST sheet {:?}", sheet.key))?;
@@ -347,7 +363,7 @@ impl Engine {
                     .map_err(|error| format!("{:?}: {error}", sheet.key))?;
                     Action::St(program)
                 }
-                language => return Err(format!("unsupported sheet: {language}")),
+                (None, language) => return Err(format!("unsupported sheet: {language}")),
             };
             schedule.push(Scheduled {
                 block,
@@ -614,6 +630,7 @@ impl ProgramImage {
                     }
                 }
                 Action::St(program) => program.run(&mut state.memory, &mut state.edges)?,
+                Action::PlcOpen(program, _) => program.run(&mut state.memory)?,
             }
         }
         Ok(())

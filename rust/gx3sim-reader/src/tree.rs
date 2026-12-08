@@ -38,9 +38,17 @@ pub struct TreeBlock {
 
 impl Tree {
     pub fn open(path: &Path) -> Result<Self, String> {
+        Ok(Self::open_with_xml(path)?.0)
+    }
+
+    pub(crate) fn open_with_xml(path: &Path) -> Result<(Self, Vec<u8>), String> {
         let data =
             fs::read(path).map_err(|err| format!("圧縮保存のプロジェクトを開けません: {err}"))?;
-        let (config, tail) = extract(&data)?;
+        Self::from_compressed_bytes(&data)
+    }
+
+    pub(crate) fn from_compressed_bytes(data: &[u8]) -> Result<(Self, Vec<u8>), String> {
+        let (config, tail) = extract(data)?;
         let (unit, unit_id) = parse_config(config)?;
         let raw = inflate(tail)?;
         let mut tree = Self {
@@ -49,13 +57,13 @@ impl Tree {
             execution_folders: BTreeMap::new(),
             unresolved_order: BTreeSet::new(),
             blocks: BTreeMap::new(),
-            sha256: hex::encode(Sha256::digest(&data)),
+            sha256: hex::encode(Sha256::digest(data)),
             unit,
             unit_id,
             app_version: None,
         };
         tree.read_programs(&raw)?;
-        Ok(tree)
+        Ok((tree, raw))
     }
 
     fn read_programs(&mut self, raw: &[u8]) -> Result<(), String> {
@@ -333,7 +341,7 @@ fn hex_id(id: &str) -> Result<u64, String> {
     Err(format!("TraceabilityId形式未対応（{id:?}）"))
 }
 
-fn extract(data: &[u8]) -> Result<(&[u8], &[u8]), String> {
+pub(crate) fn extract(data: &[u8]) -> Result<(&[u8], &[u8]), String> {
     if !data.starts_with(SIGNATURE) {
         return Err("圧縮保存形式（7z）のプロジェクトを指定してください。".into());
     }
@@ -415,8 +423,16 @@ extern "C" {
     fn xmlTextReaderNodeType(reader: *mut c_void) -> c_int;
     fn xmlTextReaderDepth(reader: *mut c_void) -> c_int;
     fn xmlTextReaderConstName(reader: *mut c_void) -> *const c_char;
+    fn xmlTextReaderConstNamespaceUri(reader: *mut c_void) -> *const c_char;
     fn xmlTextReaderMoveToAttribute(reader: *mut c_void, name: *const c_char) -> c_int;
+    fn xmlTextReaderMoveToAttributeNs(
+        reader: *mut c_void,
+        name: *const c_char,
+        uri: *const c_char,
+    ) -> c_int;
     fn xmlTextReaderMoveToElement(reader: *mut c_void) -> c_int;
+    fn xmlTextReaderMoveToFirstAttribute(reader: *mut c_void) -> c_int;
+    fn xmlTextReaderMoveToNextAttribute(reader: *mut c_void) -> c_int;
     fn xmlTextReaderConstValue(reader: *mut c_void) -> *const c_char;
 }
 
@@ -509,9 +525,51 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn attribute(&self, name: &CStr) -> Result<Option<String>, String> {
+        self.read_attribute(unsafe { xmlTextReaderMoveToAttribute(self.ptr, name.as_ptr()) })
+    }
+
+    pub(crate) fn attributes(&self) -> Result<BTreeMap<String, String>, String> {
+        // Each name and value is copied before moving the reader.
+        unsafe {
+            let mut result = BTreeMap::new();
+            let mut more = xmlTextReaderMoveToFirstAttribute(self.ptr);
+            while more == 1 {
+                let name = xmlTextReaderConstName(self.ptr);
+                let value = xmlTextReaderConstValue(self.ptr);
+                if name.is_null() || value.is_null() {
+                    return Err(self.error());
+                }
+                let name = CStr::from_ptr(name).to_str().map_err(|_| self.error())?.to_owned();
+                let value = CStr::from_ptr(value).to_str().map_err(|_| self.error())?.to_owned();
+                result.insert(name, value);
+                more = xmlTextReaderMoveToNextAttribute(self.ptr);
+            }
+            xmlTextReaderMoveToElement(self.ptr);
+            if more != 0 { return Err(self.error()); }
+            Ok(result)
+        }
+    }
+
+    pub(crate) fn attribute_ns(&self, name: &CStr, uri: &CStr) -> Result<Option<String>, String> {
+        self.read_attribute(unsafe {
+            xmlTextReaderMoveToAttributeNs(self.ptr, name.as_ptr(), uri.as_ptr())
+        })
+    }
+
+    pub(crate) fn namespace_uri(&self) -> Result<&str, String> {
+        let value = unsafe { xmlTextReaderConstNamespaceUri(self.ptr) };
+        if value.is_null() {
+            Ok("")
+        } else {
+            unsafe { CStr::from_ptr(value) }
+                .to_str()
+                .map_err(|_| self.error())
+        }
+    }
+
+    fn read_attribute(&self, found: c_int) -> Result<Option<String>, String> {
         // Attribute values are copied before returning to the element.
         unsafe {
-            let found = xmlTextReaderMoveToAttribute(self.ptr, name.as_ptr());
             match found {
                 0 => return Ok(None),
                 1 => {}

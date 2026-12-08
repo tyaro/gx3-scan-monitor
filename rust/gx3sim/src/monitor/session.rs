@@ -17,7 +17,7 @@ use tokio::sync::watch;
 pub(crate) struct Point {
     pub name: String,
     kind: &'static str,
-    pub(super) range: DeviceRange,
+    pub(crate) range: DeviceRange,
 }
 
 impl Point {
@@ -81,7 +81,7 @@ impl Point {
             && other.range.start <= last
     }
 
-    pub(super) fn value(&self, words: Result<Vec<u16>, String>) -> Value {
+    pub(crate) fn value(&self, words: Result<Vec<u16>, String>) -> Value {
         let result = words.and_then(|words| match (self.kind, words.as_slice()) {
             ("bool", [bit]) => Ok(json!(*bit != 0)),
             ("u16", [word]) => Ok(json!(word)),
@@ -104,7 +104,7 @@ impl Point {
         }
     }
 
-    pub(super) fn write(&self, value: &Value) -> Result<DeviceWrite, String> {
+    pub(crate) fn write(&self, value: &Value) -> Result<DeviceWrite, String> {
         let values = match self.kind {
             "bool" => value.as_bool().map(|bit| vec![u16::from(bit)]),
             "u16" => value

@@ -71,7 +71,7 @@ impl Span<'_> {
             || !array.array
             || !matches!(
                 (array.type_id, code),
-                (4, "A16" | "A16s") | (5, "A32" | "A32s") | (6, "Ar32")
+                (1, "Abl") | (4, "A16" | "A16s") | (5, "A32" | "A32s") | (6, "Ar32")
             )
         {
             return Err(format!("ST array {} differs from {id} ({code})", self.raw));

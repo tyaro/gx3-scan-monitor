@@ -91,6 +91,7 @@ impl<'a> Expr<'a> {
         loop {
             text.spaces()?;
             let Some((op, precedence)) = [
+                ("OR", 0),
                 ("AND", 1),
                 ("MOD", 4),
                 ("&", 1),
@@ -109,7 +110,7 @@ impl<'a> Expr<'a> {
             .into_iter()
             .find(|(op, p)| {
                 *p >= minimum
-                    && (if matches!(*op, "AND" | "MOD") {
+                    && (if matches!(*op, "OR" | "AND" | "MOD") {
                         text.word(op)
                     } else {
                         text.rest.starts_with(op)
@@ -525,12 +526,13 @@ impl Arithmetic {
             (">", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StGtOp", "Abl"),
             (">=", "Ar32" | "Ar64") => ("StGeOp", "Abl"),
             ("AND" | "&", "Abl") => ("BitAndOp", "Abl"),
+            ("OR", "Abl") => ("BitOrOp", "Abl"),
             ("MOD", "A16s") => ("StModOp", ty),
             ("negate", "Ar32") => ("StNotOp", ty),
             ("NOT", "Abl") => ("StNotOp", ty),
             _ => return Err(format!("unsupported ST operator {op} ({ty})")),
         };
-        let (mil_kind, mil_condition) = if matches!(*op, "AND" | "&") {
+        let (mil_kind, mil_condition) = if matches!(*op, "AND" | "&" | "OR") {
             ("cl", "a")
         } else {
             ("m", "")

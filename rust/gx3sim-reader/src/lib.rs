@@ -15,6 +15,7 @@ pub mod library_catalog;
 mod library_fb_ports;
 mod mil;
 pub mod network;
+pub mod plcopen;
 pub mod project;
 mod settings;
 mod sfc;
@@ -208,7 +209,8 @@ fn convert_schedule(
                         if operation == "FBCALL" || operation == "FUNCALL")
                     })
                     .then(|| st::call_sheet(&source).ok())
-                    .flatten();
+                    .flatten()
+                    .filter(|_| !st::calls_fb_with_inout(&entries, symbols));
                 if let Some(statements) = call_sheet {
                     versioned_key = mil_row_key(sheet)?;
                     fbd.push_st_calls(

@@ -9,6 +9,7 @@ use std::path::Path;
 pub mod database;
 pub mod fbd;
 pub mod module_io;
+pub mod plcopen;
 pub mod services;
 pub mod sfc;
 pub mod st;
@@ -39,6 +40,7 @@ pub struct TrialIr {
     // Mixed-language MIL and syntax are retained for versioned consumers.
     pub fbd: Option<fbd::FbdSection>,
     pub st: Option<Vec<st::StSheet>>,
+    pub plcopen: Option<Vec<plcopen::Sheet>>,
     pub sfc: Option<sfc::Diagram>,
     pub module_io: Option<module_io::Image>,
 }

@@ -1,0 +1,420 @@
+//! Generate a parameter-matched R08ENCPU GX3 skeleton from PLCopen source.
+mod container;
+mod labels;
+mod navigation;
+mod parameters;
+
+use super::{parse_pous, read_xml_for_gx3, schedule, Kind, Node, Pou};
+use crate::{
+    archive::Archive,
+    database::{Database, Value},
+    tree::Tree,
+    Result,
+};
+use navigation::Element;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
+
+#[derive(Clone, Copy)]
+struct SourcePou<'a> {
+    name: &'a str,
+    pou: &'a Pou,
+    node: &'a Node,
+}
+
+impl<'a> SourcePou<'a> {
+    fn declaration_name(&self, canonical: &str) -> Option<&'a str> {
+        self.node
+            .children
+            .iter()
+            .flat_map(|section| {
+                let mut variables = Vec::new();
+                if section.tag == "Parameters" {
+                    variables.extend(
+                        section
+                            .children
+                            .iter()
+                            .flat_map(|pins| pins.all("Variable")),
+                    );
+                } else if matches!(section.tag.as_str(), "Vars" | "TempVars") {
+                    variables.extend(section.all("Variable"));
+                }
+                variables
+            })
+            .find_map(|variable| {
+                let name = variable.attrs.get("name")?;
+                name.eq_ignore_ascii_case(canonical)
+                    .then_some(name.as_str())
+            })
+    }
+}
+
+struct FileGroup<'a> {
+    name: String,
+    pous: Vec<SourcePou<'a>>,
+}
+
+struct GeneratedPou<'a> {
+    source: SourcePou<'a>,
+    id: u64,
+    label: u64,
+    body: u64,
+    seed_label: u64,
+    seed_body: u64,
+}
+
+fn identifier(name: &str) -> Result<&str> {
+    if name.is_empty()
+        || name.len() > 32
+        || name.as_bytes()[0].is_ascii_digit()
+        || !name
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+    {
+        return Err(format!("GX Works3の識別子として未対応です: {name}"));
+    }
+    Ok(name)
+}
+
+fn groups<'a>(root: &'a Node, pous: &'a BTreeMap<String, Pou>) -> Result<Vec<FileGroup<'a>>> {
+    if pous.len() > 256 {
+        return Err("骨組み生成の上限は256 POUです".into());
+    }
+    let namespace = root.required("Types")?.required("GlobalNamespace")?;
+    let mut all = BTreeMap::new();
+    let mut definitions = Vec::new();
+    for node in namespace.children.iter().filter(|n| !n.metadata()) {
+        let name = identifier(node.attr("name")?)?;
+        let canonical = name.to_ascii_uppercase();
+        let pou = pous
+            .get(&canonical)
+            .ok_or_else(|| format!("{name}: POUがありません"))?;
+        if pou.declarations.len() > 1024 {
+            return Err(format!("{name}: ラベル宣言の上限は1024件です"));
+        }
+        let entry = SourcePou { name, pou, node };
+        definitions.push(entry);
+        all.insert(canonical, entry);
+    }
+    let configuration = root.required("Instances")?.required("Configuration")?;
+    let mut files = BTreeSet::new();
+    for resource in configuration.elements("Resource")? {
+        let name = identifier(resource.attr("name")?)?;
+        if !files.insert(name.to_ascii_uppercase()) {
+            return Err(format!("{name}: プログラムファイルが重複しています"));
+        }
+        let instances = resource.elements("ProgramInstance")?;
+        if instances.is_empty() {
+            return Err(format!("{name}: スキャン対象プログラムがありません"));
+        }
+        for instance in instances {
+            let name = identifier(instance.attr("name")?)?;
+            let ty = instance.attr("typeName")?;
+            if instance.attrs.contains_key("taskName")
+                || (ty != "pou" && !ty.eq_ignore_ascii_case(name))
+            {
+                return Err(format!(
+                    "{name}: タスク指定および異なる名前のPOU参照は未対応です"
+                ));
+            }
+        }
+    }
+    let mut result: Vec<FileGroup> = Vec::new();
+    let mut scheduled = BTreeSet::new();
+    for (file, name) in schedule(root)? {
+        let entry = all
+            .get(&name)
+            .filter(|entry| entry.pou.kind == Kind::Program)
+            .ok_or_else(|| format!("{file}: スキャンPOUがありません: {name}"))?;
+        if !scheduled.insert(name) {
+            return Err(format!("{file}: プログラムが重複登録されています"));
+        }
+        if let Some(last) = result.last_mut().filter(|last| last.name == file) {
+            last.pous.push(*entry);
+        } else {
+            result.push(FileGroup {
+                name: file.into(),
+                pous: vec![*entry],
+            });
+        }
+    }
+    let first_library = result.len();
+    for entry in definitions {
+        if entry.pou.kind == Kind::Program {
+            if !scheduled.contains(&entry.pou.name) {
+                return Err(format!("{}: スキャン実行登録がありません", entry.name));
+            }
+            continue;
+        }
+        let tag = if entry.pou.kind == Kind::Fb {
+            "FbPouFile"
+        } else {
+            "FunPouFile"
+        };
+        let extension = format!("http://www.mitsubishielectric.com/xml/{tag}");
+        let mut settings = entry
+            .node
+            .all("AddData")
+            .flat_map(|data| data.all("Data"))
+            .filter(|data| data.attrs.get("name") == Some(&extension));
+        let name = match settings.next() {
+            Some(data) => identifier(data.required(tag)?.attr("name")?)?.to_owned(),
+            None => identifier(&format!("{}File", entry.name))?.to_owned(),
+        };
+        if settings.next().is_some() {
+            return Err(format!(
+                "{}: FB/FUNファイル指定が重複しています",
+                entry.name
+            ));
+        }
+        if let Some(file) = result[first_library..]
+            .iter_mut()
+            .find(|group| group.name.eq_ignore_ascii_case(&name))
+        {
+            if file.name != name || file.pous[0].pou.kind != entry.pou.kind {
+                return Err(format!(
+                    "{name}: FB/FUNファイル名または種別が衝突しています"
+                ));
+            }
+            file.pous.push(entry);
+        } else {
+            if !files.insert(name.to_ascii_uppercase()) {
+                return Err(format!(
+                    "{name}: スキャンとFB/FUNのファイル名が衝突しています"
+                ));
+            }
+            result.push(FileGroup {
+                name,
+                pous: vec![entry],
+            });
+        }
+    }
+    if result.len() > 128 {
+        return Err("骨組み生成のファイル数上限は128件です".into());
+    }
+    Ok(result)
+}
+
+fn input_archive(path: &Path, tree: &Tree) -> Result<Archive> {
+    let archive = Archive::open(path)?;
+    if archive.archive_type != "0"
+        || archive.unit != "R08EN"
+        || archive.unit_id != "4105"
+        || archive.unit != tree.unit
+        || archive.unit_id != tree.unit_id
+    {
+        return Err("R08ENCPUの標準・圧縮GX3ペアを指定してください".into());
+    }
+    Ok(archive)
+}
+
+fn empty_body(seed: &Archive, entry: &GeneratedPou<'_>) -> Result<(String, Vec<u8>)> {
+    let lang = entry.source.pou.language;
+    let (table, suffix) = match lang {
+        "ST" => ("StBlocks", "_STDB.db"),
+        "LD" => ("LadderBlocks", "_LDDB.db"),
+        _ => ("worksheet", "_FBDDB.db"),
+    };
+    let member = format!("{:016x}{suffix}", entry.seed_body);
+    let db = Database::editable_skeleton(seed.read(&member)?, &member, 65536)?;
+    let rows = db.query(&format!("SELECT id FROM {table}"))?;
+    let [row] = rows.as_slice() else {
+        return Err(format!("{member}: 空シートの書式見本が不正です"));
+    };
+    if lang == "LD"
+        && db
+            .query("SELECT id FROM LadderBlocks WHERE pos=1000000")?
+            .len()
+            != 1
+    {
+        return Err(format!("{member}: 終端だけの空ラダーが必要です"));
+    }
+    if lang == "FBD" {
+        let found = db.query("SELECT data FROM worksheet")?;
+        let data = found[0][0].blob().ok_or("FBD書式見本のシートが不正です")?;
+        let text = crate::project::parameters::utf16(data)?;
+        if !(text.contains("<LD />") || text.contains("<LD/>")) {
+            return Err("空FBDシートの書式見本が必要です".into());
+        }
+    }
+    let old = row[0].text().ok_or("書式見本のシート行IDが不正です")?;
+    let hash = hex::encode(Sha256::digest(entry.body.to_le_bytes()));
+    let guid = format!(
+        "_guid/{}-{}-5{}-8{}-{}",
+        &hash[..8],
+        &hash[8..12],
+        &hash[13..16],
+        &hash[17..20],
+        &hash[20..32]
+    );
+    db.query_params(
+        &format!("UPDATE {table} SET id=? WHERE id=?"),
+        &[Value::Text(guid), Value::Text(old.into())],
+    )?;
+    if lang == "ST" {
+        db.query("UPDATE StBlocks SET data=';'")?;
+    }
+    Ok((format!("{:016x}{suffix}", entry.body), db.edited_bytes()?))
+}
+
+fn step_info(seed: &Archive) -> Result<Vec<u8>> {
+    let member = seed
+        .names()
+        .find(|name| name.ends_with("_StepInfo.db"))
+        .ok_or("書式見本にStepInfoがありません")?;
+    let db = Database::editable_skeleton(seed.read(member)?, member, 65536)?;
+    for table in ["T_Block", "T_Step", "T_SourcePos"] {
+        db.query(&format!("DELETE FROM {table}"))?;
+    }
+    db.edited_bytes()
+}
+
+#[derive(Serialize)]
+pub struct SkeletonReport {
+    pub state: &'static str,
+    pub cpu: &'static str,
+    pub xml_sha256: String,
+    pub template_standard_sha256: String,
+    pub template_compressed_sha256: String,
+    pub format_standard_sha256: String,
+    pub format_compressed_sha256: String,
+    pub output_sha256: String,
+    pub scan_files: Vec<String>,
+    pub library_files: Vec<String>,
+    pub pou_count: usize,
+}
+
+pub fn build_skeleton(
+    xml: &Path,
+    standard: &Path,
+    compressed: &Path,
+    seed_standard: &Path,
+    seed_compressed: &Path,
+) -> Result<(Vec<u8>, SkeletonReport)> {
+    let (source, raw) = read_xml_for_gx3(xml)?;
+    let pous = parse_pous(&source, false)?;
+    let files = groups(&source, &pous)?;
+    let template =
+        fs::read(compressed).map_err(|e| format!("圧縮テンプレートを開けません: {e}"))?;
+    let (template_tree, template_xml) = Tree::from_compressed_bytes(&template)?;
+    let (seed_tree, seed_xml) = Tree::open_with_xml(seed_compressed)?;
+    let standard = input_archive(standard, &template_tree)?;
+    let seed = input_archive(seed_standard, &seed_tree)?;
+    let mut target = Element::parse(&template_xml)?;
+    let reference = Element::parse(&seed_xml)?;
+    let xml_sha256 = hex::encode(Sha256::digest(raw));
+    let namespace = format!("{xml_sha256}/{}", template_tree.sha256);
+    let enabled_fbs = super::ld_enabled_fbs(&source)?;
+    let generated = navigation::extend(
+        &mut target,
+        &reference,
+        &files,
+        namespace.as_bytes(),
+        &enabled_fbs,
+    )?;
+    let (scan, library): (Vec<_>, Vec<_>) = files
+        .iter()
+        .partition(|group| group.pous[0].pou.kind == Kind::Program);
+    let scan: Vec<_> = scan.iter().map(|file| file.name.as_str()).collect();
+    let library: Vec<_> = library.iter().map(|file| file.name.as_str()).collect();
+    let mut members = BTreeMap::new();
+    for member in standard.members() {
+        let name = member.name.as_str();
+        if name == "_Project.txc"
+            || name.starts_with('!')
+            || name.starts_with(".h/")
+            || name.starts_with(".h\\")
+        {
+            continue;
+        }
+        if name.contains(['/', '\\'])
+            || member.is_dir
+            || members.insert(name.into(), standard.read(name)?).is_some()
+        {
+            return Err(format!(
+                "テンプレートの内部メンバー形式が未対応です: {name}"
+            ));
+        }
+    }
+    members.insert(
+        "CPU.PRM".into(),
+        parameters::cpu_programs(&standard.read("CPU.PRM")?, &scan, &library)?,
+    );
+    let settings = target.program_settings_name()?;
+    let settings_seed = reference.program_settings_name()?;
+    members.insert(
+        settings.clone(),
+        parameters::program_w3pa(
+            &standard.read(&settings)?,
+            &seed.read(&settings_seed)?,
+            &scan,
+            &library,
+        )?,
+    );
+    members.insert(
+        "LabelData.db".into(),
+        labels::write(
+            standard.read("LabelData.db")?,
+            seed.read("LabelData.db")?,
+            &generated,
+        )?,
+    );
+    let step = step_info(&seed)?;
+    for entry in &generated {
+        let (member, body) = empty_body(&seed, entry)?;
+        if members.insert(member, body).is_some()
+            || members
+                .insert(format!("{}_StepInfo.db", entry.id), step.clone())
+                .is_some()
+        {
+            return Err("生成した本文またはStepInfoのIDが衝突しました".into());
+        }
+    }
+    let bytes = container::build(&template, &target.xml(), members)?;
+    let (tree, _) = Tree::from_compressed_bytes(&bytes)?;
+    for file in files
+        .iter()
+        .filter(|file| file.pous[0].pou.kind == Kind::Program)
+    {
+        let expected: Vec<_> = file
+            .pous
+            .iter()
+            .map(|source| {
+                generated
+                    .iter()
+                    .find(|entry| entry.source.name == source.name)
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        if tree.programs.get(&file.name) != Some(&expected)
+            || tree.execution_folders.get(&file.name).map(String::as_str) != Some("scan")
+        {
+            return Err(format!(
+                "{}: 生成したスキャンファイルの読戻しが一致しません",
+                file.name
+            ));
+        }
+    }
+    Ok((
+        bytes,
+        SkeletonReport {
+            state: "awaiting_gx_works3_standard_save",
+            cpu: "R08ENCPU",
+            xml_sha256,
+            template_standard_sha256: standard.sha256().into(),
+            template_compressed_sha256: template_tree.sha256,
+            format_standard_sha256: seed.sha256().into(),
+            format_compressed_sha256: seed_tree.sha256,
+            output_sha256: tree.sha256,
+            scan_files: scan.into_iter().map(str::to_owned).collect(),
+            library_files: library.into_iter().map(str::to_owned).collect(),
+            pou_count: generated.len(),
+        },
+    ))
+}

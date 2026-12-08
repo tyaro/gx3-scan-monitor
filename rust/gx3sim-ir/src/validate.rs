@@ -140,6 +140,7 @@ impl TrialIr {
                     && self.initial_state.is_none()
                     && self.fbd.is_none()
                     && self.st.is_none()
+                    && self.plcopen.is_none()
                     && self
                         .plan
                         .other_languages
@@ -296,6 +297,22 @@ impl TrialIr {
             unique(self.plan.sheets.iter().map(|s| (&s.language, &s.key))),
             "duplicate planned sheet",
         )?;
+        if let Some(sheets) = &self.plcopen {
+            check(
+                self.fbd.is_none()
+                    && self.st.is_none()
+                    && self.sfc.is_none()
+                    && self.rows.is_empty()
+                    && self.subroutines.is_none()
+                    && self.model_versions.is_empty()
+                    && sheets.len() == self.plan.sheets.len()
+                    && sheets.iter().zip(&self.plan.sheets).all(|(source, plan)| {
+                        source.key == plan.key && matches!(plan.language.as_str(), "ST" | "LD" | "FBD")
+                    }),
+                "invalid PLCopen XML plan",
+            )?;
+            return Ok(());
+        }
         let mut blocks = HashMap::new();
         for sheet in &self.plan.sheets {
             match sheet.language.as_str() {

@@ -43,16 +43,29 @@ pub struct Database {
     _data: Vec<u8>,
 }
 
+type EditAuthorizer = unsafe extern "C" fn(
+    *mut c_void,
+    c_int,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+) -> c_int;
+
 impl Database {
     pub fn member(archive: &Archive, name: &str) -> Result<Self, String> {
         Self::open(archive.read(name)?, name)
     }
 
     pub fn open(data: Vec<u8>, name: &str) -> Result<Self, String> {
-        Self::connect(data, name, false)
+        Self::connect(data, name, None)
     }
 
-    fn connect(mut data: Vec<u8>, name: &str, edit_template: bool) -> Result<Self, String> {
+    fn connect(
+        mut data: Vec<u8>,
+        name: &str,
+        edit: Option<(usize, EditAuthorizer)>,
+    ) -> Result<Self, String> {
         if data.is_empty() {
             return Err(format!("{name} は空です。"));
         }
@@ -61,8 +74,12 @@ impl Database {
         }
         let len = i64::try_from(data.len())
             .map_err(|_| format!("{name} のSQLiteデータが大きすぎます。"))?;
-        if edit_template {
-            data.resize(data.len() + 65536, 0);
+        if let Some((growth, _)) = edit {
+            let capacity = data
+                .len()
+                .checked_add(growth)
+                .ok_or("SQLiteサイズの上限を超えました")?;
+            data.resize(capacity, 0);
         }
         let mut raw = ptr::null_mut();
         // The result is owned even on an open failure, unless SQLite returns null.
@@ -82,7 +99,7 @@ impl Database {
             _data: data,
         };
         db.check(result)?;
-        // SQLite borrows the allocation. Only the embedded template may be edited.
+        // SQLite borrows the allocation and may grow only within the reserved space.
         let result = unsafe {
             sqlite3_deserialize(
                 raw,
@@ -90,7 +107,7 @@ impl Database {
                 db._data.as_mut_ptr(),
                 len,
                 db._data.len() as i64,
-                if edit_template {
+                if edit.is_some() {
                     0
                 } else {
                     SQLITE_DESERIALIZE_READONLY
@@ -99,7 +116,8 @@ impl Database {
         };
         db.check(result)?;
         db.query("PRAGMA trusted_schema = OFF")?;
-        if edit_template {
+        if let Some((_, authorize)) = edit {
+            db.check(unsafe { sqlite3_set_authorizer(raw, Some(authorize), ptr::null_mut()) })?;
             return Ok(db);
         }
         db.query("PRAGMA query_only = ON")?;
@@ -115,27 +133,48 @@ impl Database {
         id: &str,
         source: &str,
     ) -> Result<Vec<u8>, String> {
-        let db = Self::connect(data, member, true)?;
+        let db = Self::editable_sheet(data, member, source.len())?;
         let rows = db.query_params(
             "UPDATE StBlocks SET data=? WHERE id=? RETURNING id",
             &[Value::Text(source.into()), Value::Text(id.into())],
         )?;
-        if rows.len() != 1
-            || db.query("PRAGMA integrity_check")? != vec![vec![Value::Text("ok".into())]]
-        {
+        if rows.len() != 1 {
             return Err("ST本文の差し替え後に本文DBを検証できませんでした".into());
         }
-        let pages = db.query("PRAGMA page_count")?[0][0]
+        db.edited_bytes()
+    }
+
+    pub(crate) fn editable_sheet(data: Vec<u8>, name: &str, bytes: usize) -> Result<Self, String> {
+        let growth = bytes
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(65536))
+            .ok_or("SQLiteサイズの上限を超えました")?;
+        Self::connect(data, name, Some((growth, edit_sheet)))
+    }
+
+    pub(crate) fn editable_skeleton(
+        data: Vec<u8>,
+        name: &str,
+        growth: usize,
+    ) -> Result<Self, String> {
+        Self::connect(data, name, Some((growth, edit_skeleton)))
+    }
+
+    pub(crate) fn edited_bytes(&self) -> Result<Vec<u8>, String> {
+        if self.query("PRAGMA integrity_check")? != vec![vec![Value::Text("ok".into())]] {
+            return Err(self.error("更新後のSQLite整合性検査に失敗しました"));
+        }
+        let pages = self.query("PRAGMA page_count")?[0][0]
             .integer()
             .ok_or("SQLiteのページ数が不正です")?;
-        let page_size = db.query("PRAGMA page_size")?[0][0]
+        let page_size = self.query("PRAGMA page_size")?[0][0]
             .integer()
             .ok_or("SQLiteのページサイズが不正です")?;
         let size = pages
             .checked_mul(page_size)
             .and_then(|value| usize::try_from(value).ok())
             .ok_or("SQLiteのサイズが不正です")?;
-        Ok(db
+        Ok(self
             ._data
             .get(..size)
             .ok_or("SQLiteのサイズが範囲外です")?
@@ -324,6 +363,104 @@ unsafe extern "C" fn read_only(
     }
 }
 
+unsafe extern "C" fn edit_sheet(
+    context: *mut c_void,
+    action: c_int,
+    first: *const c_char,
+    second: *const c_char,
+    database: *const c_char,
+    trigger: *const c_char,
+) -> c_int {
+    if !first.is_null() {
+        let name = unsafe { CStr::from_ptr(first) }.to_bytes();
+        if !trigger.is_null() {
+            let own_trigger = unsafe { CStr::from_ptr(trigger) } == c"LadderBlockDeleteTrigger";
+            let old_column = !second.is_null()
+                && matches!(
+                    unsafe { CStr::from_ptr(second) }.to_bytes(),
+                    b"id" | b"blocktype"
+                );
+            return if own_trigger
+                && ((action == SQLITE_READ && name == b"LadderBlocks" && old_column)
+                    || (action == SQLITE_INSERT && name == b"DeletedBlockTable"))
+            {
+                SQLITE_OK
+            } else {
+                SQLITE_DENY
+            };
+        }
+        if action == SQLITE_PRAGMA
+            && matches!(name, b"integrity_check" | b"page_count" | b"page_size")
+            && second.is_null()
+        {
+            return SQLITE_OK;
+        }
+        if !database.is_null() && unsafe { CStr::from_ptr(database) } == c"main" {
+            let column_is_data = !second.is_null() && unsafe { CStr::from_ptr(second) } == c"data";
+            if (action == SQLITE_UPDATE
+                && matches!(name, b"StBlocks" | b"worksheet")
+                && column_is_data)
+                || (matches!(action, SQLITE_DELETE | SQLITE_INSERT) && name == b"LadderBlocks")
+            {
+                return SQLITE_OK;
+            }
+        }
+    }
+    if !trigger.is_null() {
+        return SQLITE_DENY;
+    }
+    unsafe { read_only(context, action, first, second, database, trigger) }
+}
+
+unsafe extern "C" fn edit_skeleton(
+    context: *mut c_void,
+    action: c_int,
+    first: *const c_char,
+    second: *const c_char,
+    database: *const c_char,
+    trigger: *const c_char,
+) -> c_int {
+    if !first.is_null()
+        && !database.is_null()
+        && trigger.is_null()
+        && unsafe { CStr::from_ptr(database) } == c"main"
+    {
+        let name = unsafe { CStr::from_ptr(first) }.to_bytes();
+        let column = if second.is_null() {
+            &[][..]
+        } else {
+            unsafe { CStr::from_ptr(second) }.to_bytes()
+        };
+        let allowed = match action {
+            SQLITE_INSERT => matches!(
+                name,
+                b"LabelTbl"
+                    | b"RowTbl"
+                    | b"ColumnDataTbl"
+                    | b"ColumnPropertyTbl"
+                    | b"RowRelationTbl"
+                    | b"InstanceLayerTbl"
+                    | b"ArrayInfoTbl"
+            ),
+            SQLITE_UPDATE => match name {
+                b"StBlocks" => matches!(column, b"id" | b"data"),
+                b"LadderBlocks" | b"worksheet" => column == b"id",
+                b"ColumnDataTbl" => matches!(column, b"ColumnStrValue" | b"ColumnIntValue"),
+                _ => false,
+            },
+            SQLITE_DELETE => matches!(name, b"T_Block" | b"T_Step" | b"T_SourcePos"),
+            _ => false,
+        };
+        if allowed {
+            return SQLITE_OK;
+        }
+    }
+    if matches!(action, SQLITE_INSERT | SQLITE_UPDATE | SQLITE_DELETE) {
+        return SQLITE_DENY;
+    }
+    unsafe { edit_sheet(context, action, first, second, database, trigger) }
+}
+
 const SQLITE_OK: c_int = 0;
 const SQLITE_DENY: c_int = 1;
 const SQLITE_ROW: c_int = 100;
@@ -333,9 +470,12 @@ const SQLITE_FLOAT: c_int = 2;
 const SQLITE_TEXT: c_int = 3;
 const SQLITE_BLOB: c_int = 4;
 const SQLITE_NULL: c_int = 5;
+const SQLITE_DELETE: c_int = 9;
+const SQLITE_INSERT: c_int = 18;
 const SQLITE_PRAGMA: c_int = 19;
 const SQLITE_READ: c_int = 20;
 const SQLITE_SELECT: c_int = 21;
+const SQLITE_UPDATE: c_int = 23;
 const SQLITE_FUNCTION: c_int = 31;
 const SQLITE_RECURSIVE: c_int = 33;
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
