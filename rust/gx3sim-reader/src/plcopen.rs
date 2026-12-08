@@ -102,7 +102,7 @@ impl Node {
     }
 
     fn no_modifiers(&self) -> Result<()> {
-        for key in ["edge", "latch"] {
+        for key in ["edge", "latch", "storage"] {
             if self.attrs.get(key).is_some_and(|value| value != "none") {
                 return Err(format!("{}: {key} は未対応です", self.variant()));
             }
@@ -599,4 +599,81 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
     });
     let decoded = crate::decode(&doc)?;
     Ok((doc, decoded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_set_and_reset_coils_in_direct_trial() {
+        let ordinary = generate_st_diagrams("M110 := M100 AND M101;", 10, 20).unwrap();
+        assert!(parse_pous(&xml(ordinary.as_bytes()).unwrap(), true).is_ok());
+        for modifier in ["set", "reset"] {
+            let source = ordinary.replace(
+                "xsi:type=\"Coil\"",
+                &format!("xsi:type=\"Coil\" storage=\"{modifier}\""),
+            );
+            let error = match parse_pous(&xml(source.as_bytes()).unwrap(), true) {
+                Ok(_) => panic!("accepted unsupported {modifier} coil"),
+                Err(error) => error,
+            };
+            assert!(error.contains("Coil: storage"), "{error}");
+        }
+    }
+
+    #[test]
+    fn enabled_ladder_fb_infers_dint_and_real_device_sources() {
+        use gx3sim_ir::plcopen::{Step, Type, Value};
+        let project = br#"<Project xmlns="www.iec.ch/public/TC65SC65BWG7TF10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<Types><GlobalNamespace>
+  <FunctionBlock name="CopyValues">
+    <Parameters>
+      <InputVars>
+        <Variable name="WideIn" orderWithinParamSet="1"><Type><TypeName>DINT</TypeName></Type></Variable>
+        <Variable name="RealIn" orderWithinParamSet="2"><Type><TypeName>REAL</TypeName></Type></Variable>
+      </InputVars>
+      <OutputVars>
+        <Variable name="WideOut" orderWithinParamSet="3"><Type><TypeName>DINT</TypeName></Type></Variable>
+        <Variable name="RealOut" orderWithinParamSet="4"><Type><TypeName>REAL</TypeName></Type></Variable>
+      </OutputVars>
+    </Parameters>
+    <MainBody><BodyContent xsi:type="ST"><ST>WideOut := WideIn; RealOut := RealIn;</ST></BodyContent></MainBody>
+  </FunctionBlock>
+  <Program name="EnableTrial">
+    <Vars accessSpecifier="private"><Variable name="CopyUnit"><Type><TypeName>CopyValues</TypeName></Type></Variable></Vars>
+    <MainBody><BodyContent xsi:type="LD"><Rung evaluationOrder="1">
+      <LdObject xsi:type="LeftPowerRail"><ConnectionPointOut connectionPointOutId="1" /></LdObject>
+      <LdObject xsi:type="Contact" operand="M0">
+        <ConnectionPointIn><Connection refConnectionPointOutId="1" /></ConnectionPointIn>
+        <ConnectionPointOut connectionPointOutId="2" />
+      </LdObject>
+      <FbdObject xsi:type="DataSource" identifier="D0"><ConnectionPointOut connectionPointOutId="3" /></FbdObject>
+      <FbdObject xsi:type="DataSource" identifier="D2"><ConnectionPointOut connectionPointOutId="4" /></FbdObject>
+      <FbdObject xsi:type="Block" typeName="CopyValues" instanceName="CopyUnit">
+        <InputVariables>
+          <InputVariable parameterName="EN"><ConnectionPointIn><Connection refConnectionPointOutId="2" /></ConnectionPointIn></InputVariable>
+          <InputVariable parameterName="WideIn"><ConnectionPointIn><Connection refConnectionPointOutId="3" /></ConnectionPointIn></InputVariable>
+          <InputVariable parameterName="RealIn"><ConnectionPointIn><Connection refConnectionPointOutId="4" /></ConnectionPointIn></InputVariable>
+        </InputVariables>
+        <OutputVariables>
+          <OutputVariable parameterName="WideOut"><ConnectionPointOut connectionPointOutId="5" /></OutputVariable>
+          <OutputVariable parameterName="RealOut"><ConnectionPointOut connectionPointOutId="6" /></OutputVariable>
+        </OutputVariables>
+      </FbdObject>
+      <FbdObject xsi:type="DataSink" identifier="D20"><ConnectionPointIn><Connection refConnectionPointOutId="5" /></ConnectionPointIn></FbdObject>
+      <FbdObject xsi:type="DataSink" identifier="D22"><ConnectionPointIn><Connection refConnectionPointOutId="6" /></ConnectionPointIn></FbdObject>
+    </Rung></BodyContent></MainBody>
+  </Program>
+</GlobalNamespace></Types></Project>"#;
+        let pous = parse_pous(&xml(project).unwrap(), true).unwrap();
+        let steps = lower::Lower::new(&pous).program(&pous["ENABLETRIAL"]).unwrap();
+        let sources = steps.iter().filter_map(|step| match step {
+            Step::Assign { value: Value::Read(place), .. } if place.name.starts_with('D') => {
+                Some((place.name.as_str(), place.ty))
+            }
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(sources, [("D0", Type::Dint), ("D2", Type::Real)]);
+    }
 }

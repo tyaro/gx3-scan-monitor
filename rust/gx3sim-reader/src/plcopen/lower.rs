@@ -219,9 +219,16 @@ impl<'a> Lower<'a> {
         if raw_sources.is_empty() {
             return Ok(types);
         }
-        for statement in source {
-            let Statement::Call(name, args) = statement else {
-                continue;
+        let mut pending = source.iter().rev().collect::<Vec<_>>();
+        while let Some(statement) = pending.pop() {
+            let (name, args) = match statement {
+                Statement::Call(name, args) => (name, args),
+                Statement::If(_, yes, no) => {
+                    pending.extend(no.iter().rev());
+                    pending.extend(yes.iter().rev());
+                    continue;
+                }
+                _ => continue,
             };
             let callee = self.pous.get(frame.instances.get(name).unwrap_or(name));
             for arg in args {
