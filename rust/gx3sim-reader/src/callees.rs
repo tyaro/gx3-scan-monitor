@@ -24,7 +24,7 @@ impl Callees {
         !self.pending.is_empty()
     }
 
-    fn add(&mut self, id: &str) {
+    pub(crate) fn add(&mut self, id: &str) {
         if !self.seen.contains(id) {
             self.pending.insert(id.into());
         }
@@ -83,9 +83,11 @@ impl Callees {
 
     pub fn st_references(&mut self, body: &Value, symbols: &Symbols) -> Result<()> {
         for call in body["calls"]["calls"].as_array().into_iter().flatten() {
-            if call["callee_origin"] != "project" {
-                continue;
-            }
+            let kind = match call["callee_origin"].as_str() {
+                Some("project") => PouKind::Function,
+                Some("project_fb") => PouKind::Fb,
+                _ => continue,
+            };
             let id = call["callee_pou"]
                 .as_str()
                 .ok_or("ST call has no project POU ID")?;
@@ -95,13 +97,15 @@ impl Callees {
             let target = symbols
                 .pou(id)
                 .ok_or_else(|| format!("ST function POU {id} is missing"))?;
-            if target.kind != PouKind::Function || target.table.as_deref() != Some(table) {
+            if target.kind != kind || target.table.as_deref() != Some(table) {
                 return Err(format!(
                     "ST function {} has a different declaration table",
                     target.name
                 ));
             }
-            self.st_expression_tables.insert(id.into(), table.into());
+            if kind == PouKind::Function {
+                self.st_expression_tables.insert(id.into(), table.into());
+            }
             self.add(id);
         }
         Ok(())

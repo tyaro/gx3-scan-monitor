@@ -131,8 +131,16 @@ pub(crate) fn convert(
     path: &Path,
     mut options: Options,
 ) -> Result<(Value, gx3sim_ir::TrialIr), String> {
+    if is_plcopen(path) {
+        return gx3sim_reader::plcopen::convert(path, &options)
+            .map_err(|error| format!("{}: {error}", path.display()));
+    }
     resolve_labels(path, &mut options)?;
     gx3sim_reader::convert(path, &options).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub(crate) fn is_plcopen(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("xml"))
 }
 
 fn input(text: &str) -> Result<Value, String> {

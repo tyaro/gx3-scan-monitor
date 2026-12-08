@@ -457,6 +457,22 @@ pub(crate) fn worksheet(
     worksheet_entries(name, source, mil_entries(raw_mil)?, table, symbols, None)
 }
 
+/// Calls with writeback transfers need the ST call-frame model.
+pub(crate) fn calls_fb_with_inout(entries: &[MilEntry], symbols: &Symbols) -> bool {
+    let tables: BTreeSet<_> = symbols
+        .declarations()
+        .filter(|(_, row)| row.class == "VAR_IN_OUT")
+        .map(|(_, row)| row.table.as_str())
+        .collect();
+    entries.iter().any(|entry| {
+        matches!(entry, MilEntry::Instruction { operation, operands, .. }
+            if operation == "FBCALL"
+                && operands.first().and_then(|id| symbols.declaration(id))
+                    .and_then(|row| row.target_table.as_deref())
+                    .is_some_and(|table| tables.contains(table)))
+    })
+}
+
 pub(crate) fn scheduled_worksheet(
     name: &str,
     source: &str,
@@ -512,7 +528,7 @@ fn worksheet_entries(
     let complex = has_temporaries
         || entries.iter().any(|entry| {
             matches!(entry,
-        MilEntry::Instruction{operation,..} if matches!(operation.as_str(),"StIf"|"StWhile"|"StCase"|"StFor"|"FUNCALL"|"OUT"))
+        MilEntry::Instruction{operation,..} if matches!(operation.as_str(),"StIf"|"StWhile"|"StCase"|"StFor"|"FBCALL"|"FUNCALL"|"OUT"|"StNotOp"))
         });
     let conditional_count=entries.iter().filter(|e|matches!(e,MilEntry::Instruction{kind,condition,operation,..} if kind=="cl" && condition=="a" && operation!="END")).count();
     let ends = entries

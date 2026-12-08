@@ -1,3 +1,7 @@
 *.gx3 binary
 # Preserve the original Windows line endings and log whitespace for the manifest hashes.
 /experiments/windows-2026-12/** -text -whitespace
+
+# Keep generated XML and its hashed inputs stable across checkouts.
+/samples/st-diagrams/**/input.st -text whitespace=cr-at-eol
+/samples/st-diagrams/**/generated.xml -text whitespace=cr-at-eol

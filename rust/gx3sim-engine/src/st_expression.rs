@@ -616,7 +616,7 @@ impl Expression {
         }
         let unary = match (node.kind.as_str(), node.value.as_str(), code, source_kind) {
             ("unary", "-", "Ar32", "temporary") => Some(UnaryCall::NegateReal),
-            ("unary", "NOT", "Abl", "temporary") => Some(UnaryCall::NotBool),
+            ("unary", "NOT", "Abl", "temporary" | "assignment_target") => Some(UnaryCall::NotBool),
             _ => None,
         };
         if let Some(unary) = unary {
@@ -634,11 +634,18 @@ impl Expression {
                 || binding.position <= 0
                 || writer.is_some_and(|p| p != binding.position)
                 || binding.operand_types != [code, code]
-                || binding.operand_kinds != ["label"]
             {
                 return Err("invalid ST negation binding".into());
             }
-            let value = Self::compile(input, code, "label", None, bindings, calls, scope)?;
+            let [operand_kind] = binding.operand_kinds.as_slice() else {
+                return Err("invalid ST negation operand".into());
+            };
+            if operand_kind != "label"
+                && !(matches!(unary, UnaryCall::NotBool) && operand_kind == "device")
+            {
+                return Err("invalid ST negation operand".into());
+            }
+            let value = Self::compile(input, code, operand_kind, None, bindings, calls, scope)?;
             return Ok(Self::Unary(unary, Box::new(value)));
         }
         if node.kind == "binary" {
@@ -772,7 +779,7 @@ impl Expression {
             ("name", _, "label" | "device")
             | ("device_type", _, "device")
             | ("member", _, "label")
-            | ("index", "Ar32" | "A32" | "A32s" | "A16" | "A16s", "label") => {
+            | ("index", "Abl" | "Ar32" | "A32" | "A32s" | "A16" | "A16s", "label") => {
                 let (arg, kind) = scope.address(node, code, false, None)?;
                 if kind != source_kind {
                     return Err(format!(
@@ -1444,6 +1451,17 @@ impl Expression {
     ) -> Result<Self> {
         let input = strip_parens(input)?;
         match &arg.actual_source {
+            ActualSource::Empty(_) if src == "Abl" && input.kind == "bool" => {
+                let expected = match input.value.to_ascii_uppercase().as_str() {
+                    "TRUE" => "SM400",
+                    "FALSE" => "SM401",
+                    _ => return Err("invalid ST BOOL call literal".into()),
+                };
+                if arg.actual_operand != expected {
+                    return Err("ST BOOL call literal differs from MIL".into());
+                }
+                Self::compile(input, src, "constant", None, bindings, calls, scope)
+            }
             ActualSource::Empty(_) if src == "Ass" && input.kind == "string" => {
                 let digits = input
                     .value
