@@ -32,6 +32,8 @@ pub(crate) struct Resolution {
 #[derive(Serialize)]
 struct Event {
     scheduled_block: Option<(i64, i64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ld_row: Option<gx3sim_ir::Key>,
     #[serde(flatten)]
     resolution: Resolution,
 }
@@ -42,6 +44,8 @@ pub struct AddressTrace {
     omitted: usize,
     #[serde(skip)]
     scheduled_block: Option<(i64, i64)>,
+    #[serde(skip)]
+    ld_row: Option<gx3sim_ir::Key>,
 }
 
 thread_local! {
@@ -70,6 +74,26 @@ pub(crate) fn enter_block(block: (i64, i64)) {
     });
 }
 
+pub(crate) struct LdRowScope(Option<gx3sim_ir::Key>);
+
+impl Drop for LdRowScope {
+    fn drop(&mut self) {
+        ACTIVE.with_borrow_mut(|active| {
+            if let Some(trace) = active {
+                trace.ld_row = self.0.take();
+            }
+        });
+    }
+}
+
+pub(crate) fn enter_ld_row(key: &gx3sim_ir::Key) -> Option<LdRowScope> {
+    ACTIVE.with_borrow_mut(|active| {
+        active
+            .as_mut()
+            .map(|trace| LdRowScope(trace.ld_row.replace(key.clone())))
+    })
+}
+
 pub(crate) fn active() -> bool {
     ACTIVE.with_borrow(Option::is_some)
 }
@@ -80,6 +104,7 @@ pub(crate) fn record(resolution: impl FnOnce() -> Resolution) {
             if trace.events.len() < LIMIT {
                 trace.events.push(Event {
                     scheduled_block: trace.scheduled_block,
+                    ld_row: trace.ld_row.clone(),
                     resolution: resolution(),
                 });
             } else {

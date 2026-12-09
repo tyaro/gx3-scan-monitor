@@ -32,6 +32,7 @@ const answer = { id: 'fan.running', address: 'M1', type: 'bool', direction: 'fro
 const status = (report, id) => report.findings.find(finding => finding.id === id).status;
 
 async function addressingFixture(name = 'addressing', indexedOutput = false) {
+  const precedingRow = '_guid/00000000-0000-0000-0000-000000000002';
   const staging = await mkdtemp(join(directory, 'addressing-'));
   const members = execFileSync('tar', ['-tf', resolve(simple)], { encoding: 'utf8' }).trim().split(/\r?\n/);
   execFileSync('tar', ['-xf', resolve(simple), '-C', staging]);
@@ -51,6 +52,23 @@ async function addressingFixture(name = 'addressing', indexedOutput = false) {
         .replace('d{s=M:a=1:vt=nn}', output);
       assert.notEqual(modified, data);
       assert.equal(db.prepare(`UPDATE ${table} SET data = ? WHERE data = ?`).run(modified, data).changes, 1);
+      if (indexedOutput) {
+        const type = table === 'LadderBlocks' ? ', blocktype' : '';
+        assert.equal(db.prepare(`INSERT INTO ${table} (id, pos, data${type})
+          SELECT ?, pos - 1, ?${type} FROM ${table}`).run(precedingRow, data).changes, 1);
+      }
+    } finally {
+      db.close();
+    }
+  }
+  if (indexedOutput) {
+    // The traced rung is second in both the displayed and executed ladders.
+    const step = members.find(name => name.endsWith('_stepinfo.db'));
+    assert.ok(step);
+    const db = new DatabaseSync(join(staging, step));
+    try {
+      assert.equal(db.prepare('INSERT INTO T_Block (Pos, BlockID, BodyID) ' +
+        'SELECT Pos - 1, ?, BodyID FROM T_Block').run(precedingRow).changes, 1);
     } finally {
       db.close();
     }
@@ -113,12 +131,13 @@ async function checkMonitorTrace(project, expected, failedTrace) {
       assert.equal(run.end, end);
       assert.equal(run.frame.virtual_time_ns, end * 10_000_000);
       assert.deepEqual(run.address_trace, trace);
-      for (const { scheduled_block: [program, position] } of trace.events) {
+      for (const { scheduled_block: [program, position], ld_row: [body, row] } of trace.events) {
         const block = projectInfo.blocks.find(item =>
           item.program_position === program && item.block_position === position);
         assert.ok(block?.sheets?.length, 'The scheduled block must have a drawing');
         const [drawing] = block.sheets;
         assert.equal(drawing.language, 'LD');
+        assert.equal(drawing.body_member, body);
         assert.equal(drawing.read_error, null);
         const response = await fetch(origin + '/api/v1/projects/' + run.project_id +
           '/sheets/' + encodeURIComponent(drawing.id), { signal: AbortSignal.timeout(5000) });
@@ -126,7 +145,8 @@ async function checkMonitorTrace(project, expected, failedTrace) {
         const sheet = await response.json();
         assert.equal(sheet.id, drawing.id);
         assert.equal(sheet.language, 'LD');
-        assert.ok(sheet.rungs.length > 0);
+        assert.equal(sheet.rungs.length, 2);
+        assert.equal(sheet.rungs[1].row_id, row);
       }
     }
     const ordinary = await command('step');
@@ -145,6 +165,7 @@ async function checkMonitorTrace(project, expected, failedTrace) {
     assert.deepEqual(failedRun.frame, run.frame);
     assert.equal(failedRun.checkpoint_available, false);
     assert.deepEqual(failedRun.address_trace, failedTrace);
+    assert.deepEqual(failedTrace.events[0].ld_row, expected[0].events[0].ld_row);
     run = failedRun;
     const reset = await command('reset');
     assert.equal(reset.status, 200);

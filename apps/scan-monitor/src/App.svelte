@@ -14,7 +14,7 @@
   import { fanDevice } from './fan-settings.js';
   import Fbd from './Fbd.svelte';
   import FcTrace from './FcTrace.svelte';
-  import { replayAt } from './fc-replay.js';
+  import { guid, replayAt } from './fc-replay.js';
   import Ladder from './Ladder.svelte';
   import LadderSheet from './LadderSheet.svelte';
   import St from './St.svelte';
@@ -44,6 +44,12 @@
   let activeId = $state(null), uploading = $state(false), uploadError = $state('');
   let sheet = $state(null), selectedSheet = $state(null), sheetLoading = $state(false), sheetError = $state('');
   let selectedFcCall = $state(0), fcLocation = $state(null);
+  let addressLocation = $state(null);
+  const addressRung = $derived(addressLocation && addressLocation.sheetId === sheet?.id &&
+    addressLocation.projectId === activeId && addressLocation.generation === run?.generation &&
+    addressLocation.cursor === run?.cursor && run?.address_trace && !historyPick &&
+    !currentDraft?.editing && addressLocation.body === sheet?.source?.body_member &&
+    sheet.rungs?.some(rung => guid(rung.row_id) === guid(addressLocation.row)) ? addressLocation : null);
   let openedInvocation = $state(null), liveCircuit = $state(null);
   const invocation = $derived.by(() => {
     if (historyPick || openedInvocation?.cursor !== run?.cursor ||
@@ -108,6 +114,10 @@
   const blocks = $derived(Map.groupBy(project?.blocks ?? [], block => block.program_position));
   const traceBlocks = $derived(new Map((project?.blocks ?? []).map(block =>
     [[block.program_position, block.block_position].join(':'), block])));
+  const traceLadderSheets = $derived(Map.groupBy((project?.blocks ?? [])
+    .flatMap(block => block.sheets ?? [])
+    .filter(item => item.language === 'LD' && item.body_member && !item.read_error),
+    item => item.body_member));
   const documentLabels = $derived(new Map((project?.blocks ?? []).flatMap(block =>
     (block.sheets ?? []).map(item => [item.id, { short: `${block.block_name ?? '本文'} · ${item.language} ${item.position}`,
       full: item.title }]))));
@@ -297,6 +307,24 @@
     const labels = documentLabels.get(id);
     if (labels) openDocument({ id, label: labels.short, title: labels.full });
   }
+
+  function openAddressSource(item, row) {
+    addressLocation = row ? { sheetId: item.id, body: row[0], row: row[1], projectId: activeId,
+      generation: run.generation, cursor: run.cursor } : null;
+    openSheet(item.id);
+    dock?.showPane('circuit');
+  }
+
+  $effect(() => {
+    const target = addressRung;
+    if (!target) return;
+    tick().then(() => {
+      if (addressRung !== target) return;
+      const rung = document.querySelector('.document-viewport .address-trace-selected');
+      rung?.focus({ preventScroll: true });
+      rung?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+  });
 
   function openFbdCall(id, callId, pins) {
     const call = run?.fc_trace?.nested?.find(entry => entry.id === callId);
@@ -891,7 +919,7 @@
           <St {sheet} {points} end={displayEnd}/>
         {:else if sheet.language === 'LD'}
           <LadderSheet {sheet} points={fcReplay?.values ?? points} onopencall={openSheet}
-            traceLocation={highlightedFcLocation} replay={fcReplay}
+            traceLocation={highlightedFcLocation} replay={fcReplay} addressRow={addressRung?.row}
             canPickDevice={fanPicker} onpickdevice={pickFanDevice}/>
         {:else}
           <div class:fc-circuit-selected={Boolean(highlightedFcLocation)}>
@@ -1064,6 +1092,9 @@
               {#each trace.events as event}
                 {@const source = event.scheduled_block}
                 {@const block = source && traceBlocks.get(source.join(':'))}
+                {@const row = event.ld_row}
+                {@const drawings = row && traceLadderSheets.get(row[0])}
+                {@const direct = drawings?.length === 1 ? drawings[0] : null}
                 <tr>
                   <td>{addressAccess[event.access]}</td>
                   <td>{traceOperand(event)}</td>
@@ -1075,14 +1106,21 @@
                       {#if block?.block_name !== block?.program_name || !block?.block_name}
                         / {block?.block_name ?? 'ブロック ' + (source[1] + 1)}
                       {/if}
+                    {:else if !direct}
+                      —
+                    {/if}
+                    {#if direct}
+                      <button class="trace-sheet-link" title={direct.title + ' の記録段へ'}
+                        aria-label={direct.title + ' の記録段へ'}
+                        onclick={() => openAddressSource(direct, row)}>記録段へ</button>
+                    {:else}
                       {#each block?.sheets ?? [] as item (item.id)}
                         {#if !item.read_error}
+                          {@const matchingRow = item.language === 'LD' && item.body_member === row?.[0] ? row : null}
                           <button class="trace-sheet-link" title={item.title} aria-label={item.title + ' を開く'}
-                            onclick={() => { openSheet(item.id); dock?.showPane('circuit'); }}>{item.language} {item.position}</button>
+                            onclick={() => openAddressSource(item, matchingRow)}>{item.language} {item.position}</button>
                         {/if}
                       {/each}
-                    {:else}
-                      —
                     {/if}
                   </td>
                 </tr>

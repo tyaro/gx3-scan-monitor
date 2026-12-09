@@ -2,7 +2,7 @@
   import Ladder from './Ladder.svelte';
   import { guid } from './fc-replay.js';
   let { sheet, points, draftSelection, onselect, onopencall, traceLocation, replay, highlight = [],
-    canPickDevice, onpickdevice } = $props();
+    canPickDevice, onpickdevice, addressRow } = $props();
   const reading = value => value === true ? 'ON' : value === false ? 'OFF' : value ?? '—';
   const recorded = point => point?.reason?.includes('function_local_unset') ? '未代入' :
     point?.reason?.includes('indeterminate_value_used') ? '不定' : reading(point?.value);
@@ -37,7 +37,10 @@
 
 {#each sheet.rungs ?? [] as rung (rung.row_id)}
   {@const traced = Boolean(traceLocation && guid(traceLocation.row) === guid(rung.row_id))}
-  <div class="rung" class:fc-circuit-selected={traced} data-row-id={rung.row_id} data-position={rung.position}>
+  {@const addressSelected = Boolean(addressRow && guid(addressRow) === guid(rung.row_id))}
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex (記録段にプログラムからフォーカスするため) -->
+  <div class="rung" class:fc-circuit-selected={traced} class:address-trace-selected={addressSelected}
+    tabindex={addressSelected ? -1 : undefined} data-row-id={rung.row_id} data-position={rung.position}>
     <h4>{rung.title}</h4>
     {#if traced && replay?.event.kind === 'write'}
       <div class="trace-write" aria-label="選択位置の書込み記録">
@@ -89,7 +92,7 @@
   .state-key {flex:none;width:16px;height:12px;border:1px solid var(--scan-wire);border-radius:2px;background:var(--scan-canvas)}
   .state-key.filled {border-color:var(--scan-live);background:var(--scan-live)}
   .rung {border:1px solid var(--banto-border);margin-top:-1px;background:var(--scan-canvas)}
-  .fc-circuit-selected {outline:2px solid var(--banto-primary);outline-offset:-2px}
+  .fc-circuit-selected,.address-trace-selected {outline:2px solid var(--banto-primary);outline-offset:-2px}
   .trace-write {padding:4px 10px;background:var(--banto-primary-tint);font:12px ui-monospace,monospace}
   h4 {font-size:12px;color:var(--banto-text-muted);margin:0;padding:3px 10px;font-weight:650;
     background:var(--banto-surface-subtle);border-bottom:1px solid var(--scan-grid)}

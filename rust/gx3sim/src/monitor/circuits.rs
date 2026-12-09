@@ -166,7 +166,7 @@ impl Circuits {
                 "block_position":block.1,"program_name":row.program_name,"block_name":row.block_name}));
             blocks.entry(block).or_default().push(json!({
                 "id": id, "title": title, "language": language, "position": row.sheet_position,
-                "read_error": content["read_error"],
+                "body_member": row.body_member, "read_error": content["read_error"],
             }));
             result.sheets.insert(id, content);
         }
