@@ -97,20 +97,20 @@ try {
     assert.ok(script, 'Built SCAN-MONITOR HTML has no script asset');
     assert.ok((await (await request(script[1])).arrayBuffer()).byteLength > 0);
 
-    const projectPath = '/api/v1/projects/' + initialRun.project_id;
-    const project = await (await request(projectPath)).json();
-    assert.equal(project.has_original_info, true);
-    assert.equal(project.original, undefined, 'Original data is fetched per section');
-    const original = async section => (await request(projectPath + '/original/' + section)).json();
+    const infoPath = '/api/v1/projects/' + initialRun.project_id;
+    const info = await (await request(infoPath)).json();
+    assert.equal(info.has_original_info, true);
+    assert.equal(info.original, undefined, 'Original data is fetched per section');
+    const original = async section => (await request(infoPath + '/original/' + section)).json();
     const { rows: [summary] } = await original('summary');
     const { rows: members, total: memberCount } = await original('members');
     const { rows: execution } = await original('execution');
-    assert.equal(summary.sha256, project.sha256);
+    assert.equal(summary.sha256, info.sha256);
     assert.equal(summary.member_count, memberCount);
     assert.equal(members.length, Math.min(100, memberCount));
     assert.ok(members.some(member => member.name === 'CPU.PRM' && member.size > 0));
     assert.ok(execution.some(program => program.name === 'MAIN' && program.mode === 'scan'));
-    const searchPath = projectPath + '/original/members';
+    const searchPath = infoPath + '/original/members';
     const match = await (await post(searchPath, { filter:'cpu.prm', offset:0 })).json();
     assert.ok(match.rows.some(member => member.name === 'CPU.PRM'));
     const next = await (await post(searchPath, { offset:1 })).json();
