@@ -67,9 +67,29 @@ impl<'a> Source<'a> {
     fn operand(&mut self) -> Result<Span<'a>> {
         self.spaces()?;
         let start = self.offset;
+        if let Some(quote @ ('\'' | '"')) = self.rest.chars().next() {
+            let content = &self.rest[1..];
+            let mut escaped = false;
+            for (index, ch) in content.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '$' {
+                    escaped = true;
+                } else if ch == quote {
+                    let length = index + 2;
+                    let raw = &self.rest[..length];
+                    self.skip(length);
+                    return Ok(Span::new(start, raw));
+                }
+            }
+            return Err(format!("ST位置{start}の文字列が閉じていない"));
+        }
         let literal_sign = |index: usize| {
             let prefix = &self.rest[..index];
-            if matches!(prefix, "" | "K" | "k" | "E" | "e") {
+            if matches!(prefix, "" | "K" | "k" | "E" | "e")
+                || ["INT#", "DINT#", "REAL#", "LREAL#", "T#", "TIME#"]
+                    .iter().any(|p| prefix.eq_ignore_ascii_case(p))
+            {
                 return true;
             }
             let Some(mantissa) = prefix.strip_suffix(['e', 'E']) else {
@@ -90,7 +110,7 @@ impl<'a> Source<'a> {
             .take_while(|&(i, ch)| {
                 ch.is_alphanumeric()
                     || !ch.is_ascii() && !ch.is_whitespace()
-                    || matches!(ch, '.' | '_' | '#')
+                    || matches!(ch, '.' | '_' | '#' | '\\')
                     || matches!(ch, '+' | '-') && literal_sign(i)
             })
             .map(|(i, ch)| i + ch.len_utf8())
@@ -158,6 +178,7 @@ struct Bindings<'a> {
     members: BTreeSet<(usize, usize, String)>,
     folded: Vec<Value>,
     shapes: std::collections::BTreeMap<String, Value>,
+    string_limits: std::collections::BTreeMap<String, usize>,
     labels: BTreeSet<(usize, usize, String)>,
     devices: BTreeSet<(usize, usize, String)>,
 }
@@ -177,6 +198,9 @@ impl Span<'_> {
         code: &str,
         bindings: &mut Bindings<'_>,
     ) -> Result<(Value, &'static str)> {
+        if self.raw.contains('\\') {
+            return self.unit_bit(saved, code, bindings);
+        }
         if let Some(symbols) = bindings.symbols {
             if saved.starts_with("A{") {
                 return self.array_element(saved, code, bindings);
@@ -195,6 +219,11 @@ impl Span<'_> {
                     ));
                 }
                 let id = format!("_lid/{}/{}", label.table, label.row);
+                if code == "Ass" {
+                    let capacity = symbols.scalar_string_capacity(&id, label)
+                        .ok_or_else(|| format!("ST STRING capacity is unknown: {}", label.name))?;
+                    bindings.string_limits.insert(id.clone(), capacity);
+                }
                 bindings.labels.insert((self.start, self.end(), id));
                 return Ok((
                     node("name", self.start, self.end(), self.raw, vec![]),
@@ -203,6 +232,22 @@ impl Span<'_> {
             }
         }
         Ok((self.device(saved, code, bindings)?, "device"))
+    }
+
+    fn unit_bit(&self, saved: &str, code: &str, bindings: &mut Bindings<'_>) -> Result<(Value, &'static str)> {
+        let text = self.raw.to_ascii_uppercase();
+        let (unit, operand) = text.strip_prefix('U').and_then(|text| text.split_once("\\G"))
+            .ok_or("invalid ST module buffer operand")?;
+        let unit = u32::from_str_radix(unit, 16).map_err(|_| "invalid ST module number")?;
+        let (word, bit) = operand.split_once('.').ok_or("missing ST module bit")?;
+        let word = word.parse::<u32>().map_err(|_| "invalid ST module buffer word")?;
+        let bit = u8::from_str_radix(bit, 16).ok().filter(|bit| *bit < 16).ok_or("invalid ST module bit")?;
+        let expected = format!("M{{b=B{{b=d{{s=Us:a={unit}:vt=nn}}:e=d{{s=G:a={word}:vt=nn}}}}:m=c{{s=Dots:v={bit}}}}}");
+        if code != "Abl" || saved != expected {
+            return Err(format!("ST module bit {} differs from MIL {saved}", self.raw));
+        }
+        bindings.devices.insert((self.start, self.end(), expected));
+        Ok((node("name", self.start, self.end(), self.raw, vec![]), "device"))
     }
 
     fn device(&self, saved: &str, code: &str, bindings: &mut Bindings<'_>) -> Result<Value> {
@@ -291,7 +336,45 @@ impl Span<'_> {
 
     fn constant(&self, saved: &str, code: &str) -> Result<Value> {
         let ordinary = self.raw;
+        if let Some(text) = ordinary.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            if code != "Ass" || text.contains(['\0', '\'']) || saved != format!("c{{s=String:v={text}}}") {
+                return Err(format!("ST文字列とMIL {saved} が不一致または未対応"));
+            }
+            return Ok(node("string", self.start, self.end(), ordinary, vec![]));
+        }
+        if let Some(text) = ordinary.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            if code != "Asd" || text.contains(['\0', '"', '$']) || saved != format!("c{{s=String:v={text}}}") {
+                return Err(format!("ST WSTRINGとMIL {saved} が不一致または未対応"));
+            }
+            return Ok(node("wide_string", self.start, self.end(), text, vec![]));
+        }
         let canonical = ordinary.to_ascii_uppercase();
+        let typed = canonical.split_once('#').filter(|(ty, _)| {
+            matches!((*ty, code), ("INT", "A16" | "A16s") | ("DINT", "A32" | "A32s")
+                | ("WORD", "A16") | ("DWORD", "A32") | ("REAL", "Ar32") | ("LREAL", "Ar64")
+                | ("T" | "TIME", "A32" | "A32s"))
+        });
+        let digits_or_literal = typed.map_or(canonical.as_str(), |(_, value)| value);
+        if let Some(digits) = digits_or_literal.strip_prefix("16#").filter(|_| matches!(code, "A16" | "A32")) {
+            let value = u32::from_str_radix(digits, 16).map_err(|_| "invalid ST hexadecimal literal")?;
+            let tag = if code == "A16" {
+                u16::try_from(value).map_err(|_| "invalid ST 16-bit hexadecimal literal")?;
+                "H_1"
+            } else {
+                "H_2"
+            };
+            if saved != format!("c{{s={tag}:v={value}:si=s}}")
+                && saved != format!("c{{s={tag}:v={value}:si=u}}")
+            {
+                return Err(format!("ST十六進定数 {ordinary} とMIL {saved} が不一致"));
+            }
+            let (kind, value) = if code == "A16" {
+                ("hex_word", digits.to_owned())
+            } else {
+                ("number", value.to_string())
+            };
+            return Ok(node(kind, self.start, self.end(), &value, vec![]));
+        }
         if code == "Abl" && matches!(canonical.as_str(), "TRUE" | "FALSE" | "0" | "1") {
             let (constant, shown) = match canonical.as_str() {
                 "1" => ("SM400", "TRUE"),
@@ -305,8 +388,13 @@ impl Span<'_> {
             }
             return Ok(node("bool", self.start, self.end(), shown, vec![]));
         }
-        let head = canonical.as_bytes()[0];
-        let (kind, value) = if matches!(head, b'K' | b'E') {
+        let duration;
+        let (kind, value) = if matches!(typed, Some(("T" | "TIME", _))) {
+            duration = time_millis(digits_or_literal)?.to_string();
+            ("number", duration.as_str())
+        } else if typed.is_some() {
+            ("number", digits_or_literal)
+        } else if matches!(canonical.as_bytes()[0], b'K' | b'E') {
             ("melsec_constant", &canonical[1..])
         } else {
             ("number", canonical.as_str())
@@ -339,7 +427,7 @@ impl Span<'_> {
         if !agrees {
             return Err(format!("ST定数 {ordinary} とMIL {saved} が不一致"));
         }
-        Ok(node(kind, self.start, self.end(), ordinary, vec![]))
+        Ok(node(kind, self.start, self.end(), if typed.is_some() { value } else { ordinary }, vec![]))
     }
 
     fn source(
@@ -382,6 +470,37 @@ impl Span<'_> {
             self.address(saved, code, bindings)
         }
     }
+}
+
+fn time_millis(mut text: &str) -> Result<i32> {
+    let sign = if let Some(rest) = text.strip_prefix('-') {
+        text = rest;
+        -1
+    } else {
+        text = text.strip_prefix('+').unwrap_or(text);
+        1
+    };
+    let mut total = 0i64;
+    let mut previous = i64::MAX;
+    while !text.is_empty() {
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        let number = text[..digits].parse::<i64>().map_err(|_| "invalid ST TIME literal")?;
+        let units = &text[digits..];
+        let (rest, factor) = [("MS", 1), ("D", 86_400_000), ("H", 3_600_000), ("M", 60_000), ("S", 1000)]
+            .into_iter()
+            .find_map(|(name, factor)| units.strip_prefix(name).map(|rest| (rest, factor)))
+            .ok_or("unsupported ST TIME unit")?;
+        if factor >= previous {
+            return Err("invalid ST TIME unit order".into());
+        }
+        total = number.checked_mul(factor).and_then(|part| total.checked_add(part)).ok_or("ST TIME overflow")?;
+        previous = factor;
+        text = rest;
+    }
+    if previous == i64::MAX {
+        return Err("empty ST TIME literal".into());
+    }
+    i32::try_from(total * sign).map_err(|_| "ST TIME overflow".into())
 }
 
 fn node(kind: &str, start: usize, end: usize, value: &str, children: Vec<Value>) -> Value {
@@ -653,8 +772,7 @@ fn worksheet_entries(
                         && match a.as_str() {
                             "Ar32" => true,
                             "Ar64" => symbol != "**",
-                            "A16s" => matches!(symbol, "+" | "-" | "*"),
-                            "A32s" => symbol == "+",
+                            "A16s" | "A32s" => matches!(symbol, "+" | "-" | "*" | "/"),
                             _ => false,
                         } =>
                 {
@@ -704,14 +822,18 @@ fn worksheet_entries(
     }
     operators.extend(bindings.folded);
     operators.sort_by_key(|op| (op["start"].as_u64(), std::cmp::Reverse(op["end"].as_u64())));
-    Ok(json!({
+    let mut body = json!({
         "name": name, "table": table, "version": gx3sim_ir::st::BODY_VERSION,
         "models": { "operator": MODELS[0], "control": MODELS[1], "call": MODELS[2],
             "constant": MODELS[3], "empty": MODELS[4], "function": MODELS[5] },
         "statements": statements, "operators": { "status": "bound", "operators": operators,
             "construct_operations": [], "constructs": constructs, "assignments": assignments, "control": control },
         "calls": calls, "labels": bindings.labels, "members": bindings.members, "devices": bindings.devices, "shapes": bindings.shapes,
-    }))
+    });
+    if !bindings.string_limits.is_empty() {
+        body["string_limits"] = json!(bindings.string_limits);
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -725,6 +847,7 @@ mod tests {
             ("E-32768,temp", "E-32768", ",temp"),
             ("E1.25E-3;", "E1.25E-3", ";"),
             ("-2.5e+1;", "-2.5e+1", ";"),
+            ("DINT#-2147483648)", "DINT#-2147483648", ")"),
         ] {
             let mut source = Source {
                 rest: text,
@@ -732,6 +855,20 @@ mod tests {
             };
             assert_eq!(source.operand().unwrap().raw, operand);
             assert_eq!(source.rest, rest);
+        }
+    }
+
+    #[test]
+    fn validates_typed_st_literals_against_saved_mil() {
+        for (source, operand, code, value) in [
+            ("DINT#-2147483648", "c{s=K_2:v=-2147483648:si=s}", "A32", "-2147483648"),
+            ("DWORD#16#FFFFFFFF", "c{s=H_2:v=4294967295:si=u}", "A32", "4294967295"),
+            ("T#1s500ms", "c{s=K_2:v=1500:si=s}", "A32", "1500"),
+            ("\"温度\"", "c{s=String:v=温度}", "Asd", "温度"),
+        ] {
+            let span = super::Span::new(0, source);
+            assert_eq!(span.constant(operand, code).unwrap()["value"], value);
+            assert!(span.constant("c{s=K_2:v=1:si=s}", code).is_err());
         }
     }
 
@@ -773,6 +910,73 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn matches_parallel_contacts_before_serial_contacts() {
+        let source = "M3 := M0 AND (M1 OR M2);";
+        let mil = concat!(
+            "V1:0:ms{el=[mc{op=lct{op=A:lt=l:ct=a:as=[as{vt=Abl}]}:as=[SM400]}:",
+            "mc{op=lct{op=A:lt=l:ct=a:as=[as{vt=Abl}]}:as=[M1]}:",
+            "mc{op=lct{op=A:lt=o:ct=a:as=[as{vt=Abl}]}:as=[M2]}:",
+            "mc{op=lct{op=A:lt=a:ct=a:as=[as{vt=Abl}]}:as=[M0]}:",
+            "mc{op=cl{op=OUT:ct=a:as=[as{vt=Abl}]}:as=[M3]}]}"
+        );
+        let body = worksheet("contacts", source, mil, "", None).unwrap();
+        assert_eq!(body["operators"]["operators"][0]["operation"], "AND_CONTACTS");
+        assert_eq!(body["operators"]["operators"][1]["operation"], "OR_CONTACTS");
+        assert!(worksheet("contacts", source, &mil.replace("lt=o", "lt=a"), "", None).is_err());
+    }
+
+    #[test]
+    fn simple_assignment_accepts_dint_and_int_arithmetic() {
+        for (ty, vt, suffix) in [("A32s", "d", ":D"), ("A16s", "nn", "")] {
+            for (symbol, operation) in [("+", "StAddOp"), ("-", "StSubOp"), ("*", "StMulOp"), ("/", "StDivOp")] {
+                let source = format!("D300{suffix} := D100{suffix} {symbol} D200{suffix};");
+                let mil = format!(
+                    concat!(
+                        "V1:0:ms{{el=[mc{{op=lct{{op=A:lt=l:ct=a:as=[as{{vt=Abl}}]}}:as=[SM400]}}:",
+                        "mc{{op=m{{op={op}:as=[as{{vt={ty}}}:as{{vt={ty}}}:as{{vt={ty}}}]}}:",
+                        "as=[d{{s=D:a=100:vt={vt}}}:d{{s=D:a=200:vt={vt}}}:d{{s=D:a=300:vt={vt}}}]}}]}}"
+                    ),
+                    op = operation, ty = ty, vt = vt
+                );
+                let result = worksheet("calc", &source, &mil, "", None).unwrap();
+                assert_eq!(result["operators"]["assignments"][0]["status"], "fused", "{ty} {symbol}");
+            }
+        }
+    }
+
+    #[test]
+    fn elsif_contact_condition_enables_its_block() {
+        let source = "IF M0 THEN D0 := D1; ELSIF NOT M1 THEN D0 := D2; ELSIF M2 AND M3 THEN D0 := D3; END_IF;";
+        let load = |op: &str, device: &str, lt: &str| {
+            format!("mc{{op=lct{{op={op}:lt={lt}:ct=a:as=[as{{vt=Abl}}]}}:as=[{device}]}}")
+        };
+        let mov = |from: &str| {
+            format!("mc{{op=cl{{op=MOV:ct=a:as=[as{{vt=A16}}:as{{vt=A16}}]}}:as=[{from}:D0]}}")
+        };
+        let marker = |name: &str| format!("mc{{op=m{{op={name}}}}}");
+        let entries = [
+            marker("StIf"),
+            load("A", "SM400", "l"),
+            load("A", "M0", "l"),
+            marker("StThen"),
+            mov("D1"),
+            marker("StElsIf"),
+            load("B", "M1", "l"),
+            marker("StThen"),
+            mov("D2"),
+            marker("StElsIf"),
+            load("A", "M2", "l"),
+            load("A", "M3", "a"),
+            marker("StThen"),
+            mov("D3"),
+            marker("StEndIf"),
+        ]
+        .join(":");
+        let mil = format!("V1:0:ms{{el=[{entries}]}}");
+        worksheet("branches", source, &mil, "", None).unwrap();
     }
 
     #[test]

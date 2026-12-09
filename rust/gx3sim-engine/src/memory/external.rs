@@ -177,7 +177,11 @@ impl Memory {
         let Some(((area, n), bit)) = self.alias_input_cell(arg)? else {
             return Ok(operand.into());
         };
-        let name = if area == "D" { format!("{area}{n}") } else { format!("{area}{n:X}") };
+        let name = if area == "D" {
+            format!("{area}{n}")
+        } else {
+            format!("{area}{n:X}")
+        };
         Ok(match bit {
             Some(bit) => format!("{name}.{bit:X}"),
             None if arg.code.double() => format!("{name}:32"),
@@ -214,6 +218,65 @@ impl Memory {
             _ => return None,
         };
         Some((key.0.clone(), key.1, key.1.checked_add(extra)?))
+    }
+
+    pub(crate) fn referenced_devices(&self, arg: &Arg) -> Option<(String, u32, u32)> {
+        match &arg.place {
+            Place::Label(label) => self.fb_device_references.get::<str>(label).cloned(),
+            _ => None,
+        }
+        .or_else(|| self.held_devices(arg))
+    }
+
+    pub(crate) fn with_fb_references<T>(
+        &mut self,
+        bindings: &[(String, Arg)],
+        execute: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let addresses: Vec<_> = bindings
+            .iter()
+            .map(|(formal, actual)| (formal, self.referenced_devices(actual)))
+            .collect();
+        let saved: Vec<_> = addresses
+            .into_iter()
+            .map(|(formal, address)| {
+                let previous = match address {
+                    Some(address) => self.fb_device_references.insert(formal.clone(), address),
+                    None => self.fb_device_references.remove(formal),
+                };
+                (formal, previous)
+            })
+            .collect();
+        let result = execute(self);
+        for (formal, previous) in saved.into_iter().rev() {
+            match previous {
+                Some(address) => {
+                    self.fb_device_references.insert(formal.clone(), address);
+                }
+                None => {
+                    self.fb_device_references.remove(formal);
+                }
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn inout_device_identity_is_scoped_to_each_call() {
+    let mut memory = Memory::default();
+    let formal = "I{b=l{id=_lid/10/1}:m=l{id=_lid/11/1}}";
+    let parameter = Arg::parse(formal, "A16", false).unwrap();
+    for address in [100, 200] {
+        let input = Arg::parse(&format!("D{address}"), "A16", false).unwrap();
+        memory.with_fb_references(&[(formal.into(), input)], |memory| {
+            assert_eq!(
+                memory.referenced_devices(&parameter),
+                Some(("D".into(), address, address))
+            );
+        });
+        assert_eq!(memory.referenced_devices(&parameter), None);
     }
 }
 

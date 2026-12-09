@@ -39,10 +39,12 @@ impl Declaration {
                 (1, "Abl")
                     | (2 | 4, "A16")
                     | (4, "A16s")
-                    | (3 | 5, "A32")
+                    | (3 | 5 | 8, "A32")
                     | (5, "A32s")
                     | (6, "Ar32")
                     | (7, "Ar64")
+                    | (9, "Ass")
+                    | (10, "Asd")
             )
     }
 }
@@ -53,11 +55,18 @@ pub(crate) struct Symbols {
     array_dimensions: BTreeMap<String, Vec<(i64, i64)>>,
     whole_mil: RefCell<Option<crate::project::pou_mil::Index>>,
     declarations: BTreeMap<String, Declaration>,
+    default_string32: BTreeSet<String>,
     kinds: BTreeMap<String, i64>,
     languages: RefCell<BTreeMap<String, crate::project::Language>>,
 }
 
 impl Symbols {
+    pub fn scalar_string_capacity(&self, key: &str, label: &Declaration) -> Option<usize> {
+        label.type_name.parse::<usize>().ok().filter(|size| (1..=255).contains(size))
+            // A saved default with 17 allocated words holds at least 32 data bytes and NUL.
+            .or_else(|| self.default_string32.contains(key).then_some(32))
+    }
+
     pub fn open(archive: &Archive) -> Result<Self> {
         let mut symbols = Self::default();
         if archive
@@ -108,6 +117,19 @@ impl Symbols {
                     target_table, array: arrays.contains(&key) };
                 if symbols.declarations.insert(key.clone(), declaration).is_some() {
                     return Err(format!("ラベル宣言が重複 {key}"));
+                }
+            }
+            if tables.contains("rowtbl") {
+                for data in db.query("SELECT t.LabelID,t.RowID,CAST(r.BitCount AS TEXT) FROM ColumnDataTbl t
+                    JOIN RowTbl r ON r.LabelID=t.LabelID AND r.RowID=t.RowID
+                    WHERE t.ColumnID=3 AND t.ColumnIntValue=9 AND t.ColumnStrValue='-1'")? {
+                    if let (Some(table), Some(row), Some(words)) = (data[0].text(), data[1].integer(), data[2].text().and_then(|n| n.parse::<i64>().ok())) {
+                        let key = format!("_lid/{table}/{row}");
+                        let dims = symbols.array_dimensions(&key).unwrap_or_default();
+                        if dims.iter().try_fold(17_i64, |total, (_, count)| total.checked_mul(*count)) == Some(words) {
+                            symbols.default_string32.insert(key);
+                        }
+                    }
                 }
             }
         }

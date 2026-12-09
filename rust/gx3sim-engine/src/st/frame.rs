@@ -23,13 +23,15 @@ pub(crate) enum Address {
         code: &'static str,
     },
     Row(i64, Code),
+    WideRow(i64),
+    WordElement { row: i64, first: i64, count: i64, index: Box<Expression> },
 }
 
 impl Address {
-    fn shared(&self, memory: &mut Memory) -> Result<Cow<'_, Arg>> {
+    pub(crate) fn shared(&self, memory: &mut Memory) -> Result<Cow<'_, Arg>> {
         match self {
             Self::Shared(arg) => Ok(Cow::Borrowed(arg)),
-            Self::Row(..) => Err("ST row outside function".into()),
+            Self::Row(..) | Self::WideRow(_) | Self::WordElement { .. } => Err("ST row outside function".into()),
             Self::Indexed {
                 base,
                 index,
@@ -71,13 +73,43 @@ pub(crate) trait StMemory {
         Err("ST nonlocal function call in private frame".into())
     }
 
+    fn load_text(&mut self, addr: &Address) -> Result<Vec<u8>> {
+        let memory = self.shared_memory()?;
+        let arg = addr.shared(memory)?;
+        memory.read_text(&arg)
+    }
+
+    fn write_text(&mut self, addr: &Address, bytes: Vec<u8>, capacity: usize) -> Result<()> {
+        let memory = self.shared_memory()?;
+        let arg = addr.shared(memory)?;
+        memory.write_text_with_limit(&arg, bytes, capacity)
+    }
+
+    fn copy_text(&mut self, source: &Address, target: &Address, capacity: usize) -> Result<()> {
+        let value = self.load_text(source)?;
+        self.write_text(target, value, capacity)
+    }
+
     fn copy_value(&mut self, source: &Address, target: &Address) -> Result<()> {
         let value = self.load_transfer(source)?;
         self.store_transfer(target, value)
     }
+
+    fn load_wide(&mut self, _row: i64) -> Result<Vec<u16>> {
+        Err("ST WSTRING outside function frame".into())
+    }
+
+    fn write_word_block(&mut self, _target: &Address, _source: &[u16], _length: i64) -> Result<()> {
+        Err("ST word block outside function frame".into())
+    }
 }
 
 impl StMemory for Memory {
+    fn copy_text(&mut self, source: &Address, target: &Address, capacity: usize) -> Result<()> {
+        let source = source.shared(self)?;
+        let target = target.shared(self)?;
+        self.copy_text_with_limit(&source, &target, capacity)
+    }
     fn skip_operation_error(&mut self, error: &str, statement: usize) -> bool {
         Memory::skip_operation_error(self, error, || format!("ST 文 {statement}: {error}"))
     }
@@ -123,6 +155,9 @@ impl StMemory for Memory {
 
 struct Frame {
     rows: HashMap<i64, (Code, TransferValue)>,
+    text_rows: HashMap<i64, Vec<u8>>,
+    wide_rows: HashMap<i64, Vec<u16>>,
+    words: HashMap<(i64, i64), u16>,
 }
 
 pub(crate) fn readable(written: Code, read: Code) -> bool {
@@ -135,11 +170,61 @@ pub(crate) fn readable(written: Code, read: Code) -> bool {
 }
 
 impl StMemory for Frame {
+    fn load_wide(&mut self, row: i64) -> Result<Vec<u16>> {
+        self.wide_rows.get(&row).cloned().ok_or_else(|| format!("function_local_unset: WSTRING row {row}"))
+    }
+
+    fn write_word_block(&mut self, target: &Address, source: &[u16], length: i64) -> Result<()> {
+        let Address::WordElement { row, first, count, index } = target else {
+            return Err("ST BMOV requires a private WORD array".into());
+        };
+        let index = index.read(self)?.integer()?;
+        if length < 0 || index < *first
+            || index.checked_sub(*first).and_then(|offset| offset.checked_add(length))
+                .is_none_or(|end| end > *count)
+        {
+            return Err("ST BMOV exceeds destination array".into());
+        }
+        for offset in 0..length {
+            self.words.insert((*row, index + offset), source.get(offset as usize).copied().unwrap_or(0));
+        }
+        Ok(())
+    }
+
+    fn load_text(&mut self, addr: &Address) -> Result<Vec<u8>> {
+        let Address::Row(row, Code::Text) = addr else {
+            return Err("ST function STRING row required".into());
+        };
+        self.text_rows.get(row).cloned().ok_or_else(|| {
+            if *row == -1 { "function_result_unset".into() }
+            else { format!("function_local_unset: row {row}") }
+        })
+    }
+
+    fn write_text(&mut self, addr: &Address, bytes: Vec<u8>, capacity: usize) -> Result<()> {
+        let Address::Row(row, Code::Text) = addr else {
+            return Err("ST function STRING row required".into());
+        };
+        if bytes.len() > capacity || bytes.contains(&0) {
+            return Err(format!("invalid STRING value for ST row {row}"));
+        }
+        self.rows.remove(row);
+        self.text_rows.insert(*row, bytes);
+        Ok(())
+    }
     fn load(&mut self, addr: &Address) -> Result<Scalar> {
         self.load_transfer(addr)?.scalar()
     }
 
     fn load_transfer(&mut self, addr: &Address) -> Result<TransferValue> {
+        if let Address::WordElement { row, first, count, index } = addr {
+            let index = index.read(self)?.integer()?;
+            if !index.checked_sub(*first).is_some_and(|offset| (0..*count).contains(&offset)) {
+                return Err("index_out_of_range: ST function WORD array".into());
+            }
+            let word = self.words.get(&(*row, index)).ok_or("function_local_unset: WORD array")?;
+            return Ok(TransferValue::Scalar(Scalar::Int(i64::from(*word))));
+        }
         let Address::Row(row, read) = addr else {
             return Err("ST function nonlocal read".into());
         };
@@ -177,6 +262,7 @@ impl StMemory for Frame {
             self,
             |frame| Reading::new(*row, Some(*code), frame.load(addr)),
             |frame| {
+                frame.text_rows.remove(row);
                 frame.rows.insert(*row, (*code, value));
                 Ok(())
             },
@@ -194,12 +280,45 @@ pub(crate) struct FunctionCall {
 
 impl FunctionCall {
     pub fn read(&self, caller: &mut impl StMemory) -> Result<Scalar> {
+        self.run(caller, |frame| {
+            let result = self.consumer.normalize(frame.load(&Address::Row(-1, self.result))?)?;
+            Ok((result, Reading::new(-1, Some(self.consumer), Ok(result))))
+        })
+    }
+
+    pub fn text(&self, caller: &mut impl StMemory) -> Result<Vec<u8>> {
+        self.run(caller, |frame| {
+            let bytes = frame.load_text(&Address::Row(-1, self.result))?;
+            Ok((bytes.clone(), Reading::text_row(-1, Ok(bytes))))
+        })
+    }
+
+    fn run<T>(&self, caller: &mut impl StMemory, result: impl FnOnce(&mut Frame) -> Result<(T, Reading)>) -> Result<T> {
         let mut frame = Frame {
             rows: HashMap::with_capacity(self.inputs.len() + 1),
+            text_rows: HashMap::new(),
+            wide_rows: HashMap::new(),
+            words: HashMap::new(),
         };
         for (target, source) in &self.inputs {
-            let value = source.read(caller)?;
-            fc_trace::with_call(None, || frame.store(target, value))?;
+            if let Address::WideRow(row) = target {
+                frame.wide_rows.insert(*row, source.wide(caller)?);
+            } else if matches!(target, Address::Row(_, Code::Text)) {
+                let bytes = source.text(caller)?;
+                let Address::Row(row, _) = target else { unreachable!() };
+                match self.function.string_limits.get(row) {
+                    Some(capacity) => frame.write_text(target, bytes, *capacity)?,
+                    // The reader records capacities only for rows the body
+                    // references. An input the body never touches has no
+                    // capacity and can never be read, so the argument is
+                    // evaluated (errors still surface) and then dropped.
+                    None if !self.function.rows.contains(row) => {}
+                    None => return Err("ST function STRING input capacity missing".into()),
+                }
+            } else {
+                let value = source.read(caller)?;
+                fc_trace::with_call(None, || frame.store(target, value))?;
+            }
         }
         let trace = fc_trace::begin(&self.function.pou, &self.site);
         if let Some(index) = trace {
@@ -216,15 +335,13 @@ impl FunctionCall {
         self.function
             .program
             .run_traced(&mut frame, &mut [], trace)?;
-        let result = self
-            .consumer
-            .normalize(frame.load(&Address::Row(-1, self.result))?)?;
+        let (result, reading) = result(&mut frame)?;
         if let Some(index) = trace {
             let (values, omitted) = frame.snapshot(self.function.rows.iter().copied());
             fc_trace::finish(
                 index,
                 values,
-                Some(Reading::new(-1, Some(self.consumer), Ok(result))),
+                Some(reading),
                 omitted,
             );
         }
@@ -239,6 +356,10 @@ impl Frame {
         for row in rows {
             if readings.len() == fc_trace::MAX_ROWS {
                 omitted += 1;
+                continue;
+            }
+            if let Some(bytes) = self.text_rows.get(&row) {
+                readings.push(Reading::text_row(row, Ok(bytes.clone())));
                 continue;
             }
             let (code, value) = self.rows.get(&row).map_or(
@@ -256,6 +377,7 @@ pub(crate) struct CompiledFunction {
     table: String,
     program: StProgram,
     rows: std::collections::BTreeSet<i64>,
+    string_limits: HashMap<i64, usize>,
 }
 
 #[derive(Default)]
@@ -306,7 +428,7 @@ impl<'a> Functions<'a> {
         let mut nested = stack.to_vec();
         nested.push(pou.to_owned());
         let mut compiler = Compiler::new(&body, labels, self, &nested)?;
-        let program = compiler.compile_body(&body)?;
+        let program = compiler.compile_body(&body).map_err(|reason| format!("{}: {reason}", body.name))?;
         let rows = body
             .labels
             .iter()
@@ -317,6 +439,9 @@ impl<'a> Functions<'a> {
             program,
             table: body.table,
             rows,
+            string_limits: body.string_limits.iter().filter_map(|(key, size)| {
+                Some((key.rsplit_once('/')?.1.parse().ok()?, *size))
+            }).collect(),
         });
         self.cache.borrow_mut().insert(key, function.clone());
         Ok(function)
@@ -328,6 +453,77 @@ mod tests {
     use super::*;
     use crate::st::Statement;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn string_function_reads_and_returns_private_rows() {
+        let input = Arg::parse("_lid/22/1", "Ass", true).unwrap();
+        let call = FunctionCall {
+            inputs: vec![(Address::Row(1, Code::Text), Expression::Address(Address::Shared(input.clone())))],
+            function: Arc::new(CompiledFunction {
+                pou: "22".into(),
+                table: "10".into(),
+                rows: [-1, 1].into(),
+                string_limits: [(1, 32)].into(),
+                program: StProgram {
+                    positions: vec![],
+                    block_span: None,
+                    statements: vec![Statement::TextMove(
+                        Address::Row(-1, Code::Text),
+                        Expression::Address(Address::Row(1, Code::Text)),
+                        32,
+                    )],
+                },
+            }),
+            result: Code::Text,
+            consumer: Code::Text,
+            site: "ST".into(),
+        };
+        let mut memory = Memory::default();
+        for value in [b"-123".as_slice(), b"12.375".as_slice()] {
+            memory.write_text_with_limit(&input, value.to_vec(), 32).unwrap();
+            assert_eq!(call.text(&mut memory).unwrap(), value);
+        }
+        let result = Arg::parse("_lid/10/-1", "Ass", false).unwrap();
+        assert!(memory.read_text(&result).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unused_string_input_without_capacity_is_accepted() {
+        let input = Arg::parse("_lid/22/1", "Ass", true).unwrap();
+        let mut memory = Memory::default();
+        memory.write_text_with_limit(&input, b"abc".to_vec(), 32).unwrap();
+        let call = FunctionCall {
+            inputs: vec![(Address::Row(2, Code::Text), Expression::Address(Address::Shared(input.clone())))],
+            function: Arc::new(CompiledFunction {
+                pou: "22".into(),
+                table: "10".into(),
+                rows: [-1].into(),
+                string_limits: HashMap::new(),
+                program: StProgram {
+                    positions: vec![],
+                    block_span: None,
+                    statements: vec![Statement::Move(
+                        Address::Row(-1, Code::Word),
+                        Expression::Literal(Scalar::Int(7)),
+                    )],
+                },
+            }),
+            result: Code::Word,
+            consumer: Code::Signed16,
+            site: "ST".into(),
+        };
+        assert_eq!(call.read(&mut memory).unwrap(), Scalar::Int(7));
+        // A referenced STRING row with no capacity is still rejected.
+        let mut used = call;
+        used.function = Arc::new(CompiledFunction {
+            pou: "22".into(),
+            table: "10".into(),
+            rows: [-1, 2].into(),
+            string_limits: HashMap::new(),
+            program: StProgram::default(),
+        });
+        assert!(used.read(&mut memory).unwrap_err().contains("capacity missing"));
+    }
 
     #[test]
     fn conditional_function_results_are_private_to_each_invocation() {
@@ -345,6 +541,7 @@ mod tests {
                 pou: "123".into(),
                 table: "10".into(),
                 rows: [-1, 1].into(),
+                string_limits: HashMap::new(),
                 program: StProgram {
                     positions: Vec::new(),
                     block_span: None,
@@ -386,6 +583,9 @@ mod tests {
 
         let mut frame = Frame {
             rows: HashMap::new(),
+            text_rows: HashMap::new(),
+            wide_rows: HashMap::new(),
+            words: HashMap::new(),
         };
         assert!(frame
             .load(&Address::Row(2, Code::Real32))
@@ -398,6 +598,29 @@ mod tests {
             .load(&Address::Row(2, Code::Real32))
             .unwrap_err()
             .contains("type_mismatch"));
+    }
+
+    #[test]
+    fn private_word_block_preserves_utf16_and_checks_bounds() {
+        let mut frame = Frame {
+            rows: HashMap::new(),
+            text_rows: HashMap::new(),
+            wide_rows: HashMap::new(),
+            words: HashMap::new(),
+        };
+        let element = |index| Address::WordElement {
+            row: 2,
+            first: 0,
+            count: 3,
+            index: Box::new(Expression::Literal(Scalar::Int(index))),
+        };
+        let source: Vec<_> = "温度".encode_utf16().collect();
+        frame.write_word_block(&element(0), &source, 3).unwrap();
+        assert_eq!(frame.load(&element(0)).unwrap(), Scalar::Int(0x6e29));
+        assert_eq!(frame.load(&element(1)).unwrap(), Scalar::Int(0x5ea6));
+        assert_eq!(frame.load(&element(2)).unwrap(), Scalar::Int(0));
+        assert!(frame.write_word_block(&element(1), &source, 3).is_err());
+        assert_eq!(frame.load(&element(1)).unwrap(), Scalar::Int(0x5ea6));
     }
 
     #[test]
@@ -428,6 +651,7 @@ mod tests {
                 pou: "20".into(),
                 table: "10".into(),
                 rows: [-1, 1, 2, 3, 4].into(),
+                string_limits: HashMap::new(),
                 program: StProgram {
                     positions: vec![(0, 11), (12, 90), (91, 108)],
                     block_span: None,

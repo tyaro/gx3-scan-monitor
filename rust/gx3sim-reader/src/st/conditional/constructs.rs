@@ -42,7 +42,7 @@ impl Statements {
         let (begin, finish) = expr.range();
         let direct = matches!(entries.peek(),Some(MilEntry::Instruction{kind,..}) if kind=="lct");
         let (value, writer, load, gate, kind) = if direct {
-            let (position, node) = self.comparison_contact(&expr, entries, bindings, true)?;
+            let (position, node, _) = self.comparison_contact(&expr, entries, bindings, "l")?;
             (
                 node,
                 position,
@@ -94,9 +94,12 @@ impl Statements {
         let first = Expr::parse(text, 0)?;
         text.keyword("TO")?;
         let limit = Expr::parse(text, 0)?;
-        let by = text.keyword("BY")?;
-        let step = text.operand()?;
-        text.keyword("DO")?;
+        let explicit_step = if text.word("BY") {
+            Some((text.keyword("BY")?, text.operand()?))
+        } else {
+            None
+        };
+        let do_at = text.keyword("DO")?;
         let (init, init_op, init_types, initial, init_status, init_kind, control, var_node) =
             match first {
                 Expr::Leaf(first) => {
@@ -124,7 +127,7 @@ impl Statements {
                         bindings,
                         "assignment_target",
                     )?;
-                    if result.operation != "StSubOp" || result.types != ["A16s"; 3] {
+                    if result.types != ["A16s"; 3] {
                         return Err("unsupported FOR initial expression".into());
                     }
                     let var_node = var.address(&result.operand, "A16s", bindings)?.0;
@@ -145,8 +148,28 @@ impl Statements {
         if inc[0] != control || inc[2] != control {
             return Err("FOR increment control differs".into());
         }
-        let stride = step.constant(&inc[1], "A16s")?;
-        let compare_op = match step.raw.parse::<i16>() {
+        let (by, step_start, step_end, step_text, stride, stride_value) = match explicit_step {
+            Some((by, step)) => (
+                by,
+                step.start,
+                step.end(),
+                "BY",
+                step.constant(&inc[1], "A16s")?,
+                step.raw.parse::<i16>(),
+            ),
+            None => {
+                Span::new(do_at, "1").constant(&inc[1], "A16s")?;
+                (
+                    do_at,
+                    do_at,
+                    do_at + 2,
+                    "",
+                    node("implicit_step", do_at, do_at + 2, "1", vec![]),
+                    Ok(1),
+                )
+            }
+        };
+        let compare_op = match stride_value {
             Ok(value) if value > 0 => "StLeOp",
             Ok(value) if value < 0 => "StGeOp",
             _ => return Err("invalid ST FOR increment".into()),
@@ -167,7 +190,8 @@ impl Statements {
         }
         let (last, limit_kind) = match (limit, computed) {
             (Expr::Leaf(limit), None) => limit.source(&cmp[1], "A16s", bindings)?,
-            (_, Some(result)) if result.code == "A16s" && result.operand == cmp[1] => {
+            (_, Some(result)) if matches!(result.code.as_str(), "A16" | "A16s") && result.operand == cmp[1] => {
+                self.arithmetic.used(&result, compare, compare_op, begin, finish);
                 (result.node, "temporary")
             }
             _ => return Err("FOR limit calculation differs".into()),
@@ -182,7 +206,7 @@ impl Statements {
         for (role, range, pos, op, kind, result, types) in [
             (
                 "for_step",
-                (step.start, step.end()),
+                (step_start, step_end),
                 add,
                 "StAddOp",
                 "constant",
@@ -212,7 +236,7 @@ impl Statements {
                 var_node,
                 initial,
                 last,
-                node("for_step", by, step.end(), "BY", vec![stride]),
+                node("for_step", by, step_end, step_text, vec![stride]),
                 block,
             ],
         ))
@@ -238,59 +262,77 @@ impl Statements {
         let mut controls = Vec::new();
         text.spaces()?;
         while case_label(text) {
-            let label = text.operand()?;
+            let mut labels = vec![text.operand()?];
+            text.spaces()?;
+            while text.rest.starts_with(',') {
+                text.punctuation(",")?;
+                labels.push(text.operand()?);
+                text.spaces()?;
+            }
+            let label_start = labels[0].start;
+            let label_end = labels.last().unwrap().end();
             text.punctuation(":")?;
             marker(entries, "StCaseIf")?;
             enabled(entries)?;
             self.on = true;
             let direct =
                 matches!(entries.peek(),Some(MilEntry::Instruction{kind,..}) if kind=="lct");
-            let (compare, constant, load, gate) = if direct {
-                let Some(MilEntry::Instruction {
-                    position,
-                    kind,
-                    operation,
-                    logic_type,
-                    condition,
-                    operands,
-                    operand_types,
-                }) = entries.next()
-                else {
-                    unreachable!()
-                };
-                if kind != "lct"
-                    || operation != "EQ"
-                    || logic_type != "l"
-                    || condition != "a"
-                    || operand_types != ["A16s", "A16s"]
-                    || operands.len() != 2
-                    || operands[0] != ops[1]
-                {
-                    return Err("CASE label differs from equality contact".into());
+            let mut constants = Vec::new();
+            let mut matches = Vec::new();
+            let gate = if direct {
+                for (index, label) in labels.iter().enumerate() {
+                    let Some(MilEntry::Instruction {
+                        position,
+                        kind,
+                        operation,
+                        logic_type,
+                        condition,
+                        operands,
+                        operand_types,
+                    }) = entries.next()
+                    else {
+                        unreachable!()
+                    };
+                    if kind != "lct"
+                        || operation != "EQ"
+                        || logic_type != if index == 0 { "l" } else { "o" }
+                        || condition != "a"
+                        || operand_types != ["A16s", "A16s"]
+                        || operands.len() != 2
+                        || operands[0] != ops[1]
+                    {
+                        return Err("CASE label differs from equality contact".into());
+                    }
+                    constants.push(label.constant(&operands[1], "A16s")?);
+                    matches.push((label.start, label.end(), position, position));
                 }
-                (
-                    position,
-                    label.constant(&operands[1], "A16s")?,
-                    position,
-                    marker(entries, "StCaseThen")?,
-                )
+                marker(entries, "StCaseThen")?
             } else {
+                let [label] = labels.as_slice() else {
+                    return Err("multiple ST CASE labels require equality contacts".into());
+                };
                 let (compare, cmp) = operation(entries, "StEqOp", ["A16s", "A16s", "Abl"])?;
                 if cmp[0] != ops[1] {
                     return Err("CASE comparison selector differs".into());
                 }
                 let (load, gate) = self.condition_marker(entries, &cmp[2], "StCaseThen")?;
-                (compare, label.constant(&cmp[1], "A16s")?, load, gate)
+                constants.push(label.constant(&cmp[1], "A16s")?);
+                matches.push((label.start, label.end(), compare, load));
+                gate
             };
             let (block, end) = self.block(text, entries, bindings)?;
-            controls.push((label.start, label.end(), compare, load, gate, direct));
+            controls.extend(
+                matches
+                    .into_iter()
+                    .map(|(start, end, compare, load)| (start, end, compare, load, gate, direct)),
+            );
             parts.push(node(
                 "case_branch",
-                label.start,
+                label_start,
                 end,
                 "",
                 vec![
-                    node("case_labels", label.start, label.end(), "", vec![constant]),
+                    node("case_labels", label_start, label_end, "", constants),
                     block,
                 ],
             ));
@@ -326,5 +368,5 @@ impl Statements {
 
 pub(super) fn case_label(text: &Source<'_>) -> bool {
     let n = text.rest.bytes().take_while(u8::is_ascii_digit).count();
-    n > 0 && text.rest[n..].trim_start().starts_with(':')
+    n > 0 && text.rest[n..].trim_start().starts_with([':', ','])
 }

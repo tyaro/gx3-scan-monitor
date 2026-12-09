@@ -382,10 +382,6 @@ impl Callees {
                 || ["members", "devices"]
                     .iter()
                     .any(|key| body[key].as_array().is_none_or(|a| !a.is_empty()))
-                || body
-                    .get("string32_labels")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty())
             {
                 return Err(format!(
                     "ST expression function {} has non-local operands",
@@ -418,6 +414,8 @@ impl Callees {
                         "version": body["models"]["function"], "verification": "provisional_oracle",
                         "statements": body["statements"], "operators": body["operators"],
                         "calls": body["calls"], "rows": rows,
+                        "shapes": body["shapes"],
+                        "string_limits": body.get("string_limits").cloned().unwrap_or_else(|| json!({})),
                     },
                 }),
             );

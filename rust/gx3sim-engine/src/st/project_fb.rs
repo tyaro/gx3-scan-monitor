@@ -1,5 +1,45 @@
 use super::*;
+use crate::fbd_aggregate::AggregateMove;
 use gx3sim_ir::st::ActualSource;
+
+pub(super) struct TextArrayMove {
+    ports: Vec<(Arg, Arg)>,
+    capacity: usize,
+}
+
+impl TextArrayMove {
+    fn compile(from: &str, to: &str, shapes: &gx3sim_ir::fbd::Aggregates, capacity: usize) -> Result<Self> {
+        let bounds = |operand: &str| -> Result<(i16, i16)> {
+            let label = crate::memory::member_fields(operand).map_or(operand, |(_, leaf)| leaf);
+            let (Some(9), dims, _) = shapes.declarations.get(label).ok_or("ST FB STRING array declaration missing")? else {
+                return Err("ST FB STRING array type differs".into());
+            };
+            let [(first, count)] = dims.as_slice() else { return Err("ST FB STRING array rank differs".into()); };
+            let last = first.checked_add(*count).and_then(|end| end.checked_sub(1)).ok_or("ST FB STRING array bounds overflow")?;
+            if *count <= 0 { return Err("ST FB STRING array is empty".into()); }
+            Ok((i16::try_from(*first).map_err(|_| "ST FB STRING array lower bound")?,
+                i16::try_from(last).map_err(|_| "ST FB STRING array upper bound")?))
+        };
+        let (first, last) = bounds(from)?;
+        if bounds(to)? != (first, last) || !(1..=255).contains(&capacity) {
+            return Err("ST FB STRING array shape differs".into());
+        }
+        let ports = (first..=last).map(|i| Ok((Arg::parse(&element_key(from, i), "Ass", false)?,
+            Arg::parse(&element_key(to, i), "Ass", true)?))).collect::<Result<_>>()?;
+        Ok(Self { ports, capacity })
+    }
+
+    pub(super) fn run(&self, memory: &mut crate::memory::Memory) -> Result<()> {
+        let values = self.ports.iter().map(|(from, _)| memory.read_text(from)).collect::<Result<Vec<_>>>()?;
+        if values.iter().any(|bytes| bytes.len() > self.capacity) {
+            return Err("ST FB STRING array element exceeds capacity".into());
+        }
+        for ((_, target), bytes) in self.ports.iter().zip(values) {
+            memory.write_text_with_limit(target, bytes, self.capacity)?;
+        }
+        Ok(())
+    }
+}
 
 pub(super) struct Call {
     before: StProgram,
@@ -88,15 +128,51 @@ impl Call {
             {
                 return Err("invalid ST nested FB port direction or position".into());
             }
-            if matches!(code.as_str(), "Ass" | "Awa") {
-                return Err("ST nested FB requires scalar numeric or BOOL ports".into());
-            }
-            let (transfer, writeback) = if output {
+            let transfer_out = |actual: Address, member: Address| -> Result<Statement> {
+                if code == "Ass" {
+                    Ok(Statement::TextMove(
+                        actual,
+                        Expression::Address(member),
+                        port.string_capacity
+                            .ok_or("ST FB STRING capacity missing")?,
+                    ))
+                } else {
+                    Ok(Statement::Move(actual, Expression::Address(member)))
+                }
+            };
+            let (transfer, writeback) = if code == "Awa" {
+                if scope.name_binding(node)?.0 != port.actual_operand {
+                    return Err("ST nested FB array binding differs".into());
+                }
+                let actual = scope.bound_label(&port.actual_operand)?;
+                let shapes = section
+                    .aggregates
+                    .as_ref()
+                    .ok_or("ST nested FB array shapes missing")?;
+                let transfer = |from, to| {
+                    if let Some(capacity) = port.string_capacity {
+                        TextArrayMove::compile(from, to, shapes, capacity).map(|mov| Statement::TextArray(Box::new(mov)))
+                    } else {
+                        AggregateMove::compile(from, to, code, shapes)
+                            .map(|mov| Statement::Aggregate(Box::new(mov)))
+                    }
+                };
+                let reverse = if output || inout {
+                    Some(transfer(&member, &actual)?)
+                } else {
+                    None
+                };
+                if output {
+                    (reverse.unwrap(), None)
+                } else {
+                    (transfer(&actual, &member)?, reverse)
+                }
+            } else if output {
                 let actual = scope
                     .address(node, code, true, Some(&port.actual_operand))?
                     .0;
                 let formal = Address::Shared(Arg::parse(&member, code, false)?);
-                (Statement::Move(actual, Expression::Address(formal)), None)
+                (transfer_out(actual, formal)?, None)
             } else {
                 let source = match &port.actual_source {
                     ActualSource::Empty(_)
@@ -120,15 +196,27 @@ impl Call {
                     _ => return Err("invalid ST nested FB input expression".into()),
                 };
                 let formal = Arg::parse(&member, code, true)?;
-                let transfer = Statement::Move(Address::Shared(formal), source);
+                let transfer = if code == "Ass" {
+                    Statement::TextMove(
+                        Address::Shared(formal),
+                        source,
+                        port.string_capacity
+                            .ok_or("ST FB STRING capacity missing")?,
+                    )
+                } else {
+                    Statement::Move(Address::Shared(formal), source)
+                };
                 let reverse = if inout {
+                    if code == "Ass" {
+                        return Err("ST FB STRING IN_OUT is unsupported".into());
+                    }
                     let actual = scope
                         .address(node, code, true, Some(&port.actual_operand))?
                         .0;
-                    Some(Statement::Move(
+                    Some(transfer_out(
                         actual,
-                        Expression::Address(Address::Shared(Arg::parse(&member, code, false)?)),
-                    ))
+                        Address::Shared(Arg::parse(&member, code, false)?),
+                    )?)
                 } else {
                     None
                 };
