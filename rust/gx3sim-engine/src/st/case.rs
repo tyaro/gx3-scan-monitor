@@ -4,15 +4,21 @@ use super::{Compiler, Expression, Result, StMemory, StNode, StProgram};
 
 pub(super) struct WordCase {
     selector: Expression,
-    branches: Vec<(Expression, StProgram)>,
+    branches: Vec<(Vec<Expression>, StProgram)>,
     otherwise: StProgram,
 }
 
 impl WordCase {
     pub(super) fn run(&self, mem: &mut impl StMemory, edges: &mut [bool]) -> Result<super::Flow> {
         let word = self.selector.read(mem)?.integer()? as i16;
-        for (arm, (label, branch)) in self.branches.iter().enumerate() {
-            let matched = i64::from(word) == label.read(mem)?.integer()?;
+        for (arm, (labels, branch)) in self.branches.iter().enumerate() {
+            let mut matched = false;
+            for label in labels {
+                if i64::from(word) == label.read(mem)?.integer()? {
+                    matched = true;
+                    break;
+                }
+            }
             crate::fc_trace::statement(branch.block_span, || {
                 crate::fc_trace::branch(
                     "CASE",
@@ -66,11 +72,22 @@ impl Compiler<'_> {
         for (i, branch) in branches.iter().enumerate() {
             match (branch.kind.as_str(), branch.children.as_slice()) {
                 ("case_branch", [labels, block]) if labels.kind == "case_labels" => {
-                    let (value, marker) = self.word_case_label(labels, statement, previous)?;
+                    let mut values = Vec::new();
+                    let mut last_writer = previous;
+                    let mut gate = None;
+                    for label in &labels.children {
+                        let (value, writer, marker) =
+                            self.word_case_label(label, statement, last_writer)?;
+                        if gate.replace(marker).is_some_and(|old| old != marker) {
+                            return Err("ST CASE labels differ in branch marker".into());
+                        }
+                        last_writer = writer;
+                        values.push(value);
+                    }
                     let mut body = self.block(block)?;
                     body.block_span = Some((branch.start, branch.end));
-                    cases.push((value, body));
-                    previous = marker;
+                    cases.push((values, body));
+                    previous = gate.ok_or("empty ST CASE labels")?;
                 }
                 ("else_branch", [block]) if i + 1 == branches.len() => {
                     otherwise = self.block(block)?;
@@ -87,20 +104,17 @@ impl Compiler<'_> {
 
     fn word_case_label(
         &mut self,
-        labels: &StNode,
+        label: &StNode,
         statement: super::Span,
         previous: i64,
-    ) -> Result<(Expression, i64)> {
-        let [label] = labels.children.as_slice() else {
-            return Err("unsupported ST CASE labels".into());
-        };
+    ) -> Result<(Expression, i64, i64)> {
         let compare = self
             .constructs
             .remove(&(label.start, label.end))
             .ok_or("unbound ST CASE label")?;
         let condition = self
             .conditions
-            .remove(&(labels.start, labels.end))
+            .remove(&(label.start, label.end))
             .ok_or("unbound ST CASE condition")?;
         let [head, kind] = compare.operand_kinds.as_slice() else {
             return Err("invalid ST CASE operand kinds".into());
@@ -129,7 +143,11 @@ impl Compiler<'_> {
         {
             return Err("unsupported ST CASE comparison or condition".into());
         }
-        Ok((self.source(label, "A16s", kind, None)?, condition.marker))
+        Ok((
+            self.source(label, "A16s", kind, None)?,
+            condition.writer,
+            condition.marker,
+        ))
     }
 }
 
@@ -155,14 +173,14 @@ mod tests {
         let case = WordCase {
             selector: Expression::Address(Address::Shared(selector.clone())),
             branches: vec![
-                (label(2), store(22)),
-                (label(-1), store(33)),
-                (label(2), store(44)),
+                (vec![label(2), label(3)], store(22)),
+                (vec![label(-1)], store(33)),
+                (vec![label(2)], store(44)),
             ],
             otherwise: store(11),
         };
         let mut mem = Memory::default();
-        for (word, expected) in [(2, 22), (65535, 33), (0, 11), (32768, 11)] {
+        for (word, expected) in [(2, 22), (3, 22), (65535, 33), (0, 11), (32768, 11)] {
             mem.write(&selector, Scalar::Int(word)).unwrap();
             case.run(&mut mem, &mut []).unwrap();
             assert_eq!(mem.read(&output).unwrap(), Scalar::Int(expected));

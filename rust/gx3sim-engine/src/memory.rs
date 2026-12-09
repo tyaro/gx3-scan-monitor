@@ -580,7 +580,7 @@ impl WordArray {
 fn alias_place(key: &str, device: &Device, code: Code, storage: Option<Code>) -> Result<Place> {
     match (device.0.as_str(), code, storage == Some(Code::Real32)) {
         ("B", Code::Bool, false) => Ok(Place::Bit(device.clone())),
-        ("W", Code::Word | Code::Signed16 | Code::Unsigned16, false)
+        ("D" | "W", Code::Word | Code::Signed16 | Code::Unsigned16, false)
         | ("D" | "W", Code::Real32, true) => Ok(Place::Word(device.clone())),
         _ => Err(format!("type_mismatch: {key} as {}", code.name())),
     }
@@ -592,6 +592,34 @@ fn assigned_device<'a>(aliases: &'a BTreeMap<String, Device>, id: &str) -> Optio
         let key = format!("I{{b=l{{id={owner}}}:m=pl{{id={member}}}}}");
         aliases.get(&key)
     })
+}
+
+fn assigned_word_element(
+    aliases: &BTreeMap<String, Device>,
+    key: &str,
+    shape: impl FnOnce(&str) -> Option<WordArray>,
+) -> Option<Device> {
+    let (base, index) = array_element(key)?;
+    let (area, start) = aliases.get(base)?;
+    let array = shape(base)?;
+    let offset = u32::try_from(i32::from(index) - i32::from(array.first)).ok()?;
+    if area != "D" || offset >= array.length { return None; }
+    Some((area.clone(), start.checked_add(offset)?))
+}
+
+#[cfg(test)]
+#[test]
+fn manually_assigned_word_array_and_direct_device_share_storage() {
+    let base = "_lid/10/3";
+    let mut memory = Memory::default();
+    memory.label_device_aliases.insert(base.into(), ("D".into(), 1100));
+    memory.declared_word_arrays.insert(base.into(), WordArray { first: -1, length: 2 });
+    let element = Arg::parse(&element_key(base, 0), "A16s", true).unwrap();
+    let device = Arg::parse("D1101", "A16s", true).unwrap();
+    memory.write(&element, Scalar::Int(-12)).unwrap();
+    assert_eq!(memory.read(&device).unwrap(), Scalar::Int(-12));
+    memory.write(&device, Scalar::Int(34)).unwrap();
+    assert_eq!(memory.read(&element).unwrap(), Scalar::Int(34));
 }
 
 impl Arg {
@@ -638,6 +666,12 @@ impl Arg {
                     .strip_prefix("l{id=")
                     .and_then(|v| v.strip_suffix('}'))
                     .unwrap_or(key);
+                if let Some(device) = assigned_word_element(&doc.label_device_aliases, id, |base| {
+                    WordArray::declared(base, &doc.labels)
+                }) {
+                    key.binding = Some(Arc::new(LabelBinding::Alias { device, storage: None }));
+                    return;
+                }
                 if let Some(device) = assigned_device(&doc.label_device_aliases, id) {
                     let storage = doc.labels.declarations.get(structure_member(id).unwrap_or(id))
                         .and_then(scalar_storage);
@@ -905,7 +939,7 @@ impl Arg {
             raw.strip_prefix("l{id=_lid/")
                 .and_then(|s| s.strip_suffix('}'))
         });
-        if code == Code::Text && label.is_none() && member_fields(raw).is_none() {
+        if code == Code::Text && label.is_none() && member_fields(raw).is_none() && array_element(raw).is_none() {
             return Err(invalid());
         }
         let direct_word = || {
@@ -1552,6 +1586,12 @@ pub(crate) struct Memory {
     pub(crate) ld_random_seed: Option<u32>,
     pub clock: Option<CpuClock>,
     pub units: UnitBuffers,
+    #[serde(skip)]
+    pub(crate) socket_calls: Vec<crate::ethernet_socket::Call>,
+    #[serde(skip)]
+    pub(crate) r08en_address_layout: bool,
+    #[serde(skip)]
+    fb_device_references: BTreeMap<String, (String, u32, u32)>,
     pub skip_operation_errors: bool,
     #[serde(skip)]
     pub(crate) skip_zero_only: bool,
@@ -2027,6 +2067,11 @@ impl Memory {
             .strip_prefix("l{id=")
             .and_then(|key| key.strip_suffix('}'))
             .unwrap_or(raw);
+        if let Some(device) = assigned_word_element(&self.label_device_aliases, key, |base| {
+            self.declared_word_arrays.get(base).copied()
+        }) {
+            return Ok(Some(Arg { place: alias_place(key, &device, arg.code, None)?, code: arg.code }));
+        }
         let Some(device) = assigned_device(&self.label_device_aliases, key) else {
             return Ok(None);
         };
@@ -3089,7 +3134,7 @@ impl Memory {
         }
     }
 
-    pub fn copy_text(&mut self, from: &Arg, to: &Arg) -> Result<()> {
+    pub fn copy_text_with_limit(&mut self, from: &Arg, to: &Arg, capacity: usize) -> Result<()> {
         let Place::Label(key) = &from.place else {
             return Err("STRING label required".into());
         };
@@ -3097,15 +3142,15 @@ impl Memory {
             return self.write_transfer(to, TransferValue::Unknown(value.clone()));
         }
         let value = self.read_text(from)?;
-        self.write_text(to, value)
+        self.write_text_with_limit(to, value, capacity)
     }
 
-    pub fn write_text(&mut self, arg: &Arg, bytes: Vec<u8>) -> Result<()> {
+    pub fn write_text_with_limit(&mut self, arg: &Arg, bytes: Vec<u8>, capacity: usize) -> Result<()> {
         self.device_alias(arg)?;
         let Place::Label(key) = &arg.place else {
             return Err("STRING label required".into());
         };
-        if bytes.len() > 32 {
+        if bytes.len() > capacity {
             return Err(format!("string_too_long: {key}"));
         }
         if bytes.contains(&0) {

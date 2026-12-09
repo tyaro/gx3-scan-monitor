@@ -248,7 +248,21 @@ fn convert_schedule(
             mixed.push(sheet);
         }
     }
-    let standby = project::ProjectSchedule::ld_rows(configured.standby)?;
+    // Standby programs have no scan entry point. Only prepare complete LD
+    // programs for ECALL; a call to an omitted program will fail resolution.
+    let unsupported_standby: BTreeSet<_> = configured
+        .standby
+        .iter()
+        .filter(|sheet| !sheet.empty_companion && sheet.language != Language::Ld)
+        .map(|sheet| sheet.program_name.clone())
+        .collect();
+    let standby = project::ProjectSchedule::ld_rows(
+        configured
+            .standby
+            .into_iter()
+            .filter(|sheet| !unsupported_standby.contains(&sheet.program_name))
+            .collect(),
+    )?;
     let mut order = std::collections::BTreeMap::new();
     for row in scan.iter().chain(&standby).chain(&mixed) {
         order.insert(
@@ -275,6 +289,14 @@ fn convert_schedule(
         .skipped_programs
         .into_iter()
         .filter(|(_, name, _)| !plan.standby.contains(name))
+        .map(|(position, name, reason)| {
+            let reason = if unsupported_standby.contains(&name) {
+                "standby (unsupported executable body)".into()
+            } else {
+                reason
+            };
+            (position, name, reason)
+        })
         .collect();
     let limits = settings::timer_limits(&archive.read("CPU.PRM")?)?;
     let hardware = settings::hardware(archive)?;

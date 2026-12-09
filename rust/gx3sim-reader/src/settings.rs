@@ -144,27 +144,34 @@ fn device_aliases(db: &Database, declarations: &Shapes) -> Result<DeviceAliases>
         return Ok(DeviceAliases::new());
     }
     let mut candidates: BTreeMap<String, Option<(String, u32)>> = BTreeMap::new();
-    for row in db.query(
-        "SELECT a.LabelID,a.RowID,a.MELSECDevice,a.UseBit
+    let manual = if columns.iter().any(|row| row[1].text() == Some("ManualSet")) {
+        "a.ManualSet"
+    } else {
+        "0"
+    };
+    for row in db.query(&format!(
+        "SELECT a.LabelID,a.RowID,a.MELSECDevice,a.UseBit,{manual}
         FROM DeviceAssignTbl a JOIN LabelTbl scope ON a.LabelID=scope.LabelID
         WHERE scope.LabelTypeID=5122 AND a.RowID>0
           AND a.LabelID=a.RelatedLabelID AND a.RowID=a.RelatedRowID",
-    )? {
+    ))? {
         let key = label_key(&row)?;
         let Some((kind, dims)) = declarations.get(&key) else {
             continue;
         };
-        if !dims.is_empty() || !matches!(kind, Some(1 | 2 | 4 | 6)) {
-            continue;
-        }
         let device = row[2].text().map(str::to_ascii_uppercase);
+        let device = device.as_deref().and_then(crate::device::parse);
         let assignment = device
-            .as_deref()
-            .and_then(crate::device::parse)
             .filter(|device| {
                 row[3].integer() == Some(0)
-                    && matches!((device.area, kind), ("B", Some(1)) | ("W", Some(2 | 4 | 6)))
-                    && (*kind != Some(6) || device.address < u32::MAX)
+                    && match dims.as_slice() {
+                        [] => matches!((device.area, kind), ("B", Some(1)) | ("W", Some(2 | 4 | 6)))
+                            && (*kind != Some(6) || device.address < u32::MAX),
+                        [bounds] => matches!((device.area, kind), ("D", Some(2 | 4)))
+                            && row[4].integer() == Some(1)
+                            && gx3sim_ir::valid_word_array_device_alias(*bounds, device.address),
+                        _ => false,
+                    }
             })
             .map(|device| (device.area.to_owned(), device.address));
         candidates

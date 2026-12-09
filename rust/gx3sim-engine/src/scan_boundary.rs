@@ -267,6 +267,16 @@ impl ScanRunner {
         self.engine.state.number
     }
 
+    pub fn configure_loopback_socket(
+        &mut self,
+        unit: u32,
+        connection: u16,
+        endpoint: std::net::SocketAddr,
+    ) -> Result<()> {
+        self.engine
+            .configure_loopback_socket(unit, connection, endpoint)
+    }
+
     /// Capture a local runner after END. External SLMP sessions have separate
     /// release and publication state, outside the single-CPU checkpoint format.
     pub fn checkpoint(&self) -> Result<Vec<u8>> {
@@ -450,7 +460,9 @@ impl ScanRunner {
     }
 
     pub(crate) fn supports_parallel_scan(&self) -> bool {
-        Arc::strong_count(&self.io.shared) == 1 && self.engine.state.memory.redundancy.is_none()
+        Arc::strong_count(&self.io.shared) == 1
+            && self.engine.state.memory.redundancy.is_none()
+            && self.engine.socket.is_none()
     }
 
     pub(crate) fn calculate_candidate(&mut self, refresh: &[RefreshRange]) -> Result<CpuState> {
@@ -480,6 +492,7 @@ impl ScanRunner {
         };
         let released = result.runner.released_inputs()?;
         let engine = &mut result.runner.engine;
+        engine.advance_socket()?;
         engine
             .program
             .run_scan(&mut engine.state, Some(&released), refresh)?;
@@ -508,6 +521,7 @@ impl ScanRunner {
         drop(state);
         let cutoff_held = cutoff_locked.elapsed();
         event(ScanPhase::EndCutoff, &self.io)?;
+        self.engine.submit_socket()?;
 
         let started = Instant::now();
         for cell in accepted.iter().flat_map(|request| request.iter()) {

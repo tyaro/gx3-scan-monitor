@@ -135,27 +135,72 @@ pub(super) fn bind(
             None
         };
         let mut source = json!([]);
-        if !formal.matches_code(code) || matches!(code.as_str(), "Ass" | "Awa") {
-            return Err(format!("ST FB port type mismatch: {} ({code})", name.raw));
-        }
-        let value = if let Some(result) = computed {
-            if inout || &result.code != code || &result.operand != actual {
-                return Err("ST FB input expression differs from its saved MOV".into());
+        let mut capacity = None;
+        let value = if code == "Awa" {
+            let declaration = symbols
+                .declaration(actual)
+                .ok_or("ST FB array actual is not a label")?;
+            let formal_id = format!("_lid/{table}/{}", formal.row);
+            if !formal.array
+                || !declaration.array
+                || declaration.type_id != formal.type_id
+                || symbols.array_dimensions(actual).is_none()
+                || symbols.array_dimensions(actual) != symbols.array_dimensions(&formal_id)
+                || computed.is_some()
+                || !bindings.resolves(span.raw, declaration)
+            {
+                return Err(format!(
+                    "ST FB array shape or source mismatch: {}",
+                    name.raw
+                ));
             }
-            arithmetic.used(&result, at, "MOV", span.start, span.end());
-            source = json!([result.position, result.operation, span.start, span.end()]);
-            result.node
-        } else if output || inout {
-            span.address(actual, code, bindings)?.0
+            if formal.type_id == 9 {
+                capacity = symbols.scalar_string_capacity(&formal_id, formal);
+                if capacity.is_none() || capacity != symbols.scalar_string_capacity(actual, declaration) {
+                    return Err("ST FB STRING array element capacities differ".into());
+                }
+            }
+            bindings
+                .labels
+                .insert((span.start, span.end(), actual.clone()));
+            node("name", span.start, span.end(), span.raw, vec![])
         } else {
-            span.source(actual, code, bindings)?.0
+            if !formal.matches_code(code) {
+                return Err(format!("ST FB port type mismatch: {} ({code})", name.raw));
+            }
+            if code == "Ass" {
+                let formal_id = format!("_lid/{table}/{}", formal.row);
+                capacity = Some(
+                    if output {
+                        let label = symbols
+                            .declaration(actual)
+                            .ok_or("ST FB STRING output is not a label")?;
+                        symbols.scalar_string_capacity(actual, label)
+                    } else {
+                        symbols.scalar_string_capacity(&formal_id, formal)
+                    }
+                    .ok_or("ST FB STRING capacity missing")?,
+                );
+            }
+            if let Some(result) = computed {
+                if inout || &result.code != code || &result.operand != actual {
+                    return Err("ST FB input expression differs from its saved MOV".into());
+                }
+                arithmetic.used(&result, at, "MOV", span.start, span.end());
+                source = json!([result.position, result.operation, span.start, span.end()]);
+                result.node
+            } else if output || inout {
+                span.address(actual, code, bindings)?.0
+            } else {
+                span.source(actual, code, bindings)?.0
+            }
         };
         rows.push(formal.row);
         nodes.push(node("argument", span.start, span.end(), "", vec![value]));
         args.push(json!({"index":index,"kind":"argument","formal_name_written":name.raw,
             "start":span.start,"end":span.end(),"direction":if output { "output" } else if inout { "inout" } else { "input" },
             "formal_row":formal.row,"formal_name":formal.name,"formal_class":formal.class,"move_position":at,
-            "post_move_position":post,"actual_operand":actual,"actual_source":source,"move_types":types}));
+            "post_move_position":post,"string_capacity":capacity,"actual_operand":actual,"actual_source":source,"move_types":types}));
     }
     if !inputs.is_empty() || !outputs.is_empty() {
         return Err("unmatched saved ST FB port moves".into());

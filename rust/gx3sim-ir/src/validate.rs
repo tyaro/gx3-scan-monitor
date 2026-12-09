@@ -196,12 +196,15 @@ impl TrialIr {
                 .declarations
                 .get(key)
                 .is_some_and(|(kind, dims)| {
-                    dims.is_empty()
-                        && matches!(
+                    match dims.as_slice() {
+                        [] => matches!(
                             (area.as_str(), kind),
                             ("B", Some(1)) | ("W", Some(2 | 4 | 6))
-                        )
-                        && (*kind != Some(6) || *address < u32::MAX)
+                        ) && (*kind != Some(6) || *address < u32::MAX),
+                        [bounds] => area == "D" && matches!(kind, Some(2 | 4))
+                            && crate::valid_word_array_device_alias(*bounds, *address),
+                        _ => false,
+                    }
                 });
             let valid_member = area == "D"
                 && *address < u32::MAX
@@ -222,7 +225,7 @@ impl TrialIr {
                     });
             if !(is_label_id(key) && valid_shape || valid_member) {
                 return Err(format!(
-                    "invalid scalar label device alias: {key} -> {area}"
+                    "invalid label device alias: {key} -> {area}"
                 ));
             }
         }
