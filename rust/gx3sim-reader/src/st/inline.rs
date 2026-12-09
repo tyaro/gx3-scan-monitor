@@ -71,12 +71,22 @@ impl Span<'_> {
             || !array.array
             || !matches!(
                 (array.type_id, code),
-                (1, "Abl") | (4, "A16" | "A16s") | (5, "A32" | "A32s") | (6, "Ar32")
+                (1, "Abl")
+                    | (2, "A16")
+                    | (4, "A16" | "A16s")
+                    | (5, "A32" | "A32s")
+                    | (6, "Ar32")
+                    | (9, "Ass")
             )
         {
             return Err(format!("ST array {} differs from {id} ({code})", self.raw));
         }
         let base_end = self.start + name.chars().count();
+        if code == "Ass" {
+            let capacity = symbols.scalar_string_capacity(id, array)
+                .ok_or("ST STRING array element capacity missing")?;
+            bindings.string_limits.insert(id.into(), capacity);
+        }
         bindings.labels.insert((self.start, base_end, id.into()));
         bindings
             .shapes

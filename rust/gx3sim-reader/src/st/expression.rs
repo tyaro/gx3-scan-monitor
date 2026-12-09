@@ -16,6 +16,14 @@ pub(super) enum Expr<'a> {
 }
 
 impl<'a> Expr<'a> {
+    pub(super) fn is_boolean_contact_tree(&self) -> bool {
+        match self {
+            Self::Leaf(_) => true,
+            Self::Op { op: "NOT", children, .. } => matches!(children.as_slice(), [Self::Leaf(_)]),
+            Self::Op { op: "AND" | "&", children, .. } => children.iter().all(Self::is_boolean_contact_tree),
+            _ => false,
+        }
+    }
     fn leaf(&self) -> Option<&Span<'a>> {
         match self {
             Self::Leaf(span) => Some(span),
@@ -173,9 +181,11 @@ impl Arithmetic {
                 "REAL" => "Ar32",
                 "LREAL" => "Ar64",
                 "WORD" => "A16",
+                "DWORD" => "A32",
                 "INT" => "A16s",
                 "DINT" => "A32s",
-                _ => return Err("unsupported ST temporary type".into()),
+                "STRING" => "Ass",
+                _ => return Err(format!("unsupported ST temporary type: {t}")),
             };
             if id != "ID"
                 || ty != "TYPE"
@@ -229,10 +239,10 @@ impl Arithmetic {
         let symbols = bindings.symbols.ok_or("missing ST function declarations")?;
         let mut inputs = Vec::new();
         for arg in args {
-            inputs.push(if matches!(arg, Expr::Leaf(_)) {
-                None
+            inputs.push(if let Expr::Leaf(span) = arg {
+                (None, self.calculated_index(span, entries, bindings)?)
             } else {
-                Some(self.bind(arg, entries, bindings, "temporary")?)
+                (Some(self.bind(arg, entries, bindings, "temporary")?), None)
             });
         }
         let first = note(entries, "@FE/FUN_START")?;
@@ -243,7 +253,7 @@ impl Arithmetic {
         let mut table: Option<&str> = None;
         let mut enabled_procedure = false;
         let mut outputs = Vec::new();
-        for (i, (arg, input)) in args.iter().zip(inputs).enumerate() {
+        for (i, (arg, (input, index))) in args.iter().zip(inputs).enumerate() {
             if let Some(table) = table.filter(|_| enabled_procedure) {
                 let decl = symbols
                     .declaration(&format!("_lid/{table}/{i}"))
@@ -275,7 +285,9 @@ impl Arithmetic {
                     formal.row == i as i64
                         && formal.class == "VAR_INPUT"
                         && (formal.matches_code(&types[0])
-                            || formal.type_id == 220 && types[0] == "A16")
+                            || callee.raw.eq_ignore_ascii_case("ADRSET") && formal.type_id == 207 && types[0] == "A16"
+                            || formal.type_id == 220 && (types[0] == "A16"
+                                || callee.raw.eq_ignore_ascii_case("BMOV") && formal.row == 1 && types[0] == "Asd"))
                 }
                 (false, _) => formal.row == i as i64 + 1 && formal.class == "VAR_INPUT",
             };
@@ -288,6 +300,11 @@ impl Arithmetic {
             }
             let (start, end) = arg.range();
             let (value, source) = match (arg, input) {
+                (Expr::Leaf(s), None) if index.is_some() => {
+                    let index = index.unwrap();
+                    if index.code != "A16s" { return Err("invalid ST function argument index type".into()); }
+                    (s.indexed_value(&ops[0], &types[0], bindings, Some((&index.operand, index.node)))?.0, json!([]))
+                }
                 (Expr::Leaf(s), None) => (s.source(&ops[0], &types[0], bindings)?.0, json!([])),
                 (_, Some(v))
                     if v.operand == ops[0]
@@ -363,13 +380,16 @@ impl Arithmetic {
         super::conditional::enabled(entries)?;
         for (i, formal, span) in outputs {
             let (at, ops, types) = move_entry(entries)?;
+            let socket_done = formal.type_id == 246 && types.as_slice() == ["Aba", "Aba"]
+                && matches!(header.name.as_str(), "GP_CONOPEN" | "GP_CONCLOSE" | "GP_SOCSND" | "GP_SOCRCV");
+            let adrset_result = header.name == "ADRSET" && formal.type_id == 223 && types.as_slice() == ["A32", "A32"];
             if ops[0] != format!("_lid/{table}/{}", formal.row)
-                || !(formal.matches_code(&types[0]) || (formal.type_id == 220 && types[0] == "A16"))
+                || !(formal.matches_code(&types[0]) || (formal.type_id == 220 && types[0] == "A16") || socket_done || adrset_result)
             {
                 return Err("ST procedure output MOV differs from formal".into());
             }
             let (start, end) = (span.start, span.end());
-            let (value, _) = span.address(&ops[1], &types[1], bindings)?;
+            let (value, _) = span.address(&ops[1], if socket_done { "Abl" } else { &types[1] }, bindings)?;
             nodes[i + 1] = node("argument", start, end, "", vec![value]);
             rows[i] = formal.row;
             arguments[i] = json!({"index":i,"kind":"argument","formal_name_written":"","start":start,"end":end,"direction":"output","formal_row":formal.row,"formal_name":formal.name,"formal_class":formal.class,"move_position":at,"actual_operand":ops[1],"actual_source":[],"move_types":types});
@@ -506,7 +526,7 @@ impl Arithmetic {
             operand_types,
         }) = entries.next()
         else {
-            return Err("missing ST expression MIL".into());
+            return Err(format!("missing ST expression MIL at {start} ({op})"));
         };
         let arity = children.len();
         let ty = operand_types
@@ -515,19 +535,19 @@ impl Arithmetic {
             .unwrap_or_default();
         let (expected, out) = match (*op, ty) {
             ("+", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StAddOp", ty),
-            ("-", "Ar32" | "Ar64" | "A16s") => ("StSubOp", ty),
+            ("-", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StSubOp", ty),
             ("**", "Ar32") => ("StPowerOp", ty),
-            ("*", "Ar32" | "Ar64" | "A16s") => ("StMulOp", ty),
-            ("/", "Ar32" | "Ar64") => ("StDivOp", ty),
-            ("=", "Ar32" | "A16s" | "Abl") => ("StEqOp", "Abl"),
-            ("<>", "Ar32" | "A16s") => ("StNeOp", "Abl"),
-            ("<", "Ar64" | "Ar32" | "A16s" | "A32s") => ("StLtOp", "Abl"),
-            ("<=", "Ar64" | "Ar32" | "A16s") => ("StLeOp", "Abl"),
-            (">", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StGtOp", "Abl"),
-            (">=", "Ar32" | "Ar64") => ("StGeOp", "Abl"),
+            ("*", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StMulOp", ty),
+            ("/", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StDivOp", ty),
+            ("=", "Ar32" | "A16s" | "A32s" | "Abl" | "Ass") => ("StEqOp", "Abl"),
+            ("<>", "Ar32" | "A16s" | "A32s" | "Abl") => ("StNeOp", "Abl"),
+            ("<", "Ar64" | "Ar32" | "A16s" | "A32s" | "Ass") => ("StLtOp", "Abl"),
+            ("<=", "Ar64" | "Ar32" | "A16s" | "A32s") => ("StLeOp", "Abl"),
+            (">", "Ar32" | "Ar64" | "A16s" | "A32s" | "Ass") => ("StGtOp", "Abl"),
+            (">=", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StGeOp", "Abl"),
             ("AND" | "&", "Abl") => ("BitAndOp", "Abl"),
             ("OR", "Abl") => ("BitOrOp", "Abl"),
-            ("MOD", "A16s") => ("StModOp", ty),
+            ("MOD", "A16s" | "A32s") => ("StModOp", ty),
             ("negate", "Ar32") => ("StNotOp", ty),
             ("NOT", "Abl") => ("StNotOp", ty),
             _ => return Err(format!("unsupported ST operator {op} ({ty})")),
@@ -550,7 +570,13 @@ impl Arithmetic {
         }
         let mut nodes = Vec::new();
         let mut kinds = Vec::new();
+        let reversed = matches!(*op, "AND" | "&" | "OR") && match inputs.as_slice() {
+            [Some(left), None] => left.operand != operands[0] && left.operand == operands[1],
+            [None, Some(right)] => right.operand != operands[1] && right.operand == operands[0],
+            _ => false,
+        };
         for (i, (input, child)) in inputs.into_iter().zip(children).enumerate() {
+            let i = if reversed { 1 - i } else { i };
             let (n, k) = match (input, child.leaf()) {
                 (None, Some(leaf)) => {
                     let (value, kind) = leaf.source(&operands[i], ty, bindings)?;

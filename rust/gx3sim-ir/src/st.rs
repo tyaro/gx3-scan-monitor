@@ -36,6 +36,8 @@ pub struct StBody {
     pub shapes: BTreeMap<String, LabelShape>,
     #[serde(default)]
     pub string32_labels: Vec<String>,
+    #[serde(default)]
+    pub string_limits: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,6 +70,10 @@ struct StFunctionDefinition {
     statements: Vec<StNode>,
     operators: StOperatorBindings,
     calls: Option<StCallBindings>,
+    #[serde(default)]
+    shapes: BTreeMap<String, LabelShape>,
+    #[serde(default)]
+    string_limits: BTreeMap<String, usize>,
 }
 
 impl crate::fbd::StContext {
@@ -103,8 +109,9 @@ impl crate::fbd::StContext {
             labels,
             members: vec![],
             devices: vec![],
-            shapes: BTreeMap::new(),
+            shapes: definition.shapes,
             string32_labels: Vec::new(),
+            string_limits: definition.string_limits,
         };
         body.validate()?;
         Ok(body)
@@ -299,6 +306,8 @@ pub struct StArgumentBinding {
     pub move_position: i64,
     #[serde(default)]
     pub post_move_position: Option<i64>,
+    #[serde(default)]
+    pub string_capacity: Option<usize>,
     pub actual_operand: String,
     pub actual_source: ActualSource,
     pub move_types: Vec<String>,
