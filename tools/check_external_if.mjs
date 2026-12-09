@@ -8,6 +8,8 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
+// GNU tar cannot write or read ZIP; use libarchive's bsdtar outside Windows.
+const tar = process.platform === 'win32' ? 'tar' : 'bsdtar';
 
 const [host] = process.argv.slice(2);
 assert(host, 'node tools/check_external_if.mjs <gx3sim.exe>');
@@ -34,8 +36,8 @@ const status = (report, id) => report.findings.find(finding => finding.id === id
 async function addressingFixture(name = 'addressing', indexedOutput = false) {
   const precedingRow = '_guid/00000000-0000-0000-0000-000000000002';
   const staging = await mkdtemp(join(directory, 'addressing-'));
-  const members = execFileSync('tar', ['-tf', resolve(simple)], { encoding: 'utf8' }).trim().split(/\r?\n/);
-  execFileSync('tar', ['-xf', resolve(simple), '-C', staging]);
+  const members = execFileSync(tar, ['-tf', resolve(simple)], { encoding: 'utf8' }).trim().split(/\r?\n/);
+  execFileSync(tar, ['-xf', resolve(simple), '-C', staging]);
   const base = 'd{s=D:a=100:vt=nn}';
   const indexed = `M{b=${base}:m=d{s=Zs:a=2:vt=nn}}`;
   const wordBit = operand => `M{b=${operand}:m=c{s=Dots:v=10}}`;
@@ -74,7 +76,7 @@ async function addressingFixture(name = 'addressing', indexedOutput = false) {
     }
   }
   const zip = join(directory, `${name}.zip`);
-  execFileSync('tar', ['-a', '-cf', zip, '-C', staging, ...members]);
+  execFileSync(tar, ['-a', '-cf', zip, '-C', staging, ...members]);
   const project = join(directory, `${name}.gx3`);
   await copyFile(zip, project);
   return project;
@@ -82,8 +84,8 @@ async function addressingFixture(name = 'addressing', indexedOutput = false) {
 
 async function fbdTraceFixture() {
   const staging = await mkdtemp(join(directory, 'fbd-trace-'));
-  const members = execFileSync('tar', ['-tf', resolve(mixed)], { encoding: 'utf8' }).trim().split(/\r?\n/);
-  execFileSync('tar', ['-xf', resolve(mixed), '-C', staging]);
+  const members = execFileSync(tar, ['-tf', resolve(mixed)], { encoding: 'utf8' }).trim().split(/\r?\n/);
+  execFileSync(tar, ['-xf', resolve(mixed), '-C', staging]);
   const drawingMember = members.find(name => /_FBDDB\.db$/i.test(name));
   assert.ok(drawingMember);
   const milMember = members.find(name =>
@@ -135,7 +137,7 @@ async function fbdTraceFixture() {
   }
   assert.equal(inserted, 1);
   const zip = join(directory, 'fbd-trace.zip');
-  execFileSync('tar', ['-a', '-cf', zip, '-C', staging, ...members]);
+  execFileSync(tar, ['-a', '-cf', zip, '-C', staging, ...members]);
   const project = join(directory, 'fbd-trace.gx3');
   await copyFile(zip, project);
   return project;
@@ -144,8 +146,8 @@ async function fbdTraceFixture() {
 
 async function stTraceFixture(name, sourceIndex = 2) {
   const staging = await mkdtemp(join(directory, 'st-trace-'));
-  const members = execFileSync('tar', ['-tf', resolve(mixed)], { encoding: 'utf8' }).trim().split(/\r?\n/);
-  execFileSync('tar', ['-xf', resolve(mixed), '-C', staging]);
+  const members = execFileSync(tar, ['-tf', resolve(mixed)], { encoding: 'utf8' }).trim().split(/\r?\n/);
+  execFileSync(tar, ['-xf', resolve(mixed), '-C', staging]);
   const sourceMember = members.find(name => /_STDB\.db$/i.test(name));
   assert.ok(sourceMember);
   const milMember = members.find(name =>
@@ -179,7 +181,7 @@ async function stTraceFixture(name, sourceIndex = 2) {
   }
 
   const zip = join(directory, name + '.zip');
-  execFileSync('tar', ['-a', '-cf', zip, '-C', staging, ...members]);
+  execFileSync(tar, ['-a', '-cf', zip, '-C', staging, ...members]);
   const project = join(directory, name + '.gx3');
   await copyFile(zip, project);
   return project;

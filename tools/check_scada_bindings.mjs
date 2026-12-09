@@ -4,6 +4,8 @@ import { once } from 'node:events';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+// GNU tar cannot write or read ZIP; use libarchive's bsdtar outside Windows.
+const tar = process.platform === 'win32' ? 'tar' : 'bsdtar';
 
 const [hostArg] = process.argv.slice(2);
 assert(hostArg && process.argv.length === 3, 'node tools/check_scada_bindings.mjs <gx3sim.exe>');
@@ -66,7 +68,7 @@ async function synthetic(file, base, { pvKind = 6, capacityKWords = 32 } = {}) {
     db.close();
   }
   const zip = join(workspace, 'fixture.zip');
-  execFileSync('tar', ['-a', '-cf', zip, '-C', staging, ...membersInArchive]);
+  execFileSync(tar, ['-a', '-cf', zip, '-C', staging, ...membersInArchive]);
   await copyFile(zip, join(inputs, file));
   await rm(zip);
 }
