@@ -77,6 +77,7 @@ enum Action {
 struct Scheduled {
     program_name: Option<String>,
     block: BlockKey,
+    source_sheet: Option<gx3sim_ir::Key>,
     action: Action,
 }
 
@@ -369,6 +370,8 @@ impl Engine {
             };
             schedule.push(Scheduled {
                 block,
+                source_sheet: matches!(action, Action::St(_) | Action::Fbd { .. })
+                    .then(|| sheet.key.clone()),
                 action,
                 program_name: sheet.program_name.clone(),
             });
@@ -614,7 +617,7 @@ impl ProgramImage {
             }
             *skipped = None;
             if trace_addresses {
-                address_trace::enter_block(step.block);
+                address_trace::enter_block(step.block, step.source_sheet.as_ref());
             }
             match &step.action {
                 Action::Ld(index) => {

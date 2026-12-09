@@ -164,10 +164,24 @@ impl Circuits {
             let block = (row.program_position, row.block_position - 1);
             additional_blocks.entry(block).or_insert_with(|| json!({"program_position":block.0,
                 "block_position":block.1,"program_name":row.program_name,"block_name":row.block_name}));
-            blocks.entry(block).or_default().push(json!({
+            let mut descriptor = json!({
                 "id": id, "title": title, "language": language, "position": row.sheet_position,
                 "body_member": row.body_member, "read_error": content["read_error"],
-            }));
+            });
+            if content["read_error"].is_null() {
+                match row.language {
+                    Language::St if content["execution"]["key"].is_array() => {
+                        descriptor["execution_key"] = content["execution"]["key"].clone();
+                    }
+                    Language::Fbd => {
+                        if let Ok(key) = gx3sim_reader::mil_row_key(row) {
+                            descriptor["execution_key"] = json!(key);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            blocks.entry(block).or_default().push(descriptor);
             result.sheets.insert(id, content);
         }
         let callee_blocks = result.read_callee_sheets(archive, &ld, reader, ir);
