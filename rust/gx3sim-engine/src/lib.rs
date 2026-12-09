@@ -1,6 +1,8 @@
 //! Execution of supported LD, FBD and ST trials with scalar device memory.
 //! Each instruction is prepared once from the saved signature and model version.
 mod address_cells;
+mod address_trace;
+pub use address_trace::AddressTrace;
 pub mod audit;
 mod checkpoint;
 mod clock;
@@ -459,6 +461,11 @@ impl Engine {
         Ok(())
     }
 
+    /// Observe device address resolution using the normal scan execution.
+    pub fn scan_with_address_trace(&mut self) -> (Result<()>, AddressTrace) {
+        address_trace::collect(|| self.scan())
+    }
+
     pub fn operation_warnings(&self) -> &OperationWarnings {
         &self.state.memory.operation_warnings
     }
@@ -600,11 +607,15 @@ impl ProgramImage {
         range: Range<usize>,
         skipped: &mut Option<BlockKey>,
     ) -> Result<()> {
+        let trace_addresses = address_trace::active();
         for step in &self.schedule[range] {
             if *skipped == Some(step.block) {
                 continue;
             }
             *skipped = None;
+            if trace_addresses {
+                address_trace::enter_block(step.block);
+            }
             match &step.action {
                 Action::Ld(index) => {
                     let mode = state.memory.control.mode(step.program_name.as_ref());

@@ -1542,7 +1542,7 @@ fn compile_instruction(
             {
                 Op::Move(arg(0, false)?, arg(1, true)?)
             }
-            ("cl", "MOV", "", "a", [code @ ("Awa" | "Ast"), b]) if code == b => {
+            ("cl", "MOV", "", "a", [code @ ("Aba" | "Awa" | "Ast"), b]) if code == b => {
                 let shapes = aggregates.ok_or("aggregate_shape_unresolved")?;
                 let [source, target] = i.operands.as_slice() else {
                     return Err(unknown());

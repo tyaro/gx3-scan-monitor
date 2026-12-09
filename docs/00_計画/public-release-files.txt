@@ -51,6 +51,7 @@ rust/Cargo.toml
 rust/gx3sim-engine/Cargo.toml
 rust/gx3sim-engine/examples/replay_boundary.rs
 rust/gx3sim-engine/src/address_cells.rs
+rust/gx3sim-engine/src/address_trace.rs
 rust/gx3sim-engine/src/audit.rs
 rust/gx3sim-engine/src/checkpoint.rs
 rust/gx3sim-engine/src/clock.rs
@@ -132,6 +133,7 @@ rust/gx3sim-engine/src/st/case.rs
 rust/gx3sim-engine/src/st/for_loop.rs
 rust/gx3sim-engine/src/st/frame.rs
 rust/gx3sim-engine/src/st/native_fb.rs
+rust/gx3sim-engine/src/st/project_fb.rs
 rust/gx3sim-engine/src/st_expression.rs
 rust/gx3sim-engine/src/st_expression/strings.rs
 rust/gx3sim-engine/src/subroutine.rs
@@ -215,6 +217,7 @@ rust/gx3sim-reader/src/settings.rs
 rust/gx3sim-reader/src/sfc.rs
 rust/gx3sim-reader/src/st.rs
 rust/gx3sim-reader/src/st/call_frame.rs
+rust/gx3sim-reader/src/st/call_frame/project_fb.rs
 rust/gx3sim-reader/src/st/conditional.rs
 rust/gx3sim-reader/src/st/conditional/constructs.rs
 rust/gx3sim-reader/src/st/expression.rs
@@ -230,6 +233,9 @@ rust/gx3sim-reader/src/xml.rs
 rust/gx3sim-reader/tests/fixtures/first-scan-latch.zip
 rust/gx3sim/Cargo.toml
 rust/gx3sim/src/main.rs
+rust/gx3sim/src/external_if.rs
+rust/gx3sim/src/external_if/addressing.rs
+rust/gx3sim/src/external_if/fb_ports.rs
 rust/gx3sim/src/monitor.rs
 rust/gx3sim/src/monitor/checkpoint.rs
 rust/gx3sim/src/monitor/circuits.rs
@@ -250,11 +256,14 @@ rust/gx3sim/src/project_input.rs
 rust/gx3sim/src/slmp.rs
 rust/gx3sim/src/st_fb_transfer.rs
 rust/gx3sim/src/st_fb_transfer/api.rs
+rust/gx3sim/src/st_fb_transfer/scada.rs
 rust/private_inputs.rs
 samples/contact-coil.gx3
 tools/build_scan_monitor_mac.sh
 tools/build_scan_monitor_windows.ps1
 tools/check_public_sample.mjs
+tools/check_scada_bindings.mjs
+tools/check_external_if.mjs
 apps/scan-monitor/src/WatchList.svelte
 tools/check_portable_desktop.ps1
 rust/gx3sim-engine/src/plcopen.rs

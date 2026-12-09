@@ -65,6 +65,58 @@ pwsh -File tools/build_scan_monitor_windows.ps1
 
 短いSTをCLIでLD・FBDに変換し、同じ入力で試走できます。[使い方と合成サンプル](samples/st-diagrams/README.md)
 
+## SCADA向けの読取り割付を検証する
+
+配布ZIPの `gx3sim.exe` で、標準GX3と同じ版のFADBまたは展開済みの `TAGMAP.csv` を照合できます。SWM・2PIDHの割付、型、CPU設定のZR容量を確認し、すべて有効な場合に読取り専用タグをJSONで返します。REALは下位ワードから2ワードを使い、両方がZRの設定範囲に収まることを確認します。
+
+```powershell
+.\gx3sim.exe --st-fb rest .\validation 8765
+```
+
+RESTは `POST /api/v1/scada/validate-bindings` に `standard` と `tagmap` の2項目を送ります。JSONでは `validation/inputs` 内のファイル名を、multipartではファイルを指定します。応答の `status` が `ready` のとき、`scada_read.instruments` からタグを取得できます。`rejected` のときは `differences` または `scada_read` の診断を確認してください。
+
+MCPクライアントには `gx3sim.exe --st-fb mcp .\validation` を標準入出力のサーバーとして登録します。ツール `gx3_validate_scada_bindings` に同じ2項目をファイル名で指定します。
+
+### 一般設備の外部IFを照合する
+
+外部IF定義に信号ID、番地、型、PLCから見た方向を書きます。次の定義は付属の `samples/contact-coil.gx3` で試せます。
+
+```json
+{
+  "version": 1,
+  "signals": [
+    { "id": "fan.start", "address": "M0", "type": "bool", "direction": "to_plc" },
+    { "id": "fan.running", "address": "M1", "type": "bool", "direction": "from_plc" }
+  ]
+}
+```
+
+```powershell
+.\gx3sim.exe --check-external-if .\samples\contact-coil.gx3 .\interface.json
+```
+
+補助ツリーが必要なら末尾に対応する圧縮GX3を指定します。RESTでは `POST /api/v1/scada/validate-external-if`、MCPでは `gx3_validate_external_if` を使います。JSONの `standard`、`definition`、任意の `compressed` に、作業フォルダーの `inputs` 内のファイル名を指定します。
+
+型は `bool`、`int`、`dint`、`real` に対応します。LD・ST・FBDの対応する接点、コイル、代入、論理演算、加減乗算から直接番地の読み書きを照合します。結果にはLDの回路セル、ST・FBDは変換済み命令（MIL）の位置が入ります。呼び出されるFB・FUNの内部で見つかった使用箇所には `pou_id` が入り、`callable_pous` と `calls` から本体と呼出し元を確認できます。
+
+LD・ST・FBDのFB呼出しでは、変換済みの転送から仮引数と実引数を `calls[].ports` に出します。各転送には命令位置、宣言上の入出力区分、読み込み・書戻しの方向が入ります。ST本文と命令を照合できた呼出しには、引数名と本文中の実引数の範囲も入ります。同じFB実体を再利用しても、呼出し箇所ごとに確認できます。
+
+LD・FBDの1次元 `VAR_IN_OUT` 配列では、仮引数と実引数の宣言が一致すると、`ports[].array` に実引数ラベル、要素型、添字の下限・上限、要素数が入ります。配列要素の物理番地は別途割付の確認が必要です。
+
+LDのBOOLピンに結線された回路は `calls[].pin_networks` に出力します。入力・出力・ENを分け、接点の極性、直列・並列の結合、コイル、実番地と回路セルを確認できます。
+
+`D100.A` のような固定ワードビットは、同じビットの読み書きを照合できます。対応命令の `D100Z2` などの間接参照は `indirect_uses` に読み書きの位置、基準番地、インデックスレジスタを出力します。インデックスやポインタの値で変わる実効番地は判定保留になります。
+
+ローカル試走で `--trace-addresses` を指定すると、各スキャンで実際に解決したデバイス番地を1行ずつJSONで出力します。Zレジスタの値、読み書きの区分、実効番地、実行中のブロックを確認できます。解決結果はそのスキャンの観測値として扱います。1スキャンの記録は4,096件までで、超えた件数は `omitted` に入ります。
+
+SCAN-MONITORでは試走を一時停止し、**スキャン履歴** の **実効番地を記録して1回送り** を押します。選んだ1スキャンで解決した番地とZレジスタの値を表示し、次のスキャンに進むと表示をクリアします。
+
+```powershell
+.\gx3sim.exe trial.gx3 --trace-addresses --scans 2 --scan-ms 10 --set Z2=-1 --set-at 0.01:Z2=2
+```
+
+`from_plc` として確認できた信号は `read_only_tags` に出力します。予備や保守用途は `maintenance: true` を指定します。未対応命令、配列の物理番地、間接番地などに使用箇所があり得る信号は判定保留になります。この照合は静的な回路調査です。実際のスキャンでの通過、CPU・ユニット容量、Hubへの登録は別途確認してください。
+
 ## 配布用ZIPの作成
 
 GitHubの [Actions → Windows CI](https://github.com/tyaro/gx3-scan-monitor/actions/workflows/windows.yml) で **Run workflow** を実行します。成功した実行の **Artifacts → scan-monitor-windows-x64** に配布用ZIPとSHA-256ファイルが入ります。 `v<バージョン>` タグをプッシュした場合も同じビルドが走り、タグとデスクトップ版のバージョンを照合します。

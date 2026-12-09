@@ -174,6 +174,7 @@ pub fn readback(
         &symbols,
         &mut crate::fbd::Section::default(),
         &mut crate::ld::Conversion::default(),
+        None,
     )?;
     Ok(Readback {
         cpu: "R08ENCPU",

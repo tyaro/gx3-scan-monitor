@@ -1,5 +1,6 @@
 //! Shared implementation for the SCAN-MONITOR, REST and MCP entry points.
 pub(crate) mod api;
+pub(crate) mod scada;
 
 use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, DeviceWrite, ScanRunner};
 use gx3sim_reader::st_fb_transfer as reader;
@@ -94,17 +95,28 @@ impl Service {
         Ok(result)
     }
 
-    fn input(&self, value: &Value) -> Result<PathBuf> {
+    fn input(&self, value: &Value, extensions: &[&str]) -> Result<PathBuf> {
         let name = value
             .as_str()
             .filter(|name| {
-                name.to_ascii_lowercase().ends_with(".gx3")
-                    && name.len() <= 255
+                Path::new(name).extension().is_some_and(|extension| {
+                    extensions
+                        .iter()
+                        .any(|ext| extension.eq_ignore_ascii_case(ext))
+                }) && name.len() <= 255
                     && !name
                         .chars()
                         .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
             })
-            .ok_or((400, "inputs 内のGX3のファイル名を指定してください".into()))?;
+            .ok_or_else(|| {
+                (
+                    400,
+                    format!(
+                        "inputs 内のファイル名を指定してください ({})",
+                        extensions.join(", ")
+                    ),
+                )
+            })?;
         let path = self.root.join("inputs").join(name);
         let resolved = path
             .canonicalize()
@@ -120,7 +132,7 @@ impl Service {
         {
             return Err((400, "inputs の外は参照できません".into()));
         }
-        Ok(path)
+        Ok(resolved)
     }
 
     fn call(&self, operation: &str, arguments: Value) -> Result<Value> {
@@ -134,11 +146,9 @@ impl Service {
                     && args.contains_key("standard")
                     && args.contains_key("compressed") =>
             {
-                let standard = self.input(&args["standard"])?;
-                let compressed = self.input(&args["compressed"])?;
-                if standard.canonicalize().map_err(internal)?
-                    == compressed.canonicalize().map_err(internal)?
-                {
+                let standard = self.input(&args["standard"], &["gx3"])?;
+                let compressed = self.input(&args["compressed"], &["gx3"])?;
+                if standard == compressed {
                     return Err((
                         400,
                         "標準GX3と圧縮GX3には別のファイルを指定してください".into(),
@@ -155,6 +165,28 @@ impl Service {
                     files.push(target);
                 }
                 self.call_pair(operation, &files[0], &files[1])
+            }
+            "validate_scada_bindings"
+                if args.len() == 2
+                    && args.contains_key("standard")
+                    && args.contains_key("tagmap") =>
+            {
+                let standard = self.input(&args["standard"], &["gx3"])?;
+                let tagmap = self.input(&args["tagmap"], &["fadb", "csv"])?;
+                scada::validate(&standard, &tagmap)
+            }
+            "validate_external_if"
+                if args.contains_key("standard")
+                    && args.contains_key("definition")
+                    && args.keys().all(|key| matches!(key.as_str(), "standard" | "definition" | "compressed")) =>
+            {
+                let standard = self.input(&args["standard"], &["gx3"])?;
+                let definition = self.input(&args["definition"], &["json"])?;
+                let tree = args.get("compressed")
+                    .map(|value| self.input(value, &["gx3"]))
+                    .transpose()?;
+                crate::external_if::check(&standard, &definition, tree.as_deref())
+                    .map_err(|message| (422, message))
             }
             _ => Err((400, "操作または引数が不正です".into())),
         }

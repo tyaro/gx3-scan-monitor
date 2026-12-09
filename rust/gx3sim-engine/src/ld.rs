@@ -236,8 +236,9 @@ enum Op {
     FileRegisterBlock(Arg, String, bool),
     Call(Call),
     Grid(Box<Row>),
+    InvokeWhenPowered(Box<Row>),
     CopyPort(Arg, Arg),
-    CopyStructurePort(AggregateMove),
+    CopyAggregatePort(AggregateMove),
     Invoke(Body),
     Function(Box<FunctionBody>, Box<Row>),
     Jump(JumpTarget),
@@ -389,7 +390,7 @@ impl Step {
                 .as_ref()
                 .and_then(|fbd| fbd.aggregates.as_ref())
                 .ok_or("aggregate_shape_unresolved")?;
-            Op::CopyStructurePort(AggregateMove::compile(from, to, "Ast", shapes)?)
+            Op::CopyAggregatePort(AggregateMove::compile_ld(from, to, shapes)?)
         } else {
             Op::CopyPort(
                 Arg::for_ld(from, code, false, &doc.labels)?,
@@ -402,6 +403,15 @@ impl Step {
             clear_edge: false,
             cell,
         })
+    }
+
+    pub fn invoke_when_powered(row: Row) -> Self {
+        Self {
+            op: Op::InvokeWhenPowered(Box::new(row)),
+            edge: 0,
+            clear_edge: false,
+            cell: "FB".into(),
+        }
     }
 
     pub fn invoke(body: Body) -> Self {
@@ -1967,8 +1977,9 @@ impl Row {
             }
             match &step.op {
                 Op::Grid(_)
+                | Op::InvokeWhenPowered(_)
                 | Op::CopyPort(..)
-                | Op::CopyStructurePort(_)
+                | Op::CopyAggregatePort(_)
                 | Op::Invoke(_)
                 | Op::Function(..) => {
                     return Err(format!("nonexecution_fb_unresolved: {}", self.key.1))
@@ -2042,8 +2053,9 @@ impl Row {
                     && matches!(
                         &step.op,
                         Op::Grid(_)
+                            | Op::InvokeWhenPowered(_)
                             | Op::CopyPort(..)
-                            | Op::CopyStructurePort(_)
+                            | Op::CopyAggregatePort(_)
                             | Op::Invoke(_)
                             | Op::Function(..)
                     )
@@ -2306,8 +2318,18 @@ impl Row {
                             return Err("control_flow_in_fb_grid".into());
                         }
                     }
+                    Op::InvokeWhenPowered(row) => {
+                        if rail.get()?
+                            && !matches!(
+                                row.resume(mem, edges, &mut RowState::default())?,
+                                RowFlow::Next
+                            )
+                        {
+                            return Err("control_flow_in_enabled_fb_call".into());
+                        }
+                    }
                     Op::CopyPort(source, dest) => mem.transfer(source, dest)?,
-                    Op::CopyStructurePort(transfer) => transfer.run(mem)?,
+                    Op::CopyAggregatePort(transfer) => transfer.run(mem)?,
                     Op::Invoke(body) => body.run(mem, edges)?,
                     Op::Function(body, outputs) => mem.with_function_scope(|mem| {
                         let site = crate::fc_trace::requested()

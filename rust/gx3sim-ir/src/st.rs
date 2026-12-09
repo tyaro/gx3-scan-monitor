@@ -297,6 +297,8 @@ pub struct StArgumentBinding {
     pub formal_name: String,
     pub formal_class: String,
     pub move_position: i64,
+    #[serde(default)]
+    pub post_move_position: Option<i64>,
     pub actual_operand: String,
     pub actual_source: ActualSource,
     pub move_types: Vec<String>,

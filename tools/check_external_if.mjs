@@ -1,0 +1,302 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DatabaseSync } from 'node:sqlite';
+
+const [host] = process.argv.slice(2);
+assert(host, 'node tools/check_external_if.mjs <gx3sim.exe>');
+const directory = await mkdtemp(join(tmpdir(), 'gx3-external-if-'));
+const definition = join(directory, 'interface.json');
+const simple = 'samples/contact-coil.gx3';
+const mixed = 'samples/st-diagrams/permit/converted.gx3';
+const companion = 'samples/st-diagrams/companion.gx3';
+
+async function check(project, signals, exitCode = 0, tree) {
+  await writeFile(definition, JSON.stringify({ version: 1, signals }));
+  const args = ['--check-external-if', project, definition];
+  if (tree) args.push(tree);
+  const result = spawnSync(resolve(host), args, { encoding: 'utf8', timeout: 30000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, exitCode, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+const input = { id: 'fan.start', address: 'm000', type: 'bool', direction: 'to_plc' };
+const answer = { id: 'fan.running', address: 'M1', type: 'bool', direction: 'from_plc' };
+const status = (report, id) => report.findings.find(finding => finding.id === id).status;
+
+async function addressingFixture(name = 'addressing', indexedOutput = false) {
+  const staging = await mkdtemp(join(directory, 'addressing-'));
+  const members = execFileSync('tar', ['-tf', resolve(simple)], { encoding: 'utf8' }).trim().split(/\r?\n/);
+  execFileSync('tar', ['-xf', resolve(simple), '-C', staging]);
+  const base = 'd{s=D:a=100:vt=nn}';
+  const indexed = `M{b=${base}:m=d{s=Zs:a=2:vt=nn}}`;
+  const wordBit = operand => `M{b=${operand}:m=c{s=Dots:v=10}}`;
+  for (const [suffix, table] of [['LDDB', 'LadderBlocks'], ['MILDB', 'MIL']]) {
+    const member = members.find(name => name.endsWith(`_${suffix}.db`));
+    assert(member);
+    const db = new DatabaseSync(join(staging, member));
+    try {
+      const [{ data }] = db.prepare(`SELECT data FROM ${table}`).all();
+      const output = indexedOutput
+        ? 'M{b=M{b=d{s=D:a=200:vt=nn}:m=d{s=Zs:a=2:vt=nn}}:m=c{s=Dots:v=3}}'
+        : wordBit(base);
+      const modified = data.replace('d{s=M:a=0:vt=nn}', wordBit(indexed))
+        .replace('d{s=M:a=1:vt=nn}', output);
+      assert.notEqual(modified, data);
+      assert.equal(db.prepare(`UPDATE ${table} SET data = ? WHERE data = ?`).run(modified, data).changes, 1);
+    } finally {
+      db.close();
+    }
+  }
+  const zip = join(directory, `${name}.zip`);
+  execFileSync('tar', ['-a', '-cf', zip, '-C', staging, ...members]);
+  const project = join(directory, `${name}.gx3`);
+  await copyFile(zip, project);
+  return project;
+}
+
+async function checkMonitorTrace(project, expected) {
+  const child = spawn(resolve(host), [
+    '--monitor', project, '--scan-ms', '10', '--set', 'Z2=-1', '--set-at', '0.01:Z2=2',
+  ], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
+  const exited = once(child, 'close');
+  const lines = createInterface({ input: child.stdout });
+  const startup = (async () => {
+    for await (const line of lines) {
+      const match = /^SCAN-monitor (http:\/\/127\.0\.0\.1:\d+)$/.exec(line);
+      if (match) return match[1];
+    }
+    throw new Error('SCAN-MONITOR exited before startup');
+  })();
+  try {
+    const origin = await Promise.race([startup, delay(20_000, undefined, { ref: false }).then(() => {
+      throw new Error('SCAN-MONITOR startup timed out');
+    })]);
+    const runPath = '/api/v1/runs/1';
+    const post = (path, body) => fetch(origin + path, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(5000),
+    });
+    let run;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      run = await (await fetch(origin + runPath, { signal: AbortSignal.timeout(5000) })).json();
+      if (run.state === 'paused' || run.diagnostic) break;
+      await delay(100);
+    }
+    assert.equal(run.state, 'paused', run.diagnostic);
+    const command = (action, options) => post(runPath + '/commands', {
+      generation: run.generation, expected_cursor: run.cursor, op_id: randomUUID(), action, ...options,
+    });
+    for (const [action, options] of [['run', {}], ['step', { trace_fc: '0' }]]) {
+      const rejected = await command(action, { trace_addresses: true, ...options });
+      assert.equal(rejected.ok, false);
+      assert.match(await rejected.text(), /実効番地の記録は単独で1回送り/);
+    }
+    for (const [end, trace] of expected.entries()) {
+      const response = await command('step', { trace_addresses: true });
+      assert.equal(response.status, 200);
+      run = await response.json();
+      assert.equal(run.state, 'paused');
+      assert.equal(run.end, end);
+      assert.equal(run.frame.virtual_time_ns, end * 10_000_000);
+      assert.deepEqual(run.address_trace, trace);
+    }
+    const ordinary = await command('step');
+    assert.equal(ordinary.status, 200);
+    run = await ordinary.json();
+    assert.equal(run.end, expected.length);
+    assert.equal(Object.hasOwn(run, 'address_trace'), false);
+    assert.equal((await post('/api/v1/shutdown', {})).status, 204);
+    const [code] = await exited;
+    assert.equal(code, 0);
+  } finally {
+    lines.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  }
+}
+
+let server;
+try {
+  const signals = [input, answer, { ...answer, id: 'maintenance', address: 'M90', maintenance: true }];
+  const ready = await check(simple, signals);
+  assert.equal(ready.status, 'ready');
+  assert.deepEqual(ready, await check(simple, signals));
+  assert.deepEqual(ready.coverage.limitations, []);
+  assert.deepEqual(ready.read_only_tags, [
+    { signalId: 'fan.running', address: 'M1', dataType: 'bit', writable: false },
+  ]);
+  assert.equal(ready.findings[0].address, 'M0');
+  assert.equal(ready.findings[0].uses[0].access, 'read');
+  assert.equal(ready.findings[1].uses[0].access, 'write');
+  assert.equal(status(ready, 'maintenance'), 'maintenance');
+
+  const invalid = await check(simple, [
+    answer, { ...answer, id: 'orphan', address: 'M90' },
+    { ...answer, id: 'reversed', address: 'M0' },
+    { ...answer, id: 'wrong-type', type: 'real' },
+    { ...answer, id: 'overflow', address: 'D4294967295', type: 'real' },
+    { ...answer, id: 'indirect', address: 'D0Z0', type: 'int' },
+  ], 1);
+  assert.equal(invalid.read_only_tags, null);
+  assert.equal(status(invalid, 'orphan'), 'orphan_candidate');
+  assert.equal(status(invalid, 'reversed'), 'direction_conflict');
+  assert.equal(status(invalid, 'wrong-type'), 'type_conflict');
+  assert.equal(status(invalid, 'overflow'), 'invalid_range');
+  assert.equal(status(invalid, 'indirect'), 'unresolved_address');
+
+  const addressed = await addressingFixture();
+  const fixedBit = { ...answer, id: 'fixed', address: 'D100.A' };
+  const indexedSignals = [fixedBit, { ...input, id: 'indexed', address: 'D100.AZ2' }];
+  const fixed = await check(addressed, [fixedBit]);
+  assert.deepEqual(fixed.read_only_tags, [
+    { signalId: 'fixed', address: 'D100.A', dataType: 'bit', writable: false },
+  ]);
+  assert.equal(fixed.indirect_uses.length, 1);
+  assert.deepEqual(fixed.indirect_uses[0].addressing, {
+    kind: 'indexed_word_bit', base: 'D100.A', index: 'Z2',
+  });
+  assert.equal(fixed.indirect_uses[0].access, 'read');
+  const indexed = await check(addressed, indexedSignals, 1);
+  assert.equal(status(indexed, 'indexed'), 'unresolved_address');
+  assert.equal(indexed.read_only_tags, null);
+
+  const tracedProject = await addressingFixture('address-trace', true);
+  const traceResult = execFileSync(resolve(host), [
+    tracedProject, '--trace-addresses', '--scans', '2', '--scan-ms', '10',
+    '--set', 'Z2=-1', '--set-at', '0.01:Z2=2',
+  ], { encoding: 'utf8', timeout: 30000 });
+  const traces = traceResult.trim().split(/\r?\n/).map(line => JSON.parse(line));
+  assert.deepEqual(traces.map(scan => [scan.scan, scan.virtual_ms, scan.status, scan.trace.omitted]), [
+    [1, 10, 'completed', 0], [2, 20, 'completed', 0],
+  ]);
+  assert.deepEqual(traces.map(scan => scan.trace.events.map(event =>
+    [event.access, event.index_register, event.index_value, event.effective_address]
+  )), [
+    [['read', 2, -1, 'D99.A'], ['write', 2, -1, 'D199.3']],
+    [['read', 2, 2, 'D102.A'], ['write', 2, 2, 'D202.3']],
+  ]);
+
+  await checkMonitorTrace(tracedProject, traces.map(({ trace }) => trace));
+
+  const analog = { ...answer, id: 'fan.frequency', address: 'D121', type: 'int' };
+  const mixedSignals = [
+    analog,
+    { ...answer, id: 'st.frequency', address: 'D110', type: 'int' },
+    { ...answer, id: 'fbd.running', address: 'M130' },
+    { ...input, id: 'common.start', address: 'M100' },
+  ];
+  const mixedReady = await check(mixed, mixedSignals, 0, companion);
+  assert.equal(mixedReady.coverage.st_sheets, 1);
+  assert.equal(mixedReady.coverage.fbd_sheets, 1);
+  assert.deepEqual(mixedReady.callable_pous, []);
+  assert.deepEqual(mixedReady.calls, []);
+  assert(mixedReady.coverage.limitations.includes('unresolved_project_calls'));
+  assert.equal(mixedReady.findings[0].uses[0].block, 'LadderTrial');
+  for (const [index, language, block, position] of [
+    [1, 'ST', 'SourceTrial', 5],
+    [2, 'FBD', 'FunctionTrial', 19],
+  ]) {
+    const write = mixedReady.findings[index].uses.find(use => use.access === 'write');
+    assert.deepEqual([write.language, write.block, write.mil_position], [language, block, position]);
+  }
+  const common = mixedReady.findings[3].uses;
+  assert.deepEqual([...new Set(common.map(use => use.language))].sort(), ['FBD', 'LD', 'ST']);
+  assert(common.every(use => use.access === 'read'));
+  assert.deepEqual(mixedReady.read_only_tags, [
+    { signalId: 'fan.frequency', address: 'D121', dataType: 'i16', writable: false },
+    { signalId: 'st.frequency', address: 'D110', dataType: 'i16', writable: false },
+    { signalId: 'fbd.running', address: 'M130', dataType: 'bit', writable: false },
+  ]);
+  const pendingSignals = [...mixedSignals, { ...answer, id: 'pending', address: 'M90' }];
+  const pending = await check(mixed, pendingSignals, 1, companion);
+  assert.equal(status(pending, 'pending'), 'unresolved');
+  console.log('Equipment IF: read/write evidence, read-only tags, and unresolved call coverage');
+
+  const inputs = join(directory, 'inputs');
+  await mkdir(inputs);
+  await Promise.all([
+    copyFile(simple, join(inputs, 'simple.gx3')),
+    copyFile(addressed, join(inputs, 'addressing.gx3')),
+    copyFile(mixed, join(inputs, 'mixed.gx3')),
+    copyFile(companion, join(inputs, 'tree.gx3')),
+    writeFile(join(inputs, 'ready.json'), JSON.stringify({ version: 1, signals })),
+    writeFile(join(inputs, 'addressing.json'), JSON.stringify({ version: 1, signals: indexedSignals })),
+    writeFile(join(inputs, 'mixed-ready.json'), JSON.stringify({ version: 1, signals: mixedSignals })),
+    writeFile(join(inputs, 'pending.json'), JSON.stringify({ version: 1, signals: pendingSignals })),
+  ]);
+  server = spawn(resolve(host), ['--st-fb', 'rest', directory, '0'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const port = await new Promise((ready, reject) => {
+    let text = '';
+    const timer = setTimeout(() => reject(new Error(`REST startup: ${text}`)), 15000);
+    server.once('error', error => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    server.once('exit', code => {
+      clearTimeout(timer);
+      reject(new Error(`REST exited ${code}: ${text}`));
+    });
+    server.stderr.on('data', chunk => {
+      text += chunk;
+      const match = text.match(/http:\/\/127\.0\.0\.1:(\d+)\//);
+      if (match) {
+        clearTimeout(timer);
+        ready(match[1]);
+      }
+    });
+  });
+  const requests = [
+    { standard: 'simple.gx3', definition: 'ready.json' },
+    { standard: 'addressing.gx3', definition: 'addressing.json' },
+    { standard: 'mixed.gx3', definition: 'mixed-ready.json', compressed: 'tree.gx3' },
+    { standard: 'mixed.gx3', definition: 'pending.json', compressed: 'tree.gx3' },
+  ];
+  const expected = [ready, indexed, mixedReady, pending];
+  for (const [index, request] of requests.entries()) {
+    const reply = await fetch(`http://127.0.0.1:${port}/api/v1/scada/validate-external-if`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+      signal: AbortSignal.timeout(30000),
+    });
+    assert.equal(reply.status, 200);
+    assert.deepEqual(await reply.json(), expected[index]);
+  }
+  const commands = [
+    { id: 1, method: 'tools/list' },
+    ...requests.map((arguments_, index) => ({
+      id: index + 2, method: 'tools/call',
+      params: { name: 'gx3_validate_external_if', arguments: arguments_ },
+    })),
+  ];
+  const replies = execFileSync(resolve(host), ['--st-fb', 'mcp', directory], {
+    input: commands.map(command => JSON.stringify({ jsonrpc: '2.0', ...command })).join('\n') + '\n',
+    encoding: 'utf8',
+    timeout: 30000,
+  }).trim().split(/\r?\n/).map(line => JSON.parse(line));
+  const tool = replies[0].result.tools.find(item => item.name === 'gx3_validate_external_if');
+  assert.deepEqual(tool.inputSchema.required, ['standard', 'definition']);
+  assert.equal(tool.inputSchema.properties.compressed.type, 'string');
+  for (const [index, reply] of replies.slice(1).entries()) {
+    assert.equal(reply.result.isError, expected[index].status === 'rejected');
+    assert.deepEqual(reply.result.structuredContent, expected[index]);
+  }
+  console.log('Equipment IF: CLI, REST and MCP reports match for accepted and unresolved definitions');
+} finally {
+  if (server?.pid && server.exitCode === null && server.signalCode === null) {
+    const exit = once(server, 'exit');
+    server.kill();
+    await exit;
+  }
+  await rm(directory, { recursive: true });
+}

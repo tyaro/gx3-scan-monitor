@@ -1,0 +1,980 @@
+//! Read-only validation of an explicitly declared equipment interface.
+mod addressing;
+mod fb_ports;
+
+use gx3sim_ir::{Instruction, ModelBinding, TrialIr};
+use gx3sim_reader::{device, project::Language, MilEntry, Options, SheetMil};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Definition {
+    version: u32,
+    signals: Vec<Signal>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Signal {
+    id: String,
+    address: String,
+    #[serde(rename = "type")]
+    kind: Kind,
+    direction: Direction,
+    #[serde(default)]
+    maintenance: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Bool,
+    Int,
+    Dint,
+    Real,
+}
+
+impl Kind {
+    fn from_mil(code: &str) -> Option<Self> {
+        match code {
+            "Abl" => Some(Self::Bool),
+            "A16s" => Some(Self::Int),
+            "A32s" => Some(Self::Dint),
+            "Ar32" => Some(Self::Real),
+            _ => None,
+        }
+    }
+
+    fn words(self) -> u32 {
+        if matches!(self, Self::Dint | Self::Real) {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn hub_type(self) -> &'static str {
+        match self {
+            Self::Bool => "bit",
+            Self::Int => "i16",
+            Self::Dint => "i32",
+            Self::Real => "f32",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Direction {
+    FromPlc,
+    ToPlc,
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Access {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Location<'a> {
+    sheet: &'a gx3sim_ir::Key,
+    program: Option<&'a str>,
+    block: Option<&'a str>,
+    language: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pou_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cell: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mil_position: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct Site<'a> {
+    #[serde(flatten)]
+    location: Location<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fb_port: Option<PortRef<'a>>,
+    operation: &'a str,
+    operand: &'a str,
+    mil_type: &'a str,
+    access: Access,
+}
+
+#[derive(Serialize)]
+struct PortRef<'a> {
+    instance: &'a str,
+    formal: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct Use<'a> {
+    #[serde(flatten)]
+    site: Site<'a>,
+    start: u32,
+    end: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    word_bit: Option<u8>,
+}
+
+#[derive(Serialize)]
+struct IndirectUse<'a> {
+    #[serde(flatten)]
+    site: Site<'a>,
+    addressing: addressing::Indirect,
+}
+
+fn operand_words(code: &str) -> Option<u32> {
+    match code {
+        "Abl" | "A16" | "A16s" | "A16u" => Some(1),
+        "A32" | "A32s" | "Ar32" => Some(2),
+        _ => None,
+    }
+}
+
+fn operand_access(instruction: &Instruction) -> Option<&'static [Access]> {
+    use Access::{Read, Write};
+    let ModelBinding::Bound { name, .. } = &instruction.model else {
+        return None;
+    };
+    match (
+        name.as_str(),
+        instruction.operation.as_str(),
+        instruction.operands.len(),
+    ) {
+        ("contact", "A", 1) | ("negated_contact", "B", 1) => Some(&[Read]),
+        ("coil", "OUT", 1) | (_, "SET" | "RST", 1)
+            if instruction.operands[0].type_code == "Abl" =>
+        {
+            Some(&[Write])
+        }
+        ("transfer", "MOV", 2) => Some(&[Read, Write]),
+        ("arithmetic", "AddOpe" | "SubOpe" | "MulOpe", 3) => Some(&[Read, Read, Write]),
+        _ => None,
+    }
+}
+
+fn mixed_access(kind: &str, operation: &str, types: &[String]) -> Option<&'static [Access]> {
+    use Access::{Read, Write};
+    match (kind, operation, types) {
+        ("lct", "A" | "B", [bit]) if bit == "Abl" => Some(&[Read]),
+        ("cl", "OUT" | "SET" | "RST", [bit]) if bit == "Abl" => Some(&[Write]),
+        ("cl", "MOV" | "BitNotOp", [source, target])
+        | ("m", "StNotOp" | "StNegOp", [source, target])
+            if source == target =>
+        {
+            Some(&[Read, Write])
+        }
+        ("cl", "BitAndOp" | "BitOrOp" | "BitXorOp", [a, b, output])
+        | (
+            "m",
+            "StAddOp" | "StSubOp" | "StMulOp" | "AddOpe" | "SubOpe" | "MulOpe",
+            [a, b, output],
+        ) if a == b && a == output => Some(&[Read, Read, Write]),
+        ("cl", "END" | "RET" | "NOP", []) => Some(&[]),
+        _ => None,
+    }
+}
+
+fn raw_device(operand: &str) -> Option<(&str, u32)> {
+    let mut fields = operand.strip_prefix("d{s=")?.strip_suffix('}')?.split(':');
+    let area = fields.next()?;
+    let start = fields.next()?.strip_prefix("a=")?.parse::<u32>().ok()?;
+    // The typed view can carry a display label before its vt field. Direct
+    // devices have no index or member nodes.
+    let view = match (fields.next()?, fields.next(), fields.next()) {
+        (view, None, None) => view,
+        (text, Some(view), None) if text.starts_with("t=") => view,
+        _ => return None,
+    };
+    if !matches!(view, "vt=nn" | "vt=d" | "vt=ud" | "vt=r" | "vt=u") {
+        return None;
+    }
+    if device::parse(&format!("{area}0"))?.area != area {
+        return None;
+    }
+    Some((area, start))
+}
+
+#[derive(Default)]
+struct UseIndex<'a> {
+    fixed: BTreeMap<(String, u32), Vec<Use<'a>>>,
+    indirect: Vec<IndirectUse<'a>>,
+}
+
+fn device_operand<'a>(ir: &'a TrialIr, operand: &'a str) -> Option<(&'a str, u32)> {
+    device::parse(operand)
+        .map(|device| (device.area, device.address))
+        .or_else(|| raw_device(operand))
+        .or_else(|| {
+            ir.label_device_aliases
+                .get(operand)
+                .map(|(area, start)| (area.as_str(), *start))
+        })
+}
+
+fn operand_target<'a>(ir: &'a TrialIr, operand: &'a str) -> Option<addressing::Address<'a>> {
+    addressing::written(operand)
+        .or_else(|| addressing::mil_word_bit(operand))
+        .or_else(|| {
+            let (area, start) = device_operand(ir, operand)?;
+            Some(addressing::Address {
+                area,
+                start,
+                word_bit: None,
+            })
+        })
+}
+
+fn record<'a>(ir: &TrialIr, uses: &mut UseIndex<'a>, usage: Site<'a>) -> bool {
+    if usage.operand.starts_with("c{") || usage.operand.starts_with("tl{id=_iid/") {
+        return true;
+    }
+    let Some(target) = operand_target(ir, usage.operand) else {
+        if let Some(addressing) = addressing::indirect(usage.operand) {
+            uses.indirect.push(IndirectUse {
+                site: usage,
+                addressing,
+            });
+        }
+        return false;
+    };
+    let addressing::Address {
+        area,
+        start,
+        word_bit,
+    } = target;
+    if word_bit.is_some() && usage.mil_type != "Abl" {
+        return false;
+    }
+    let Some(end) = operand_words(usage.mil_type).and_then(|words| start.checked_add(words - 1))
+    else {
+        return false;
+    };
+    uses.fixed
+        .entry((area.to_owned(), start))
+        .or_default()
+        .push(Use {
+            site: usage,
+            start,
+            end,
+            word_bit,
+        });
+    true
+}
+
+fn record_ports<'a>(
+    ir: &TrialIr,
+    uses: &mut UseIndex<'a>,
+    location: Location<'a>,
+    instance: &'a str,
+    ports: &[fb_ports::Transfer<'a>],
+) -> bool {
+    let mut all_resolved = true;
+    for port in ports {
+        if port.array.is_some() {
+            // A proved array transfer identifies the label, not a physical
+            // allocation. Never treat the array's first element as a scalar.
+            all_resolved = false;
+            continue;
+        }
+        let resolved = record(
+            ir,
+            uses,
+            Site {
+                location: Location {
+                    mil_position: Some(port.position),
+                    ..location
+                },
+                fb_port: Some(PortRef {
+                    instance,
+                    formal: port.formal,
+                    role: None,
+                }),
+                operation: "MOV",
+                operand: port.actual,
+                mil_type: port.mil_type,
+                access: port.access,
+            },
+        );
+        all_resolved &= resolved && !port.actual.starts_with("tl{id=_iid/");
+    }
+    all_resolved
+}
+
+fn record_networks<'a>(
+    ir: &TrialIr,
+    uses: &mut UseIndex<'a>,
+    location: Location<'a>,
+    instance: &'a str,
+    networks: &[fb_ports::PinNetwork<'a>],
+) -> bool {
+    let mut all_resolved = true;
+    for network in networks {
+        for step in network.steps.iter().filter(|step| !step.pin_endpoint) {
+            if let (Some(operand), Some(access)) = (step.operand, step.access) {
+                all_resolved &= record(
+                    ir,
+                    uses,
+                    Site {
+                        location: Location {
+                            cell: Some(step.cell),
+                            ..location
+                        },
+                        fb_port: Some(PortRef {
+                            instance,
+                            formal: network.formal,
+                            role: Some(network.role),
+                        }),
+                        operation: step.operation,
+                        operand,
+                        mil_type: "Abl",
+                        access,
+                    },
+                );
+            }
+        }
+    }
+    all_resolved
+}
+
+fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result<Value, String> {
+    if definition.version != 1 || definition.signals.is_empty() || definition.signals.len() > 2048 {
+        return Err("外部IF定義は version 1 で、信号数は1～2048件を指定してください".into());
+    }
+    let mut incomplete = BTreeSet::new();
+    if ir.rows.is_empty() && compiled.is_empty() {
+        incomplete.insert("no_supported_sheets");
+    }
+    let mut uses = UseIndex::default();
+    let sheets = ir
+        .plan
+        .sheets
+        .iter()
+        .map(|sheet| (&sheet.key, sheet))
+        .collect::<BTreeMap<_, _>>();
+    let sheet_owners = compiled
+        .iter()
+        .filter_map(|body| Some((&body.key, body.owner.as_ref()?)))
+        .collect::<BTreeMap<_, _>>();
+    let owners = sheet_owners
+        .values()
+        .map(|owner| (owner.id.as_str(), *owner))
+        .collect::<BTreeMap<_, _>>();
+    let fb_ids = owners
+        .values()
+        .filter(|owner| owner.is_fb)
+        .map(|owner| (owner.name.to_ascii_uppercase(), owner.id.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    let mut calls = Vec::new();
+    if ir
+        .plan
+        .sheets
+        .iter()
+        .any(|sheet| !matches!(sheet.language.as_str(), "LD" | "ST" | "FBD"))
+        || ir.sfc.is_some()
+    {
+        incomplete.insert("unsupported_languages");
+    }
+    if !ir.plan.not_run.is_empty()
+        || !ir.plan.skipped_programs.is_empty()
+        || ir.plan.other_languages.values().any(|count| *count != 0)
+    {
+        incomplete.insert("unanalysed_programs");
+    }
+    for row in &ir.rows {
+        let sheet = sheets.get(&row.key);
+        let owner = sheet_owners.get(&row.key);
+        let program = sheet.and_then(|entry| entry.program_name.as_deref());
+        let block = owner
+            .map(|owner| owner.name.as_str())
+            .or_else(|| sheet.and_then(|entry| entry.block_name.as_deref()));
+        let caller_pou_id = owner.map(|owner| owner.id.as_str());
+        let location = Location {
+            sheet: &row.key,
+            program,
+            block,
+            language: "LD",
+            pou_id: caller_pou_id,
+            cell: None,
+            mil_position: None,
+        };
+        if row.stop.is_some() {
+            incomplete.insert("unanalysed_ld_rows");
+        }
+        if let Some(call) = &row.call {
+            let callee = match (call.kind.as_str(), call.target_status.as_str()) {
+                ("FB", "fb_instance_equal") => {
+                    fb_ids.get(&call.type_name.to_ascii_uppercase()).copied()
+                }
+                ("関数", "function_table_equal") => call
+                    .target
+                    .strip_prefix("e{id=_pouid/")
+                    .and_then(|target| target.strip_suffix('}')),
+                _ => None,
+            };
+            if let Some(target) = callee.and_then(|id| owners.get(id)) {
+                let ports = if target.is_fb {
+                    fb_ports::ld(ir, target, call)
+                } else {
+                    fb_ports::LdPorts::default()
+                };
+                if !ports.complete {
+                    incomplete.insert("unanalysed_ld_call_ports");
+                }
+                let transfers_resolved =
+                    record_ports(ir, &mut uses, location, &call.target, &ports.transfers);
+                let networks_resolved =
+                    record_networks(ir, &mut uses, location, &call.target, &ports.networks);
+                if !transfers_resolved || !networks_resolved {
+                    incomplete.insert("unresolved_fb_actuals");
+                }
+                calls.push(json!({"sheet":row.key, "program":program, "block":block,
+                    "language":"LD", "caller_pou_id":caller_pou_id, "callee_pou_id":target.id,
+                    "operand":call.target, "ports":ports.transfers, "pin_networks":ports.networks,
+                    "ports_complete":ports.complete}));
+            } else {
+                incomplete.insert("unresolved_project_calls");
+            }
+        }
+        for instruction in &row.instructions {
+            let Some(accesses) = operand_access(instruction) else {
+                if !instruction.operands.is_empty()
+                    || !matches!(instruction.kind.as_str(), "branch" | "wire")
+                {
+                    incomplete.insert("unanalysed_ld_instructions");
+                }
+                continue;
+            };
+            for (operand, &access) in instruction.operands.iter().zip(accesses) {
+                if !record(
+                    ir,
+                    &mut uses,
+                    Site {
+                        location: Location {
+                            cell: Some(&instruction.cell),
+                            ..location
+                        },
+                        fb_port: None,
+                        operation: &instruction.operation,
+                        operand: &operand.operand,
+                        mil_type: &operand.type_code,
+                        access,
+                    },
+                ) {
+                    incomplete.insert("unresolved_ld_operands");
+                }
+            }
+        }
+    }
+    for body in compiled {
+        let language = match body.language {
+            Language::St => "ST",
+            Language::Fbd => "FBD",
+            _ => continue,
+        };
+        let sheet = sheets.get(&body.key);
+        let program = sheet.and_then(|entry| entry.program_name.as_deref());
+        let block = body
+            .owner
+            .as_ref()
+            .map(|owner| owner.name.as_str())
+            .or_else(|| sheet.and_then(|entry| entry.block_name.as_deref()));
+        let caller_pou_id = body.owner.as_ref().map(|owner| owner.id.as_str());
+        let location = Location {
+            sheet: &body.key,
+            program,
+            block,
+            language,
+            pou_id: caller_pou_id,
+            cell: None,
+            mil_position: None,
+        };
+        let mut port_moves = BTreeSet::new();
+        let mut fb_bindings = BTreeMap::new();
+        for (position, frame) in fb_ports::frames(&body.entries) {
+            let Some(owner) = body
+                .calls
+                .get(&position)
+                .and_then(|id| owners.get(id.as_str()))
+                .filter(|owner| owner.is_fb)
+            else {
+                continue;
+            };
+            let Some(instance) = frame.iter().find_map(|entry| match entry {
+                MilEntry::Instruction {
+                    position: at,
+                    operands,
+                    ..
+                } if *at == position => operands.first(),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let (ports, complete) = if let Some(call) = body.st_fb_calls.get(&position) {
+                fb_ports::st(ir, owner, frame, position, instance, call)
+            } else if body.language == Language::Fbd
+                || sheet.is_some_and(|sheet| sheet.language == "FBD")
+            {
+                fb_ports::saved(ir, owner, frame, position, instance)
+            } else {
+                continue;
+            };
+            if !record_ports(ir, &mut uses, location, instance, &ports) {
+                incomplete.insert("unresolved_fb_actuals");
+            }
+            port_moves.extend(ports.iter().map(|port| port.position));
+            fb_bindings.insert(position, (ports, complete));
+        }
+        for entry in &body.entries {
+            let MilEntry::Instruction {
+                position,
+                kind,
+                operation,
+                operands,
+                operand_types,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            if matches!(operation.as_str(), "FUNCALL" | "FBCALL") {
+                if let (Some(callee), [operand]) = (
+                    body.calls
+                        .get(position)
+                        .filter(|id| owners.contains_key(id.as_str())),
+                    operands.as_slice(),
+                ) {
+                    let mut call = json!({"sheet":body.key, "program":program, "block":block,
+                        "language":language, "mil_position":position, "caller_pou_id":caller_pou_id,
+                        "callee_pou_id":callee, "operand":operand});
+                    if operation == "FBCALL" {
+                        let (ports, complete) = fb_bindings
+                            .get(position)
+                            .map_or((&[][..], false), |(ports, complete)| {
+                                (ports.as_slice(), *complete)
+                            });
+                        if !complete {
+                            incomplete.insert("unanalysed_fb_call_ports");
+                        }
+                        call["ports"] = json!(ports);
+                        call["ports_complete"] = json!(complete);
+                    }
+                    calls.push(call);
+                } else {
+                    incomplete.insert("unresolved_project_calls");
+                }
+                continue;
+            }
+            if port_moves.contains(position) {
+                continue;
+            }
+            let Some(accesses) = mixed_access(kind, operation, operand_types)
+                .filter(|accesses| accesses.len() == operands.len())
+            else {
+                incomplete.insert("unanalysed_mixed_instructions");
+                continue;
+            };
+            for ((operand, mil_type), &access) in operands.iter().zip(operand_types).zip(accesses) {
+                if !record(
+                    ir,
+                    &mut uses,
+                    Site {
+                        location: Location {
+                            mil_position: Some(*position),
+                            ..location
+                        },
+                        fb_port: None,
+                        operation,
+                        operand,
+                        mil_type,
+                        access,
+                    },
+                ) {
+                    incomplete.insert("unresolved_mixed_operands");
+                }
+            }
+        }
+    }
+
+    if !uses.indirect.is_empty() {
+        incomplete.insert("effective_address_unresolved");
+    }
+    let mut ids = BTreeSet::new();
+    let mut findings = Vec::new();
+    let mut tags = Vec::new();
+    let mut ready = true;
+    for signal in definition.signals {
+        if signal.id.trim().is_empty() || !ids.insert(signal.id.clone()) {
+            return Err(format!(
+                "外部IFの信号IDが空欄または重複しています: {}",
+                signal.id
+            ));
+        }
+        let address = signal.address.trim().to_ascii_uppercase();
+        let parsed = addressing::written(&address);
+        let requested_indirect = parsed
+            .is_none()
+            .then(|| addressing::indirect(&address))
+            .flatten();
+        let canonical = parsed
+            .as_ref()
+            .map_or_else(|| address.clone(), addressing::Address::name);
+        let word_bit = parsed.as_ref().and_then(|device| device.word_bit);
+        let span = parsed.as_ref().and_then(|device| {
+            let end = device.start.checked_add(signal.kind.words() - 1)?;
+            Some((device.area, device.start, end))
+        });
+        let mut evidence = Vec::new();
+        if let Some((area, start, end)) = span {
+            // The widest indexed operand occupies two words. Also inspect the
+            // preceding start in case its second word overlaps this signal.
+            let bounds = (area.to_owned(), start.saturating_sub(1))..=(area.to_owned(), end);
+            evidence.extend(
+                uses.fixed
+                    .range(bounds)
+                    .flat_map(|(_, locations)| locations)
+                    .filter(|usage| {
+                        usage.end >= start
+                            && (word_bit.is_none()
+                                || usage.word_bit.is_none()
+                                || usage.word_bit == word_bit)
+                    }),
+            );
+        }
+        let expected = match signal.direction {
+            Direction::FromPlc => Access::Write,
+            Direction::ToPlc => Access::Read,
+        };
+        let matched = evidence.iter().any(|usage| {
+            usage.site.access == expected
+                && Kind::from_mil(usage.site.mil_type) == Some(signal.kind)
+                && usage.word_bit == word_bit
+                && span.is_some_and(|(_, start, _)| usage.start == start)
+        });
+        let status = match parsed {
+            None => "unresolved_address",
+            Some(device) if device.is_bit() != (signal.kind == Kind::Bool) => "type_conflict",
+            Some(_) if span.is_none() => "invalid_range",
+            Some(_) if signal.maintenance => "maintenance",
+            Some(_) if matched => "confirmed",
+            Some(_) if !incomplete.is_empty() => "unresolved",
+            Some(_) if evidence.is_empty() => "orphan_candidate",
+            Some(_) if evidence.iter().any(|usage| usage.site.access == expected) => {
+                "type_conflict"
+            }
+            Some(_) => "direction_conflict",
+        };
+        if !matches!(status, "confirmed" | "maintenance") {
+            ready = false;
+        }
+        if status == "confirmed" && signal.direction == Direction::FromPlc {
+            let mut tag = json!({
+                "signalId":signal.id, "address":canonical,
+                "dataType":signal.kind.hub_type(), "writable":false,
+            });
+            if signal.kind.words() == 2 {
+                tag["wordOrder"] = json!("low_high");
+            }
+            tags.push(tag);
+        }
+        let mut finding =
+            json!({"id":signal.id,"address":canonical,"status":status,"uses":evidence});
+        if let Some(addressing) = requested_indirect {
+            finding["addressing"] = json!(addressing);
+        }
+        findings.push(finding);
+    }
+    Ok(json!({
+        "version":1, "status":if ready {"ready"} else {"rejected"},
+        "gx3_sha256":ir.source.sha256, "tree_sha256":ir.source.tree_sha256,
+        "coverage":{"scope":"direct_scheduled_operands", "ld_rows":ir.rows.len(),
+            "st_sheets":compiled.iter().filter(|body| body.language == Language::St && body.owner.is_none()).count(),
+            "fbd_sheets":compiled.iter().filter(|body| body.language == Language::Fbd && body.owner.is_none()).count(),
+            "callable_pous":owners.len(),
+            "limitations":incomplete},
+        "callable_pous":owners.values().map(|owner| json!({"id":owner.id,"name":owner.name,
+            "kind":if owner.is_fb {"FB"} else {"FUN"}})).collect::<Vec<_>>(),
+        "calls":calls, "findings":findings, "indirect_uses":uses.indirect,
+        "read_only_tags":ready.then_some(tags),
+    }))
+}
+
+pub(crate) fn run(paths: &[PathBuf]) -> Result<(), String> {
+    let (project, definition, tree) = match paths {
+        [project, definition] => (project, definition, None),
+        [project, definition, tree] => (project, definition, Some(tree.as_path())),
+        _ => return Err("gx3sim --check-external-if <標準GX3> <定義.json> [<圧縮GX3>]".into()),
+    };
+    let report = check(project, definition, tree)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+    );
+    if report["status"] == "ready" {
+        Ok(())
+    } else {
+        Err("外部IF定義に未確定の信号があります".into())
+    }
+}
+
+pub(crate) fn check(
+    project: &Path,
+    definition: &Path,
+    tree: Option<&Path>,
+) -> Result<Value, String> {
+    let definition = read_definition(definition)?;
+    let options = Options {
+        tree_from: tree.map(Path::to_path_buf),
+        ..Options::default()
+    };
+    let (ir, compiled) = gx3sim_reader::convert_with_sheet_mil(project, &options)?;
+    report(&ir, &compiled, definition)
+}
+
+fn read_definition(path: &Path) -> Result<Definition, String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(1024 * 1024 + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("外部IF定義を読み取れません: {error}"))?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("外部IF定義は1 MiBまでです".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|error| format!("外部IF定義が不正です: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gx3sim_ir::Operand;
+
+    #[test]
+    fn fixed_word_bits_are_reported_without_assuming_an_index_value() {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");
+        let (_, mut ir) = gx3sim_reader::convert(&sample, &Options::default()).unwrap();
+        let coil = ir.rows[0]
+            .instructions
+            .iter()
+            .find(|step| step.operation == "OUT")
+            .unwrap();
+        let mut fixed = coil.clone();
+        fixed.operands[0].operand = "M{b=d{s=D:a=100:vt=nn}:m=c{s=Dots:v=10}}".into();
+        let mut indexed = coil.clone();
+        indexed.operands[0].operand =
+            "M{b=M{b=d{s=D:a=100:vt=nn}:m=d{s=Zs:a=2:vt=nn}}:m=c{s=Dots:v=10}}".into();
+        ir.rows[0].instructions.extend([fixed, indexed]);
+
+        let signal = |id: &str, address: &str| Signal {
+            id: id.into(),
+            address: address.into(),
+            kind: Kind::Bool,
+            direction: Direction::FromPlc,
+            maintenance: false,
+        };
+        let definition = |signals| Definition {
+            version: 1,
+            signals,
+        };
+        let fixed_report = report(&ir, &[], definition(vec![signal("fixed", "d0100.a")])).unwrap();
+        assert_eq!(fixed_report["read_only_tags"][0]["address"], "D100.A");
+        assert_eq!(fixed_report["read_only_tags"][0]["dataType"], "bit");
+        assert_eq!(
+            fixed_report["findings"][0]["uses"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            fixed_report["indirect_uses"][0]["addressing"],
+            json!({
+                "kind":"indexed_word_bit", "base":"D100.A", "index":"Z2"
+            })
+        );
+
+        let pending = report(
+            &ir,
+            &[],
+            definition(vec![
+                signal("other_bit", "D100.9"),
+                signal("indexed", "D100.AZ2"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(pending["findings"][0]["status"], "unresolved");
+        assert_eq!(pending["findings"][0]["uses"], json!([]));
+        assert_eq!(pending["findings"][1]["status"], "unresolved_address");
+        assert_eq!(pending["findings"][1]["addressing"]["index"], "Z2");
+        assert!(pending["read_only_tags"].is_null());
+    }
+
+    #[test]
+    fn callable_device_evidence_joins_to_every_saved_call_site() {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");
+        let (_, ir) = gx3sim_reader::convert(&sample, &Options::default()).unwrap();
+        let mil =
+            |position, operation: &str, operands: &[&str], types: &[&str]| MilEntry::Instruction {
+                position,
+                kind: "cl".into(),
+                operation: operation.into(),
+                logic_type: String::new(),
+                condition: "a".into(),
+                operands: operands.iter().map(|operand| (*operand).into()).collect(),
+                operand_types: types.iter().map(|code| (*code).into()).collect(),
+            };
+        let sheets = [
+            SheetMil {
+                key: ir.rows[0].key.clone(),
+                language: Language::Fbd,
+                owner: None,
+                entries: vec![
+                    mil(3, "FBCALL", &["_lid/11/1"], &["fb"]),
+                    mil(9, "FBCALL", &["_lid/11/2"], &["fb"]),
+                ],
+                calls: [(3, "42".into()), (9, "42".into())].into(),
+                st_fb_calls: BTreeMap::new(),
+            },
+            SheetMil {
+                key: ("callable".into(), "fb-body".into()),
+                language: Language::St,
+                owner: Some(gx3sim_reader::CallablePou {
+                    id: "42".into(),
+                    name: "TestFb".into(),
+                    is_fb: true,
+                    table: "1".into(),
+                }),
+                entries: vec![mil(4, "FUNCALL", &["e{id=_pouid/43}"], &["fun"])],
+                calls: [(4, "43".into())].into(),
+                st_fb_calls: BTreeMap::new(),
+            },
+            SheetMil {
+                key: ("callable".into(), "fun-body".into()),
+                language: Language::St,
+                owner: Some(gx3sim_reader::CallablePou {
+                    id: "43".into(),
+                    name: "TestFun".into(),
+                    is_fb: false,
+                    table: "2".into(),
+                }),
+                entries: vec![mil(2, "MOV", &["D30", "D40"], &["A16s", "A16s"])],
+                calls: BTreeMap::new(),
+                st_fb_calls: BTreeMap::new(),
+            },
+        ];
+        let result = report(
+            &ir,
+            &sheets,
+            Definition {
+                version: 1,
+                signals: vec![Signal {
+                    id: "answer".into(),
+                    address: "D40".into(),
+                    kind: Kind::Int,
+                    direction: Direction::FromPlc,
+                    maintenance: false,
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(result["status"], "ready");
+        assert_eq!(result["calls"].as_array().unwrap().len(), 3);
+        assert_eq!(result["calls"][0]["callee_pou_id"], "42");
+        assert_eq!(result["calls"][1]["operand"], "_lid/11/2");
+        assert_eq!(result["calls"][2]["caller_pou_id"], "42");
+        assert_eq!(result["calls"][2]["callee_pou_id"], "43");
+        assert_eq!(result["findings"][0]["uses"][0]["pou_id"], "43");
+        assert_eq!(result["findings"][0]["uses"][0]["mil_position"], 2);
+    }
+
+    #[test]
+    fn mixed_mil_uses_numeric_addresses_and_leaves_indexed_operands_unresolved() {
+        assert_eq!(raw_device("d{s=W:a=16:vt=r}"), Some(("W", 16)));
+        assert_eq!(raw_device("d{s=SM:a=400:t=TRUE:vt=nn}"), Some(("SM", 400)));
+        assert_eq!(
+            raw_device("M{b=d{s=D:a=100:vt=nn}:m=d{s=Zs:a=0:vt=nn}}"),
+            None
+        );
+        let pointer =
+            addressing::indirect("M{b=M{b=d{s=R:a=2:vt=nn}:m=d{s=Zs:a=0:vt=nn}}:m=c{s=Ats:v=0}}")
+                .unwrap();
+        assert_eq!(
+            (pointer.kind, pointer.base.as_str(), pointer.index.as_str()),
+            ("pointer", "R2", "Z0")
+        );
+    }
+
+    #[test]
+    fn real_label_alias_covers_both_words_without_confirming_an_integer() {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");
+        let (_, mut ir) = gx3sim_reader::convert(&sample, &Options::default()).unwrap();
+        let alias = "_lid/1/2";
+        ir.label_device_aliases
+            .insert(alias.into(), ("W".into(), 16));
+        ir.rows[0].instructions.push(Instruction {
+            kind: "data".into(),
+            operation: "MOV".into(),
+            cell: "2,0".into(),
+            ld_category: "cl".into(),
+            ld_operation: "EMOV".into(),
+            logic_type: String::new(),
+            condition: "a".into(),
+            operands: vec![
+                Operand {
+                    operand: "D20".into(),
+                    type_code: "Ar32".into(),
+                },
+                Operand {
+                    operand: alias.into(),
+                    type_code: "Ar32".into(),
+                },
+            ],
+            model: ModelBinding::Bound {
+                name: "transfer".into(),
+                version: "ld-contacts-provisional-1".into(),
+                pulse: false,
+            },
+        });
+        let real = || Signal {
+            id: "frequency".into(),
+            address: "W10".into(),
+            kind: Kind::Real,
+            direction: Direction::FromPlc,
+            maintenance: false,
+        };
+        let ready = report(
+            &ir,
+            &[],
+            Definition {
+                version: 1,
+                signals: vec![real()],
+            },
+        )
+        .unwrap();
+        assert_eq!(ready["read_only_tags"][0]["wordOrder"], "low_high");
+        assert_eq!(ready["findings"][0]["uses"][0]["operand"], alias);
+        let overlap = report(
+            &ir,
+            &[],
+            Definition {
+                version: 1,
+                signals: vec![Signal {
+                    address: "W11".into(),
+                    kind: Kind::Int,
+                    ..real()
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(overlap["findings"][0]["status"], "type_conflict");
+        assert_eq!(overlap["findings"][0]["uses"][0]["end"], 17);
+        assert!(overlap["read_only_tags"].is_null());
+    }
+}

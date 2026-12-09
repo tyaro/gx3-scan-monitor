@@ -205,8 +205,19 @@ impl Caller<'_, '_> {
         let mut nested_depth = 0;
         let mut steps = Vec::with_capacity(call.segments.len());
         let mut function = None;
+        let mut gate = None;
         for segment in &call.segments {
             let step = match segment.kind.as_str() {
+                "enable_grid" if !is_function && steps.is_empty() && gate.is_none() => {
+                    let grid = segment
+                        .grid
+                        .as_ref()
+                        .filter(|grid| !grid.is_empty())
+                        .ok_or("ld_fb_enable_missing")?;
+                    let site = format!("{}#{}", row.key.1, segment.formal);
+                    gate = Some(compile_grid(&site, grid, edge)?);
+                    continue;
+                }
                 "input_grid" | "output_grid" => {
                     let grid = segment.grid.as_ref().ok_or("fb_grid_missing")?;
                     let site = format!("{}#{}", row.key.1, segment.formal);
@@ -325,6 +336,14 @@ impl Caller<'_, '_> {
                 pointers: Vec::new(),
             };
             steps.push(Step::function(body, outputs));
+        }
+        if let Some(mut gate) = gate {
+            gate.push(Step::invoke_when_powered(Row {
+                key: row.key.clone(),
+                steps,
+                pointers: vec![],
+            }));
+            steps = gate;
         }
         Ok((steps, nested_depth))
     }
@@ -510,7 +529,7 @@ impl<'a> Compiler<'a> {
             &self.doc.labels,
             instance,
             edge,
-            Some(&section.st),
+            section,
         )?);
         self.st_instances.insert(instance.into(), prepared.clone());
         Ok(prepared)

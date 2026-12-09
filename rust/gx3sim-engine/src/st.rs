@@ -5,6 +5,7 @@ mod case;
 mod for_loop;
 pub(crate) mod frame;
 mod native_fb;
+mod project_fb;
 use crate::fb::bind_operand;
 use crate::fc_trace;
 use crate::memory::{element_key, Arg, Scalar};
@@ -25,6 +26,7 @@ const LOOP_LIMIT: usize = 100_000;
 
 fn array_element_code(declaration: Option<i64>, code: &str) -> Option<&'static str> {
     match (declaration, code) {
+        (Some(1), "Abl") => Some("Abl"),
         (Some(6), "Ar32") => Some("Ar32"),
         (Some(4), "A16") => Some("A16"),
         (Some(4), "A16s") => Some("A16s"),
@@ -44,6 +46,7 @@ enum Flow {
 enum Statement {
     BitArray(Box<bit_array::Call>),
     TextMove(Arg, Expression),
+    ProjectFb(Box<project_fb::Call>),
     Library(Box<native_fb::Call>),
     Exit,
     Return,
@@ -198,9 +201,10 @@ impl StProgram {
         labels: &LabelShapes,
         instance: &str,
         next_edge: &mut usize,
-        context: Option<&StContext>,
+        section: &gx3sim_ir::fbd::FbdSection,
     ) -> Result<Self> {
-        let functions = Functions::new(context);
+        let mut functions = Functions::new(Some(&section.st));
+        functions.section = Some(section);
         let mut compiler = Compiler::new(body, labels, &functions, &[])?;
         compiler.instance = Some((instance, &body.table));
         compiler.next_edge = Some(*next_edge);
@@ -250,6 +254,10 @@ impl StProgram {
                 Ok(match statement {
                     Statement::BitArray(call) => {
                         call.run(mem)?;
+                        Flow::Next
+                    }
+                    Statement::ProjectFb(call) => {
+                        call.run(mem, edges)?;
                         Flow::Next
                     }
                     Statement::Library(call) => {
@@ -460,6 +468,7 @@ impl Compiler<'_> {
 pub(crate) struct Compiler<'a> {
     functions: &'a Functions<'a>,
     call_stack: &'a [String],
+    fb_depth: usize,
     // The Python leaf resolver checks the recorded device span before label spans.
     names: HashMap<Span, (&'a str, &'static str)>,
     moves: HashMap<Span, &'a StAssignmentBinding>,
@@ -501,6 +510,7 @@ impl<'a> Compiler<'a> {
         let mut compiler = Self {
             functions,
             call_stack,
+            fb_depth: 0,
             names: HashMap::new(),
             moves: HashMap::new(),
             conditions: HashMap::new(),
@@ -710,7 +720,7 @@ impl<'a> Compiler<'a> {
                     self.source(source, dest, "condition", Some(op.position))?,
                 )
             }
-            ("fused", [_, _, dest]) => {
+            ("fused", [_, dest] | [_, _, dest]) => {
                 let source = crate::st_expression::strip_parens(source)?;
                 let op = self
                     .operators
@@ -751,6 +761,11 @@ impl<'a> Compiler<'a> {
             .ok_or("ST call binding missing")?;
         if binding.callee_origin == "native_fb" {
             return Ok(Statement::Library(Box::new(native_fb::Call::compile(
+                self, call, binding,
+            )?)));
+        }
+        if binding.callee_origin == "project_fb" {
+            return Ok(Statement::ProjectFb(Box::new(project_fb::Call::compile(
                 self, call, binding,
             )?)));
         }
@@ -1153,9 +1168,6 @@ impl<'a> Compiler<'a> {
                     kind,
                 ));
             }
-            if !index.value.bytes().all(|b| b.is_ascii_digit()) {
-                return Err("invalid ST array index".into());
-            }
             let index = index
                 .value
                 .parse::<i16>()
@@ -1392,10 +1404,10 @@ mod tests {
     }
 
     #[test]
-    fn constant_real_array_index_reads_the_element_written_by_an_assignment() {
+    fn negative_real_array_index_reads_the_element_written_by_an_assignment() {
         let label = "_lid/3/-1";
         let shapes = LabelShapes {
-            declarations: BTreeMap::from([(label.into(), (Some(6), vec![(0, 7)]))]),
+            declarations: BTreeMap::from([(label.into(), (Some(6), vec![(-1, 8)]))]),
             fb_tables: vec![],
             member_locations: vec![],
             member_at: vec![],
@@ -1405,6 +1417,7 @@ mod tests {
         let mut compiler = Compiler {
             functions: &Functions::default(),
             call_stack: &[],
+            fb_depth: 0,
             names: HashMap::from([((0, 1), (label, "label")), ((6, 10), ("_lid/3/1", "label"))]),
             moves: HashMap::from([((0, 10), &mov)]),
             conditions: HashMap::new(),
@@ -1435,19 +1448,22 @@ mod tests {
             0,
             10,
             ":=",
-            vec![element("6"), node("name", 6, 10, "in", vec![])],
+            vec![element("-1"), node("name", 6, 10, "in", vec![])],
         );
         let program = compiler.statements(&[stmt]).unwrap();
         let read = compiler
-            .source(&element("6"), "Ar32", "label", None)
+            .source(&element("-1"), "Ar32", "label", None)
             .unwrap();
-        let saved = "A{a=l{id=_lid/3/-1}:i=[c{s=K_1:v=6:si=s}]}";
+        let saved = "A{a=l{id=_lid/3/-1}:i=[c{s=K_1:v=-1:si=s}]}";
         let bound = compiler
-            .address(&element("6"), "Ar32", false, Some(saved))
+            .address(&element("-1"), "Ar32", false, Some(saved))
             .unwrap()
             .0;
         assert!(compiler
             .address(&element("5"), "Ar32", false, Some(saved))
+            .is_err());
+        assert!(compiler
+            .source(&element("-2"), "Ar32", "label", None)
             .is_err());
         assert!(compiler
             .source(&element("7"), "Ar32", "label", None)
@@ -1463,7 +1479,7 @@ mod tests {
         assert_eq!(mem.load(&bound).unwrap(), value);
         assert_eq!(read.read(&mut mem).unwrap(), value);
         assert_eq!(
-            mem.read(&Arg::parse(&element_key(label, 6), "Ar32", false).unwrap())
+            mem.read(&Arg::parse(&element_key(label, -1), "Ar32", false).unwrap())
                 .unwrap(),
             value
         );
@@ -1496,6 +1512,7 @@ mod tests {
         let mut compiler = Compiler {
             functions: &Functions::default(),
             call_stack: &[],
+            fb_depth: 0,
             names: HashMap::from([
                 ((3, 4), ("_lid/1/1", "label")),
                 ((8, 10), ("Y0", "device")),

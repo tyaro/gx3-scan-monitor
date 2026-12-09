@@ -380,6 +380,20 @@ impl ScanRunner {
         Ok((end, values, trace))
     }
 
+    /// Record effective addresses touched by the scan that publishes this END.
+    pub fn scan_with_address_trace_and_field_inputs(
+        &mut self,
+        inputs: &[DeviceWrite],
+        module_inputs: &[ModuleWordWrite],
+        ranges: &[DeviceRange],
+    ) -> Result<(ScanEnd, Vec<Result<Vec<u16>>>, crate::AddressTrace)> {
+        let (result, trace) = crate::address_trace::collect(|| {
+            self.scan_observed_with_field_inputs(inputs, module_inputs, ranges)
+        });
+        let (end, values) = result?;
+        Ok((end, values, trace))
+    }
+
     pub fn module_word(&self, unit: u32, address: u64) -> Result<u16> {
         let memory = &self.engine.state.memory;
         memory.units.check(unit)?;

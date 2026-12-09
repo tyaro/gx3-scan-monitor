@@ -1,0 +1,177 @@
+//! Match named ST FB ports to the moves surrounding the saved FBCALL.
+use super::*;
+use crate::symbols::{Declaration, Pou};
+use std::collections::BTreeMap;
+
+type Move = (usize, Vec<String>, Vec<String>);
+
+fn transfers(entries: &mut Entries, member: &str, output: bool) -> Result<BTreeMap<i64, Move>> {
+    let mut moves = BTreeMap::new();
+    while matches!(entries.peek(), Some(MilEntry::Instruction { operation, .. }) if operation == "MOV")
+    {
+        let mov = move_entry(entries)?;
+        let row = mov.1[usize::from(!output)]
+            .strip_prefix(member)
+            .and_then(|row| row.strip_suffix("}}"))
+            .and_then(|row| row.parse().ok())
+            .ok_or("ST FB port move has a different owner or declaration table")?;
+        if moves.insert(row, mov).is_some() {
+            return Err("duplicate ST FB port move".into());
+        }
+    }
+    Ok(moves)
+}
+
+pub(super) fn bind(
+    callee: Span<'_>,
+    instance: &Declaration,
+    id: &str,
+    pou: &Pou,
+    text: &mut Source<'_>,
+    entries: &mut Entries,
+    bindings: &mut Bindings<'_>,
+    arithmetic: &mut Arithmetic,
+) -> Result<(Value, Value)> {
+    let instance_id = format!("_lid/{}/{}", instance.table, instance.row);
+    let table = pou
+        .table
+        .as_deref()
+        .ok_or("ST FB declaration table missing")?;
+    let symbols = bindings.symbols.ok_or("ST FB symbols missing")?;
+    text.punctuation("(")?;
+    let mut ports = Vec::new();
+    loop {
+        text.spaces()?;
+        if text.rest.starts_with(')') {
+            break;
+        }
+        if !ports.is_empty() {
+            text.punctuation(",")?;
+        }
+        let name = text.operand()?;
+        text.spaces()?;
+        let output = text.rest.starts_with("=>");
+        text.punctuation(if output { "=>" } else { ":=" })?;
+        let (span, computed) = if output {
+            (text.operand()?, None)
+        } else {
+            expression_argument(text, entries, bindings, arithmetic)?
+        };
+        ports.push((name, output, span, computed));
+    }
+    text.punctuation(")")?;
+    let end = text.offset;
+    let first = match entries.next() {
+        Some(MilEntry::Annotation {
+            key,
+            parameters,
+            position,
+        }) if key == "@FE/FB_START"
+            && (parameters.is_empty()
+                || matches!(parameters.as_slice(), [(name, value)] if name == "NAME" && value.ends_with(":l{id=#}"))) =>
+        {
+            position
+        }
+        other => return Err(format!("expected ST FB start, found {other:?}")),
+    };
+    let member = format!("I{{b=l{{id={instance_id}}}:m=l{{id=_lid/{table}/");
+    let mut inputs = transfers(entries, &member, false)?;
+    let position = match entries.next() {
+        Some(MilEntry::Instruction {
+            position,
+            kind,
+            operation,
+            logic_type,
+            condition,
+            operands,
+            operand_types,
+        }) if kind == "cl"
+            && operation == "FBCALL"
+            && logic_type.is_empty()
+            && condition == "a"
+            && operands == [instance_id.as_str()]
+            && operand_types == ["fb"] =>
+        {
+            position
+        }
+        other => {
+            return Err(format!(
+                "expected ST FBCALL for {instance_id}, found {other:?}"
+            ))
+        }
+    };
+    if !matches!(entries.peek(), Some(MilEntry::Annotation { key, .. }) if key == "@FE/FB_END") {
+        enabled(entries)?;
+    }
+    let mut outputs = transfers(entries, &member, true)?;
+    let last = note(entries, "@FE/FB_END")?;
+    let mut args = vec![];
+    let mut rows = vec![];
+    let mut nodes = vec![node("name", callee.start, callee.end(), callee.raw, vec![])];
+    for (index, (name, output, span, computed)) in ports.into_iter().enumerate() {
+        let formal = symbols
+            .declarations()
+            .map(|(_, row)| row)
+            .find(|row| row.table == table && row.name.eq_ignore_ascii_case(name.raw))
+            .ok_or_else(|| format!("unknown ST FB port {}.{}", pou.name, name.raw))?;
+        let inout = formal.class == "VAR_IN_OUT";
+        if !(inout && !output || formal.class == if output { "VAR_OUTPUT" } else { "VAR_INPUT" }) {
+            return Err(format!("ST FB port direction mismatch: {}", name.raw));
+        }
+        let (at, ops, types) = if output { &mut outputs } else { &mut inputs }
+            .remove(&formal.row)
+            .ok_or_else(|| format!("ST FB port move missing: {}", name.raw))?;
+        let code = &types[0];
+        let actual = &ops[usize::from(output)];
+        let post = if inout {
+            let (position, copy, copy_types) = outputs
+                .remove(&formal.row)
+                .ok_or("ST FB IN_OUT writeback missing")?;
+            if copy != [ops[1].as_str(), actual.as_str()] || copy_types != types {
+                return Err("ST FB IN_OUT writeback differs from its input".into());
+            }
+            Some(position)
+        } else {
+            None
+        };
+        let mut source = json!([]);
+        if !formal.matches_code(code) || matches!(code.as_str(), "Ass" | "Awa") {
+            return Err(format!("ST FB port type mismatch: {} ({code})", name.raw));
+        }
+        let value = if let Some(result) = computed {
+            if inout || &result.code != code || &result.operand != actual {
+                return Err("ST FB input expression differs from its saved MOV".into());
+            }
+            arithmetic.used(&result, at, "MOV", span.start, span.end());
+            source = json!([result.position, result.operation, span.start, span.end()]);
+            result.node
+        } else if output || inout {
+            span.address(actual, code, bindings)?.0
+        } else {
+            span.source(actual, code, bindings)?.0
+        };
+        rows.push(formal.row);
+        nodes.push(node("argument", span.start, span.end(), "", vec![value]));
+        args.push(json!({"index":index,"kind":"argument","formal_name_written":name.raw,
+            "start":span.start,"end":span.end(),"direction":if output { "output" } else if inout { "inout" } else { "input" },
+            "formal_row":formal.row,"formal_name":formal.name,"formal_class":formal.class,"move_position":at,
+            "post_move_position":post,"actual_operand":actual,"actual_source":source,"move_types":types}));
+    }
+    if !inputs.is_empty() || !outputs.is_empty() {
+        return Err("unmatched saved ST FB port moves".into());
+    }
+    let binding = json!({"start":callee.start,"end":end,"callee":callee.raw,"status":"bound","reason":"",
+        "fb_instance":instance_id,"fb_type":pou.name,"callee_table":table,"frame_start":first,"funcall_position":position,
+        "frame_end":last,"arguments":args,"result_reads":[],"formal_rows":rows,"result_uses":[],"result_types":[],
+        "callee_pou":id,"callee_origin":"project_fb","eno_reads":[],"eno_types":[]});
+    Ok((
+        node(
+            "call_statement",
+            callee.start,
+            end,
+            "",
+            vec![node("call", callee.start, end, "", nodes)],
+        ),
+        binding,
+    ))
+}

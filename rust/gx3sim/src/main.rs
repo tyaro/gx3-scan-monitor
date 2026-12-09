@@ -1,3 +1,4 @@
+mod external_if;
 mod monitor;
 mod multi;
 mod project_input;
@@ -15,6 +16,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 const USAGE: &str = "使い方: gx3sim <IR_FILE|標準GX3|PLCopen XML> [--inspect | --instruction-status | [--end-digests] [--scan-timing | --scan-profile]]
+実効番地の試走記録: gx3sim <IR_FILE|標準GX3> --trace-addresses [--scans N] [--set Z0=値] [--set-at 秒:Z0=値]
 監視: gx3sim --monitor <標準GX3|PLCopen XML> [--help]
 多局監視: gx3sim --monitor --multi 局1.gx3 局2.gx3 [--help]
 通信: --slmp [HOST:]PORT [--scans N] [--slmp-fast] [--end-digests]
@@ -23,6 +25,7 @@ const USAGE: &str = "使い方: gx3sim <IR_FILE|標準GX3|PLCopen XML> [--inspec
 CC-Link IE Control自動復元: gx3sim --multi 局1.gx3 [局1の試走設定] 局2.gx3 [局2の試走設定] [--links-only] [--cycle-ms N]
 ライブラリ: gx3sim --library-instruction <MlibDB.db|SlibDB.db> <命令名>
 計装タグ割付照合: gx3sim --check-tag-fadb <標準GX3> <展開したTAGMAP.csv> [--scada-read]
+設備IF照合: gx3sim --check-external-if <標準GX3> <定義.json> [<圧縮GX3>]
 PLCopen XML予約名検査: gx3sim --check-plcopen-names <PLCopen XML>
 ST図面試作: gx3sim --generate-st-diagrams <ST本文> <試走XML> <LD出力オフセット> <FBD出力オフセット>
 PLCopen XML本文生成: gx3sim --write-plcopen-bodies <PLCopen XML> <標準GX3> <圧縮GX3> <出力GX3>
@@ -35,6 +38,7 @@ fn run() -> Result<(), String> {
     let mut show_digests = false;
     let mut measure_scans = false;
     let mut profile_scans = false;
+    let mut trace_addresses = false;
     let mut inspect = false;
     let mut instruction_status = false;
     let mut export_ir = None;
@@ -52,6 +56,10 @@ fn run() -> Result<(), String> {
     if args.peek().is_some_and(|arg| arg == "--st-fb") {
         args.next();
         return st_fb_transfer::run(args);
+    }
+    if args.peek().is_some_and(|arg| arg == "--check-external-if") {
+        args.next();
+        return external_if::run(&args.map(PathBuf::from).collect::<Vec<_>>());
     }
     if args.peek().is_some_and(|arg| arg == "--compare-plcopen") {
         args.next();
@@ -231,6 +239,8 @@ fn run() -> Result<(), String> {
             measure_scans = true;
         } else if argument == "--scan-profile" {
             profile_scans = true;
+        } else if argument == "--trace-addresses" {
+            trace_addresses = true;
         } else if argument == "--inspect" {
             inspect = true;
         } else if argument == "--instruction-status" {
@@ -269,6 +279,10 @@ fn run() -> Result<(), String> {
         return Err("指定した設定は標準GX3の入力で使用してください".into());
     }
     let standalone = diagnostics > 0 || export_ir.is_some();
+    if trace_addresses && (standalone || inspect || instruction_status || show_digests
+        || measure_scans || profile_scans || slmp_endpoint.is_some()) {
+        return Err("--trace-addresses はローカル試走で単独の出力形式として指定してください".into());
+    }
     if standalone
         && (show_digests || measure_scans || profile_scans || inspect || instruction_status)
         || diagnostics > 1
@@ -399,6 +413,20 @@ fn run() -> Result<(), String> {
     }
     let scans = usize::try_from(document.trial.scans).map_err(|_| "スキャン回数が大きすぎます")?;
     let mut engine = gx3sim_engine::Engine::new(&document)?;
+    if trace_addresses {
+        for scan in 0..scans {
+            let (result, trace) = engine.scan_with_address_trace();
+            println!("{}", serde_json::json!({
+                "scan":scan + 1,
+                "virtual_ms": result.is_ok().then(|| (scan + 1) as f64 * document.trial.scan_ms),
+                "status":if result.is_ok() {"completed"} else {"failed"},
+                "error":result.as_ref().err(),
+                "trace":trace,
+            }));
+            result?;
+        }
+        return Ok(());
+    }
     if let Some(endpoint) = slmp_endpoint {
         return slmp::run(
             engine,

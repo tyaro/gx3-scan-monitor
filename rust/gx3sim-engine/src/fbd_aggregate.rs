@@ -58,6 +58,9 @@ impl AggregateOperand {
             });
         }
         let shape = ArrayShape::resolve(operand, shapes)?;
+        if (code == "Aba") != (shape.access == "Abl") {
+            return Err(format!("aggregate_member_type_unmodelled: {operand} as {code}"));
+        }
         let elements = (shape.first..=shape.last)
             .map(|index| Arg::parse(&element_key(operand, index), shape.access, target))
             .collect::<Result<_>>()?;
@@ -195,6 +198,16 @@ impl ArrayShape {
 }
 
 impl AggregateMove {
+    pub fn compile_ld(source: &str, target: &str, shapes: &Aggregates) -> Result<Self> {
+        let key = member_fields(source).map_or(source, |(_, member)| member);
+        let code = match shapes.declarations.get(key) {
+            Some((Some(1), dimensions, _)) if !dimensions.is_empty() => "Aba",
+            Some((_, dimensions, _)) if !dimensions.is_empty() => "Awa",
+            _ => "Ast",
+        };
+        Self::compile(source, target, code, shapes)
+    }
+
     pub fn bind_labels(&mut self, compiler: &mut crate::fb::Compiler<'_>) {
         self.source.bind_labels(compiler);
         self.target.bind_labels(compiler);
@@ -251,6 +264,37 @@ mod tests {
             AggregateMove::compile(source, target, "Awa", &shapes),
             Err(reason) if reason.starts_with("aggregate_shape_mismatch")
         ));
+    }
+
+    #[test]
+    fn bool_array_ports_copy_bits_in_both_directions() {
+        let source = "_lid/1/1";
+        let member = "_lid/3/2";
+        let target = "I{b=l{id=_lid/2/1}:m=l{id=_lid/3/2}}";
+        let shapes = Aggregates {
+            declarations: [source, member]
+                .map(|key| (key.into(), (Some(1), vec![(0, 2)], None)))
+                .into(),
+            structures: Default::default(),
+        };
+        let mut mem = Memory::default();
+        let bit = |base, index| Arg::parse(&element_key(base, index), "Abl", true).unwrap();
+        mem.write(&bit(source, 0), Scalar::Bool(true)).unwrap();
+        AggregateMove::compile_ld(source, target, &shapes)
+            .unwrap()
+            .run(&mut mem)
+            .unwrap();
+        assert_eq!(mem.read(&bit(target, 0)).unwrap(), Scalar::Bool(true));
+        assert_eq!(mem.read(&bit(target, 1)).unwrap(), Scalar::Bool(false));
+        mem.write(&bit(target, 0), Scalar::Bool(false)).unwrap();
+        mem.write(&bit(target, 1), Scalar::Bool(true)).unwrap();
+        AggregateMove::compile(target, source, "Aba", &shapes)
+            .unwrap()
+            .run(&mut mem)
+            .unwrap();
+        assert_eq!(mem.read(&bit(source, 0)).unwrap(), Scalar::Bool(false));
+        assert_eq!(mem.read(&bit(source, 1)).unwrap(), Scalar::Bool(true));
+        assert!(AggregateMove::compile(source, target, "Awa", &shapes).is_err());
     }
 
     #[test]

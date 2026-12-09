@@ -566,7 +566,18 @@
     };
   });
 
-  async function command(action, values, traceFc) {
+  const addressAccess = { read: '読取り', write: '書込み', resolve: '解決' };
+
+  function traceOperand({ operand, word_bit, index_register }) {
+    if (!operand || word_bit == null) return operand ?? '—';
+    const bit = '.' + word_bit.toString(16).toUpperCase();
+    const suffix = 'Z' + index_register;
+    return index_register != null && operand.endsWith(suffix)
+      ? operand.slice(0, -suffix.length) + bit + suffix
+      : operand + bit;
+  }
+
+  async function command(action, values, traceFc, traceAddresses) {
     if (locked) return;
     const before = revision;
     const selected = activeId;
@@ -576,7 +587,7 @@
       const response = await fetch(runUrl + '/commands', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ generation: run.generation, expected_cursor: run.cursor,
-          op_id: crypto.randomUUID(), action, inputs: values ?? [], trace_fc: traceFc })
+          op_id: crypto.randomUUID(), action, inputs: values ?? [], trace_fc: traceFc, trace_addresses: traceAddresses })
       });
       const next = await responseBody(response);
       if (selected !== activeId) return;
@@ -1034,6 +1045,32 @@
 
 {#snippet historyPane()}
   <section class="pane history-pane">
+    <button disabled={locked || !paused || Boolean(historyPick)}
+      onclick={() => command('step', undefined, undefined, true)}>実効番地を記録して1回送り</button>
+    {#if run?.address_trace && !historyPick}
+      {@const trace = run.address_trace}
+      <p>END {run.end} · {trace.events.length} 件{trace.omitted ? `（ほか ${trace.omitted} 件は記録上限を超過）` : ''}</p>
+      {#if trace.events.length}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex (記録一覧をキーボードでスクロールするため) -->
+        <div class="address-trace-scroll" tabindex="0" role="region" aria-label="実効番地の記録">
+          <table class="address-trace">
+            <thead><tr><th scope="col">操作</th><th scope="col">オペランド</th><th scope="col">実効番地</th><th scope="col">インデックス</th></tr></thead>
+            <tbody>
+              {#each trace.events as event}
+                <tr>
+                  <td>{addressAccess[event.access]}</td>
+                  <td>{traceOperand(event)}</td>
+                  <td>{event.effective_address ?? '未解決'}</td>
+                  <td>{event.index_register != null ? 'Z' + event.index_register + ' = ' + event.index_value : '—'}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {:else}
+        <p>インデックス修飾またはポインタによるアクセスはありません。</p>
+      {/if}
+    {/if}
     <EndHistory index={historyIndex} selected={historyPick} active={Boolean(historyStamp)} loading={historyLoading}
       liveInPane={!activeDocument || currentDraft?.editing}
       indexError={historyIndexError} detailError={historyExpired ? '選択したスキャンは履歴の保持範囲外です。' : historyError}

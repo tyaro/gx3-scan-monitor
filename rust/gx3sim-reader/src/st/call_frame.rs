@@ -2,6 +2,7 @@
 use super::conditional::{enabled, Entries};
 use super::expression::{Arithmetic, Expr};
 use super::*;
+mod project_fb;
 
 pub(super) fn move_entry(entries: &mut Entries) -> Result<(usize, Vec<String>, Vec<String>)> {
     match entries.next() {
@@ -34,7 +35,7 @@ pub(super) fn note(entries: &mut Entries, expected: &str) -> Result<usize> {
             parameters,
             position,
         }) if key == expected && parameters.is_empty() => Ok(position),
-        _ => Err(format!("expected ST call annotation {expected}")),
+        other => Err(format!("expected ST call annotation {expected}, found {other:?}")),
     }
 }
 
@@ -68,6 +69,13 @@ pub(super) fn statement(
     arithmetic: &mut super::expression::Arithmetic,
 ) -> Result<(Value, Value)> {
     let symbols = bindings.symbols.ok_or("missing ST call declarations")?;
+    if let Some(instance) = bindings.names.get(&callee.raw.to_lowercase()).into_iter().flatten().copied().find(|row| bindings.resolves(callee.raw, row)) {
+        if instance.type_id == 99 && !instance.array {
+            if let Some((id, pou)) = symbols.fb(&instance.type_name) {
+                return project_fb::bind(callee, instance, id, pou, text, entries, bindings, arithmetic);
+            }
+        }
+    }
     let signature = match callee.raw.to_ascii_uppercase().as_str() {
         "UDINT2DBL" => (Some("A32"), "Ar64"),
         "DBL2FLT" => (Some("Ar64"), "Ar32"),
