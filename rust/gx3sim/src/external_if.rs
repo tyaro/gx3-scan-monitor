@@ -1,6 +1,6 @@
 //! Read-only validation of an explicitly declared equipment interface.
 use gx3sim_ir::{Instruction, ModelBinding, TrialIr};
-use gx3sim_reader::{device, project::Language, MilEntry, MixedMil, Options};
+use gx3sim_reader::{device, project::Language, MilEntry, Options, SheetMil};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +84,8 @@ struct Site<'a> {
     program: Option<&'a str>,
     block: Option<&'a str>,
     language: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pou_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cell: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,12 +202,12 @@ fn record<'a>(ir: &TrialIr, uses: &mut UseIndex<'a>, usage: Site<'a>) -> bool {
     true
 }
 
-fn report(ir: &TrialIr, mixed: &[MixedMil], definition: Definition) -> Result<Value, String> {
+fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result<Value, String> {
     if definition.version != 1 || definition.signals.is_empty() || definition.signals.len() > 2048 {
         return Err("外部IF定義は version 1 で、信号数は1～2048件を指定してください".into());
     }
     let mut incomplete = BTreeSet::new();
-    if ir.rows.is_empty() && mixed.is_empty() {
+    if ir.rows.is_empty() && compiled.is_empty() {
         incomplete.insert("no_supported_sheets");
     }
     let mut uses = UseIndex::new();
@@ -215,6 +217,20 @@ fn report(ir: &TrialIr, mixed: &[MixedMil], definition: Definition) -> Result<Va
         .iter()
         .map(|sheet| (&sheet.key, sheet))
         .collect::<BTreeMap<_, _>>();
+    let sheet_owners = compiled
+        .iter()
+        .filter_map(|body| Some((&body.key, body.owner.as_ref()?)))
+        .collect::<BTreeMap<_, _>>();
+    let owners = sheet_owners
+        .values()
+        .map(|owner| (owner.id.as_str(), *owner))
+        .collect::<BTreeMap<_, _>>();
+    let fb_ids = owners
+        .values()
+        .filter(|owner| owner.is_fb)
+        .map(|owner| (owner.name.to_ascii_uppercase(), owner.id.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    let mut calls = Vec::new();
     if ir
         .plan
         .sheets
@@ -231,8 +247,35 @@ fn report(ir: &TrialIr, mixed: &[MixedMil], definition: Definition) -> Result<Va
         incomplete.insert("unanalysed_programs");
     }
     for row in &ir.rows {
-        if row.stop.is_some() || row.call.is_some() {
+        let sheet = sheets.get(&row.key);
+        let owner = sheet_owners.get(&row.key);
+        let program = sheet.and_then(|entry| entry.program_name.as_deref());
+        let block = owner
+            .map(|owner| owner.name.as_str())
+            .or_else(|| sheet.and_then(|entry| entry.block_name.as_deref()));
+        let caller_pou_id = owner.map(|owner| owner.id.as_str());
+        if row.stop.is_some() {
             incomplete.insert("unanalysed_ld_rows");
+        }
+        if let Some(call) = &row.call {
+            incomplete.insert("unanalysed_ld_call_ports");
+            let callee = match (call.kind.as_str(), call.target_status.as_str()) {
+                ("FB", "fb_instance_equal") => {
+                    fb_ids.get(&call.type_name.to_ascii_uppercase()).copied()
+                }
+                ("関数", "function_table_equal") => call
+                    .target
+                    .strip_prefix("e{id=_pouid/")
+                    .and_then(|target| target.strip_suffix('}')),
+                _ => None,
+            };
+            if let Some(callee) = callee.filter(|id| owners.contains_key(id)) {
+                calls.push(json!({"sheet":row.key, "program":program, "block":block,
+                    "language":"LD", "caller_pou_id":caller_pou_id, "callee_pou_id":callee,
+                    "operand":call.target}));
+            } else {
+                incomplete.insert("unresolved_project_calls");
+            }
         }
         for instruction in &row.instructions {
             let Some(accesses) = operand_access(instruction) else {
@@ -244,15 +287,15 @@ fn report(ir: &TrialIr, mixed: &[MixedMil], definition: Definition) -> Result<Va
                 continue;
             };
             for (operand, &access) in instruction.operands.iter().zip(accesses) {
-                let sheet = sheets.get(&row.key);
                 if !record(
                     ir,
                     &mut uses,
                     Site {
                         sheet: &row.key,
-                        program: sheet.and_then(|entry| entry.program_name.as_deref()),
-                        block: sheet.and_then(|entry| entry.block_name.as_deref()),
+                        program,
+                        block,
                         language: "LD",
+                        pou_id: caller_pou_id,
                         cell: Some(&instruction.cell),
                         mil_position: None,
                         operation: &instruction.operation,
@@ -266,13 +309,20 @@ fn report(ir: &TrialIr, mixed: &[MixedMil], definition: Definition) -> Result<Va
             }
         }
     }
-    for body in mixed {
-        let language = if body.language == Language::St {
-            "ST"
-        } else {
-            "FBD"
+    for body in compiled {
+        let language = match body.language {
+            Language::St => "ST",
+            Language::Fbd => "FBD",
+            _ => continue,
         };
         let sheet = sheets.get(&body.key);
+        let program = sheet.and_then(|entry| entry.program_name.as_deref());
+        let block = body
+            .owner
+            .as_ref()
+            .map(|owner| owner.name.as_str())
+            .or_else(|| sheet.and_then(|entry| entry.block_name.as_deref()));
+        let caller_pou_id = body.owner.as_ref().map(|owner| owner.id.as_str());
         for entry in &body.entries {
             let MilEntry::Instruction {
                 position,
@@ -285,6 +335,21 @@ fn report(ir: &TrialIr, mixed: &[MixedMil], definition: Definition) -> Result<Va
             else {
                 continue;
             };
+            if matches!(operation.as_str(), "FUNCALL" | "FBCALL") {
+                if let (Some(callee), [operand]) = (
+                    body.calls
+                        .get(position)
+                        .filter(|id| owners.contains_key(id.as_str())),
+                    operands.as_slice(),
+                ) {
+                    calls.push(json!({"sheet":body.key, "program":program, "block":block,
+                        "language":language, "mil_position":position, "caller_pou_id":caller_pou_id,
+                        "callee_pou_id":callee, "operand":operand}));
+                } else {
+                    incomplete.insert("unresolved_project_calls");
+                }
+                continue;
+            }
             let Some(accesses) = mixed_access(kind, operation, operand_types)
                 .filter(|accesses| accesses.len() == operands.len())
             else {
@@ -297,9 +362,10 @@ fn report(ir: &TrialIr, mixed: &[MixedMil], definition: Definition) -> Result<Va
                     &mut uses,
                     Site {
                         sheet: &body.key,
-                        program: sheet.and_then(|entry| entry.program_name.as_deref()),
-                        block: sheet.and_then(|entry| entry.block_name.as_deref()),
+                        program,
+                        block,
                         language,
+                        pou_id: caller_pou_id,
                         cell: None,
                         mil_position: Some(*position),
                         operation,
@@ -386,10 +452,13 @@ fn report(ir: &TrialIr, mixed: &[MixedMil], definition: Definition) -> Result<Va
         "version":1, "status":if ready {"ready"} else {"rejected"},
         "gx3_sha256":ir.source.sha256, "tree_sha256":ir.source.tree_sha256,
         "coverage":{"scope":"direct_scheduled_operands", "ld_rows":ir.rows.len(),
-            "st_sheets":mixed.iter().filter(|body| body.language == Language::St).count(),
-            "fbd_sheets":mixed.iter().filter(|body| body.language == Language::Fbd).count(),
+            "st_sheets":compiled.iter().filter(|body| body.language == Language::St && body.owner.is_none()).count(),
+            "fbd_sheets":compiled.iter().filter(|body| body.language == Language::Fbd && body.owner.is_none()).count(),
+            "callable_pous":owners.len(),
             "limitations":incomplete},
-        "findings":findings, "read_only_tags":ready.then_some(tags),
+        "callable_pous":owners.values().map(|owner| json!({"id":owner.id,"name":owner.name,
+            "kind":if owner.is_fb {"FB"} else {"FUN"}})).collect::<Vec<_>>(),
+        "calls":calls, "findings":findings, "read_only_tags":ready.then_some(tags),
     }))
 }
 
@@ -421,8 +490,8 @@ pub(crate) fn check(
         tree_from: tree.map(Path::to_path_buf),
         ..Options::default()
     };
-    let (ir, mixed) = gx3sim_reader::convert_with_mixed_mil(project, &options)?;
-    report(&ir, &mixed, definition)
+    let (ir, compiled) = gx3sim_reader::convert_with_sheet_mil(project, &options)?;
+    report(&ir, &compiled, definition)
 }
 
 fn read_definition(path: &Path) -> Result<Definition, String> {
@@ -440,6 +509,79 @@ fn read_definition(path: &Path) -> Result<Definition, String> {
 mod tests {
     use super::*;
     use gx3sim_ir::Operand;
+
+    #[test]
+    fn callable_device_evidence_joins_to_every_saved_call_site() {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");
+        let (_, ir) = gx3sim_reader::convert(&sample, &Options::default()).unwrap();
+        let mil =
+            |position, operation: &str, operands: &[&str], types: &[&str]| MilEntry::Instruction {
+                position,
+                kind: "cl".into(),
+                operation: operation.into(),
+                logic_type: String::new(),
+                condition: "a".into(),
+                operands: operands.iter().map(|operand| (*operand).into()).collect(),
+                operand_types: types.iter().map(|code| (*code).into()).collect(),
+            };
+        let sheets = [
+            SheetMil {
+                key: ir.rows[0].key.clone(),
+                language: Language::Fbd,
+                owner: None,
+                entries: vec![
+                    mil(3, "FBCALL", &["_lid/11/1"], &["fb"]),
+                    mil(9, "FBCALL", &["_lid/11/2"], &["fb"]),
+                ],
+                calls: [(3, "42".into()), (9, "42".into())].into(),
+            },
+            SheetMil {
+                key: ("callable".into(), "fb-body".into()),
+                language: Language::St,
+                owner: Some(gx3sim_reader::CallablePou {
+                    id: "42".into(),
+                    name: "TestFb".into(),
+                    is_fb: true,
+                }),
+                entries: vec![mil(4, "FUNCALL", &["e{id=_pouid/43}"], &["fun"])],
+                calls: [(4, "43".into())].into(),
+            },
+            SheetMil {
+                key: ("callable".into(), "fun-body".into()),
+                language: Language::St,
+                owner: Some(gx3sim_reader::CallablePou {
+                    id: "43".into(),
+                    name: "TestFun".into(),
+                    is_fb: false,
+                }),
+                entries: vec![mil(2, "MOV", &["D30", "D40"], &["A16s", "A16s"])],
+                calls: BTreeMap::new(),
+            },
+        ];
+        let result = report(
+            &ir,
+            &sheets,
+            Definition {
+                version: 1,
+                signals: vec![Signal {
+                    id: "answer".into(),
+                    address: "D40".into(),
+                    kind: Kind::Int,
+                    direction: Direction::FromPlc,
+                    maintenance: false,
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(result["status"], "ready");
+        assert_eq!(result["calls"].as_array().unwrap().len(), 3);
+        assert_eq!(result["calls"][0]["callee_pou_id"], "42");
+        assert_eq!(result["calls"][1]["operand"], "_lid/11/2");
+        assert_eq!(result["calls"][2]["caller_pou_id"], "42");
+        assert_eq!(result["calls"][2]["callee_pou_id"], "43");
+        assert_eq!(result["findings"][0]["uses"][0]["pou_id"], "43");
+        assert_eq!(result["findings"][0]["uses"][0]["mil_position"], 2);
+    }
 
     #[test]
     fn mixed_mil_uses_numeric_addresses_and_leaves_indexed_operands_unresolved() {

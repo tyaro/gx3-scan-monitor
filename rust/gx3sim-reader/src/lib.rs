@@ -69,26 +69,77 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
     convert_project(path, options, None)
 }
 
-/// Saved MIL for scheduled ST and FBD sheets, using the same archive as the IR.
-pub struct MixedMil {
+/// Saved ST/FBD MIL or an LD callee row identity from the same archive as the IR.
+pub struct SheetMil {
     pub key: gx3sim_ir::Key,
     pub language: project::Language,
+    pub owner: Option<CallablePou>,
     pub entries: Vec<MilEntry>,
+    pub calls: BTreeMap<usize, String>,
 }
 
-pub fn convert_with_mixed_mil(
+#[derive(Clone)]
+pub struct CallablePou {
+    pub id: String,
+    pub name: String,
+    pub is_fb: bool,
+}
+
+impl SheetMil {
+    fn new(
+        key: gx3sim_ir::Key,
+        language: project::Language,
+        owner: Option<CallablePou>,
+        entries: Vec<MilEntry>,
+        symbols: &Symbols,
+    ) -> Self {
+        let calls = entries
+            .iter()
+            .filter_map(|entry| {
+                let MilEntry::Instruction {
+                    position, kind, operation, operands, operand_types, ..
+                } = entry else {
+                    return None;
+                };
+                let ([operand], [code]) = (operands.as_slice(), operand_types.as_slice()) else {
+                    return None;
+                };
+                if kind != "cl" {
+                    return None;
+                }
+                let target = match (operation.as_str(), code.as_str()) {
+                    ("FUNCALL", "fun") => {
+                        let id = operand.strip_prefix("e{id=_pouid/")?.strip_suffix('}')?;
+                        (symbols.pou(id)?.kind == symbols::PouKind::Function).then_some(id)?
+                    }
+                    ("FBCALL", "fb") => {
+                        let decl = symbols.declaration(operand)?;
+                        let (id, pou) = symbols.fb(&decl.type_name)?;
+                        (decl.type_id == 99 && !decl.array && pou.table.is_some()
+                            && decl.target_table == pou.table).then_some(id)?
+                    }
+                    _ => return None,
+                };
+                Some((*position, target.to_owned()))
+            })
+            .collect();
+        Self { key, language, owner, entries, calls }
+    }
+}
+
+pub fn convert_with_sheet_mil(
     path: &Path,
     options: &Options,
-) -> Result<(gx3sim_ir::TrialIr, Vec<MixedMil>)> {
-    let mut mixed = Vec::new();
-    let (_, ir) = convert_project(path, options, Some(&mut mixed))?;
-    Ok((ir, mixed))
+) -> Result<(gx3sim_ir::TrialIr, Vec<SheetMil>)> {
+    let mut sheets = Vec::new();
+    let (_, ir) = convert_project(path, options, Some(&mut sheets))?;
+    Ok((ir, sheets))
 }
 
 fn convert_project(
     path: &Path,
     options: &Options,
-    mixed_mil: Option<&mut Vec<MixedMil>>,
+    mixed_mil: Option<&mut Vec<SheetMil>>,
 ) -> Result<(Value, gx3sim_ir::TrialIr)> {
     if options.dm_member.is_some() && options.initial == "zero" {
         return Err("--dm-member には dm または latch の初期状態が必要です".into());
@@ -117,7 +168,7 @@ fn convert_schedule(
     tree: Option<&tree::Tree>,
     symbols: &Symbols,
     configured: project::ProjectSchedule,
-    mut mixed_mil: Option<&mut Vec<MixedMil>>,
+    mut mixed_mil: Option<&mut Vec<SheetMil>>,
 ) -> Result<(Value, gx3sim_ir::TrialIr)> {
     use project::Language;
     let mut scan = Vec::new();
@@ -303,11 +354,7 @@ fn convert_schedule(
         };
         order.insert(versioned_key.clone(), sheet.sheet_position);
         if let (Some(captured), Some(entries)) = (&mut mixed_mil, saved_entries) {
-            captured.push(MixedMil {
-                key: versioned_key.clone(),
-                language: sheet.language,
-                entries,
-            });
+            captured.push(SheetMil::new(versioned_key.clone(), sheet.language, None, entries, symbols));
         }
         plan.sheets.push(json!({
             "program_position": sheet.program_position, "block_position": sheet.block_position - 1,
@@ -320,7 +367,7 @@ fn convert_schedule(
     }
     let has_fbd = has_fbd || callees.has_references();
     let fbd_json = if has_fbd {
-        callees.load(archive, symbols, &mut fbd, &mut plan)?;
+        callees.load(archive, symbols, &mut fbd, &mut plan, mixed_mil)?;
         fbd.verify_temporaries()?;
         Some(callees.finish(fbd.finish(), &mut plan, symbols, archive)?)
     } else {

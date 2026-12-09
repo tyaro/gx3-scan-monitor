@@ -66,7 +66,9 @@ try {
   const mixedReady = await check(mixed, mixedSignals, 0, companion);
   assert.equal(mixedReady.coverage.st_sheets, 1);
   assert.equal(mixedReady.coverage.fbd_sheets, 1);
-  assert.equal(mixedReady.coverage.limitations.includes('unanalysed_mixed_instructions'), true);
+  assert.deepEqual(mixedReady.callable_pous, []);
+  assert.deepEqual(mixedReady.calls, []);
+  assert(mixedReady.coverage.limitations.includes('unresolved_project_calls'));
   assert.equal(mixedReady.findings[0].uses[0].block, 'LadderTrial');
   for (const [index, language, block, position] of [
     [1, 'ST', 'SourceTrial', 5],
@@ -86,7 +88,7 @@ try {
   const pendingSignals = [...mixedSignals, { ...answer, id: 'pending', address: 'M90' }];
   const pending = await check(mixed, pendingSignals, 1, companion);
   assert.equal(status(pending, 'pending'), 'unresolved');
-  console.log('Equipment IF: LD, ST and FBD read/write evidence, read-only tags, orphan candidates and unresolved call coverage');
+  console.log('Equipment IF: read/write evidence, read-only tags, and unresolved call coverage');
 
   const inputs = join(directory, 'inputs');
   await mkdir(inputs);

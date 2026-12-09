@@ -1,7 +1,7 @@
 //! Prepare the callable definitions reachable from verified program MIL.
 use crate::project::Language;
 use crate::symbols::{PouKind, Symbols};
-use crate::{fbd, fbd_source, ld, saved_mil, st, st_source, Archive, Result};
+use crate::{fbd, fbd_source, ld, mil, saved_mil, st, st_source, Archive, CallablePou, Result, SheetMil};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -117,6 +117,7 @@ impl Callees {
         symbols: &Symbols,
         fbd: &mut fbd::Section,
         plan: &mut ld::Conversion,
+        mut captured: Option<&mut Vec<SheetMil>>,
     ) -> Result<()> {
         self.fbd_references(fbd, symbols)?;
         while let Some(id) = self.pending.pop_first() {
@@ -126,6 +127,11 @@ impl Callees {
                 .ok_or_else(|| format!("POU {id} の呼出し先が不明"))?;
             let name = &pou.name;
             let is_fb = pou.kind == PouKind::Fb;
+            let owner = captured.as_ref().map(|_| CallablePou {
+                id: id.clone(),
+                name: name.clone(),
+                is_fb,
+            });
             let table = pou
                 .table
                 .as_deref()
@@ -155,6 +161,14 @@ impl Callees {
                         ));
                     }
                     self.ld_references(&converted.rows, symbols)?;
+                    if let (Some(captured), Some(owner)) = (&mut captured, &owner) {
+                        for key in &keys {
+                            let key = serde_json::from_value(key.clone()).map_err(|e| e.to_string())?;
+                            captured.push(SheetMil::new(
+                                key, Language::Ld, Some(owner.clone()), vec![], symbols,
+                            ));
+                        }
+                    }
                     plan.rows.extend(converted.rows);
                     plan.versions.extend(converted.versions);
                     if is_fb {
@@ -171,16 +185,26 @@ impl Callees {
                     let [sheet] = sheets.as_slice() else {
                         return Err(format!("{name}: ST呼出し本文が複数行に分かれています"));
                     };
+                    let raw_mil = saved_mil(archive, sheet)?;
                     let value = st::worksheet(
                         if is_fb { name } else { &id },
                         &st_source(archive, sheet)?,
-                        &saved_mil(archive, sheet)?,
+                        &raw_mil,
                         table,
                         Some(symbols),
                     )
                     .map_err(|e| format!("{name} ({id}): {e}"))?;
                     self.st_references(&value, symbols)
                         .map_err(|e| format!("{name} ({id}): {e}"))?;
+                    if let (Some(captured), Some(owner)) = (&mut captured, &owner) {
+                        captured.push(SheetMil::new(
+                            (sheet.body_member.clone(), sheet.row_id.clone()),
+                            Language::St,
+                            Some(owner.clone()),
+                            mil::mil_entries(&raw_mil)?,
+                            symbols,
+                        ));
+                    }
                     if is_fb {
                         self.st_fbs.insert(name.clone(), value);
                     } else {
@@ -210,6 +234,19 @@ impl Callees {
                         .collect();
                     fbd.push_body((&id, name, is_fb), &source, (symbols, table, archive))
                         .map_err(|e| format!("{name} ({id}): {e}"))?;
+                    if let (Some(captured), Some(owner)) = (&mut captured, &owner) {
+                        for (sheet, raw_mil, _) in
+                            saved.iter().filter(|(sheet, _, _)| !sheet.empty_companion)
+                        {
+                            captured.push(SheetMil::new(
+                                (sheet.body_member.clone(), sheet.row_id.clone()),
+                                Language::Fbd,
+                                Some(owner.clone()),
+                                mil::mil_entries(raw_mil)?,
+                                symbols,
+                            ));
+                        }
+                    }
                     self.fbd_references(fbd, symbols)?;
                     "FBD"
                 }
