@@ -137,6 +137,35 @@ GX3の保存STにある `D100Z2` のような直接デバイスのインデッ�
 
 `from_plc` として確認できた信号は `read_only_tags` に出力します。予備や保守用途は `maintenance: true` を指定します。未対応命令、配列の物理番地、間接番地などに使用箇所があり得る信号は判定保留になります。この照合は静的な回路調査です。実際のスキャンでの通過、CPU・ユニット容量、Hubへの登録は別途確認してください。
 
+## Linuxで画面なしで動かす
+
+CIやコンテナで、外部アプリとの結合試験の相手として使う場合の手順です。画面とWebViewは使わず、REST APIとSLMPだけで操作します。Ubuntu 24.04 x64で確認しています。
+
+必要なライブラリを入れて、シミュレータをビルドします。Rustは1.100.0を使います。
+
+```sh
+sudo apt-get install libxml2-dev libsqlite3-dev
+cargo build --locked --manifest-path rust/Cargo.toml --release -p gx3sim
+```
+
+実行するだけなら、`libxml2` と `libsqlite3` の実行時ライブラリがあれば動きます。ビルド済みのファイルは、[Actions → Linux CI](https://github.com/tyaro/gx3-scan-monitor/actions/workflows/linux.yml) の成功した実行の **Artifacts → gx3sim-linux-x64** からも取得できます。
+
+`--assets` を付けずに起動すると、画面を配信せずにREST APIだけを受け付けます。`--slmp` で、SLMP（3E・4Eのバイナリ）の受け口を開きます。
+
+```sh
+rust/target/release/gx3sim --monitor samples/contact-coil.gx3 --watch M0 --watch M1 --scan-ms 200 --slmp 5000 --slmp-write M0
+```
+
+- 起動すると、標準出力に `SCAN-monitor http://127.0.0.1:<ポート>` を1行出します。RESTのポートは毎回変わるので、この行から読み取ります。
+- SLMPのアドレスは `GET /api/v1/projects/{id}` の `slmp_address` でも確認できます。`--slmp 0` にすると空いているポートを使います。
+- RESTもSLMPも `127.0.0.1` だけで受け付けます。同じコンテナまたは同じホストのネットワークから接続してください。
+- RESTの `POST` には、`Origin` ヘッダーに上のURL（`http://127.0.0.1:<ポート>`）を付けます。
+- SLMPで書き込めるのは `--slmp-write` で指定した範囲だけです。範囲の外への書込みはエラーで断ります。
+- 開いた直後は一時停止しています。`POST /api/v1/runs/1/commands` の `step` で1スキャンずつ進めます。SLMPで書いた値は次の1回送りのEND処理で反映されるので、回路が読むのはその次のスキャンからです。
+- 終了するときは `POST /api/v1/shutdown` を送ります。
+
+起動、RESTでの1回送り、SLMPでの書込み・読出し、終了までの流れは [`tools/check_headless_slmp.mjs`](tools/check_headless_slmp.mjs) にまとめてあり、Linux CIで毎回実行しています。
+
 ## 配布用ZIPの作成
 
 GitHubの [Actions → Windows CI](https://github.com/tyaro/gx3-scan-monitor/actions/workflows/windows.yml) で **Run workflow** を実行します。成功した実行の **Artifacts → scan-monitor-windows-x64** に配布用ZIPとSHA-256ファイルが入ります。 `v<バージョン>` タグをプッシュした場合も同じビルドが走り、タグとデスクトップ版のバージョンを照合します。

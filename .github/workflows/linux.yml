@@ -1,0 +1,89 @@
+name: Linux CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Build and run the headless simulator on Linux x64
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PUBLIC_SOURCE: ${{ github.workspace }}/.public-build
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Stage only the public files
+        shell: pwsh
+        run: |
+          $files = Get-Content -LiteralPath 'docs/00_計画/public-release-files.txt' -Encoding utf8
+          if (($files | Sort-Object -Unique).Count -ne $files.Count) {
+            throw 'Duplicate entries in the public file list'
+          }
+          foreach ($file in $files) {
+            if ($file -notmatch '^[\p{L}\p{N}._/-]+$' -or
+                [IO.Path]::IsPathRooted($file) -or ($file -split '[/\\]') -contains '..') {
+              throw "Invalid public file path: $file"
+            }
+            $source = Get-Item -LiteralPath $file -Force
+            if ($source.PSIsContainer -or ($source.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw "Expected a regular file: $file"
+            }
+            $destination = Join-Path $env:PUBLIC_SOURCE $file
+            New-Item -ItemType Directory -Force -Path (Split-Path $destination) | Out-Null
+            Copy-Item -LiteralPath $source.FullName -Destination $destination -Force
+          }
+          Write-Host "Staged $($files.Count) public files"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install Rust, libxml2 and SQLite
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libxml2-dev libsqlite3-dev
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+
+      - name: Build and test the Rust simulator
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: |
+          cargo test --locked --manifest-path rust/Cargo.toml --workspace
+          cargo build --locked --manifest-path rust/Cargo.toml --release -p gx3sim
+
+      - name: Compare generated ST, ladder and FBD with the converted GX3
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        shell: pwsh
+        run: ./tools/check_st_diagrams.ps1 -Simulator rust/target/release/gx3sim
+
+      - name: Run headless and drive the scan over REST and SLMP
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_headless_slmp.mjs rust/target/release/gx3sim
+
+      - name: Verify read-only SCADA bindings through REST and MCP
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_scada_bindings.mjs rust/target/release/gx3sim
+
+      - name: Verify equipment interface with synthetic GX3
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_external_if.mjs rust/target/release/gx3sim
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: gx3sim-linux-x64
+          path: ${{ env.PUBLIC_SOURCE }}/rust/target/release/gx3sim
+          if-no-files-found: error
