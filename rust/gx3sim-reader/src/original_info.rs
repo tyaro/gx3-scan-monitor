@@ -144,11 +144,32 @@ pub fn assignment_page(
         OR instr(lower(CAST(a.LabelID AS TEXT)),?1)>0 OR instr(lower(CAST(a.RelatedLabelID AS TEXT)),?1)>0
         OR instr(CAST(a.RowID AS TEXT),?1)>0 OR instr(CAST(a.RelatedRowID AS TEXT),?1)>0
         OR instr(CAST(a.UseBit AS TEXT),?1)>0 OR instr(lower(CAST(a.InitialValue AS TEXT)),?1)>0)";
-    let (predicate, mut params) = if filter.is_empty() {
-        ("", vec![])
-    } else {
+    // SQLite's lower() folds only ASCII. Use it for ASCII filters, and fold
+    // every other filter in Rust so that it matches like the other sections.
+    let sql_filter = !filter.is_empty() && filter.is_ascii();
+    let (predicate, mut params) = if sql_filter {
         (FILTER, vec![SqlValue::Text(filter.to_owned())])
+    } else {
+        ("", vec![])
     };
+    const COLUMNS: &str = "SELECT CAST(a.LabelID AS TEXT), a.RowID, CAST(a.RelatedLabelID AS TEXT), a.RelatedRowID,
+                a.MELSECDevice, a.UseBit, n.ColumnStrValue, CAST(a.InitialValue AS TEXT)";
+    const ORDER: &str = "ORDER BY a.LabelID,a.RowID,a.RelatedLabelID,a.RelatedRowID";
+    let to_json = |row: &[SqlValue]| json!({
+        "table": row[0].text(), "row": row[1].integer(), "member_table": row[2].text(),
+        "member_row": row[3].integer(), "device": row[4].text(), "use_bit": row[5].integer(),
+        "name": row[6].text(), "initial": row[7].text(),
+    });
+    if !filter.is_empty() && !sql_filter {
+        let filter = filter.to_lowercase();
+        let matched: Vec<Value> = db.query(&format!("{COLUMNS} {FROM} {ORDER}"))?
+            .iter()
+            .filter(|row| assignment_matches(row, &filter))
+            .map(|row| to_json(row))
+            .collect();
+        let total = matched.len();
+        return Ok((matched.into_iter().skip(offset).take(page_size).collect(), total));
+    }
     let total = db.query_params(&format!("SELECT COUNT(*) {FROM} {predicate}"), &params)?
         .first().and_then(|row| row[0].integer()).and_then(|n| usize::try_from(n).ok())
         .ok_or("ラベル割付の件数を読み取れません")?;
@@ -157,17 +178,33 @@ pub fn assignment_page(
     }
     params.push(SqlValue::Integer(i64::try_from(page_size).map_err(|_| "表示件数が大きすぎます")?));
     params.push(SqlValue::Integer(i64::try_from(offset).map_err(|_| "表示位置が大きすぎます")?));
-    let rows = db.query_params(
-        &format!("SELECT CAST(a.LabelID AS TEXT), a.RowID, CAST(a.RelatedLabelID AS TEXT), a.RelatedRowID,
-                a.MELSECDevice, a.UseBit, n.ColumnStrValue, CAST(a.InitialValue AS TEXT)
-            {FROM} {predicate} ORDER BY a.LabelID,a.RowID,a.RelatedLabelID,a.RelatedRowID
-            LIMIT ? OFFSET ?"),
-        &params,
-    )?;
-    let rows = rows.iter().map(|row| json!({
-        "table": row[0].text(), "row": row[1].integer(), "member_table": row[2].text(),
-        "member_row": row[3].integer(), "device": row[4].text(), "use_bit": row[5].integer(),
-        "name": row[6].text(), "initial": row[7].text(),
-    })).collect();
-    Ok((rows, total))
+    let rows = db.query_params(&format!("{COLUMNS} {FROM} {predicate} {ORDER} LIMIT ? OFFSET ?"), &params)?;
+    Ok((rows.iter().map(|row| to_json(row)).collect(), total))
+}
+
+/// Match the same columns as the SQL filter, with Unicode case folding.
+fn assignment_matches(row: &[crate::database::Value], filter: &str) -> bool {
+    let text = |index: usize| match (row[index].text(), row[index].integer()) {
+        (Some(text), _) => text.to_lowercase(),
+        (None, Some(number)) => number.to_string(),
+        _ => String::new(),
+    };
+    (0..8).any(|index| text(index).contains(filter))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::assignment_matches;
+    use crate::database::Value;
+
+    #[test]
+    fn non_ascii_assignment_filter_folds_like_other_sections() {
+        let row = [
+            Value::Text("12".into()), Value::Integer(3), Value::Text("45".into()), Value::Integer(6),
+            Value::Text("D100".into()), Value::Integer(0), Value::Text("ＡＢＣ運転État".into()), Value::Null,
+        ];
+        assert!(assignment_matches(&row, &"ＡＢＣ運転".to_lowercase()));
+        assert!(assignment_matches(&row, &"ÉTAT".to_lowercase()));
+        assert!(!assignment_matches(&row, &"停止".to_lowercase()));
+    }
 }
