@@ -6,14 +6,14 @@ const LIMIT: usize = 4096;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Access {
+pub enum Access {
     Read,
     Write,
     Resolve,
 }
 
 #[derive(Serialize)]
-pub(crate) struct Resolution {
+pub struct Resolution {
     pub access: Access,
     pub kind: &'static str,
     pub operand: Option<String>,
@@ -50,6 +50,16 @@ pub struct AddressTrace {
     scheduled_sheet: Option<gx3sim_ir::Key>,
     #[serde(skip)]
     ld_row: Option<gx3sim_ir::Key>,
+}
+
+impl AddressTrace {
+    pub fn resolutions(&self) -> impl Iterator<Item = &Resolution> {
+        self.events.iter().map(|event| &event.resolution)
+    }
+
+    pub fn omitted(&self) -> usize {
+        self.omitted
+    }
 }
 
 thread_local! {

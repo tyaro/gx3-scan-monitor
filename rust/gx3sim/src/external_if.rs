@@ -1,6 +1,7 @@
 //! Read-only validation of an explicitly declared equipment interface.
 mod addressing;
 mod fb_ports;
+mod runtime;
 
 use gx3sim_ir::{Instruction, ModelBinding, TrialIr};
 use gx3sim_reader::{device, project::Language, MilEntry, Options, SheetMil};
@@ -15,6 +16,8 @@ use std::path::{Path, PathBuf};
 struct Definition {
     version: u32,
     signals: Vec<Signal>,
+    #[serde(default)]
+    trial: Option<runtime::Settings>,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +77,7 @@ enum Direction {
     ToPlc,
 }
 
-#[derive(Clone, Copy, Serialize, PartialEq)]
+#[derive(Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 enum Access {
     Read,
@@ -608,6 +611,7 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
     if !uses.indirect.is_empty() {
         incomplete.insert("effective_address_unresolved");
     }
+    let observed = definition.trial.as_ref().map(|settings| runtime::observe(ir, settings));
     let mut ids = BTreeSet::new();
     let mut findings = Vec::new();
     let mut tags = Vec::new();
@@ -691,9 +695,12 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
         if let Some(addressing) = requested_indirect {
             finding["addressing"] = json!(addressing);
         }
+        if let Some(observed) = &observed {
+            finding["runtime"] = observed.finding(span, word_bit, expected, signal.kind);
+        }
         findings.push(finding);
     }
-    Ok(json!({
+    let mut report = json!({
         "version":1, "status":if ready {"ready"} else {"rejected"},
         "gx3_sha256":ir.source.sha256, "tree_sha256":ir.source.tree_sha256,
         "coverage":{"scope":"direct_scheduled_operands", "ld_rows":ir.rows.len(),
@@ -705,7 +712,11 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
             "kind":if owner.is_fb {"FB"} else {"FUN"}})).collect::<Vec<_>>(),
         "calls":calls, "findings":findings, "indirect_uses":uses.indirect,
         "read_only_tags":ready.then_some(tags),
-    }))
+    });
+    if let Some(observed) = observed {
+        report["runtime"] = observed.summary;
+    }
+    Ok(report)
 }
 
 pub(crate) fn run(paths: &[PathBuf]) -> Result<(), String> {
@@ -732,10 +743,13 @@ pub(crate) fn check(
     tree: Option<&Path>,
 ) -> Result<Value, String> {
     let definition = read_definition(definition)?;
-    let options = Options {
+    let mut options = Options {
         tree_from: tree.map(Path::to_path_buf),
         ..Options::default()
     };
+    if let Some(trial) = &definition.trial {
+        trial.apply(project, &mut options)?;
+    }
     let (ir, compiled) = gx3sim_reader::convert_with_sheet_mil(project, &options)?;
     report(&ir, &compiled, definition)
 }
@@ -782,6 +796,7 @@ mod tests {
         let definition = |signals| Definition {
             version: 1,
             signals,
+            trial: None,
         };
         let fixed_report = report(&ir, &[], definition(vec![signal("fixed", "d0100.a")])).unwrap();
         assert_eq!(fixed_report["read_only_tags"][0]["address"], "D100.A");
@@ -874,6 +889,7 @@ mod tests {
             &sheets,
             Definition {
                 version: 1,
+                trial: None,
                 signals: vec![Signal {
                     id: "answer".into(),
                     address: "D40".into(),
@@ -954,6 +970,7 @@ mod tests {
             &[],
             Definition {
                 version: 1,
+                trial: None,
                 signals: vec![real()],
             },
         )
@@ -965,6 +982,7 @@ mod tests {
             &[],
             Definition {
                 version: 1,
+                trial: None,
                 signals: vec![Signal {
                     address: "W11".into(),
                     kind: Kind::Int,
