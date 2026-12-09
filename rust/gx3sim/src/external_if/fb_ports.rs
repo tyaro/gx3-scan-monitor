@@ -1,5 +1,5 @@
 //! Bind scalar and array transfers to the same saved FB instance and call.
-use super::{device_operand, Access};
+use super::{operand_target, Access};
 use gx3sim_ir::{
     fbd::MilEntry as LdMilEntry, st::StCallBinding, CallSegment, LdCall, ModelBinding, TrialIr,
 };
@@ -125,8 +125,7 @@ fn direction(class: &str, access: Access) -> Option<&'static str> {
 }
 
 fn address_name(ir: &TrialIr, operand: &str) -> Option<String> {
-    let (area, start) = device_operand(ir, operand)?;
-    gx3sim_reader::device::parse(&format!("{area}0")).map(|device| device.name_at(start))
+    operand_target(ir, operand).map(|address| address.name())
 }
 
 fn transfer<'a>(

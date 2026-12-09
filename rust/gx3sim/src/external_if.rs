@@ -1,4 +1,5 @@
 //! Read-only validation of an explicitly declared equipment interface.
+mod addressing;
 mod fb_ports;
 
 use gx3sim_ir::{Instruction, ModelBinding, TrialIr};
@@ -120,6 +121,15 @@ struct Use<'a> {
     site: Site<'a>,
     start: u32,
     end: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    word_bit: Option<u8>,
+}
+
+#[derive(Serialize)]
+struct IndirectUse<'a> {
+    #[serde(flatten)]
+    site: Site<'a>,
+    addressing: addressing::Indirect,
 }
 
 fn operand_words(code: &str) -> Option<u32> {
@@ -194,7 +204,11 @@ fn raw_device(operand: &str) -> Option<(&str, u32)> {
     Some((area, start))
 }
 
-type UseIndex<'a> = BTreeMap<(String, u32), Vec<Use<'a>>>;
+#[derive(Default)]
+struct UseIndex<'a> {
+    fixed: BTreeMap<(String, u32), Vec<Use<'a>>>,
+    indirect: Vec<IndirectUse<'a>>,
+}
 
 fn device_operand<'a>(ir: &'a TrialIr, operand: &'a str) -> Option<(&'a str, u32)> {
     device::parse(operand)
@@ -207,22 +221,53 @@ fn device_operand<'a>(ir: &'a TrialIr, operand: &'a str) -> Option<(&'a str, u32
         })
 }
 
+fn operand_target<'a>(ir: &'a TrialIr, operand: &'a str) -> Option<addressing::Address<'a>> {
+    addressing::written(operand)
+        .or_else(|| addressing::mil_word_bit(operand))
+        .or_else(|| {
+            let (area, start) = device_operand(ir, operand)?;
+            Some(addressing::Address {
+                area,
+                start,
+                word_bit: None,
+            })
+        })
+}
+
 fn record<'a>(ir: &TrialIr, uses: &mut UseIndex<'a>, usage: Site<'a>) -> bool {
     if usage.operand.starts_with("c{") || usage.operand.starts_with("tl{id=_iid/") {
         return true;
     }
-    let Some((area, start)) = device_operand(ir, usage.operand) else {
+    let Some(target) = operand_target(ir, usage.operand) else {
+        if let Some(addressing) = addressing::indirect(usage.operand) {
+            uses.indirect.push(IndirectUse {
+                site: usage,
+                addressing,
+            });
+        }
         return false;
     };
+    let addressing::Address {
+        area,
+        start,
+        word_bit,
+    } = target;
+    if word_bit.is_some() && usage.mil_type != "Abl" {
+        return false;
+    }
     let Some(end) = operand_words(usage.mil_type).and_then(|words| start.checked_add(words - 1))
     else {
         return false;
     };
-    uses.entry((area.to_owned(), start)).or_default().push(Use {
-        site: usage,
-        start,
-        end,
-    });
+    uses.fixed
+        .entry((area.to_owned(), start))
+        .or_default()
+        .push(Use {
+            site: usage,
+            start,
+            end,
+            word_bit,
+        });
     true
 }
 
@@ -309,7 +354,7 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
     if ir.rows.is_empty() && compiled.is_empty() {
         incomplete.insert("no_supported_sheets");
     }
-    let mut uses = UseIndex::new();
+    let mut uses = UseIndex::default();
     let sheets = ir
         .plan
         .sheets
@@ -560,6 +605,9 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
         }
     }
 
+    if !uses.indirect.is_empty() {
+        incomplete.insert("effective_address_unresolved");
+    }
     let mut ids = BTreeSet::new();
     let mut findings = Vec::new();
     let mut tags = Vec::new();
@@ -572,13 +620,18 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
             ));
         }
         let address = signal.address.trim().to_ascii_uppercase();
-        let parsed = device::parse(&address);
+        let parsed = addressing::written(&address);
+        let requested_indirect = parsed
+            .is_none()
+            .then(|| addressing::indirect(&address))
+            .flatten();
         let canonical = parsed
             .as_ref()
-            .map_or_else(|| address.clone(), device::Device::name);
+            .map_or_else(|| address.clone(), addressing::Address::name);
+        let word_bit = parsed.as_ref().and_then(|device| device.word_bit);
         let span = parsed.as_ref().and_then(|device| {
-            let end = device.address.checked_add(signal.kind.words() - 1)?;
-            Some((device.area, device.address, end))
+            let end = device.start.checked_add(signal.kind.words() - 1)?;
+            Some((device.area, device.start, end))
         });
         let mut evidence = Vec::new();
         if let Some((area, start, end)) = span {
@@ -586,9 +639,15 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
             // preceding start in case its second word overlaps this signal.
             let bounds = (area.to_owned(), start.saturating_sub(1))..=(area.to_owned(), end);
             evidence.extend(
-                uses.range(bounds)
+                uses.fixed
+                    .range(bounds)
                     .flat_map(|(_, locations)| locations)
-                    .filter(|usage| usage.end >= start),
+                    .filter(|usage| {
+                        usage.end >= start
+                            && (word_bit.is_none()
+                                || usage.word_bit.is_none()
+                                || usage.word_bit == word_bit)
+                    }),
             );
         }
         let expected = match signal.direction {
@@ -598,11 +657,12 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
         let matched = evidence.iter().any(|usage| {
             usage.site.access == expected
                 && Kind::from_mil(usage.site.mil_type) == Some(signal.kind)
+                && usage.word_bit == word_bit
                 && span.is_some_and(|(_, start, _)| usage.start == start)
         });
         let status = match parsed {
             None => "unresolved_address",
-            Some(device) if device.bit != (signal.kind == Kind::Bool) => "type_conflict",
+            Some(device) if device.is_bit() != (signal.kind == Kind::Bool) => "type_conflict",
             Some(_) if span.is_none() => "invalid_range",
             Some(_) if signal.maintenance => "maintenance",
             Some(_) if matched => "confirmed",
@@ -626,7 +686,12 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
             }
             tags.push(tag);
         }
-        findings.push(json!({"id":signal.id,"address":canonical,"status":status,"uses":evidence}));
+        let mut finding =
+            json!({"id":signal.id,"address":canonical,"status":status,"uses":evidence});
+        if let Some(addressing) = requested_indirect {
+            finding["addressing"] = json!(addressing);
+        }
+        findings.push(finding);
     }
     Ok(json!({
         "version":1, "status":if ready {"ready"} else {"rejected"},
@@ -638,7 +703,8 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
             "limitations":incomplete},
         "callable_pous":owners.values().map(|owner| json!({"id":owner.id,"name":owner.name,
             "kind":if owner.is_fb {"FB"} else {"FUN"}})).collect::<Vec<_>>(),
-        "calls":calls, "findings":findings, "read_only_tags":ready.then_some(tags),
+        "calls":calls, "findings":findings, "indirect_uses":uses.indirect,
+        "read_only_tags":ready.then_some(tags),
     }))
 }
 
@@ -689,6 +755,66 @@ fn read_definition(path: &Path) -> Result<Definition, String> {
 mod tests {
     use super::*;
     use gx3sim_ir::Operand;
+
+    #[test]
+    fn fixed_word_bits_are_reported_without_assuming_an_index_value() {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");
+        let (_, mut ir) = gx3sim_reader::convert(&sample, &Options::default()).unwrap();
+        let coil = ir.rows[0]
+            .instructions
+            .iter()
+            .find(|step| step.operation == "OUT")
+            .unwrap();
+        let mut fixed = coil.clone();
+        fixed.operands[0].operand = "M{b=d{s=D:a=100:vt=nn}:m=c{s=Dots:v=10}}".into();
+        let mut indexed = coil.clone();
+        indexed.operands[0].operand =
+            "M{b=M{b=d{s=D:a=100:vt=nn}:m=d{s=Zs:a=2:vt=nn}}:m=c{s=Dots:v=10}}".into();
+        ir.rows[0].instructions.extend([fixed, indexed]);
+
+        let signal = |id: &str, address: &str| Signal {
+            id: id.into(),
+            address: address.into(),
+            kind: Kind::Bool,
+            direction: Direction::FromPlc,
+            maintenance: false,
+        };
+        let definition = |signals| Definition {
+            version: 1,
+            signals,
+        };
+        let fixed_report = report(&ir, &[], definition(vec![signal("fixed", "d0100.a")])).unwrap();
+        assert_eq!(fixed_report["read_only_tags"][0]["address"], "D100.A");
+        assert_eq!(fixed_report["read_only_tags"][0]["dataType"], "bit");
+        assert_eq!(
+            fixed_report["findings"][0]["uses"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            fixed_report["indirect_uses"][0]["addressing"],
+            json!({
+                "kind":"indexed_word_bit", "base":"D100.A", "index":"Z2"
+            })
+        );
+
+        let pending = report(
+            &ir,
+            &[],
+            definition(vec![
+                signal("other_bit", "D100.9"),
+                signal("indexed", "D100.AZ2"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(pending["findings"][0]["status"], "unresolved");
+        assert_eq!(pending["findings"][0]["uses"], json!([]));
+        assert_eq!(pending["findings"][1]["status"], "unresolved_address");
+        assert_eq!(pending["findings"][1]["addressing"]["index"], "Z2");
+        assert!(pending["read_only_tags"].is_null());
+    }
 
     #[test]
     fn callable_device_evidence_joins_to_every_saved_call_site() {
@@ -775,6 +901,13 @@ mod tests {
         assert_eq!(
             raw_device("M{b=d{s=D:a=100:vt=nn}:m=d{s=Zs:a=0:vt=nn}}"),
             None
+        );
+        let pointer =
+            addressing::indirect("M{b=M{b=d{s=R:a=2:vt=nn}:m=d{s=Zs:a=0:vt=nn}}:m=c{s=Ats:v=0}}")
+                .unwrap();
+        assert_eq!(
+            (pointer.kind, pointer.base.as_str(), pointer.index.as_str()),
+            ("pointer", "R2", "Z0")
         );
     }
 

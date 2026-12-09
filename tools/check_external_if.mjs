@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 const [host] = process.argv.slice(2);
 assert(host, 'node tools/check_external_if.mjs <gx3sim.exe>');
@@ -26,6 +27,34 @@ async function check(project, signals, exitCode = 0, tree) {
 const input = { id: 'fan.start', address: 'm000', type: 'bool', direction: 'to_plc' };
 const answer = { id: 'fan.running', address: 'M1', type: 'bool', direction: 'from_plc' };
 const status = (report, id) => report.findings.find(finding => finding.id === id).status;
+
+async function addressingFixture() {
+  const staging = await mkdtemp(join(directory, 'addressing-'));
+  const members = execFileSync('tar', ['-tf', resolve(simple)], { encoding: 'utf8' }).trim().split(/\r?\n/);
+  execFileSync('tar', ['-xf', resolve(simple), '-C', staging]);
+  const base = 'd{s=D:a=100:vt=nn}';
+  const indexed = `M{b=${base}:m=d{s=Zs:a=2:vt=nn}}`;
+  const wordBit = operand => `M{b=${operand}:m=c{s=Dots:v=10}}`;
+  for (const [suffix, table] of [['LDDB', 'LadderBlocks'], ['MILDB', 'MIL']]) {
+    const member = members.find(name => name.endsWith(`_${suffix}.db`));
+    assert(member);
+    const db = new DatabaseSync(join(staging, member));
+    try {
+      const [{ data }] = db.prepare(`SELECT data FROM ${table}`).all();
+      const modified = data.replace('d{s=M:a=0:vt=nn}', wordBit(indexed))
+        .replace('d{s=M:a=1:vt=nn}', wordBit(base));
+      assert.notEqual(modified, data);
+      assert.equal(db.prepare(`UPDATE ${table} SET data = ? WHERE data = ?`).run(modified, data).changes, 1);
+    } finally {
+      db.close();
+    }
+  }
+  const zip = join(directory, 'addressing.zip');
+  execFileSync('tar', ['-a', '-cf', zip, '-C', staging, ...members]);
+  const project = join(directory, 'addressing.gx3');
+  await copyFile(zip, project);
+  return project;
+}
 
 let server;
 try {
@@ -55,6 +84,22 @@ try {
   assert.equal(status(invalid, 'wrong-type'), 'type_conflict');
   assert.equal(status(invalid, 'overflow'), 'invalid_range');
   assert.equal(status(invalid, 'indirect'), 'unresolved_address');
+
+  const addressed = await addressingFixture();
+  const fixedBit = { ...answer, id: 'fixed', address: 'D100.A' };
+  const indexedSignals = [fixedBit, { ...input, id: 'indexed', address: 'D100.AZ2' }];
+  const fixed = await check(addressed, [fixedBit]);
+  assert.deepEqual(fixed.read_only_tags, [
+    { signalId: 'fixed', address: 'D100.A', dataType: 'bit', writable: false },
+  ]);
+  assert.equal(fixed.indirect_uses.length, 1);
+  assert.deepEqual(fixed.indirect_uses[0].addressing, {
+    kind: 'indexed_word_bit', base: 'D100.A', index: 'Z2',
+  });
+  assert.equal(fixed.indirect_uses[0].access, 'read');
+  const indexed = await check(addressed, indexedSignals, 1);
+  assert.equal(status(indexed, 'indexed'), 'unresolved_address');
+  assert.equal(indexed.read_only_tags, null);
 
   const analog = { ...answer, id: 'fan.frequency', address: 'D121', type: 'int' };
   const mixedSignals = [
@@ -94,9 +139,11 @@ try {
   await mkdir(inputs);
   await Promise.all([
     copyFile(simple, join(inputs, 'simple.gx3')),
+    copyFile(addressed, join(inputs, 'addressing.gx3')),
     copyFile(mixed, join(inputs, 'mixed.gx3')),
     copyFile(companion, join(inputs, 'tree.gx3')),
     writeFile(join(inputs, 'ready.json'), JSON.stringify({ version: 1, signals })),
+    writeFile(join(inputs, 'addressing.json'), JSON.stringify({ version: 1, signals: indexedSignals })),
     writeFile(join(inputs, 'mixed-ready.json'), JSON.stringify({ version: 1, signals: mixedSignals })),
     writeFile(join(inputs, 'pending.json'), JSON.stringify({ version: 1, signals: pendingSignals })),
   ]);
@@ -123,10 +170,11 @@ try {
   });
   const requests = [
     { standard: 'simple.gx3', definition: 'ready.json' },
+    { standard: 'addressing.gx3', definition: 'addressing.json' },
     { standard: 'mixed.gx3', definition: 'mixed-ready.json', compressed: 'tree.gx3' },
     { standard: 'mixed.gx3', definition: 'pending.json', compressed: 'tree.gx3' },
   ];
-  const expected = [ready, mixedReady, pending];
+  const expected = [ready, indexed, mixedReady, pending];
   for (const [index, request] of requests.entries()) {
     const reply = await fetch(`http://127.0.0.1:${port}/api/v1/scada/validate-external-if`, {
       method: 'POST',
