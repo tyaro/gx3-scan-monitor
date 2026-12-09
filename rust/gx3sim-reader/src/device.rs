@@ -8,10 +8,14 @@ pub struct Device<'a> {
 
 impl Device<'_> {
     pub fn name(&self) -> String {
+        self.name_at(self.address)
+    }
+
+    pub fn name_at(&self, address: u32) -> String {
         if self.hex {
-            format!("{}{:X}", self.area, self.address)
+            format!("{}{address:X}", self.area)
         } else {
-            format!("{}{}", self.area, self.address)
+            format!("{}{address}", self.area)
         }
     }
 }

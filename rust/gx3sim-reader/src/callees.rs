@@ -127,15 +127,16 @@ impl Callees {
                 .ok_or_else(|| format!("POU {id} の呼出し先が不明"))?;
             let name = &pou.name;
             let is_fb = pou.kind == PouKind::Fb;
-            let owner = captured.as_ref().map(|_| CallablePou {
-                id: id.clone(),
-                name: name.clone(),
-                is_fb,
-            });
             let table = pou
                 .table
                 .as_deref()
                 .ok_or_else(|| format!("{name} ({id}): 呼出し先ラベル表が不明"))?;
+            let owner = captured.as_ref().map(|_| CallablePou {
+                id: id.clone(),
+                name: name.clone(),
+                is_fb,
+                table: table.into(),
+            });
             let body = symbols
                 .pou_body(archive, &id)
                 .map_err(|e| format!("{name} ({id}): {e}"))?;

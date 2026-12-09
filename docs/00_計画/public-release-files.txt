@@ -231,6 +231,7 @@ rust/gx3sim-reader/tests/fixtures/first-scan-latch.zip
 rust/gx3sim/Cargo.toml
 rust/gx3sim/src/main.rs
 rust/gx3sim/src/external_if.rs
+rust/gx3sim/src/external_if/fb_ports.rs
 rust/gx3sim/src/monitor.rs
 rust/gx3sim/src/monitor/checkpoint.rs
 rust/gx3sim/src/monitor/circuits.rs

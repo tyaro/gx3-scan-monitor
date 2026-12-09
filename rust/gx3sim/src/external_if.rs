@@ -1,4 +1,6 @@
 //! Read-only validation of an explicitly declared equipment interface.
+mod fb_ports;
+
 use gx3sim_ir::{Instruction, ModelBinding, TrialIr};
 use gx3sim_reader::{device, project::Language, MilEntry, Options, SheetMil};
 use serde::{Deserialize, Serialize};
@@ -78,8 +80,8 @@ enum Access {
     Write,
 }
 
-#[derive(Serialize)]
-struct Site<'a> {
+#[derive(Clone, Copy, Serialize)]
+struct Location<'a> {
     sheet: &'a gx3sim_ir::Key,
     program: Option<&'a str>,
     block: Option<&'a str>,
@@ -90,10 +92,24 @@ struct Site<'a> {
     cell: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mil_position: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct Site<'a> {
+    #[serde(flatten)]
+    location: Location<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fb_port: Option<PortRef<'a>>,
     operation: &'a str,
     operand: &'a str,
     mil_type: &'a str,
     access: Access,
+}
+
+#[derive(Serialize)]
+struct PortRef<'a> {
+    instance: &'a str,
+    formal: &'a str,
 }
 
 #[derive(Serialize)]
@@ -178,16 +194,22 @@ fn raw_device(operand: &str) -> Option<(&str, u32)> {
 
 type UseIndex<'a> = BTreeMap<(String, u32), Vec<Use<'a>>>;
 
+fn device_operand<'a>(ir: &'a TrialIr, operand: &'a str) -> Option<(&'a str, u32)> {
+    device::parse(operand)
+        .map(|device| (device.area, device.address))
+        .or_else(|| raw_device(operand))
+        .or_else(|| {
+            ir.label_device_aliases
+                .get(operand)
+                .map(|(area, start)| (area.as_str(), *start))
+        })
+}
+
 fn record<'a>(ir: &TrialIr, uses: &mut UseIndex<'a>, usage: Site<'a>) -> bool {
     if usage.operand.starts_with("c{") || usage.operand.starts_with("tl{id=_iid/") {
         return true;
     }
-    let direct = device::parse(usage.operand).map(|device| (device.area, device.address));
-    let alias = ir
-        .label_device_aliases
-        .get(usage.operand)
-        .map(|(area, start)| (area.as_str(), *start));
-    let Some((area, start)) = direct.or_else(|| raw_device(usage.operand)).or(alias) else {
+    let Some((area, start)) = device_operand(ir, usage.operand) else {
         return false;
     };
     let Some(end) = operand_words(usage.mil_type).and_then(|words| start.checked_add(words - 1))
@@ -200,6 +222,38 @@ fn record<'a>(ir: &TrialIr, uses: &mut UseIndex<'a>, usage: Site<'a>) -> bool {
         end,
     });
     true
+}
+
+fn record_ports<'a>(
+    ir: &TrialIr,
+    uses: &mut UseIndex<'a>,
+    location: Location<'a>,
+    instance: &'a str,
+    ports: &[fb_ports::Transfer<'a>],
+) -> bool {
+    let mut all_resolved = true;
+    for port in ports {
+        let resolved = record(
+            ir,
+            uses,
+            Site {
+                location: Location {
+                    mil_position: Some(port.position),
+                    ..location
+                },
+                fb_port: Some(PortRef {
+                    instance,
+                    formal: port.formal,
+                }),
+                operation: "MOV",
+                operand: port.actual,
+                mil_type: port.mil_type,
+                access: port.access,
+            },
+        );
+        all_resolved &= resolved && !port.actual.starts_with("tl{id=_iid/");
+    }
+    all_resolved
 }
 
 fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result<Value, String> {
@@ -254,11 +308,19 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
             .map(|owner| owner.name.as_str())
             .or_else(|| sheet.and_then(|entry| entry.block_name.as_deref()));
         let caller_pou_id = owner.map(|owner| owner.id.as_str());
+        let location = Location {
+            sheet: &row.key,
+            program,
+            block,
+            language: "LD",
+            pou_id: caller_pou_id,
+            cell: None,
+            mil_position: None,
+        };
         if row.stop.is_some() {
             incomplete.insert("unanalysed_ld_rows");
         }
         if let Some(call) = &row.call {
-            incomplete.insert("unanalysed_ld_call_ports");
             let callee = match (call.kind.as_str(), call.target_status.as_str()) {
                 ("FB", "fb_instance_equal") => {
                     fb_ids.get(&call.type_name.to_ascii_uppercase()).copied()
@@ -269,10 +331,21 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
                     .and_then(|target| target.strip_suffix('}')),
                 _ => None,
             };
-            if let Some(callee) = callee.filter(|id| owners.contains_key(id)) {
+            if let Some(target) = callee.and_then(|id| owners.get(id)) {
+                let (ports, ports_complete) = if target.is_fb {
+                    fb_ports::ld(ir, target, call)
+                } else {
+                    (vec![], false)
+                };
+                if !ports_complete {
+                    incomplete.insert("unanalysed_ld_call_ports");
+                }
+                if !record_ports(ir, &mut uses, location, &call.target, &ports) {
+                    incomplete.insert("unresolved_fb_actuals");
+                }
                 calls.push(json!({"sheet":row.key, "program":program, "block":block,
-                    "language":"LD", "caller_pou_id":caller_pou_id, "callee_pou_id":callee,
-                    "operand":call.target}));
+                    "language":"LD", "caller_pou_id":caller_pou_id, "callee_pou_id":target.id,
+                    "operand":call.target, "ports":ports, "ports_complete":ports_complete}));
             } else {
                 incomplete.insert("unresolved_project_calls");
             }
@@ -291,13 +364,11 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
                     ir,
                     &mut uses,
                     Site {
-                        sheet: &row.key,
-                        program,
-                        block,
-                        language: "LD",
-                        pou_id: caller_pou_id,
-                        cell: Some(&instruction.cell),
-                        mil_position: None,
+                        location: Location {
+                            cell: Some(&instruction.cell),
+                            ..location
+                        },
+                        fb_port: None,
                         operation: &instruction.operation,
                         operand: &operand.operand,
                         mil_type: &operand.type_code,
@@ -323,6 +394,45 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
             .map(|owner| owner.name.as_str())
             .or_else(|| sheet.and_then(|entry| entry.block_name.as_deref()));
         let caller_pou_id = body.owner.as_ref().map(|owner| owner.id.as_str());
+        let location = Location {
+            sheet: &body.key,
+            program,
+            block,
+            language,
+            pou_id: caller_pou_id,
+            cell: None,
+            mil_position: None,
+        };
+        let mut port_moves = BTreeSet::new();
+        let mut fb_bindings = BTreeMap::new();
+        if body.language == Language::Fbd {
+            for (position, frame) in fb_ports::frames(&body.entries) {
+                let Some(owner) = body
+                    .calls
+                    .get(&position)
+                    .and_then(|id| owners.get(id.as_str()))
+                    .filter(|owner| owner.is_fb)
+                else {
+                    continue;
+                };
+                let Some(instance) = frame.iter().find_map(|entry| match entry {
+                    MilEntry::Instruction {
+                        position: at,
+                        operands,
+                        ..
+                    } if *at == position => operands.first(),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let (ports, complete) = fb_ports::fbd(ir, owner, frame, position, instance);
+                if !record_ports(ir, &mut uses, location, instance, &ports) {
+                    incomplete.insert("unresolved_fb_actuals");
+                }
+                port_moves.extend(ports.iter().map(|port| port.position));
+                fb_bindings.insert(position, (ports, complete));
+            }
+        }
         for entry in &body.entries {
             let MilEntry::Instruction {
                 position,
@@ -342,12 +452,28 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
                         .filter(|id| owners.contains_key(id.as_str())),
                     operands.as_slice(),
                 ) {
-                    calls.push(json!({"sheet":body.key, "program":program, "block":block,
+                    let mut call = json!({"sheet":body.key, "program":program, "block":block,
                         "language":language, "mil_position":position, "caller_pou_id":caller_pou_id,
-                        "callee_pou_id":callee, "operand":operand}));
+                        "callee_pou_id":callee, "operand":operand});
+                    if operation == "FBCALL" {
+                        let (ports, complete) = fb_bindings
+                            .get(position)
+                            .map_or((&[][..], false), |(ports, complete)| {
+                                (ports.as_slice(), *complete)
+                            });
+                        if !complete {
+                            incomplete.insert("unanalysed_fb_call_ports");
+                        }
+                        call["ports"] = json!(ports);
+                        call["ports_complete"] = json!(complete);
+                    }
+                    calls.push(call);
                 } else {
                     incomplete.insert("unresolved_project_calls");
                 }
+                continue;
+            }
+            if port_moves.contains(position) {
                 continue;
             }
             let Some(accesses) = mixed_access(kind, operation, operand_types)
@@ -361,13 +487,11 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
                     ir,
                     &mut uses,
                     Site {
-                        sheet: &body.key,
-                        program,
-                        block,
-                        language,
-                        pou_id: caller_pou_id,
-                        cell: None,
-                        mil_position: Some(*position),
+                        location: Location {
+                            mil_position: Some(*position),
+                            ..location
+                        },
+                        fb_port: None,
                         operation,
                         operand,
                         mil_type,
@@ -542,6 +666,7 @@ mod tests {
                     id: "42".into(),
                     name: "TestFb".into(),
                     is_fb: true,
+                    table: "1".into(),
                 }),
                 entries: vec![mil(4, "FUNCALL", &["e{id=_pouid/43}"], &["fun"])],
                 calls: [(4, "43".into())].into(),
@@ -553,6 +678,7 @@ mod tests {
                     id: "43".into(),
                     name: "TestFun".into(),
                     is_fb: false,
+                    table: "2".into(),
                 }),
                 entries: vec![mil(2, "MOV", &["D30", "D40"], &["A16s", "A16s"])],
                 calls: BTreeMap::new(),

@@ -83,6 +83,7 @@ pub struct CallablePou {
     pub id: String,
     pub name: String,
     pub is_fb: bool,
+    pub table: String,
 }
 
 impl SheetMil {
