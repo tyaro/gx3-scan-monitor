@@ -1,6 +1,6 @@
 //! Read-only validation of an explicitly declared equipment interface.
 use gx3sim_ir::{Instruction, ModelBinding, TrialIr};
-use gx3sim_reader::{device, Options};
+use gx3sim_reader::{device, project::Language, MilEntry, MixedMil, Options};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,22 +79,32 @@ enum Access {
 }
 
 #[derive(Serialize)]
-struct Use<'a> {
+struct Site<'a> {
     sheet: &'a gx3sim_ir::Key,
     program: Option<&'a str>,
     block: Option<&'a str>,
-    cell: &'a str,
+    language: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cell: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mil_position: Option<usize>,
     operation: &'a str,
     operand: &'a str,
     mil_type: &'a str,
     access: Access,
+}
+
+#[derive(Serialize)]
+struct Use<'a> {
+    #[serde(flatten)]
+    site: Site<'a>,
     start: u32,
     end: u32,
 }
 
 fn operand_words(code: &str) -> Option<u32> {
     match code {
-        "Abl" | "A16" | "A16s" => Some(1),
+        "Abl" | "A16" | "A16s" | "A16u" => Some(1),
         "A32" | "A32s" | "Ar32" => Some(2),
         _ => None,
     }
@@ -122,23 +132,97 @@ fn operand_access(instruction: &Instruction) -> Option<&'static [Access]> {
     }
 }
 
-fn report(ir: &TrialIr, definition: Definition) -> Result<Value, String> {
+fn mixed_access(kind: &str, operation: &str, types: &[String]) -> Option<&'static [Access]> {
+    use Access::{Read, Write};
+    match (kind, operation, types) {
+        ("lct", "A" | "B", [bit]) if bit == "Abl" => Some(&[Read]),
+        ("cl", "OUT" | "SET" | "RST", [bit]) if bit == "Abl" => Some(&[Write]),
+        ("cl", "MOV" | "BitNotOp", [source, target])
+        | ("m", "StNotOp" | "StNegOp", [source, target])
+            if source == target =>
+        {
+            Some(&[Read, Write])
+        }
+        ("cl", "BitAndOp" | "BitOrOp" | "BitXorOp", [a, b, output])
+        | (
+            "m",
+            "StAddOp" | "StSubOp" | "StMulOp" | "AddOpe" | "SubOpe" | "MulOpe",
+            [a, b, output],
+        ) if a == b && a == output => Some(&[Read, Read, Write]),
+        ("cl", "END" | "RET" | "NOP", []) => Some(&[]),
+        _ => None,
+    }
+}
+
+fn raw_device(operand: &str) -> Option<(&str, u32)> {
+    let mut fields = operand.strip_prefix("d{s=")?.strip_suffix('}')?.split(':');
+    let area = fields.next()?;
+    let start = fields.next()?.strip_prefix("a=")?.parse::<u32>().ok()?;
+    // The typed view can carry a display label before its vt field. Direct
+    // devices have no index or member nodes.
+    let view = match (fields.next()?, fields.next(), fields.next()) {
+        (view, None, None) => view,
+        (text, Some(view), None) if text.starts_with("t=") => view,
+        _ => return None,
+    };
+    if !matches!(view, "vt=nn" | "vt=d" | "vt=ud" | "vt=r" | "vt=u") {
+        return None;
+    }
+    if device::parse(&format!("{area}0"))?.area != area {
+        return None;
+    }
+    Some((area, start))
+}
+
+type UseIndex<'a> = BTreeMap<(String, u32), Vec<Use<'a>>>;
+
+fn record<'a>(ir: &TrialIr, uses: &mut UseIndex<'a>, usage: Site<'a>) -> bool {
+    if usage.operand.starts_with("c{") || usage.operand.starts_with("tl{id=_iid/") {
+        return true;
+    }
+    let direct = device::parse(usage.operand).map(|device| (device.area, device.address));
+    let alias = ir
+        .label_device_aliases
+        .get(usage.operand)
+        .map(|(area, start)| (area.as_str(), *start));
+    let Some((area, start)) = direct.or_else(|| raw_device(usage.operand)).or(alias) else {
+        return false;
+    };
+    let Some(end) = operand_words(usage.mil_type).and_then(|words| start.checked_add(words - 1))
+    else {
+        return false;
+    };
+    uses.entry((area.to_owned(), start)).or_default().push(Use {
+        site: usage,
+        start,
+        end,
+    });
+    true
+}
+
+fn report(ir: &TrialIr, mixed: &[MixedMil], definition: Definition) -> Result<Value, String> {
     if definition.version != 1 || definition.signals.is_empty() || definition.signals.len() > 2048 {
         return Err("外部IF定義は version 1 で、信号数は1～2048件を指定してください".into());
     }
     let mut incomplete = BTreeSet::new();
-    if ir.rows.is_empty() {
-        incomplete.insert("no_ld_rows");
+    if ir.rows.is_empty() && mixed.is_empty() {
+        incomplete.insert("no_supported_sheets");
     }
-    let mut uses = BTreeMap::<(String, u32), Vec<Use<'_>>>::new();
+    let mut uses = UseIndex::new();
     let sheets = ir
         .plan
         .sheets
         .iter()
         .map(|sheet| (&sheet.key, sheet))
         .collect::<BTreeMap<_, _>>();
-    if ir.plan.sheets.iter().any(|sheet| sheet.language != "LD") {
-        incomplete.insert("non_ld_sheets");
+    if ir
+        .plan
+        .sheets
+        .iter()
+        .any(|sheet| !matches!(sheet.language.as_str(), "LD" | "ST" | "FBD"))
+        || ir.sfc.is_some()
+    {
+        incomplete.insert("unsupported_languages");
     }
     if !ir.plan.not_run.is_empty()
         || !ir.plan.skipped_programs.is_empty()
@@ -160,38 +244,72 @@ fn report(ir: &TrialIr, definition: Definition) -> Result<Value, String> {
                 continue;
             };
             for (operand, &access) in instruction.operands.iter().zip(accesses) {
-                if operand.operand.starts_with("c{") {
-                    continue;
-                }
-                let direct =
-                    device::parse(&operand.operand).map(|device| (device.area, device.address));
-                let alias = ir
-                    .label_device_aliases
-                    .get(&operand.operand)
-                    .map(|(area, start)| (area.as_str(), *start));
-                let Some((area, start)) = direct.or(alias) else {
-                    incomplete.insert("unresolved_ld_operands");
-                    continue;
-                };
-                let Some(end) = operand_words(&operand.type_code)
-                    .and_then(|words| start.checked_add(words - 1))
-                else {
-                    incomplete.insert("unresolved_ld_operand_widths");
-                    continue;
-                };
                 let sheet = sheets.get(&row.key);
-                uses.entry((area.to_owned(), start)).or_default().push(Use {
-                    sheet: &row.key,
-                    program: sheet.and_then(|entry| entry.program_name.as_deref()),
-                    block: sheet.and_then(|entry| entry.block_name.as_deref()),
-                    cell: &instruction.cell,
-                    operation: &instruction.operation,
-                    operand: &operand.operand,
-                    mil_type: &operand.type_code,
-                    access,
-                    start,
-                    end,
-                });
+                if !record(
+                    ir,
+                    &mut uses,
+                    Site {
+                        sheet: &row.key,
+                        program: sheet.and_then(|entry| entry.program_name.as_deref()),
+                        block: sheet.and_then(|entry| entry.block_name.as_deref()),
+                        language: "LD",
+                        cell: Some(&instruction.cell),
+                        mil_position: None,
+                        operation: &instruction.operation,
+                        operand: &operand.operand,
+                        mil_type: &operand.type_code,
+                        access,
+                    },
+                ) {
+                    incomplete.insert("unresolved_ld_operands");
+                }
+            }
+        }
+    }
+    for body in mixed {
+        let language = if body.language == Language::St {
+            "ST"
+        } else {
+            "FBD"
+        };
+        let sheet = sheets.get(&body.key);
+        for entry in &body.entries {
+            let MilEntry::Instruction {
+                position,
+                kind,
+                operation,
+                operands,
+                operand_types,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            let Some(accesses) = mixed_access(kind, operation, operand_types)
+                .filter(|accesses| accesses.len() == operands.len())
+            else {
+                incomplete.insert("unanalysed_mixed_instructions");
+                continue;
+            };
+            for ((operand, mil_type), &access) in operands.iter().zip(operand_types).zip(accesses) {
+                if !record(
+                    ir,
+                    &mut uses,
+                    Site {
+                        sheet: &body.key,
+                        program: sheet.and_then(|entry| entry.program_name.as_deref()),
+                        block: sheet.and_then(|entry| entry.block_name.as_deref()),
+                        language,
+                        cell: None,
+                        mil_position: Some(*position),
+                        operation,
+                        operand,
+                        mil_type,
+                        access,
+                    },
+                ) {
+                    incomplete.insert("unresolved_mixed_operands");
+                }
             }
         }
     }
@@ -232,8 +350,8 @@ fn report(ir: &TrialIr, definition: Definition) -> Result<Value, String> {
             Direction::ToPlc => Access::Read,
         };
         let matched = evidence.iter().any(|usage| {
-            usage.access == expected
-                && Kind::from_mil(usage.mil_type) == Some(signal.kind)
+            usage.site.access == expected
+                && Kind::from_mil(usage.site.mil_type) == Some(signal.kind)
                 && span.is_some_and(|(_, start, _)| usage.start == start)
         });
         let status = match parsed {
@@ -244,7 +362,9 @@ fn report(ir: &TrialIr, definition: Definition) -> Result<Value, String> {
             Some(_) if matched => "confirmed",
             Some(_) if !incomplete.is_empty() => "unresolved",
             Some(_) if evidence.is_empty() => "orphan_candidate",
-            Some(_) if evidence.iter().any(|usage| usage.access == expected) => "type_conflict",
+            Some(_) if evidence.iter().any(|usage| usage.site.access == expected) => {
+                "type_conflict"
+            }
             Some(_) => "direction_conflict",
         };
         if !matches!(status, "confirmed" | "maintenance") {
@@ -265,7 +385,10 @@ fn report(ir: &TrialIr, definition: Definition) -> Result<Value, String> {
     Ok(json!({
         "version":1, "status":if ready {"ready"} else {"rejected"},
         "gx3_sha256":ir.source.sha256, "tree_sha256":ir.source.tree_sha256,
-        "coverage":{"scope":"direct_ld_operands", "ld_rows":ir.rows.len(), "limitations":incomplete},
+        "coverage":{"scope":"direct_scheduled_operands", "ld_rows":ir.rows.len(),
+            "st_sheets":mixed.iter().filter(|body| body.language == Language::St).count(),
+            "fbd_sheets":mixed.iter().filter(|body| body.language == Language::Fbd).count(),
+            "limitations":incomplete},
         "findings":findings, "read_only_tags":ready.then_some(tags),
     }))
 }
@@ -298,8 +421,8 @@ pub(crate) fn check(
         tree_from: tree.map(Path::to_path_buf),
         ..Options::default()
     };
-    let (_, ir) = gx3sim_reader::convert(project, &options)?;
-    report(&ir, definition)
+    let (ir, mixed) = gx3sim_reader::convert_with_mixed_mil(project, &options)?;
+    report(&ir, &mixed, definition)
 }
 
 fn read_definition(path: &Path) -> Result<Definition, String> {
@@ -317,6 +440,16 @@ fn read_definition(path: &Path) -> Result<Definition, String> {
 mod tests {
     use super::*;
     use gx3sim_ir::Operand;
+
+    #[test]
+    fn mixed_mil_uses_numeric_addresses_and_leaves_indexed_operands_unresolved() {
+        assert_eq!(raw_device("d{s=W:a=16:vt=r}"), Some(("W", 16)));
+        assert_eq!(raw_device("d{s=SM:a=400:t=TRUE:vt=nn}"), Some(("SM", 400)));
+        assert_eq!(
+            raw_device("M{b=d{s=D:a=100:vt=nn}:m=d{s=Zs:a=0:vt=nn}}"),
+            None
+        );
+    }
 
     #[test]
     fn real_label_alias_covers_both_words_without_confirming_an_integer() {
@@ -358,6 +491,7 @@ mod tests {
         };
         let ready = report(
             &ir,
+            &[],
             Definition {
                 version: 1,
                 signals: vec![real()],
@@ -368,6 +502,7 @@ mod tests {
         assert_eq!(ready["findings"][0]["uses"][0]["operand"], alias);
         let overlap = report(
             &ir,
+            &[],
             Definition {
                 version: 1,
                 signals: vec![Signal {

@@ -40,7 +40,7 @@ const TOOLS: [(&str, &str, &str); 5] = [
     (
         "validate_external_if",
         "gx3_validate_external_if",
-        "Validate a declared equipment interface against LD device use in a GX3 and return read-only tags.",
+        "Validate a declared equipment interface against direct LD, ST and FBD device use in a GX3 and return read-only tags.",
     ),
 ];
 

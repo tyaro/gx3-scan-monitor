@@ -97,7 +97,7 @@ MCPクライアントには `gx3sim.exe --st-fb mcp .\validation` を標準入�
 
 補助ツリーが必要なら末尾に対応する圧縮GX3を指定します。RESTでは `POST /api/v1/scada/validate-external-if`、MCPでは `gx3_validate_external_if` を使います。JSONの `standard`、`definition`、任意の `compressed` に、作業フォルダーの `inputs` 内のファイル名を指定します。
 
-型は `bool`、`int`、`dint`、`real` に対応します。LDの接点、コイル、対応する転送・加減乗算から読み書きの根拠を取得し、`from_plc` として確認できた信号を `read_only_tags` に出力します。予備や保守用途は `maintenance: true` を指定します。ST・FBDや間接番地など、解析外に使用箇所があり得る信号は判定保留になります。この照合はCPU・ユニット容量の検査やHubへの登録を行いません。
+型は `bool`、`int`、`dint`、`real` に対応します。LD・ST・FBDの対応する接点、コイル、代入、論理演算、加減乗算から直接番地の読み書きを照合します。結果にはLDの回路セル、ST・FBDは変換済み命令（MIL）の位置が入ります。`from_plc` として確認できた信号は `read_only_tags` に出力します。予備や保守用途は `maintenance: true` を指定します。未対応命令、呼出し先のFB・FUN内部、間接番地などに使用箇所があり得る信号は判定保留になります。この照合はCPU・ユニット容量の検査やHubへの登録を行いません。
 
 ## 配布用ZIPの作成
 

@@ -57,16 +57,36 @@ try {
   assert.equal(status(invalid, 'indirect'), 'unresolved_address');
 
   const analog = { ...answer, id: 'fan.frequency', address: 'D121', type: 'int' };
-  const mixedReady = await check(mixed, [analog], 0, companion);
-  assert.equal(mixedReady.coverage.limitations.includes('non_ld_sheets'), true);
+  const mixedSignals = [
+    analog,
+    { ...answer, id: 'st.frequency', address: 'D110', type: 'int' },
+    { ...answer, id: 'fbd.running', address: 'M130' },
+    { ...input, id: 'common.start', address: 'M100' },
+  ];
+  const mixedReady = await check(mixed, mixedSignals, 0, companion);
+  assert.equal(mixedReady.coverage.st_sheets, 1);
+  assert.equal(mixedReady.coverage.fbd_sheets, 1);
+  assert.equal(mixedReady.coverage.limitations.includes('unanalysed_mixed_instructions'), true);
   assert.equal(mixedReady.findings[0].uses[0].block, 'LadderTrial');
+  for (const [index, language, block, position] of [
+    [1, 'ST', 'SourceTrial', 5],
+    [2, 'FBD', 'FunctionTrial', 19],
+  ]) {
+    const write = mixedReady.findings[index].uses.find(use => use.access === 'write');
+    assert.deepEqual([write.language, write.block, write.mil_position], [language, block, position]);
+  }
+  const common = mixedReady.findings[3].uses;
+  assert.deepEqual([...new Set(common.map(use => use.language))].sort(), ['FBD', 'LD', 'ST']);
+  assert(common.every(use => use.access === 'read'));
   assert.deepEqual(mixedReady.read_only_tags, [
     { signalId: 'fan.frequency', address: 'D121', dataType: 'i16', writable: false },
+    { signalId: 'st.frequency', address: 'D110', dataType: 'i16', writable: false },
+    { signalId: 'fbd.running', address: 'M130', dataType: 'bit', writable: false },
   ]);
-  const pendingSignals = [analog, { ...answer, id: 'pending', address: 'M90' }];
+  const pendingSignals = [...mixedSignals, { ...answer, id: 'pending', address: 'M90' }];
   const pending = await check(mixed, pendingSignals, 1, companion);
   assert.equal(status(pending, 'pending'), 'unresolved');
-  console.log('Equipment IF: reproducible read-only tags, orphan candidate, type/direction/range diagnostics, and unresolved coverage');
+  console.log('Equipment IF: LD, ST and FBD read/write evidence, read-only tags, orphan candidates and unresolved call coverage');
 
   const inputs = join(directory, 'inputs');
   await mkdir(inputs);
@@ -75,6 +95,7 @@ try {
     copyFile(mixed, join(inputs, 'mixed.gx3')),
     copyFile(companion, join(inputs, 'tree.gx3')),
     writeFile(join(inputs, 'ready.json'), JSON.stringify({ version: 1, signals })),
+    writeFile(join(inputs, 'mixed-ready.json'), JSON.stringify({ version: 1, signals: mixedSignals })),
     writeFile(join(inputs, 'pending.json'), JSON.stringify({ version: 1, signals: pendingSignals })),
   ]);
   server = spawn(resolve(host), ['--st-fb', 'rest', directory, '0'], { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -100,9 +121,10 @@ try {
   });
   const requests = [
     { standard: 'simple.gx3', definition: 'ready.json' },
+    { standard: 'mixed.gx3', definition: 'mixed-ready.json', compressed: 'tree.gx3' },
     { standard: 'mixed.gx3', definition: 'pending.json', compressed: 'tree.gx3' },
   ];
-  const expected = [ready, pending];
+  const expected = [ready, mixedReady, pending];
   for (const [index, request] of requests.entries()) {
     const reply = await fetch(`http://127.0.0.1:${port}/api/v1/scada/validate-external-if`, {
       method: 'POST',

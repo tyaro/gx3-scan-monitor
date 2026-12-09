@@ -66,6 +66,30 @@ impl Default for Options {
 }
 
 pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::TrialIr)> {
+    convert_project(path, options, None)
+}
+
+/// Saved MIL for scheduled ST and FBD sheets, using the same archive as the IR.
+pub struct MixedMil {
+    pub key: gx3sim_ir::Key,
+    pub language: project::Language,
+    pub entries: Vec<MilEntry>,
+}
+
+pub fn convert_with_mixed_mil(
+    path: &Path,
+    options: &Options,
+) -> Result<(gx3sim_ir::TrialIr, Vec<MixedMil>)> {
+    let mut mixed = Vec::new();
+    let (_, ir) = convert_project(path, options, Some(&mut mixed))?;
+    Ok((ir, mixed))
+}
+
+fn convert_project(
+    path: &Path,
+    options: &Options,
+    mixed_mil: Option<&mut Vec<MixedMil>>,
+) -> Result<(Value, gx3sim_ir::TrialIr)> {
     if options.dm_member.is_some() && options.initial == "zero" {
         return Err("--dm-member には dm または latch の初期状態が必要です".into());
     }
@@ -81,7 +105,9 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
         .map(tree::Tree::open)
         .transpose()?;
     let configured = project::schedule_with_tree(&archive, tree.as_ref())?;
-    convert_schedule(&archive, options, name, tree.as_ref(), &symbols, configured)
+    convert_schedule(
+        &archive, options, name, tree.as_ref(), &symbols, configured, mixed_mil,
+    )
 }
 
 fn convert_schedule(
@@ -91,6 +117,7 @@ fn convert_schedule(
     tree: Option<&tree::Tree>,
     symbols: &Symbols,
     configured: project::ProjectSchedule,
+    mut mixed_mil: Option<&mut Vec<MixedMil>>,
 ) -> Result<(Value, gx3sim_ir::TrialIr)> {
     use project::Language;
     let mut scan = Vec::new();
@@ -194,6 +221,7 @@ fn convert_schedule(
         );
         let raw_mil = saved_mil(archive, sheet).map_err(|e| format!("{place}: {e}"))?;
         let entries = mil::mil_entries(&raw_mil).map_err(|e| format!("{place}: {e}"))?;
+        let saved_entries = mixed_mil.as_ref().map(|_| entries.clone());
         let table = symbols
             .program_scope(&entries)
             .map_err(|e| format!("{place}: {e}"))?;
@@ -274,6 +302,13 @@ fn convert_schedule(
             }
         };
         order.insert(versioned_key.clone(), sheet.sheet_position);
+        if let (Some(captured), Some(entries)) = (&mut mixed_mil, saved_entries) {
+            captured.push(MixedMil {
+                key: versioned_key.clone(),
+                language: sheet.language,
+                entries,
+            });
+        }
         plan.sheets.push(json!({
             "program_position": sheet.program_position, "block_position": sheet.block_position - 1,
             "program_name": sheet.program_name, "block_name": sheet.block_name,
