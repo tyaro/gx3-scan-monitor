@@ -277,7 +277,15 @@ pub(crate) fn initial_latch(
     let state = json!({
         "words": cell_runs(words), "bits": cell_runs(bits), "labels": null, "timers": [],
     });
-    let ranges = ranges
+    Ok((state, display_latch_ranges(ranges)))
+}
+
+pub(crate) fn configured_latch_ranges(cpu: &[u8]) -> Result<Vec<gx3sim_ir::LatchRange>> {
+    latch_ranges(cpu).map(display_latch_ranges)
+}
+
+fn display_latch_ranges(ranges: LatchRanges) -> Vec<gx3sim_ir::LatchRange> {
+    ranges
         .into_iter()
         .flat_map(|(code, ranges)| {
             let area = word_area(code).unwrap_or("B");
@@ -290,8 +298,7 @@ pub(crate) fn initial_latch(
                     end: range.end,
                 })
         })
-        .collect();
-    Ok((state, ranges))
+        .collect()
 }
 
 fn latch_ranges(data: &[u8]) -> Result<LatchRanges> {

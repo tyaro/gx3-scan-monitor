@@ -149,6 +149,7 @@ pub(super) fn prepare(
     }
     Ok(Prepared {
         project,
+        original: None,
         layout: None,
         circuits,
         session,

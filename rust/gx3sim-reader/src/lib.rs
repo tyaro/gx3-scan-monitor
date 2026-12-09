@@ -15,6 +15,7 @@ pub mod library_catalog;
 mod library_fb_ports;
 mod mil;
 pub mod network;
+pub mod original_info;
 pub mod plcopen;
 pub mod project;
 mod settings;

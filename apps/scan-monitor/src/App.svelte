@@ -20,6 +20,7 @@
   import St from './St.svelte';
   import StFbTransfer from './StFbTransfer.svelte';
   import TagFbInventory from './TagFbInventory.svelte';
+  import OriginalInfo from './OriginalInfo.svelte';
 
   import OpenProject from './OpenProject.svelte';
   import { createDraft, draftIdentity, MAX_DRAFT_BYTES, moveDraft, parseDraft, pushDraft, serializeDraft } from './draft.js';
@@ -33,6 +34,7 @@
   const runUrl = '/api/v1/runs/1';
   const ladderOverview = 'ladder-overview';
   const tagFbInventory = 'tag-fb-inventory';
+  const originalDocument = 'original-info';
   const deviceDocument = 'device-monitor';
   const labels = { idle: '原本未選択', viewable: '閲覧可能', loading: '読込中', unavailable: '試走不可', paused: '一時停止', running: '連続運転', failed: 'エラー停止' };
   let project = $state(null), layout = $state(null), run = $state(null);
@@ -809,6 +811,10 @@
     {#if uploadError}<p role="alert">{uploadError}</p>{/if}
     {#if run?.state === 'running'}<small>原本を切り替えるには一時停止してください。</small>{/if}
     <nav aria-label="プロジェクトツリー">
+      {#if project?.has_original_info}
+        <button type="button" class="ladder-picker" aria-current={activeDocument === originalDocument ? 'true' : undefined}
+          onclick={() => { openDocument({ id: originalDocument, label: '原本情報', title: '原本情報' }); revealDocument(); }}>原本情報</button>
+      {/if}
       {#if project?.tag_fbs?.length}
         <button type="button" class="ladder-picker" aria-current={activeDocument === tagFbInventory ? 'true' : undefined}
           onclick={() => { openDocument({ id: tagFbInventory, label: 'タグFB割付', title: 'タグFB割付' }); revealDocument(); }}>タグFB割付</button>
@@ -835,7 +841,7 @@
       </details>
       {/each}
     </nav>
-    {#if project?.sha256}
+    {#if project?.sha256 && !project.has_original_info}
       <details><summary>原本情報</summary>
         <small>SHA-256</small><code>{project.sha256}</code>
         {#if project.tree_sha256}<small>補助ツリー SHA-256</small><code>{project.tree_sha256}</code>{/if}
@@ -894,7 +900,7 @@
 {/snippet}
 
 {#snippet circuitDocument()}
-  <section class="pane circuit-pane" aria-label={sheet?.title ?? '監視回路一覧'}>
+  <section class="pane circuit-pane" aria-label={sheet?.title ?? (activeDocument === originalDocument ? '原本情報' : '監視回路一覧')}>
     {#if watchError && !historyPick}<p role="alert">{watchError}</p>{/if}
     {#if sheet}
       {#if sheet.read_error}
@@ -936,6 +942,8 @@
           </div>
         {/if}
       {/if}
+    {:else if activeDocument === originalDocument && project?.has_original_info}
+      <OriginalInfo projectId={project.id}/>
     {:else if activeDocument === tagFbInventory && project?.tag_fbs?.length}
       <TagFbInventory tags={project.tag_fbs} endpoint={connected && !stopped ? deviceEndpoint : undefined}
         cursor={run?.frame?.cursor}/>
