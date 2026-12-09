@@ -63,7 +63,7 @@ type AddressUses = BTreeMap<(Option<u8>, String, Access), Use>;
 
 pub(super) struct Observation {
     pub summary: Value,
-    completed_without_omissions: bool,
+    coverage_complete: bool,
     addresses: BTreeMap<(String, u32), AddressUses>,
 }
 
@@ -74,7 +74,7 @@ pub(super) fn observe(ir: &TrialIr, settings: &Settings) -> Observation {
             "initial":"zero", "operation_error":"stop", "settings":settings,
             "status":"unavailable", "scans":[],
         }),
-        completed_without_omissions: false,
+        coverage_complete: false,
         addresses: BTreeMap::new(),
     };
     let mut engine = match Engine::new(ir) {
@@ -88,6 +88,7 @@ pub(super) fn observe(ir: &TrialIr, settings: &Settings) -> Observation {
     let mut scans = Vec::new();
     let mut status = "completed";
     let mut omitted = 0usize;
+    let mut unclassified_resolutions = 0usize;
     for scan in 1..=settings.scans {
         let (result, trace) = engine.scan_with_address_trace();
         omitted += trace.omitted();
@@ -107,7 +108,12 @@ pub(super) fn observe(ir: &TrialIr, settings: &Settings) -> Observation {
             let access = match entry.access {
                 AddressAccess::Read => Access::Read,
                 AddressAccess::Write => Access::Write,
-                AddressAccess::Resolve => continue,
+                AddressAccess::Resolve => {
+                    // Bulk memory operations can resolve their span before
+                    // accessing it without recording per-cell reads or writes.
+                    unclassified_resolutions += 1;
+                    continue;
+                }
             };
             let Some(target) = entry
                 .effective_address
@@ -144,7 +150,9 @@ pub(super) fn observe(ir: &TrialIr, settings: &Settings) -> Observation {
     report.summary["status"] = json!(status);
     report.summary["scans"] = json!(scans);
     report.summary["omitted"] = json!(omitted);
-    report.completed_without_omissions = status == "completed" && omitted == 0;
+    report.summary["unclassified_resolutions"] = json!(unclassified_resolutions);
+    report.coverage_complete =
+        status == "completed" && omitted == 0 && unclassified_resolutions == 0;
     report
 }
 
@@ -181,11 +189,42 @@ impl Observation {
             "observed"
         } else if !uses.is_empty() {
             "observed_mismatch"
-        } else if self.completed_without_omissions {
+        } else if self.coverage_complete {
             "not_observed"
         } else {
             "inconclusive"
         };
         json!({"status":status,"uses":uses})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resolved_block_move_span_does_not_prove_an_address_was_unobserved() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../gx3sim-engine/tests/fixtures/block.json.gz");
+        let mut ir = gx3sim_ir::read_ir(path).unwrap();
+        let bmov = ir.rows[0]
+            .instructions
+            .iter_mut()
+            .find(|instruction| instruction.operation == "BMOV")
+            .unwrap();
+        bmov.operands[1].operand = "M{b=d{s=D:a=100:vt=nn}:m=d{s=Zs:a=0:vt=nn}}".into();
+        let trial = Settings {
+            scans: 1,
+            scan_ms: 1.0,
+            inputs: Vec::new(),
+            timed_inputs: Vec::new(),
+        };
+        let observed = observe(&ir, &trial);
+        assert_eq!(observed.summary["status"], "completed");
+        assert_eq!(observed.summary["unclassified_resolutions"], 2);
+        assert_eq!(
+            observed.finding(Some(("D", 101, 101)), None, Access::Write, Kind::Int)["status"],
+            "inconclusive"
+        );
     }
 }
