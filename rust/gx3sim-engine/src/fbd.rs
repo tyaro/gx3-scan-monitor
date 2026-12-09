@@ -23,6 +23,68 @@ use std::sync::Arc;
 type Result<T> = std::result::Result<T, String>;
 pub(crate) const MAX_CALL_DEPTH: usize = 16;
 
+// Scalar IN_OUT ports move their value through the saved frame. Address-taking
+// instructions also need the connected argument's device identity during the call.
+fn fb_device_references(
+    entries: &[MilEntry],
+    call: &gx3sim_ir::fbd::FbCall,
+    section: &FbdSection,
+    caller: &fb::Caller<'_, '_>,
+) -> Result<Vec<(String, Arg)>> {
+    let at = entries
+        .iter()
+        .position(|entry| entry.position() == call.position)
+        .ok_or("FB call frame missing")?;
+    let start = entries[..at].iter().rposition(|entry| {
+        matches!(entry, MilEntry::Annotation(note) if note.annotation == "@FE/FB_START")
+    }).ok_or("FB frame start missing")?;
+    let after = &entries[at + 1..];
+    let end = after
+        .iter()
+        .position(
+            |entry| matches!(entry, MilEntry::Annotation(note) if note.annotation == "@FE/FB_END"),
+        )
+        .ok_or("FB frame end missing")?;
+    let mut references = Vec::new();
+    for entry in &entries[start + 1..at] {
+        let MilEntry::Instruction(mov) = entry else {
+            continue;
+        };
+        let [actual, member] = mov.operands.as_slice() else {
+            continue;
+        };
+        if mov.operation != "MOV" || mov.operand_types != ["A16", "A16"] {
+            continue;
+        }
+        let Some((owner, leaf)) = member_fields(member) else {
+            continue;
+        };
+        let Some((table, row)) = leaf.strip_prefix("_lid/").and_then(|id| id.split_once('/'))
+        else {
+            continue;
+        };
+        let row = row.parse::<i64>().map_err(|_| "invalid FB formal row")?;
+        if owner != call.instance
+            || !section.table_classes.get(table).is_some_and(|ports| {
+                ports
+                    .iter()
+                    .any(|(index, class)| *index == row && class == "VAR_IN_OUT")
+            })
+        {
+            continue;
+        }
+        if !after[..end].iter().any(|entry| {
+            matches!(entry, MilEntry::Instruction(output) if output.operation == "MOV"
+                && output.operand_types == mov.operand_types && output.operands.as_slice() == [member.as_str(), actual.as_str()])
+        }) { continue; }
+        references.push((
+            caller.bind(member)?,
+            Arg::parse(&caller.bind(actual)?, "A16", false)?,
+        ));
+    }
+    Ok(references)
+}
+
 enum Operand {
     Memory(Arg),
     Temp { slot: usize, code: Code },
@@ -222,8 +284,13 @@ enum Op {
     Contact(Logic, Test),
     Branch(String),
     End,
-    For { count: Arg, gated: bool },
-    Next { gated: bool },
+    For {
+        count: Arg,
+        gated: bool,
+    },
+    Next {
+        gated: bool,
+    },
     Interrupt(bool),
     Return,
     Out(Operand),
@@ -239,7 +306,12 @@ enum Op {
     UserLd(Arc<fb::LdFunction>),
     UserFbd(Arc<UserFunction>),
     Bound(BoundFunction),
-    CallFb(Body, String, Option<Box<fc_trace::SharedSite>>),
+    CallFb(
+        Body,
+        String,
+        Option<Box<fc_trace::SharedSite>>,
+        Vec<(String, Arg)>,
+    ),
     SendAttempt(usize),
     LdOutput(Box<Row>),
 }
@@ -965,9 +1037,11 @@ impl FbdRow {
                             function.run(mem, edges, site.as_deref().unwrap_or_default())?;
                         }
                     }
-                    Op::CallFb(body, key, site) => {
+                    Op::CallFb(body, key, site, references) => {
                         if known_condition(&loaded)? {
-                            body.run_from_fbd(mem, edges, key, *position, site.as_deref())?;
+                            mem.with_fb_references(references, |mem| {
+                                body.run_from_fbd(mem, edges, key, *position, site.as_deref())
+                            })?;
                         }
                     }
                     Op::SendAttempt(site) => {
@@ -1288,6 +1362,16 @@ impl FbdRow {
                         body,
                         format!("fb/{}", call.target.as_deref().unwrap_or_default()),
                         caller.fbd_trace_site(call),
+                        if call.kind.as_deref() == Some("st") {
+                            fb_device_references(
+                                &row.entries,
+                                call,
+                                section.ok_or("FB section missing")?,
+                                caller,
+                            )?
+                        } else {
+                            Vec::new()
+                        },
                     )
                 }
                 MilEntry::Instruction(inst) => if let Some(form) = ld_forms.remove(&position) {

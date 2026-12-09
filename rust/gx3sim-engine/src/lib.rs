@@ -6,6 +6,7 @@ pub use address_trace::{Access as AddressAccess, AddressTrace, Resolution as Add
 pub mod audit;
 mod checkpoint;
 mod clock;
+mod ethernet_socket;
 mod fb;
 mod fbd;
 mod fbd_aggregate;
@@ -125,6 +126,7 @@ struct CpuState {
 pub struct Engine {
     program: ProgramImage,
     state: CpuState,
+    socket: Option<ethernet_socket::Socket>,
 }
 
 impl Engine {
@@ -147,6 +149,7 @@ impl Engine {
             .map(|config| Box::new(ld::service::ServiceImage::new(config)));
         memory.clock = Some(clock::CpuClock::new(doc.trial.clock)?);
         memory.units = units::UnitBuffers::new(doc.units.as_deref());
+        memory.r08en_address_layout = doc.source.cpu_model.as_deref() == Some("R08ENCPU");
         memory.skip_operation_errors =
             matches!(doc.trial.operation_error.as_str(), "skip" | "skip-zero");
         memory.skip_zero_only = doc.trial.operation_error == "skip-zero";
@@ -433,7 +436,34 @@ impl Engine {
             active_inputs: vec![None; slots.len()],
             input_writes: Vec::with_capacity(slots.len()),
         };
-        Ok(Self { program, state })
+        Ok(Self { program, state, socket: None })
+    }
+
+    pub fn configure_loopback_socket(
+        &mut self,
+        unit: u32,
+        connection: u16,
+        endpoint: std::net::SocketAddr,
+    ) -> Result<()> {
+        self.state.memory.units.check(unit)?;
+        self.socket = Some(ethernet_socket::Socket::new(unit, connection, endpoint)?);
+        Ok(())
+    }
+
+    fn advance_socket(&mut self) -> Result<()> {
+        if let Some(socket) = &mut self.socket {
+            socket.advance(&mut self.state.memory)?;
+        }
+        Ok(())
+    }
+
+    fn submit_socket(&mut self) -> Result<()> {
+        if let Some(socket) = &mut self.socket {
+            socket.submit(&mut self.state.memory)?;
+        } else if !self.state.memory.socket_calls.is_empty() {
+            return Err("Ethernet socket has no configured loopback endpoint".into());
+        }
+        Ok(())
     }
 
     /// Deliver a simulated interrupt to a named LD program between scans.
@@ -459,7 +489,9 @@ impl Engine {
 
     /// Run one scan; the END digest is requested separately so timing can exclude hashing.
     pub fn scan(&mut self) -> Result<()> {
+        self.advance_socket()?;
         self.program.run_scan(&mut self.state, None, |_| {})?;
+        self.submit_socket()?;
         self.finish_scan();
         Ok(())
     }
@@ -476,6 +508,7 @@ impl Engine {
     /// Run the same schedule with timers around contiguous program/language groups.
     pub fn scan_profiled(&mut self) -> Result<ScanProfile> {
         let started = Instant::now();
+        self.advance_socket()?;
         self.program.apply_clock_and_inputs(&mut self.state, None)?;
         let mut profile = ScanProfile {
             clock_and_inputs: started.elapsed(),
@@ -498,6 +531,7 @@ impl Engine {
             start = end;
         }
         self.program.end_programs(&mut self.state)?;
+        self.submit_socket()?;
         self.finish_scan();
         Ok(profile)
     }

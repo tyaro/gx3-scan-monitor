@@ -60,6 +60,14 @@ impl Compiler<'_> {
         let [step] = by.children.as_slice() else {
             return Err("unsupported ST FOR step".into());
         };
+        if !(by.value == "BY" && step.kind != "implicit_step"
+            || by.value.is_empty()
+                && step.kind == "implicit_step"
+                && by.start == step.start
+                && by.end == step.end)
+        {
+            return Err("invalid ST FOR step syntax".into());
+        }
         let init = self
             .transfers
             .remove(&(control.start, initial.end))
@@ -95,7 +103,7 @@ impl Compiler<'_> {
             {
                 ("A16", self.source(initial, "A16", "constant", None)?)
             }
-            ("operator", "StSubOp")
+            ("operator", _)
                 if initial.kind == "binary"
                     && init.source_kind.is_empty()
                     && init.operand_types == ["A16s"; 3] =>
@@ -151,15 +159,22 @@ impl Compiler<'_> {
             return Err("unsupported ST FOR control binding".into());
         }
         if limit_kind == "temporary" {
-            let op = self
-                .operators
-                .get(&(limit.start, limit.end))
-                .ok_or("unbound ST FOR limit expression")?;
-            if op.operation != "StSubOp"
-                || op.operand_types != ["A16s"; 3]
-                || !(add.position < op.position && op.position < compare.position)
-            {
-                return Err("invalid ST FOR limit expression".into());
+            let expression = crate::st_expression::strip_parens(limit)?;
+            let range = (expression.start, expression.end);
+            if expression.kind == "call" {
+                let call = self.calls.get(&range).ok_or("unbound ST FOR limit call")?;
+                if !(add.position < call.frame_start && call.frame_end < compare.position)
+                    || call.result_uses.as_slice() != [(compare.position, compare.operation.clone(), limit.start, limit.end)]
+                {
+                    return Err("invalid ST FOR limit call".into());
+                }
+            } else {
+                let op = self.operators.get(&range).ok_or("unbound ST FOR limit expression")?;
+                if op.operand_types != ["A16s"; 3]
+                    || !(add.position < op.position && op.position < compare.position)
+                {
+                    return Err("invalid ST FOR limit expression".into());
+                }
             }
         }
         Ok(WordLoop {
@@ -175,6 +190,7 @@ impl Compiler<'_> {
     fn loop_stride(&mut self, step: &StNode) -> Result<i16> {
         let invalid = "invalid ST FOR increment";
         match (step.kind.as_str(), step.children.as_slice()) {
+            ("implicit_step", []) if step.value == "1" => Ok(1),
             ("number", []) => step.value.parse::<i16>().map_err(|_| invalid.into()),
             ("unary", [literal]) if matches!(step.value.as_str(), "+" | "-") => {
                 let binding = self

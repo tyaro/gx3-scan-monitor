@@ -28,10 +28,11 @@ fn array_element_code(declaration: Option<i64>, code: &str) -> Option<&'static s
     match (declaration, code) {
         (Some(1), "Abl") => Some("Abl"),
         (Some(6), "Ar32") => Some("Ar32"),
-        (Some(4), "A16") => Some("A16"),
+        (Some(2 | 4), "A16") => Some("A16"),
         (Some(4), "A16s") => Some("A16s"),
         (Some(5), "A32s") => Some("A32s"),
         (Some(5), "A32") => Some("A32"),
+        (Some(9), "Ass") => Some("Ass"),
         _ => None,
     }
 }
@@ -44,9 +45,11 @@ enum Flow {
 }
 
 enum Statement {
-    BitArray(Box<bit_array::Call>),
-    TextMove(Arg, Expression),
     ProjectFb(Box<project_fb::Call>),
+    Aggregate(Box<crate::fbd_aggregate::AggregateMove>),
+    TextArray(Box<project_fb::TextArrayMove>),
+    BitArray(Box<bit_array::Call>),
+    TextMove(Address, Expression, usize),
     Library(Box<native_fb::Call>),
     Exit,
     Return,
@@ -252,12 +255,20 @@ impl StProgram {
         for (index, statement) in self.statements.iter().enumerate() {
             let mut execute = || -> Result<Flow> {
                 Ok(match statement {
-                    Statement::BitArray(call) => {
-                        call.run(mem)?;
-                        Flow::Next
-                    }
                     Statement::ProjectFb(call) => {
                         call.run(mem, edges)?;
+                        Flow::Next
+                    }
+                    Statement::Aggregate(transfer) => {
+                        transfer.run(mem.shared_memory()?)?;
+                        Flow::Next
+                    }
+                    Statement::TextArray(transfer) => {
+                        transfer.run(mem.shared_memory()?)?;
+                        Flow::Next
+                    }
+                    Statement::BitArray(call) => {
+                        call.run(mem)?;
                         Flow::Next
                     }
                     Statement::Library(call) => {
@@ -272,16 +283,11 @@ impl StProgram {
                         fc_trace::branch("RETURN", "taken", None, None);
                         Flow::Return
                     }
-                    Statement::TextMove(target, source) => {
+                    Statement::TextMove(target, source, capacity) => {
                         fc_trace::observe_write(
                             mem,
-                            |mem| {
-                                fc_trace::Reading::text(
-                                    mem.shared_memory()
-                                        .and_then(|memory| memory.read_text(target)),
-                                )
-                            },
-                            |mem| source.store_text(target, mem),
+                            |mem| fc_trace::Reading::text(mem.load_text(target)),
+                            |mem| source.store_text(target, mem, *capacity),
                         )?;
                         Flow::Next
                     }
@@ -482,6 +488,7 @@ pub(crate) struct Compiler<'a> {
     labels: &'a LabelShapes,
     arrays: &'a BTreeMap<String, LabelShape>,
     string32_labels: &'a [String],
+    string_limits: &'a BTreeMap<String, usize>,
 }
 
 impl<'a> Compiler<'a> {
@@ -523,6 +530,7 @@ impl<'a> Compiler<'a> {
             labels,
             arrays: &body.shapes,
             string32_labels: &body.string32_labels,
+            string_limits: &body.string_limits,
         };
         for (table, kind) in [
             (&body.labels, "label"),
@@ -694,7 +702,18 @@ impl<'a> Compiler<'a> {
                         {
                             return Err("ST direct call result differs from assignment".into());
                         }
-                        self.address(target, dest, true, Some(operand))?;
+                        if let ("index", [base, index]) = (target.kind.as_str(), target.children.as_slice()) {
+                            if index.kind == "binary" {
+                                let (label, _) = self.name_binding(base)?;
+                                if !operand.starts_with(&format!("A{{a=l{{id={label}}}:i=[tl{{")) {
+                                    return Err("ST direct call result array differs from assignment".into());
+                                }
+                            } else {
+                                self.address(target, dest, true, Some(operand))?;
+                            }
+                        } else {
+                            self.address(target, dest, true, Some(operand))?;
+                        }
                     } else if !matches!(call.result_uses.as_slice(), [(position, op, start, end)]
                         if (*position, op.as_str(), *start, *end) == (binding.position, "MOV", node.start, node.end))
                     {
@@ -708,11 +727,12 @@ impl<'a> Compiler<'a> {
                     && binding.operation == "OUT"
                     && binding.source_kind == "condition" =>
             {
+                let source = crate::st_expression::strip_parens(source)?;
                 let op = self
                     .operators
                     .get(&(source.start, source.end))
                     .ok_or("ST coil condition missing")?;
-                if op.operation != "AND_CONTACTS" || op.position >= binding.position {
+                if op.result != "condition" || op.position >= binding.position {
                     return Err("ST coil condition differs from assignment".into());
                 }
                 (
@@ -741,12 +761,22 @@ impl<'a> Compiler<'a> {
                 ))
             }
         };
-        let (dest, _) = self.address(target, code, true, None)?;
-        if code == "Ass" {
-            if let Address::Shared(arg) = dest {
-                return Ok(Statement::TextMove(arg, source));
+        let dest = match (target.kind.as_str(), target.children.as_slice()) {
+            ("index", [base, index]) if index.kind == "binary" => {
+                let index = self.source(index, "A16s", "temporary", None)?;
+                self.calculated_element(base, code, index)?
             }
-            return Err("unsupported STRING destination".into());
+            _ => self.address(target, code, true, None)?.0,
+        };
+        if code == "Ass" {
+            let label = match (target.kind.as_str(), target.children.as_slice()) {
+                ("index", [base, _]) => base,
+                _ => target,
+            };
+            let (raw, _) = self.name_binding(label)?;
+            return Ok(Statement::TextMove(
+                dest, source, self.string_capacity(raw).ok_or("unknown STRING capacity")?,
+            ));
         }
         Ok(Statement::Move(dest, source))
     }
@@ -1159,7 +1189,9 @@ impl<'a> Compiler<'a> {
                 return Err(format!("invalid ST array binding {raw}"));
             }
             if index.kind == "name" {
-                if !self.call_stack.is_empty() || expected.is_some() {
+                let index_id = self.name_binding(index)?.0;
+                let saved = format!("A{{a=l{{id={raw}}}:i=[l{{id={index_id}}}]}}");
+                if expected.is_some_and(|value| value != saved) {
                     return Err("unsupported ST indexed call operand".into());
                 }
                 let index = self.address(index, "A16s", false, None)?.0;
@@ -1186,6 +1218,10 @@ impl<'a> Compiler<'a> {
                     return Err("ST call operand differs".into());
                 }
             }
+            if !self.call_stack.is_empty() {
+                return Ok((self.indexed_address(raw, code, *first, *count,
+                    Expression::Literal(Scalar::Int(i64::from(index))))?, kind));
+            }
             let label = self.bound_label(raw)?;
             return Ok((
                 Address::Shared(Arg::parse(&element_key(&label, index), code, target)?),
@@ -1197,7 +1233,7 @@ impl<'a> Compiler<'a> {
         }
         let (raw, kind) = self.name_binding(node)?;
         if code == "Ass"
-            && (!self.string32_labels.iter().any(|key| key == raw)
+            && (self.string_capacity(raw).is_none()
                 || kind != "label"
                 || !matches!(self.labels.declarations.get(raw),Some((Some(9),dims)) if dims.is_empty()))
         {
@@ -1211,6 +1247,9 @@ impl<'a> Compiler<'a> {
                 .rsplit_once('/')
                 .and_then(|(_, row)| row.parse::<i64>().ok())
                 .ok_or("invalid ST function row")?;
+            if code == "Asd" && kind == "label" && !target {
+                return Ok((Address::WideRow(row), kind));
+            }
             return Ok((Address::Row(row, crate::memory::Code::parse(code)?), kind));
         }
         if kind == "label" {
@@ -1232,6 +1271,19 @@ impl<'a> Compiler<'a> {
         ))
     }
 
+    fn string_capacity(&self, raw: &str) -> Option<usize> {
+        self.string_limits
+            .get(raw)
+            .copied()
+            .filter(|value| (1..=255).contains(value))
+            .or_else(|| {
+                self.string32_labels
+                    .iter()
+                    .any(|key| key == raw)
+                    .then_some(32)
+            })
+    }
+
     fn indexed_address(
         &self,
         raw: &str,
@@ -1240,6 +1292,14 @@ impl<'a> Compiler<'a> {
         count: i64,
         index: Expression,
     ) -> Result<Address> {
+        if !self.call_stack.is_empty() {
+            let row = raw.rsplit_once('/').and_then(|(_, row)| row.parse().ok())
+                .ok_or("invalid ST function array row")?;
+            if code != "A16" {
+                return Err("unsupported ST function array element type".into());
+            }
+            return Ok(Address::WordElement { row, first, count, index: Box::new(index) });
+        }
         Ok(Address::Indexed {
             base: self.bound_label(raw)?,
             code,
@@ -1430,6 +1490,7 @@ mod tests {
             labels: &shapes,
             arrays: &shapes.declarations,
             string32_labels: &[],
+            string_limits: &BTreeMap::new(),
         };
         let element = |value: &str| {
             node(
@@ -1530,6 +1591,7 @@ mod tests {
             labels: &shapes,
             arrays: &shapes.declarations,
             string32_labels: &[],
+            string_limits: &BTreeMap::new(),
         };
         let yes = node(
             "assign",

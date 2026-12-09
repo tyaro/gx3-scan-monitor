@@ -158,6 +158,10 @@ impl Reading {
     }
 
     pub(crate) fn text(result: Result<Vec<u8>, String>) -> Self {
+        Self::text_row(0, result)
+    }
+
+    pub(crate) fn text_row(row: i64, result: Result<Vec<u8>, String>) -> Self {
         match result {
             Ok(bytes) => {
                 let preview = &bytes[..bytes.len().min(128)];
@@ -167,13 +171,13 @@ impl Reading {
                     value.push('…');
                 }
                 Self {
-                    row: 0,
+                    row,
                     code: Some("Ass"),
                     value: Some(json!(value)),
                     reason: None,
                 }
             }
-            Err(error) => Self::new(0, Some(Code::Text), Err(error)),
+            Err(error) => Self::new(row, Some(Code::Text), Err(error)),
         }
     }
 }

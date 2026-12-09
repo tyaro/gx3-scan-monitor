@@ -55,6 +55,7 @@ rust/gx3sim-engine/src/address_trace.rs
 rust/gx3sim-engine/src/audit.rs
 rust/gx3sim-engine/src/checkpoint.rs
 rust/gx3sim-engine/src/clock.rs
+rust/gx3sim-engine/src/ethernet_socket.rs
 rust/gx3sim-engine/src/fb.rs
 rust/gx3sim-engine/src/fbd.rs
 rust/gx3sim-engine/src/fbd/builtin.rs

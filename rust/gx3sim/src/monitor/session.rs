@@ -298,11 +298,18 @@ pub(crate) struct Session {
     pub(super) fan: Option<Fan>,
     pub(super) valve: Option<super::valve::Valve>,
     pub(super) sample_controls: bool,
+    loopback_socket: Option<super::LoopbackSocket>,
 }
 
 impl Session {
     pub(super) fn io(&self) -> ScanIo {
         self.runner.io()
+    }
+
+    pub(super) fn configure_loopback_socket(&mut self, socket: super::LoopbackSocket) -> Result<(), String> {
+        self.runner.configure_loopback_socket(socket.0, socket.1, socket.2)?;
+        self.loopback_socket = Some(socket);
+        Ok(())
     }
 
     pub fn new(
@@ -335,6 +342,7 @@ impl Session {
             doc,
             profile,
             runner,
+            loopback_socket: None,
             points,
             ranges,
             history,
@@ -571,7 +579,7 @@ impl Session {
             Action::FanStuckOff | Action::FanRecover | Action::FanFreezeAnalog | Action::FanRecoverAnalog
         );
         let running_fan_input = self.view.state == "running"
-            && (fan_fault || request.action == Action::Reserve && self.sample_controls);
+            && (fan_fault || request.action == Action::Reserve && (self.sample_controls || self.loopback_socket.is_some()));
         if (fan_fault
             || matches!(
                 request.action,
@@ -626,7 +634,7 @@ impl Session {
                 self.install_runner(runner)?;
             }
             (Action::Reserve, "paused") => self.reserve(&request.inputs)?,
-            (Action::Reserve, "running") if self.sample_controls => self.reserve(&request.inputs)?,
+            (Action::Reserve, "running") if self.sample_controls || self.loopback_socket.is_some() => self.reserve(&request.inputs)?,
             (Action::FanStuckOff | Action::FanRecover, "paused" | "running")
                 if self.fan.is_some() =>
             {
@@ -639,12 +647,15 @@ impl Session {
             }
             _ => return Err("現在の試走状態では実行できない操作です".into()),
         }
-        self.view.checkpoint_available = self.view.state == "paused" && self.view.frame.is_some();
+        self.view.checkpoint_available = self.loopback_socket.is_none() && self.view.state == "paused" && self.view.frame.is_some();
         Ok(())
     }
 
-    fn install_runner(&mut self, runner: ScanRunner) -> Result<(), String> {
+    fn install_runner(&mut self, mut runner: ScanRunner) -> Result<(), String> {
         let generation = self.view.generation.checked_add(1).ok_or("世代番号の上限")?;
+        if let Some((unit, connection, endpoint)) = self.loopback_socket {
+            runner.configure_loopback_socket(unit, connection, endpoint)?;
+        }
         self.runner = runner;
         if let Some(fan) = &mut self.fan {
             fan.started_at_ns = None;
@@ -687,7 +698,7 @@ impl Session {
             }
             _ => return Err(REMOTE_STATE),
         }
-        self.view.checkpoint_available = self.view.state == "paused" && self.view.frame.is_some();
+        self.view.checkpoint_available = self.loopback_socket.is_none() && self.view.state == "paused" && self.view.frame.is_some();
         Ok(())
     }
 

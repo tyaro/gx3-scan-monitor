@@ -183,7 +183,7 @@ pub(crate) struct Caller<'a, 'ir> {
 }
 
 impl Caller<'_, '_> {
-    fn bind(&self, raw: &str) -> Result<String> {
+    pub(crate) fn bind(&self, raw: &str) -> Result<String> {
         match self.enclosing {
             Some((table, owner)) => bind_operand(raw, table, owner),
             None => Ok(raw.into()),

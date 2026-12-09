@@ -42,6 +42,8 @@ use tokio_stream::StreamExt;
 const USAGE: &str = "使い方: gx3sim --monitor 標準GX3 [--tree-from 圧縮GX3] [--initial 初期化方式] [--dm-member 保存メモリ] [--operation-error skip-zero|stop|skip] [--scan-ms 周期] [--set-file 入力] [--watch 番地] [--manual-input 番地] [--layout レイアウトJSON] [--assets 配信ディレクトリ] [--state-file 保存先.gx3state] [--resume 保存済み.gx3state] [--scan-timing] [--end-digests] [--slmp ポート [--slmp-write 番地]... [--slmp-remote-control]]\n       gx3sim --monitor --open --assets 配信ディレクトリ [--state-file 保存先.gx3state]";
 
 const EQUIPMENT_USAGE: &str = "設備の追加: gx3sim --monitor 標準GX3 --fan-model 設備設定.json [監視オプション...]\n       gx3sim --monitor --demo-fan --assets 配信ディレクトリ [--fan-analog] [--fan-delay-ms 始動遅れ] [--resume 保存済み.gx3state] [--slmp ポート [--slmp-write 番地]...]";
+type LoopbackSocket = (u32, u16, SocketAddr);
+const ETHERNET_USAGE: &str = "--loopback-socket ユニット番号(16進),コネクション番号,ループバックIP:ポート";
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct Config {
@@ -62,6 +64,7 @@ struct Config {
     slmp_port: Option<u16>,
     slmp_writes: Vec<Point>,
     slmp_remote_control: bool,
+    loopback_socket: Option<LoopbackSocket>,
 }
 
 impl Config {
@@ -103,6 +106,7 @@ impl Config {
             slmp_port: None,
             slmp_writes: Vec::new(),
             slmp_remote_control: false,
+            loopback_socket: None,
         };
         while let Some(flag) = args.next() {
             let flag = flag.to_str().ok_or(USAGE)?;
@@ -146,6 +150,20 @@ impl Config {
                     true,
                 )?,
                 "--slmp-remote-control" => config.slmp_remote_control = true,
+                "--loopback-socket" => {
+                    let value = project_input::argument(flag, &mut args)?;
+                    let (unit, rest) = value
+                        .split_once(',')
+                        .ok_or("use --loopback-socket UNIT,CONNECTION,IP:PORT")?;
+                    let (connection, endpoint) = rest
+                        .split_once(',')
+                        .ok_or("use --loopback-socket UNIT,CONNECTION,IP:PORT")?;
+                    config.loopback_socket = Some((
+                        u32::from_str_radix(unit, 16).map_err(|_| "invalid Ethernet unit number")?,
+                        connection.parse().map_err(|_| "invalid Ethernet connection number")?,
+                        endpoint.parse().map_err(|_| "invalid Ethernet endpoint")?,
+                    ));
+                }
                 "--tree-from" => {
                     config.options.tree_from = Some(PathBuf::from(args.next().ok_or(USAGE)?))
                 }
@@ -187,6 +205,16 @@ impl Config {
         }
         if !config.manual.is_empty() && !config.options.timed_inputs.is_empty() {
             return Err("手動入力と時刻指定入力は別々の試走として指定してください".into());
+        }
+        if config.loopback_socket.is_some()
+            && (config.path.as_os_str().is_empty()
+                || config.state_file.is_some()
+                || config.resume.is_some())
+        {
+            return Err(
+                "--loopback-socket requires a project and cannot be combined with checkpoint files"
+                    .into(),
+            );
         }
         if config.resume.is_some() && config.path.as_os_str().is_empty() {
             return Err("--resume には同じ標準GX3と試走設定を指定してください".into());
@@ -307,7 +335,12 @@ fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Pre
         .plan
         .skipped_programs
         .iter()
-        .filter(|(_, _, mode)| !matches!(mode.as_str(), "standby" | "fixed_scan" | "event"))
+        .filter(|(_, _, mode)| {
+            !matches!(
+                mode.as_str(),
+                "standby" | "standby (unsupported executable body)" | "fixed_scan" | "event"
+            )
+        })
         .map(|(position, name, mode)| {
             format!(
                 "{} {} ({mode})",
@@ -466,6 +499,9 @@ fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Pre
     )?;
     session.fan = fan;
     session.valve = valve;
+    if let Some(socket) = config.loopback_socket {
+        session.configure_loopback_socket(socket)?;
+    }
     session.load_device_limits(&config.path);
     if let Some(path) = config.resume {
         session.restore_checkpoint(0, &checkpoint::read_file(&path)?)?;
@@ -830,6 +866,7 @@ async fn open_project(State(host): State<Host>, form: Multipart) -> Response {
         slmp_port: None,
         slmp_writes: Vec::new(),
         slmp_remote_control: false,
+        loopback_socket: None,
     };
     if let Some(ms) = upload.scan_ms {
         config.options.scan_ms = ms;
@@ -1324,7 +1361,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
         return multi_host::run(args);
     }
     if path == "--help" || path == "-h" {
-        println!("{USAGE}\n{EQUIPMENT_USAGE}");
+        println!("{USAGE}\n{EQUIPMENT_USAGE}\n{ETHERNET_USAGE}");
         return Ok(());
     }
     let attached = path == "--open-attached";

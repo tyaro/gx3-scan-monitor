@@ -1,6 +1,33 @@
 //! Byte-oriented IEC string operations over saved ST call frames.
 use super::*;
 
+pub(super) fn literal(raw: &str) -> Result<Vec<u8>> {
+    let mut rest = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+        .filter(|s| !s.contains(['\'', '\0']))
+        .ok_or("invalid ST STRING literal")?;
+    let mut bytes = Vec::new();
+    while let Some((text, escape)) = rest.split_once('$') {
+        bytes.extend(crate::plc_string::encode_cp932(text)?);
+        let byte = escape.get(..2)
+            .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .filter(|&byte| byte != 0)
+            .ok_or("unsupported ST STRING byte escape")?;
+        bytes.push(byte);
+        rest = &escape[2..];
+    }
+    bytes.extend(crate::plc_string::encode_cp932(rest)?);
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn gx_works_byte_escapes_preserve_ascii_delimiters() {
+    assert_eq!(literal("' !$22#$24%&$27'").unwrap(), b" !\"#$%&'");
+    assert!(literal("'$00'").is_err());
+    assert!(literal("'$Q1'").is_err());
+}
+
 pub(crate) enum Op {
     Len,
     Parse(ParseAs),
@@ -115,12 +142,14 @@ impl Op {
     ) -> Result<Expression> {
         let offset = call.arguments.len() - args.len();
         let (out, formals) = self.signature();
+        let out = if out == "Awa" && code == "Ass" { "Ass" } else { out };
         if call.callee_origin != "external"
-            || !(code == out || (out == "A32" && code == "A32s"))
+            || !(code == out || out == "A32" && code == "A32s"
+                || out == "A16" && code == "A16s" && matches!(self, Self::Len | Self::Find))
             || call.result_types[0] != [out, out]
             || args.len() != formals.len()
         {
-            return Err("invalid ST string call signature".into());
+            return Err(format!("invalid ST string call signature: {} as {code}, result {:?}", call.callee, call.result_types));
         }
         let mut inputs = Vec::with_capacity(args.len());
         let mut previous = if offset == 0 {
@@ -135,6 +164,7 @@ impl Op {
             .enumerate()
         {
             let row = i as i64 + 1;
+            let ty = if ty == "Awa" && arg.move_types.as_slice() == ["Ass", "Ass"] { "Ass" } else { ty };
             let [input] = syntax.children.as_slice() else {
                 return Err("invalid ST string argument".into());
             };
@@ -249,7 +279,7 @@ impl Op {
                     } else {
                         None
                     };
-                    if source.is_empty() || other.is_empty() {
+                    if position.is_some() && (source.is_empty() || other.is_empty()) {
                         return Err("string_empty".into());
                     }
                     let p = position.map(offset).transpose()?.unwrap_or(source.len());
@@ -264,9 +294,22 @@ impl Op {
 }
 
 impl Expression {
-    pub(crate) fn store_text(&self, target: &Arg, mem: &mut impl StMemory) -> Result<()> {
-        if let Self::Address(Address::Shared(source)) = self {
-            return mem.shared_memory()?.copy_text(source, target);
+    pub(crate) fn wide(&self, mem: &mut impl StMemory) -> Result<Vec<u16>> {
+        match self {
+            Self::WideLiteral(value) => Ok(value.clone()),
+            Self::Address(Address::WideRow(row)) => mem.load_wide(*row),
+            _ => Err("type_mismatch: expected ST WSTRING".into()),
+        }
+    }
+
+    pub(crate) fn store_text(
+        &self,
+        target: &Address,
+        mem: &mut impl StMemory,
+        capacity: usize,
+    ) -> Result<()> {
+        if let Self::Address(source) = self {
+            return mem.copy_text(source, target, capacity);
         }
         if let Self::Enabled {
             name,
@@ -278,23 +321,24 @@ impl Expression {
             if enable.read(mem)?.bit()? {
                 let value = call.text(mem)?;
                 mem.store(eno, Scalar::Bool(true))?;
-                mem.shared_memory()?.write_text(target, value)
+                mem.write_text(target, value, capacity)
             } else {
                 mem.store(eno, Scalar::Bool(false))?;
-                mem.shared_memory()?.write_transfer(
+                mem.store_transfer(
                     target,
                     TransferValue::Unknown(UnwrittenValue::whole(format!("{name} EN is FALSE"))),
                 )
             }
         } else {
             let value = self.text(mem)?;
-            mem.shared_memory()?.write_text(target, value)
+            mem.write_text(target, value, capacity)
         }
     }
     pub(crate) fn text(&self, mem: &mut impl StMemory) -> Result<Vec<u8>> {
         match self {
             Self::StringLiteral(bytes) => Ok(bytes.clone()),
-            Self::Address(Address::Shared(arg)) => mem.shared_memory()?.read_text(arg),
+            Self::Address(address) => mem.load_text(address),
+            Self::Project(call) => call.text(mem),
             Self::Enabled {
                 name,
                 enable,

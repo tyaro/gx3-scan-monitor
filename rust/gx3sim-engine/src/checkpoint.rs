@@ -17,6 +17,9 @@ fn codec() -> impl Options {
 
 impl Engine {
     pub(crate) fn export_end(&self) -> Result<Vec<u8>> {
+        if self.socket.is_some() {
+            return Err("checkpoint unavailable for live Ethernet socket trials".into());
+        }
         if self.state.number.checked_sub(1) != Some(self.state.memory.scan_number)
             || !self.state.memory.checkpoint_ready()
         {
@@ -49,6 +52,7 @@ impl Engine {
         {
             return Err("inconsistent engine checkpoint".into());
         }
+        memory.r08en_address_layout = engine.state.memory.r08en_address_layout;
         memory.restore_layout(engine.state.memory);
         memory.first_run_scan = memory.scan_number == 0;
         engine.state.memory = memory;
