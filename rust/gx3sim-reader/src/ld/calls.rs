@@ -15,6 +15,7 @@ fn value_port<'a>(
     formal: &str,
     actual: &str,
     reference: &str,
+    enable: Option<&str>,
 ) -> Result<Value> {
     if actual.is_empty() {
         return Ok(segment(
@@ -48,7 +49,7 @@ fn value_port<'a>(
                 && operation == "A"
                 && logic_type == "l"
                 && condition == "a"
-                && operands == &["d{s=SM:a=400:t=TRUE:vt=nn}"]
+                && operands == &[enable.unwrap_or("d{s=SM:a=400:t=TRUE:vt=nn}")]
                 && operand_types == &["Abl"]
         } else {
             kind == "cl"
@@ -141,6 +142,107 @@ fn grid_port<'a>(
     Ok(result)
 }
 
+fn instruction_operand<'a>(
+    entry: &'a MilEntry,
+    operation_name: &str,
+    expected_kind: &str,
+    expected_logic: &str,
+) -> Option<&'a str> {
+    let MilEntry::Instruction {
+        kind,
+        operation,
+        logic_type,
+        condition,
+        operands,
+        operand_types,
+        ..
+    } = entry
+    else {
+        return None;
+    };
+    let [operand] = operands.as_slice() else {
+        return None;
+    };
+    (kind == expected_kind
+        && operation == operation_name
+        && logic_type == expected_logic
+        && condition == "a"
+        && operand_types == &["Abl"])
+        .then_some(operand)
+}
+
+/// GX Works3 uses a temporary BOOL for a contact/coil transfer and gates the
+/// final MOV with the instance EN. Verify the whole sequence, then bind the two
+/// screen cells using the equivalent contact/coil instructions.
+fn enabled_grid_port<'a>(
+    ld: &Template,
+    raw: &str,
+    code: &mut impl Iterator<Item = &'a MilEntry>,
+    direction: &str,
+    formal: &str,
+    reference: &str,
+    enable: &str,
+    versions: &mut BTreeSet<&'static str>,
+) -> Result<Value> {
+    let invalid = || format!("invalid_enabled_grid: {formal}");
+    let contact = code.next().ok_or_else(invalid)?;
+    let store = code
+        .next()
+        .and_then(|entry| instruction_operand(entry, "OUT", "cl", ""))
+        .filter(|operand| operand.starts_with("tl{id=_iid/") && operand.ends_with('}'))
+        .ok_or_else(invalid)?;
+    if code
+        .next()
+        .and_then(|entry| instruction_operand(entry, "A", "lct", "l"))
+        != Some(enable)
+    {
+        return Err(invalid());
+    }
+    let Some(MilEntry::Instruction {
+        position,
+        kind,
+        operation,
+        logic_type,
+        condition,
+        operands,
+        operand_types,
+    }) = code.next()
+    else {
+        return Err(invalid());
+    };
+    let [source, target] = operands.as_slice() else {
+        return Err(invalid());
+    };
+    if kind != "cl"
+        || operation != "MOV"
+        || !logic_type.is_empty()
+        || condition != "a"
+        || source != store
+        || operand_types != &["Abl", "Abl"]
+    {
+        return Err(invalid());
+    }
+    let coil = MilEntry::Instruction {
+        position: *position,
+        kind: "cl".into(),
+        operation: "OUT".into(),
+        logic_type: String::new(),
+        condition: "a".into(),
+        operands: vec![target.clone()],
+        operand_types: vec!["Abl".into()],
+    };
+    let mut transfer = [contact, &coil].into_iter();
+    grid_port(
+        ld,
+        raw,
+        &mut transfer,
+        direction,
+        formal,
+        reference,
+        versions,
+    )
+}
+
 pub(super) fn bind(
     source: &str,
     mil_data: &str,
@@ -165,6 +267,7 @@ pub(super) fn bind(
     let mut segments = Vec::new();
     let mut target = String::new();
     let mut tables = std::collections::BTreeSet::new();
+    let mut enable = None;
     for (side, direction) in [("ig", "input"), ("og", "output")] {
         if side == "og" {
             let Some(MilEntry::Instruction {
@@ -222,6 +325,68 @@ pub(super) fn bind(
             } else {
                 formal.clone()
             };
+            if fb && declaration.row == -2 && direction == "input" {
+                if enable.is_some()
+                    || !segments.is_empty()
+                    || storage != "cbag"
+                    || declaration.name != "EN"
+                    || !declaration.matches_code("Abl")
+                    || port.len() != 2
+                {
+                    return Err("invalid_ld_fb_enable".into());
+                }
+                let mut segment = grid_port(
+                    &ld,
+                    req(&port, "fg")?,
+                    &mut code,
+                    direction,
+                    &formal,
+                    &reference,
+                    versions,
+                )?;
+                let eno = format!(
+                    "I{{b=l{{id={instance}}}:m=l{{id=_lid/{}/-3}}}}",
+                    declaration.table
+                );
+                if code
+                    .next()
+                    .and_then(|entry| instruction_operand(entry, "OUT", "cl", ""))
+                    != Some(eno.as_str())
+                {
+                    return Err("missing_ld_fb_eno_store".into());
+                }
+                let steps = segment["grid"]
+                    .as_array_mut()
+                    .ok_or("invalid_ld_fb_enable")?;
+                let terminal = steps.pop().ok_or("invalid_ld_fb_enable")?;
+                if terminal["operation"] != "OUT" || steps.is_empty() {
+                    return Err("invalid_ld_fb_enable".into());
+                }
+                segment["kind"] = json!("enable_grid");
+                segments.push(segment);
+                enable = Some(reference);
+                continue;
+            }
+            if fb && declaration.row == -3 && direction == "output" && enable.is_some() {
+                if storage != "cbag"
+                    || port.len() != 2
+                    || declaration.name != "ENO"
+                    || !declaration.matches_code("Abl")
+                    || grid_port(
+                        &ld,
+                        req(&port, "fg")?,
+                        &mut std::iter::empty(),
+                        direction,
+                        &formal,
+                        &reference,
+                        versions,
+                    )?["kind"]
+                        != "output_grid_unconnected"
+                {
+                    return Err("unsupported_ld_fb_eno_grid".into());
+                }
+                continue;
+            }
             if storage == "cbag" {
                 let class = if direction == "input" {
                     "VAR_INPUT"
@@ -235,24 +400,34 @@ pub(super) fn bind(
                 let retained_output =
                     fb && direction == "output" && declaration.class == "VAR_OUTPUT_RETAIN";
                 if !declaration.matches_code("Abl")
-                    || (declaration.class != class && !retained_output && !function_return)
+                    || (declaration.class != class
+                        && declaration.class != "VAR_IN_OUT"
+                        && !retained_output
+                        && !function_return)
                     || port.len() != 2
                 {
                     return Err(format!("invalid_port_grid: {formal}"));
                 }
-                segments.push(grid_port(
-                    &ld,
-                    req(&port, "fg")?,
-                    &mut code,
-                    direction,
-                    &formal,
-                    &reference,
-                    versions,
-                )?);
+                let grid = req(&port, "fg")?;
+                let segment = if let Some(enable) = enable.as_deref() {
+                    enabled_grid_port(
+                        &ld, grid, &mut code, direction, &formal, &reference, enable, versions,
+                    )?
+                } else {
+                    grid_port(
+                        &ld, grid, &mut code, direction, &formal, &reference, versions,
+                    )?
+                };
+                segments.push(segment);
                 continue;
             }
             segments.push(value_port(
-                &mut code, direction, &formal, &actual, &reference,
+                &mut code,
+                direction,
+                &formal,
+                &actual,
+                &reference,
+                enable.as_deref(),
             )?);
         }
     }
@@ -340,6 +515,7 @@ mod tests {
                 "_lid/22/1",
                 "D42",
                 "_lid/22/1",
+                None,
             )
         };
         let port = check(data, "input").unwrap();

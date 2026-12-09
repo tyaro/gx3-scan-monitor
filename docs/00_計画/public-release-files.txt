@@ -132,6 +132,7 @@ rust/gx3sim-engine/src/st/case.rs
 rust/gx3sim-engine/src/st/for_loop.rs
 rust/gx3sim-engine/src/st/frame.rs
 rust/gx3sim-engine/src/st/native_fb.rs
+rust/gx3sim-engine/src/st/project_fb.rs
 rust/gx3sim-engine/src/st_expression.rs
 rust/gx3sim-engine/src/st_expression/strings.rs
 rust/gx3sim-engine/src/subroutine.rs
@@ -215,6 +216,7 @@ rust/gx3sim-reader/src/settings.rs
 rust/gx3sim-reader/src/sfc.rs
 rust/gx3sim-reader/src/st.rs
 rust/gx3sim-reader/src/st/call_frame.rs
+rust/gx3sim-reader/src/st/call_frame/project_fb.rs
 rust/gx3sim-reader/src/st/conditional.rs
 rust/gx3sim-reader/src/st/conditional/constructs.rs
 rust/gx3sim-reader/src/st/expression.rs

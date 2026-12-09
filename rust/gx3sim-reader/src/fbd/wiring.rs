@@ -642,7 +642,7 @@ fn frame(
         let position = op(&entries[0])?.position;
         let (src, dst, code) = mov(&mut entries)?;
         let (formal, _) = pin(dst)?;
-        if (trace_result || invocation) && !matches!(code, "Awa" | "Ast") {
+        if (trace_result || invocation) && !matches!(code, "Aba" | "Awa" | "Ast") {
             traced_inputs.push(LogicPinRead {
                 pin: formal.clone(),
                 position,
@@ -721,7 +721,7 @@ fn frame(
             output = Some(formal.clone());
             traced_writes.push((position, target.clone()));
         }
-        if invocation && !matches!(code, "Awa" | "Ast") {
+        if invocation && !matches!(code, "Aba" | "Awa" | "Ast") {
             port_writes.push((position, formal.clone(), target.clone(), Some(row)));
         }
         call.outputs.push((formal, target));
@@ -1260,7 +1260,7 @@ pub(super) fn bind(
                         copied.insert(port.1);
                         if let Some(trace) = logic_traces.get_mut(&at) {
                             if trace.invocation {
-                                if !matches!(code, "Awa" | "Ast") {
+                                if !matches!(code, "Aba" | "Awa" | "Ast") {
                                     trace.port_writes.push((position, port.0.clone(), dst.clone(), None));
                                 }
                             } else {
