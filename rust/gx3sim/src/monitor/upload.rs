@@ -39,6 +39,48 @@ pub(crate) async fn receive_st_fb_pair(
     }
 }
 
+pub(crate) async fn receive_scada_pair(
+    mut form: Multipart,
+    dir: &Path,
+) -> Result<[PathBuf; 2], Error> {
+    let mut standard = None;
+    let mut tagmap = None;
+    let mut remaining = FILE_LIMIT;
+    while let Some(field) = form.next_field().await.map_err(multipart_error)? {
+        match field.name() {
+            Some("standard") if standard.is_none() => {
+                display_name(&field)?;
+                let path = dir.join("standard.gx3");
+                save(field, &path, false, &mut remaining).await?;
+                standard = Some(path);
+            }
+            Some("tagmap") if tagmap.is_none() => {
+                let extension = field
+                    .file_name()
+                    .and_then(|name| Path::new(name).extension())
+                    .and_then(|ext| ext.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .filter(|ext| matches!(ext.as_str(), "fadb" | "csv"))
+                    .ok_or_else(|| bad("拡張子 .fadb または .csv のファイルを指定してください"))?;
+                let bytes = bounded_bytes(
+                    field,
+                    crate::st_fb_transfer::scada::TAGMAP_LIMIT,
+                    "FADB/TAGMAP.csv は16 MiBまでです",
+                )
+                .await?;
+                let path = dir.join("tagmap").with_extension(extension);
+                tokio::fs::write(&path, bytes).await.map_err(io_error)?;
+                tagmap = Some(path);
+            }
+            _ => return Err(bad("standard と tagmap を1ファイルずつ指定してください")),
+        }
+    }
+    match (standard, tagmap) {
+        (Some(standard), Some(tagmap)) => Ok([standard, tagmap]),
+        _ => Err(bad("standard と tagmap を1ファイルずつ指定してください")),
+    }
+}
+
 pub(super) struct Upload {
     pub name: String,
     pub project: PathBuf,

@@ -1,6 +1,7 @@
 //! Compare applied GX3 process tags with a GX Works3 FADB TAGMAP export.
 use super::{read, scada, Tag};
 use crate::archive::Archive;
+use crate::project::parameters::{file_register_capacity, FileRegisterCapacity};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,13 +19,17 @@ pub struct Report {
     differences: Vec<Difference>,
     /// A catalog is usable only when the two inputs agree.
     tags: Option<Vec<Tag>>,
+    #[serde(skip)]
+    capacity: Option<Result<FileRegisterCapacity, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scada_read: Option<scada::Catalog>,
 }
 
 impl Report {
     pub fn select_scada_read(&mut self) -> bool {
-        self.scada_read = self.tags.take().map(|tags| scada::catalog(&tags));
+        if let (Some(tags), Some(capacity)) = (self.tags.take(), self.capacity.take()) {
+            self.scada_read = Some(scada::catalog(&tags, capacity));
+        }
         self.scada_read.as_ref().is_some_and(scada::Catalog::ready)
     }
 }
@@ -45,10 +50,14 @@ struct Difference {
 }
 
 pub fn check(project: &Path, tagmap: &Path) -> Result<Report, String> {
+    let bytes = std::fs::read(tagmap).map_err(|e| format!("TAGMAP.csv を開けません: {e}"))?;
+    check_bytes(project, &bytes)
+}
+
+pub fn check_bytes(project: &Path, bytes: &[u8]) -> Result<Report, String> {
     let archive = Archive::open(project)?;
     let tags = read(&archive)?;
-    let bytes = std::fs::read(tagmap).map_err(|e| format!("TAGMAP.csv を開けません: {e}"))?;
-    let fadb = read_map(&bytes)?;
+    let fadb = read_map(bytes)?;
     let mut gx3 = BTreeMap::new();
     for tag in &tags {
         let assignment = Assignment {
@@ -109,6 +118,7 @@ pub fn check(project: &Path, tagmap: &Path) -> Result<Report, String> {
         matched_count,
         differences,
         tags: compatible.then_some(tags),
+        capacity: compatible.then(|| file_register_capacity(&archive)),
         scada_read: None,
     })
 }

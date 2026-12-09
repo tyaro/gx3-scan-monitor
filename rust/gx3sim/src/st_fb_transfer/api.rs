@@ -1,4 +1,4 @@
-use super::{internal, Error, Service};
+use super::{internal, scada, Error, Service};
 use axum::{
     extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request, State},
     http::{header, HeaderMap, StatusCode},
@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-const TOOLS: [(&str, &str, &str); 3] = [
+const TOOLS: [(&str, &str, &str); 4] = [
     (
         "generate",
         "st_fb_generate",
@@ -31,6 +31,11 @@ const TOOLS: [(&str, &str, &str); 3] = [
         "test",
         "st_fb_run_tests",
         "Run all eight cases and produce the Markdown report.",
+    ),
+    (
+        "validate_scada_bindings",
+        "gx3_validate_scada_bindings",
+        "Compare a standard GX3 with a FADB or TAGMAP.csv and return read-only SCADA bindings when valid.",
     ),
 ];
 
@@ -53,11 +58,20 @@ async fn request(
     Path(operation): Path<String>,
     request: Request,
 ) -> Response {
-    if !TOOLS.iter().any(|tool| tool.0 == operation) {
+    if !matches!(operation.as_str(), "generate" | "readback" | "test") {
         return failure((404, "部品試験の操作が見つかりません".into()));
     }
+    run_request(host, operation, request).await
+}
+
+async fn validate_scada_bindings(State(host): State<Host>, request: Request) -> Response {
+    run_request(host, "validate_scada_bindings".into(), request).await
+}
+
+async fn run_request(host: Host, operation: String, request: Request) -> Response {
+    let scada_request = operation == "validate_scada_bindings";
     let Ok(slot) = host.slots.clone().try_acquire_owned() else {
-        return failure((429, "先に開始した部品試験の処理中です".into()));
+        return failure((429, "先に開始したリクエストを処理中です".into()));
     };
     let multipart = request
         .headers()
@@ -68,24 +82,34 @@ async fn request(
         let form = match Multipart::from_request(request, &()).await {
             Ok(form) => form,
             Err(error) => {
-                return failure((
-                    error.status().as_u16(),
-                    "標準GX3と圧縮GX3を選択してください".into(),
-                ))
+                let detail = if scada_request {
+                    "標準GX3とFADBまたはTAGMAP.csvを選択してください"
+                } else {
+                    "標準GX3と圧縮GX3を選択してください"
+                };
+                return failure((error.status().as_u16(), detail.into()));
             }
         };
         let directory = match tempfile::tempdir() {
             Ok(dir) => dir,
             Err(error) => return failure(internal(error)),
         };
-        let [standard, compressed] =
-            match crate::monitor::upload::receive_st_fb_pair(form, directory.path()).await {
-                Ok(files) => files,
-                Err((code, detail)) => return failure((code.as_u16(), detail)),
-            };
+        let files = if scada_request {
+            crate::monitor::upload::receive_scada_pair(form, directory.path()).await
+        } else {
+            crate::monitor::upload::receive_st_fb_pair(form, directory.path()).await
+        };
+        let [standard, secondary] = match files {
+            Ok(files) => files,
+            Err((code, detail)) => return failure((code.as_u16(), detail)),
+        };
         tokio::task::spawn_blocking(move || {
             let _guard = (directory, slot);
-            host.service.call_pair(&operation, &standard, &compressed)
+            if scada_request {
+                scada::validate(&standard, &secondary)
+            } else {
+                host.service.call_pair(&operation, &standard, &secondary)
+            }
         })
         .await
     } else {
@@ -112,6 +136,7 @@ async fn request(
             } else {
                 StatusCode::OK
             },
+            [(header::CACHE_CONTROL, "no-store")],
             Json(data),
         )
             .into_response(),
@@ -157,6 +182,10 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>(service: Service) -> Rout
             post(request).layer(DefaultBodyLimit::max(257 * 1024 * 1024)),
         )
         .route("/api/v1/st-fb/jobs/{job}/{key}", get(artifact))
+        .route(
+            "/api/v1/scada/validate-bindings",
+            post(validate_scada_bindings).layer(DefaultBodyLimit::max(273 * 1024 * 1024)),
+        )
         .with_state(Host {
             service,
             slots: Arc::new(Semaphore::new(2)),
@@ -182,12 +211,18 @@ fn mcp_request(service: &Service, message: Value) -> Option<Value> {
         "initialize" => {
             json!({"protocolVersion": if message["params"]["protocolVersion"] == "2025-06-18" { "2025-06-18" } else { "2025-11-25" },
             "serverInfo":{"name":"gx3-st-fb", "version":"1.0.0"},"capabilities":{"tools":{}},
-            "instructions":"Rebuild manually in GX Works3 and save both GX3 files in inputs."})
+            "instructions":"Place input files in the workspace inputs directory, and pass their basenames to tools."})
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools": TOOLS.iter().map(|(op,name,description)| {
-            let (required, properties) = if *op == "generate" {(json!([]),json!({}))} else {(json!(["standard","compressed"]),json!({"standard":{"type":"string"},"compressed":{"type":"string"}}))};
-            json!({"name":name,"description":description,"inputSchema":{"type":"object","required":required,"properties":properties,"additionalProperties":false}})
+            let keys: &[&str] = match *op {
+                "generate" => &[],
+                "validate_scada_bindings" => &["standard", "tagmap"],
+                _ => &["standard", "compressed"],
+            };
+            let properties = keys.iter().map(|&key| (key.to_owned(), json!({"type":"string"})))
+                .collect::<serde_json::Map<_, _>>();
+            json!({"name":name,"description":description,"inputSchema":{"type":"object","required":keys,"properties":properties,"additionalProperties":false}})
         }).collect::<Vec<_>>()}),
         "tools/call" => {
             let Some((operation, _, _)) = TOOLS

@@ -1,5 +1,6 @@
 //! Scan order in CPU.PRM record 3700h, checked against independent W3PA item 3601.
 use crate::archive::Archive;
+use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 
 fn take<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
@@ -27,33 +28,89 @@ pub(crate) fn utf16(data: &[u8]) -> Result<String, String> {
         .collect();
     String::from_utf16(&units).map_err(|e| e.to_string())
 }
-fn cpu_rows(data: &[u8]) -> Result<Vec<(String, u16)>, String> {
+fn cpu_records(data: &[u8]) -> Result<&[u8], String> {
     let mut h = data;
     if u16le(&mut h)? != 128 {
         return Err("unsupported CPU.PRM header".into());
     }
-    let mut records = data
-        .get(usize::from(u16le(&mut h)?)..)
-        .ok_or("CPU.PRM record offset")?;
-    let mut rows = None;
-    while records != [255; 4] {
-        let mut h = records;
-        let words = u32le(&mut h)? as usize;
-        let key = u16le(&mut h)?;
-        if words < 4 {
-            return Err("bad CPU.PRM length".into());
+    let offset = usize::from(u16le(&mut h)?);
+    if offset < 16 || offset % 2 != 0 {
+        return Err("CPU.PRM record offset".into());
+    }
+    data.get(offset..)
+        .ok_or_else(|| "CPU.PRM record offset".into())
+}
+
+fn next_cpu_record<'a>(records: &mut &'a [u8]) -> Result<Option<(u16, &'a [u8])>, String> {
+    if *records == [255; 4] {
+        return Ok(None);
+    }
+    let mut h = *records;
+    let words = u32le(&mut h)? as usize;
+    let key = u16le(&mut h)?;
+    if words < 4 {
+        return Err("bad CPU.PRM length".into());
+    }
+    let record = take(
+        records,
+        words.checked_mul(2).ok_or("CPU.PRM length overflow")?,
+    )?;
+    Ok(Some((key, &record[8..])))
+}
+
+#[derive(Serialize)]
+pub(crate) struct FileRegisterCapacity {
+    pub(crate) words: u32,
+    last_word: u32,
+    file_name: String,
+    source: &'static str,
+}
+
+pub(crate) fn file_register_capacity(archive: &Archive) -> Result<FileRegisterCapacity, String> {
+    let data = archive.read("CPU.PRM")?;
+    let mut records = cpu_records(&data)?;
+    let mut setting = None;
+    // The common file setting stores the selected file name and capacity in K words.
+    while let Some((key, record)) = next_cpu_record(&mut records)? {
+        if key == 0x3300 && setting.replace(record).is_some() {
+            return Err("CPU.PRM のファイルレジスタ設定 0x3300 が重複しています".into());
         }
-        let record = take(
-            &mut records,
-            words.checked_mul(2).ok_or("CPU.PRM length overflow")?,
-        )?;
+    }
+    let mut setting = setting.ok_or("CPU.PRM にファイルレジスタ設定 0x3300 がありません")?;
+    let mode = u16le(&mut setting)?;
+    if mode != 2 {
+        return Err(format!(
+            "CPU.PRM 0x3300 のファイルレジスタ設定方式 {mode} は未対応です"
+        ));
+    }
+    let words = u32::from(u16le(&mut setting)?) * 1024;
+    let last_word = words
+        .checked_sub(1)
+        .ok_or("CPU.PRM 0x3300 のファイルレジスタ容量が0です")?;
+    let chars = usize::from(u16le(&mut setting)?);
+    let name = utf16(take(&mut setting, chars * 2)?)?;
+    let file_name = name
+        .strip_suffix('\0')
+        .filter(|name| !name.is_empty() && !name.contains('\0') && setting.is_empty())
+        .ok_or("CPU.PRM 0x3300 のファイル名形式が未対応です")?;
+    Ok(FileRegisterCapacity {
+        words,
+        last_word,
+        file_name: file_name.to_owned(),
+        source: "CPU.PRM/0x3300",
+    })
+}
+
+fn cpu_rows(data: &[u8]) -> Result<Vec<(String, u16)>, String> {
+    let mut records = cpu_records(data)?;
+    let mut rows = None;
+    while let Some((key, mut b)) = next_cpu_record(&mut records)? {
         if key != 0x3700 {
             continue;
         }
         if rows.is_some() {
             return Err("duplicate CPU program table".into());
         }
-        let mut b = &record[8..];
         let mut programs = vec![];
         let mut names = HashSet::new();
         for _ in 0..u16le(&mut b)? {

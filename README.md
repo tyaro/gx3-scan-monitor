@@ -65,6 +65,18 @@ pwsh -File tools/build_scan_monitor_windows.ps1
 
 短いSTをCLIでLD・FBDに変換し、同じ入力で試走できます。[使い方と合成サンプル](samples/st-diagrams/README.md)
 
+## SCADA向けの読取り割付を検証する
+
+配布ZIPの `gx3sim.exe` で、標準GX3と同じ版のFADBまたは展開済みの `TAGMAP.csv` を照合できます。SWM・2PIDHの割付、型、CPU設定のZR容量を確認し、すべて有効な場合に読取り専用タグをJSONで返します。REALは下位ワードから2ワードを使い、両方がZRの設定範囲に収まることを確認します。
+
+```powershell
+.\gx3sim.exe --st-fb rest .\validation 8765
+```
+
+RESTは `POST /api/v1/scada/validate-bindings` に `standard` と `tagmap` の2項目を送ります。JSONでは `validation/inputs` 内のファイル名を、multipartではファイルを指定します。応答の `status` が `ready` のとき、`scada_read.instruments` からタグを取得できます。`rejected` のときは `differences` または `scada_read` の診断を確認してください。
+
+MCPクライアントには `gx3sim.exe --st-fb mcp .\validation` を標準入出力のサーバーとして登録します。ツール `gx3_validate_scada_bindings` に同じ2項目をファイル名で指定します。
+
 ## 配布用ZIPの作成
 
 GitHubの [Actions → Windows CI](https://github.com/tyaro/gx3-scan-monitor/actions/workflows/windows.yml) で **Run workflow** を実行します。成功した実行の **Artifacts → scan-monitor-windows-x64** に配布用ZIPとSHA-256ファイルが入ります。 `v<バージョン>` タグをプッシュした場合も同じビルドが走り、タグとデスクトップ版のバージョンを照合します。

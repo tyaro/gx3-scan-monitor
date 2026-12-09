@@ -250,11 +250,13 @@ rust/gx3sim/src/project_input.rs
 rust/gx3sim/src/slmp.rs
 rust/gx3sim/src/st_fb_transfer.rs
 rust/gx3sim/src/st_fb_transfer/api.rs
+rust/gx3sim/src/st_fb_transfer/scada.rs
 rust/private_inputs.rs
 samples/contact-coil.gx3
 tools/build_scan_monitor_mac.sh
 tools/build_scan_monitor_windows.ps1
 tools/check_public_sample.mjs
+tools/check_scada_bindings.mjs
 apps/scan-monitor/src/WatchList.svelte
 tools/check_portable_desktop.ps1
 rust/gx3sim-engine/src/plcopen.rs
