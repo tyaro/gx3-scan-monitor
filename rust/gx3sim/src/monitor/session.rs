@@ -765,33 +765,40 @@ impl Session {
         self.view.pending_inputs.clear();
         self.view.fc_trace = None;
         self.view.address_trace = None;
+        let mut address_trace = None;
         let observed = match trace_fc {
             Some(pou) => self
                 .runner
                 .scan_with_fc_trace_and_field_inputs(&inputs, &module_inputs, &self.ranges, pou)
-                .map(|(end, values, trace)| (end, values, Some(trace), None)),
-            None if trace_addresses => self
-                .runner
-                .scan_with_address_trace_and_field_inputs(&inputs, &module_inputs, &self.ranges)
-                .map(|(end, values, trace)| (end, values, None, Some(trace))),
+                .map(|(end, values, trace)| (end, values, Some(trace))),
+            None if trace_addresses => {
+                let (observed, trace) = self.runner.scan_with_address_trace_and_field_inputs(
+                    &inputs,
+                    &module_inputs,
+                    &self.ranges,
+                );
+                address_trace = Some(Arc::new(trace));
+                observed.map(|(end, values)| (end, values, None))
+            }
             None => self
                 .runner
                 .scan_observed_with_field_inputs(&inputs, &module_inputs, &self.ranges)
-                .map(|(end, values)| (end, values, None, None)),
+                .map(|(end, values)| (end, values, None)),
         };
-        let (end, values, digest, fc_trace, address_trace) = match observed.and_then(
-            |(end, values, fc_trace, address_trace)| {
+        let (end, values, digest, fc_trace) = match observed.and_then(
+            |(end, values, fc_trace)| {
                 let digest = self
                     .end_digests
                     .then(|| self.runner.end_digest())
                     .transpose()?;
-                Ok((end, values, digest, fc_trace, address_trace))
+                Ok((end, values, digest, fc_trace))
             },
         ) {
             Ok(result) => result,
             Err(error) => {
                 self.view.state = "failed";
                 self.view.diagnostic = Some(error.clone());
+                self.view.address_trace = address_trace;
                 self.view.checkpoint_available = false;
                 return Err(error);
             }
@@ -809,7 +816,7 @@ impl Session {
             self.view.fan_faults,
         );
         self.view.fc_trace = fc_trace.map(Arc::new);
-        self.view.address_trace = address_trace.map(Arc::new);
+        self.view.address_trace = address_trace;
         if end.operation_warnings.count != 0 {
             self.view.latest_operation_warning = Some(WarningAtEnd {
                 end: end.scan,

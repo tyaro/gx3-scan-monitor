@@ -62,9 +62,10 @@ async function addressingFixture(name = 'addressing', indexedOutput = false) {
   return project;
 }
 
-async function checkMonitorTrace(project, expected) {
+async function checkMonitorTrace(project, expected, failedTrace) {
   const child = spawn(resolve(host), [
-    '--monitor', project, '--scan-ms', '10', '--set', 'Z2=-1', '--set-at', '0.01:Z2=2',
+    '--monitor', project, '--scan-ms', '10', '--operation-error', 'stop',
+    '--set', 'Z2=-1', '--set-at', '0.01:Z2=2', '--set-at', '0.03:Z2=-101',
   ], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
   const exited = once(child, 'close');
   const lines = createInterface({ input: child.stdout });
@@ -114,6 +115,23 @@ async function checkMonitorTrace(project, expected) {
     assert.equal(ordinary.status, 200);
     run = await ordinary.json();
     assert.equal(run.end, expected.length);
+    assert.equal(Object.hasOwn(run, 'address_trace'), false);
+
+    const failed = await command('step', { trace_addresses: true });
+    assert.equal(failed.status, 409);
+    const { error, run: failedRun } = await failed.json();
+    assert.match(error, /device_out_of_range/);
+    assert.equal(failedRun.state, 'failed');
+    assert.equal(failedRun.end, run.end);
+    assert.equal(failedRun.cursor, run.cursor);
+    assert.deepEqual(failedRun.frame, run.frame);
+    assert.equal(failedRun.checkpoint_available, false);
+    assert.deepEqual(failedRun.address_trace, failedTrace);
+    run = failedRun;
+    const reset = await command('reset');
+    assert.equal(reset.status, 200);
+    run = await reset.json();
+    assert.equal(run.state, 'paused');
     assert.equal(Object.hasOwn(run, 'address_trace'), false);
     assert.equal((await post('/api/v1/shutdown', {})).status, 204);
     const [code] = await exited;
@@ -186,7 +204,21 @@ try {
     [['read', 2, 2, 'D102.A'], ['write', 2, 2, 'D202.3']],
   ]);
 
-  await checkMonitorTrace(tracedProject, traces.map(({ trace }) => trace));
+  const failure = spawnSync(resolve(host), [
+    tracedProject, '--trace-addresses', '--scans', '1', '--operation-error', 'stop',
+    '--set', 'Z2=-101',
+  ], { encoding: 'utf8', timeout: 30000 });
+  assert.ifError(failure.error);
+  assert.equal(failure.status, 1, failure.stderr);
+  const failed = JSON.parse(failure.stdout.trim());
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error, /device_out_of_range/);
+  assert.equal(failed.trace.omitted, 0);
+  assert.deepEqual(failed.trace.events.map(event => [
+    event.access, event.operand, event.index_register, event.index_value, event.word_bit,
+    event.effective_address, event.error,
+  ]), [['read', 'D100Z2', 2, -101, 10, null, 'device_out_of_range']]);
+  await checkMonitorTrace(tracedProject, traces.map(({ trace }) => trace), failed.trace);
 
   const analog = { ...answer, id: 'fan.frequency', address: 'D121', type: 'int' };
   const mixedSignals = [
