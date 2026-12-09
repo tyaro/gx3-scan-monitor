@@ -1,4 +1,4 @@
-//! Bind scalar transfers to the same saved FB instance and call.
+//! Bind scalar and array transfers to the same saved FB instance and call.
 use super::{device_operand, Access};
 use gx3sim_ir::{fbd::MilEntry as LdMilEntry, st::StCallBinding, LdCall, TrialIr};
 use gx3sim_reader::{CallablePou, MilEntry};
@@ -17,9 +17,20 @@ pub(super) struct Transfer<'a> {
     pub actual: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub array: Option<Array<'a>>,
     pub access: Access,
     pub mil_type: &'static str,
     wire_type: &'a str,
+}
+
+#[derive(Serialize)]
+pub(super) struct Array<'a> {
+    actual_label: &'a str,
+    element_type: &'static str,
+    lower_bound: i16,
+    upper_bound: i16,
+    elements: i64,
 }
 
 fn complete_inout(ports: &[Transfer<'_>]) -> bool {
@@ -96,16 +107,53 @@ fn transfer<'a>(
         _ => return None,
     };
     let (declared, dimensions) = ir.labels.declarations.get(formal)?;
-    if !dimensions.is_empty() {
-        return None;
-    }
-    let mil_type = match (*declared, source_type.as_str()) {
-        (Some(1), "Abl") => "Abl",
-        (Some(2), "A16") => "A16",
-        (Some(4), "A16" | "A16s") => "A16s",
-        (Some(5), "A32" | "A32s") => "A32s",
-        (Some(6), "Ar32") => "Ar32",
+    let (mil_type, array) = match dimensions.as_slice() {
+        [] => {
+            let mil_type = match (*declared, source_type.as_str()) {
+                (Some(1), "Abl") => "Abl",
+                (Some(2), "A16") => "A16",
+                (Some(4), "A16" | "A16s") => "A16s",
+                (Some(5), "A32" | "A32s") => "A32s",
+                (Some(6), "Ar32") => "Ar32",
+                _ => return None,
+            };
+            (mil_type, None)
+        }
+        [(first, count)] if direction == "inout" => {
+            let actual_label = instance_id(actual);
+            let (actual_type, actual_dimensions) = ir.labels.declarations.get(actual_label)?;
+            if actual_type != declared || actual_dimensions != dimensions || *count <= 0 {
+                return None;
+            }
+            let lower_bound = i16::try_from(*first).ok()?;
+            let upper_bound = i16::try_from(first.checked_add(count - 1)?).ok()?;
+            let (mil_type, element_type) = match (*declared, source_type.as_str()) {
+                (Some(1), "A" | "Aba") => ("Abl", "bool"),
+                (Some(2), "A" | "Awa") => ("A16", "word"),
+                (Some(4), "A" | "Awa") => ("A16s", "int"),
+                (Some(5), "A" | "Awa") => ("A32s", "dint"),
+                (Some(6), "A" | "Awa") => ("Ar32", "real"),
+                _ => return None,
+            };
+            (
+                mil_type,
+                Some(Array {
+                    actual_label,
+                    element_type,
+                    lower_bound,
+                    upper_bound,
+                    elements: *count,
+                }),
+            )
+        }
         _ => return None,
+    };
+    let address = if array.is_none() {
+        device_operand(ir, actual).and_then(|(area, start)| {
+            gx3sim_reader::device::parse(&format!("{area}0")).map(|device| device.name_at(start))
+        })
+    } else {
+        None
     };
     Some(Transfer {
         position,
@@ -114,9 +162,8 @@ fn transfer<'a>(
         actual_source_span: None,
         direction,
         actual,
-        address: device_operand(ir, actual).and_then(|(area, start)| {
-            gx3sim_reader::device::parse(&format!("{area}0")).map(|device| device.name_at(start))
-        }),
+        address,
+        array,
         access,
         mil_type,
         wire_type: source_type,
@@ -333,6 +380,111 @@ mod tests {
     use super::*;
     use gx3sim_reader::Options;
     use std::path::Path;
+
+    #[test]
+    fn array_ports_require_equal_element_types_and_declared_bounds() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/st-diagrams");
+        let options = Options {
+            tree_from: Some(root.join("companion.gx3")),
+            ..Options::default()
+        };
+        let (_, mut ir) =
+            gx3sim_reader::convert(&root.join("permit/converted.gx3"), &options).unwrap();
+        let owner = CallablePou {
+            id: "1".into(),
+            name: "Trial".into(),
+            is_fb: true,
+            table: "71".into(),
+        };
+        ir.fbd
+            .as_mut()
+            .unwrap()
+            .table_classes
+            .insert("71".into(), vec![(1, "VAR_IN_OUT".into())]);
+        let actual = "_lid/72/1";
+        let formal = "_lid/71/1";
+        let operands = [
+            actual.into(),
+            "I{b=l{id=_lid/72/2}:m=l{id=_lid/71/1}}".into(),
+        ];
+        let numeric = ["Awa".into(), "Awa".into()];
+        let boolean = ["Aba".into(), "Aba".into()];
+        ir.labels
+            .declarations
+            .insert(formal.into(), (Some(6), vec![(-1, 3)]));
+        ir.labels
+            .declarations
+            .insert(actual.into(), (Some(6), vec![(-1, 3)]));
+
+        let proof = transfer(
+            &ir,
+            &owner,
+            "_lid/72/2",
+            2,
+            &operands,
+            &numeric,
+            Access::Read,
+        )
+        .unwrap();
+        let array = proof.array.unwrap();
+        assert_eq!((array.actual_label, array.element_type), (actual, "real"));
+        assert_eq!(
+            (array.lower_bound, array.upper_bound, array.elements),
+            (-1, 1, 3)
+        );
+        assert!(proof.address.is_none());
+
+        ir.labels.declarations.get_mut(actual).unwrap().1 = vec![(0, 3)];
+        assert!(transfer(
+            &ir,
+            &owner,
+            "_lid/72/2",
+            2,
+            &operands,
+            &numeric,
+            Access::Read
+        )
+        .is_none());
+        ir.labels
+            .declarations
+            .insert(actual.into(), (Some(5), vec![(-1, 3)]));
+        assert!(transfer(
+            &ir,
+            &owner,
+            "_lid/72/2",
+            2,
+            &operands,
+            &numeric,
+            Access::Read
+        )
+        .is_none());
+        ir.labels
+            .declarations
+            .insert(formal.into(), (Some(1), vec![(-1, 3)]));
+        ir.labels
+            .declarations
+            .insert(actual.into(), (Some(1), vec![(-1, 3)]));
+        assert!(transfer(
+            &ir,
+            &owner,
+            "_lid/72/2",
+            2,
+            &operands,
+            &numeric,
+            Access::Read
+        )
+        .is_none());
+        assert!(transfer(
+            &ir,
+            &owner,
+            "_lid/72/2",
+            2,
+            &operands,
+            &boolean,
+            Access::Read
+        )
+        .is_some());
+    }
 
     #[test]
     fn fbd_frames_keep_instances_and_signed_writebacks_separate() {

@@ -233,6 +233,12 @@ fn record_ports<'a>(
 ) -> bool {
     let mut all_resolved = true;
     for port in ports {
+        if port.array.is_some() {
+            // A proved array transfer identifies the label, not a physical
+            // allocation. Never treat the array's first element as a scalar.
+            all_resolved = false;
+            continue;
+        }
         let resolved = record(
             ir,
             uses,
