@@ -138,7 +138,7 @@ struct IndirectUse<'a> {
 fn operand_words(code: &str) -> Option<u32> {
     match code {
         "Abl" | "A16" | "A16s" | "A16u" => Some(1),
-        "A32" | "A32s" | "Ar32" => Some(2),
+        "A32" | "A32s" | "A32u" | "Ar32" => Some(2),
         _ => None,
     }
 }
