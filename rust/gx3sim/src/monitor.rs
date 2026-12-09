@@ -8,6 +8,7 @@ mod history;
 mod multi_host;
 mod multi_circuits;
 mod multi_session;
+mod original;
 mod session;
 mod valve;
 pub(crate) mod upload;
@@ -23,6 +24,7 @@ use circuits::Circuits;
 use gx3sim_engine::scan_boundary::ScanIo;
 use gx3sim_reader::Options;
 use gx3sim_reader::{archive::Archive, project as saved_project, tree::Tree};
+use original::OriginalInfo;
 use serde_json::{json, Value};
 pub(crate) use session::Point;
 use session::{Command, Reply, Session, View};
@@ -223,6 +225,7 @@ impl Config {
 
 struct Prepared {
     project: Value,
+    original: Option<OriginalInfo>,
     layout: Option<Value>,
     circuits: Circuits,
     session: Session,
@@ -393,7 +396,10 @@ fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Pre
     if let Some(definition) = valve_definition {
         project["equipment_valve"] = json!(definition);
     }
-    let circuits = match read_circuits(&config.path, tree_path.as_deref(), &doc, &mut project) {
+    let mut original = None;
+    let circuits = match read_circuits(
+        &config.path, tree_path.as_deref(), &doc, &mut project, Some(&mut original),
+    ) {
         Ok(circuits) => circuits,
         Err(error) => {
             project["diagnostics"]
@@ -472,6 +478,7 @@ fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Pre
     }
     Ok(Prepared {
         project,
+        original,
         layout,
         circuits,
         session,
@@ -481,6 +488,7 @@ fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Pre
 #[derive(Clone)]
 struct Project {
     info: Value,
+    original: Option<Arc<OriginalInfo>>,
     layout: Option<Value>,
     sheets: Arc<BTreeMap<String, Value>>,
 }
@@ -532,6 +540,7 @@ fn read_circuits(
     tree_path: Option<&Path>,
     ir: &gx3sim_ir::TrialIr,
     project: &mut Value,
+    original: Option<&mut Option<OriginalInfo>>,
 ) -> Result<Circuits, String> {
     let source = &ir.source;
     let archive = Archive::open(path)?;
@@ -542,20 +551,41 @@ fn read_circuits(
         return Err("変換時と回路読込時の原本または補助ツリーの版が一致しません".into());
     }
     read_tag_fbs(&archive, project);
-    let plan = saved_project::schedule_with_tree(&archive, tree.as_ref())?;
-    Ok(Circuits::read(&archive, &plan, Some(ir), project))
+    let circuits = saved_project::schedule_with_tree(&archive, tree.as_ref())
+        .map(|plan| Circuits::read(&archive, &plan, Some(ir), project));
+    if let Some(original) = original {
+        *original = Some(OriginalInfo::new(archive, Ok(tree)));
+    }
+    circuits
 }
 
-fn inspect_failed(path: &Path, tree_path: Option<&Path>, project: &mut Value) -> Circuits {
+fn inspect_failed(
+    path: &Path,
+    tree_path: Option<&Path>,
+    project: &mut Value,
+    original: &mut Option<OriginalInfo>,
+) -> Circuits {
     let Ok(archive) = Archive::open(path) else {
         return Circuits::default();
     };
     project["sha256"] = json!(archive.sha256());
     read_tag_fbs(&archive, project);
-    let tree = tree_path.and_then(|path| Tree::open(path).ok());
-    let Ok(plan) = saved_project::schedule_with_tree(&archive, tree.as_ref()) else {
-        return Circuits::unassigned_ladder(&archive, project);
+    let companion = tree_path.map(Tree::open).transpose();
+    let tree = companion.as_ref().ok().and_then(Option::as_ref);
+    let circuits = match saved_project::schedule_with_tree(&archive, tree) {
+        Ok(plan) => inspect_viewable_circuits(&archive, tree, &plan, project),
+        Err(_) => Circuits::unassigned_ladder(&archive, project),
     };
+    *original = Some(OriginalInfo::new(archive, companion));
+    circuits
+}
+
+fn inspect_viewable_circuits(
+    archive: &Archive,
+    tree: Option<&Tree>,
+    plan: &saved_project::ProjectSchedule,
+    project: &mut Value,
+) -> Circuits {
     let mut blocks = BTreeMap::new();
     for row in plan.rows.iter().chain(&plan.standby) {
         blocks
@@ -569,10 +599,10 @@ fn inspect_failed(path: &Path, tree_path: Option<&Path>, project: &mut Value) ->
     }
     if !blocks.is_empty() {
         project["readiness"] = json!("viewable");
-        project["tree_sha256"] = json!(tree.map(|tree| tree.sha256));
+        project["tree_sha256"] = json!(tree.map(|tree| &tree.sha256));
         project["blocks"] = json!(blocks.into_values().collect::<Vec<_>>());
     }
-    Circuits::read(&archive, &plan, None, project)
+    Circuits::read(archive, plan, None, project)
 }
 
 fn read_tag_fbs(archive: &Archive, project: &mut Value) {
@@ -645,6 +675,7 @@ fn run_owner(
                 let info = json!({"id": id, "name": name, "readiness": "loading", "diagnostics": [], "blocks": []});
                 projects.send_replace(Project {
                     info: info.clone(),
+                    original: None,
                     layout: None,
                     sheets: Arc::default(),
                 });
@@ -658,18 +689,20 @@ fn run_owner(
                 runtime.spawn_blocking(move || {
                     let path = config.path.clone();
                     let tree_path = config.options.tree_from.clone();
-                    let (mut project, layout, circuits, session) = match prepare(config, &name, layout.as_ref()) {
-                        Ok(prepared) => (prepared.project, prepared.layout, prepared.circuits, Some(Box::new(prepared.session))),
+                    let (mut project, original, layout, circuits, session) = match prepare(config, &name, layout.as_ref()) {
+                        Ok(prepared) => (prepared.project, prepared.original, prepared.layout, prepared.circuits, Some(Box::new(prepared.session))),
                         Err(message) => {
                             let mut project = json!({"name": name, "readiness": "unavailable", "diagnostics": [message], "blocks": []});
-                            let circuits = inspect_failed(&path, tree_path.as_deref(), &mut project);
-                            (project, None, circuits, None)
+                            let mut original = None;
+                            let circuits = inspect_failed(&path, tree_path.as_deref(), &mut project, &mut original);
+                            (project, original, None, circuits, None)
                         }
                     };
                     project["id"] = json!(id);
+                    project["has_original_info"] = json!(original.is_some());
                     project["checkpoint_destination"] = json!(checkpoint_destination);
                     drop(workspace);
-                    let _ = sender.send(Message::Prepared(id, Project { info: project, layout, sheets: Arc::new(circuits.sheets) }, session));
+                    let _ = sender.send(Message::Prepared(id, Project { info: project, original: original.map(Arc::new), layout, sheets: Arc::new(circuits.sheets) }, session));
                 });
             }
             Some(Message::Prepared(id, mut project, next)) => {
@@ -737,6 +770,7 @@ struct Host {
     checkpoint_destination: Option<Arc<PathBuf>>,
     fixed_slmp_project: bool,
     uploads: Arc<Semaphore>,
+    original_reads: Arc<Semaphore>,
 }
 
 fn accepts_origin(host: &Host, headers: &HeaderMap, mutation: bool) -> bool {
@@ -773,6 +807,58 @@ async fn project_by_id(State(host): State<Host>, RoutePath(id): RoutePath<u64>) 
         Json(project.info.clone()).into_response()
     } else {
         error(StatusCode::NOT_FOUND, "選択中の原本が変わりました")
+    }
+}
+
+async fn original_section(
+    State(host): State<Host>,
+    RoutePath((id, section)): RoutePath<(u64, String)>,
+) -> Response {
+    original_page(host, id, section, OriginalPage::default()).await
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct OriginalPage {
+    offset: usize,
+    filter: String,
+}
+
+async fn search_original_section(
+    State(host): State<Host>,
+    RoutePath((id, section)): RoutePath<(u64, String)>,
+    Json(page): Json<OriginalPage>,
+) -> Response {
+    original_page(host, id, section, page).await
+}
+
+async fn original_page(host: Host, id: u64, section: String, page: OriginalPage) -> Response {
+    if page.filter.len() > 256 {
+        return error(StatusCode::BAD_REQUEST, "絞り込みはUTF-8で256バイト以内にしてください");
+    }
+    let original = {
+        let project = host.project.borrow();
+        if project.info["id"].as_u64() != Some(id) {
+            return error(StatusCode::NOT_FOUND, "選択中の原本が変わりました");
+        }
+        project.original.clone()
+    };
+    let Some(original) = original.filter(|original| original.contains(&section)) else {
+        return error(StatusCode::NOT_FOUND, "指定した原本情報を取得できません");
+    };
+    let Ok(slot) = host.original_reads.clone().try_acquire_owned() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "原本情報を検索中です。再試行してください");
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        original.page(&section, page.offset, &page.filter)
+    }).await;
+    if host.project.borrow().info["id"].as_u64() != Some(id) {
+        return error(StatusCode::NOT_FOUND, "選択中の原本が変わりました");
+    }
+    match task {
+        Ok(value) => Json(value).into_response(),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "原本情報の検索に失敗しました"),
     }
 }
 
@@ -1180,6 +1266,7 @@ async fn serve(config: Config, attached: bool) -> Result<(), String> {
     let (updates, run) = watch::channel(View::idle());
     let (project_updates, project_rx) = watch::channel(Project {
         info: json!({"id": null, "name": "", "readiness": "idle", "diagnostics": [], "blocks": []}),
+        original: None,
         layout: None,
         sheets: Arc::default(),
     });
@@ -1233,6 +1320,7 @@ async fn serve(config: Config, attached: bool) -> Result<(), String> {
         checkpoint_destination: checkpoint_path,
         fixed_slmp_project,
         uploads: Arc::new(Semaphore::new(2)),
+        original_reads: Arc::new(Semaphore::new(2)),
     };
     let local = host.clone();
     let app = Router::new()
@@ -1248,6 +1336,7 @@ async fn serve(config: Config, attached: bool) -> Result<(), String> {
         .route("/api/v1/projects/current", get(project))
         .route("/api/v1/projects/current/layout", get(layout))
         .route("/api/v1/projects/{id}", get(project_by_id))
+        .route("/api/v1/projects/{id}/original/{section}", get(original_section).post(search_original_section))
         .route("/api/v1/projects/{id}/layout", get(layout_by_id))
         .route("/api/v1/projects/{id}/sheets/{sheet_id}", get(sheet))
         .route(

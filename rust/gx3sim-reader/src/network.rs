@@ -1,8 +1,9 @@
 //! Offline CC-Link IE Control configuration from UnitConfig.dat and W3PA records.
 use crate::{database::Database, device, Archive, Result};
+use serde::Serialize;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NetworkModule {
     pub network: u32,
     pub station: u32,
@@ -13,7 +14,7 @@ pub struct NetworkModule {
     pub refresh: Vec<Refresh>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Allocation {
     pub station: u32,
     pub link: String,
@@ -21,7 +22,7 @@ pub struct Allocation {
     pub points: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Refresh {
     pub link: String,
     pub start: u32,

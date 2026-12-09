@@ -36,7 +36,7 @@ impl Station {
                 let mut project =
                     json!({"diagnostics":[],"blocks":[],"sha256":self.ir.source.sha256});
                 let circuits =
-                    read_circuits(&self.path, self.tree.as_deref(), &self.ir, &mut project)?;
+                    read_circuits(&self.path, self.tree.as_deref(), &self.ir, &mut project, None)?;
                 Ok((project, circuits))
             })
             .as_ref()
