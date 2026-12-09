@@ -51,6 +51,7 @@ rust/Cargo.toml
 rust/gx3sim-engine/Cargo.toml
 rust/gx3sim-engine/examples/replay_boundary.rs
 rust/gx3sim-engine/src/address_cells.rs
+rust/gx3sim-engine/src/address_trace.rs
 rust/gx3sim-engine/src/audit.rs
 rust/gx3sim-engine/src/checkpoint.rs
 rust/gx3sim-engine/src/clock.rs

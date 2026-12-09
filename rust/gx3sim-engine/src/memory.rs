@@ -1,4 +1,5 @@
 use crate::address_cells::{Address, AddressRef, WordCell, WordValue};
+use crate::address_trace::Access as AddressAccess;
 use crate::clock::CpuClock;
 use crate::fc_memory::{FunctionMemory, Layout as FunctionLayout};
 use crate::initial::{instance_member, PreparedLabels};
@@ -1667,6 +1668,10 @@ impl Memory {
 
     fn indexed_arg(&self, base: &Device, register: u32, word: bool, code: Code) -> Result<Arg> {
         let value = self.read_words("Z", register, false)?.number()? as i16;
+        Self::indexed_at(base, value, word, code)
+    }
+
+    fn indexed_at(base: &Device, value: i16, word: bool, code: Code) -> Result<Arg> {
         let address = base
             .1
             .checked_add_signed(i32::from(value))
@@ -1703,15 +1708,59 @@ impl Memory {
         self.address_target(&address, extra, code)
     }
 
-    pub fn resolve_word_address(&self, arg: &Arg) -> Result<Arg> {
-        match &arg.place {
-            Place::Indirect(pointer, offset) => self.indirect_arg(pointer, *offset, arg.code),
+    fn resolve_device_access(
+        &self,
+        arg: &Arg,
+        access: AddressAccess,
+        bit: Option<u8>,
+    ) -> Result<Arg> {
+        use crate::address_trace::{record, Resolution};
+        let (target, kind, index_register, index_value) = match &arg.place {
             Place::Indexed {
                 base,
                 register,
-                word: true,
-            } => self.indexed_arg(base, *register, true, arg.code),
-            _ => Ok(arg.clone()),
+                word,
+            } => {
+                let value = self.read_words("Z", *register, false)?.number()? as i16;
+                (
+                    Self::indexed_at(base, value, *word, arg.code)?,
+                    "indexed_device",
+                    Some(*register),
+                    Some(value),
+                )
+            }
+            Place::Indirect(pointer, offset) => (
+                self.indirect_arg(pointer, *offset, arg.code)?, "pointer", None, None,
+            ),
+            _ => return Ok(arg.clone()),
+        };
+        record(|| {
+            let operand = match &arg.place {
+                Place::Indirect(pointer, offset) => pointer.trace_target().map(|name| format!("@{name}+{offset}")),
+                _ => arg.trace_target(),
+            };
+            Resolution {
+                access,
+                kind,
+                operand,
+                effective_address: target.trace_target().map(|name| match bit {
+                    Some(bit) => format!("{name}.{bit:X}"),
+                    None => name,
+                }),
+                mil_type: if bit.is_some() { "Abl" } else { arg.code.name() },
+                index_register,
+                index_value,
+                word_bit: bit,
+            }
+        });
+        Ok(target)
+    }
+
+    pub fn resolve_word_address(&self, arg: &Arg) -> Result<Arg> {
+        if matches!(arg.place, Place::Indirect(..) | Place::Indexed { word: true, .. }) {
+            self.resolve_device_access(arg, AddressAccess::Resolve, None)
+        } else {
+            Ok(arg.clone())
         }
     }
 
@@ -1979,8 +2028,18 @@ impl Memory {
         }))
     }
 
-    fn word_bit_key(&self, word: &Arg, bit: u8) -> Result<Option<StorageKey>> {
-        let key = self.storage_key(word)?;
+    fn word_bit_key(
+        &self,
+        word: &Arg,
+        bit: u8,
+        access: Option<AddressAccess>,
+    ) -> Result<Option<StorageKey>> {
+        let key = match access {
+            Some(access) if matches!(word.place, Place::Indexed { word: true, .. } | Place::Indirect(..)) => {
+                self.storage_key(&self.resolve_device_access(word, access, Some(bit))?)?
+            }
+            _ => self.storage_key(word)?,
+        };
         // Label bit selectors allow 32 bits, while a device word holds 16.
         if bit >= 16 && matches!(key, Some(StorageKey::Word(_))) {
             return Err(format!("word_bit_out_of_range: {bit}"));
@@ -2448,15 +2507,8 @@ impl Memory {
         }
         let value = match &arg.place {
             Place::IndexedElement(element) => return self.read(&element.resolve(self, arg.code)?),
-            Place::Indexed {
-                base,
-                register,
-                word,
-            } => {
-                return self.read(&self.indexed_arg(base, *register, *word, arg.code)?);
-            }
-            Place::Indirect(pointer, offset) => {
-                return self.read(&self.indirect_arg(pointer, *offset, arg.code)?);
+            Place::Indexed { .. } | Place::Indirect(..) => {
+                return self.read(&self.resolve_device_access(arg, AddressAccess::Read, None)?);
             }
             Place::ArrayWordBlock { label, .. } => {
                 return Err(format!("block_requires_element: {label}"));
@@ -2482,7 +2534,7 @@ impl Memory {
                 self.now_ms,
                 self.first_run_scan,
             )?),
-            Place::WordBit(word, bit) => match self.word_bit_key(word, *bit)? {
+            Place::WordBit(word, bit) => match self.word_bit_key(word, *bit, Some(AddressAccess::Read))? {
                 Some(StorageKey::Word(key)) => {
                     let empty = WordCell::default();
                     let cell = self.words.get(&key.0, key.1).unwrap_or(&empty);
@@ -2630,15 +2682,8 @@ impl Memory {
             Place::IndexedElement(element) => {
                 return self.read_transfer(&element.resolve(self, arg.code)?);
             }
-            Place::Indexed {
-                base,
-                register,
-                word,
-            } => {
-                return self.read_transfer(&self.indexed_arg(base, *register, *word, arg.code)?);
-            }
-            Place::Indirect(pointer, offset) => {
-                return self.read_transfer(&self.indirect_arg(pointer, *offset, arg.code)?);
+            Place::Indexed { .. } | Place::Indirect(..) => {
+                return self.read_transfer(&self.resolve_device_access(arg, AddressAccess::Read, None)?);
             }
             Place::MemberWord {
                 member,
@@ -2662,7 +2707,7 @@ impl Memory {
             _ => {}
         }
         if let Place::WordBit(base, bit) = &arg.place {
-            if let Some(StorageKey::Label(key)) = self.word_bit_key(base, *bit)? {
+            if let Some(StorageKey::Label(key)) = self.word_bit_key(base, *bit, None)? {
                 let flag = 1 << bit;
                 if self.functions.unwritten(&key, flag).is_some() {
                     let source = format!("M{{b=l{{id={key}}}:m=c{{s=Dots:v={bit}}}}}");
@@ -2779,19 +2824,9 @@ impl Memory {
                     TransferValue::Unknown(value),
                 );
             }
-            Place::Indexed {
-                base,
-                register,
-                word,
-            } => {
+            Place::Indexed { .. } | Place::Indirect(..) => {
                 return self.write_transfer(
-                    &self.indexed_arg(base, *register, *word, arg.code)?,
-                    TransferValue::Unknown(value),
-                );
-            }
-            Place::Indirect(pointer, offset) => {
-                return self.write_transfer(
-                    &self.indirect_arg(pointer, *offset, arg.code)?,
+                    &self.resolve_device_access(arg, AddressAccess::Write, None)?,
                     TransferValue::Unknown(value),
                 );
             }
@@ -2855,18 +2890,11 @@ impl Memory {
             Place::IndexedElement(element) => {
                 return self.write(&element.resolve(self, arg.code)?, normalized);
             }
-            Place::Indexed {
-                base,
-                register,
-                word,
-            } => {
+            Place::Indexed { .. } | Place::Indirect(..) => {
                 return self.write(
-                    &self.indexed_arg(base, *register, *word, arg.code)?,
+                    &self.resolve_device_access(arg, AddressAccess::Write, None)?,
                     normalized,
                 );
-            }
-            Place::Indirect(pointer, offset) => {
-                return self.write(&self.indirect_arg(pointer, *offset, arg.code)?, normalized);
             }
             _ => {}
         }
@@ -2897,7 +2925,7 @@ impl Memory {
             }
             Place::WordBit(word, bit) => {
                 let on = normalized.bit()?;
-                match self.word_bit_key(word, *bit)? {
+                match self.word_bit_key(word, *bit, Some(AddressAccess::Write))? {
                     Some(StorageKey::Word(key)) => self
                         .words
                         .get_or_insert(&key.0, key.1, WordCell::default)
@@ -3417,6 +3445,34 @@ mod tests {
         assert!(block.resolve_word_block(&memory, 2).is_err());
         memory.write(&index, Scalar::Int(65537)).unwrap();
         assert!(memory.read(&dynamic).unwrap_err().contains("[65537]"));
+    }
+
+    #[test]
+    fn address_trace_records_the_pointer_destination_without_changing_memory() {
+        let mut memory = Memory::default();
+        let pointer = Arg::parse("R2", "A32", true).unwrap();
+        let operand = Arg::parse(
+            "M{b=M{b=d{s=R:a=2:vt=nn}:m=d{s=Zs:a=0:vt=nn}}:m=c{s=Ats:v=0}}",
+            "A16s",
+            true,
+        ).unwrap();
+        memory.store_address(&pointer, Address { base: "D100".into(), offset: 3 }).unwrap();
+        let (value, trace) = crate::address_trace::collect(|| {
+            memory.write(&operand, Scalar::Int(42)).unwrap();
+            memory.read(&operand).unwrap()
+        });
+        assert_eq!(value, Scalar::Int(42));
+        assert_eq!(memory.read(&Arg::parse("D103", "A16s", false).unwrap()), Ok(value));
+        let trace = serde_json::to_value(trace).unwrap();
+        let events = trace["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["access"], "write");
+        assert_eq!(events[1]["access"], "read");
+        for event in events {
+            assert_eq!(event["kind"], "pointer");
+            assert_eq!(event["operand"], "@R2Z0+0");
+            assert_eq!(event["effective_address"], "D103");
+        }
     }
 
     #[test]

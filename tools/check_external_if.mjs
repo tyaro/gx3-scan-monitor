@@ -28,7 +28,7 @@ const input = { id: 'fan.start', address: 'm000', type: 'bool', direction: 'to_p
 const answer = { id: 'fan.running', address: 'M1', type: 'bool', direction: 'from_plc' };
 const status = (report, id) => report.findings.find(finding => finding.id === id).status;
 
-async function addressingFixture() {
+async function addressingFixture(name = 'addressing', indexedOutput = false) {
   const staging = await mkdtemp(join(directory, 'addressing-'));
   const members = execFileSync('tar', ['-tf', resolve(simple)], { encoding: 'utf8' }).trim().split(/\r?\n/);
   execFileSync('tar', ['-xf', resolve(simple), '-C', staging]);
@@ -41,17 +41,20 @@ async function addressingFixture() {
     const db = new DatabaseSync(join(staging, member));
     try {
       const [{ data }] = db.prepare(`SELECT data FROM ${table}`).all();
+      const output = indexedOutput
+        ? 'M{b=M{b=d{s=D:a=200:vt=nn}:m=d{s=Zs:a=2:vt=nn}}:m=c{s=Dots:v=3}}'
+        : wordBit(base);
       const modified = data.replace('d{s=M:a=0:vt=nn}', wordBit(indexed))
-        .replace('d{s=M:a=1:vt=nn}', wordBit(base));
+        .replace('d{s=M:a=1:vt=nn}', output);
       assert.notEqual(modified, data);
       assert.equal(db.prepare(`UPDATE ${table} SET data = ? WHERE data = ?`).run(modified, data).changes, 1);
     } finally {
       db.close();
     }
   }
-  const zip = join(directory, 'addressing.zip');
+  const zip = join(directory, `${name}.zip`);
   execFileSync('tar', ['-a', '-cf', zip, '-C', staging, ...members]);
-  const project = join(directory, 'addressing.gx3');
+  const project = join(directory, `${name}.gx3`);
   await copyFile(zip, project);
   return project;
 }
@@ -100,6 +103,22 @@ try {
   const indexed = await check(addressed, indexedSignals, 1);
   assert.equal(status(indexed, 'indexed'), 'unresolved_address');
   assert.equal(indexed.read_only_tags, null);
+
+  const tracedProject = await addressingFixture('address-trace', true);
+  const traceResult = execFileSync(resolve(host), [
+    tracedProject, '--trace-addresses', '--scans', '2', '--scan-ms', '10',
+    '--set', 'Z2=-1', '--set-at', '0.01:Z2=2',
+  ], { encoding: 'utf8', timeout: 30000 });
+  const traces = traceResult.trim().split(/\r?\n/).map(line => JSON.parse(line));
+  assert.deepEqual(traces.map(scan => [scan.scan, scan.virtual_ms, scan.status, scan.trace.omitted]), [
+    [1, 10, 'completed', 0], [2, 20, 'completed', 0],
+  ]);
+  assert.deepEqual(traces.map(scan => scan.trace.events.map(event =>
+    [event.access, event.index_register, event.index_value, event.effective_address]
+  )), [
+    [['read', 2, -1, 'D99.A'], ['write', 2, -1, 'D199.3']],
+    [['read', 2, 2, 'D102.A'], ['write', 2, 2, 'D202.3']],
+  ]);
 
   const analog = { ...answer, id: 'fan.frequency', address: 'D121', type: 'int' };
   const mixedSignals = [

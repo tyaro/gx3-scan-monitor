@@ -1,0 +1,88 @@
+//! Opt-in collection of effective addresses during a single scan.
+use serde::Serialize;
+use std::cell::RefCell;
+
+const LIMIT: usize = 4096;
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Access {
+    Read,
+    Write,
+    Resolve,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Resolution {
+    pub access: Access,
+    pub kind: &'static str,
+    pub operand: Option<String>,
+    pub effective_address: Option<String>,
+    pub mil_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_register: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_value: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub word_bit: Option<u8>,
+}
+
+#[derive(Serialize)]
+struct Event {
+    scheduled_block: Option<(i64, i64)>,
+    #[serde(flatten)]
+    resolution: Resolution,
+}
+
+#[derive(Default, Serialize)]
+pub struct AddressTrace {
+    events: Vec<Event>,
+    omitted: usize,
+    #[serde(skip)]
+    scheduled_block: Option<(i64, i64)>,
+}
+
+thread_local! {
+    static ACTIVE: RefCell<Option<AddressTrace>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn collect<T>(run: impl FnOnce() -> T) -> (T, AddressTrace) {
+    struct Restore(Option<AddressTrace>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE.replace(self.0.take());
+        }
+    }
+    let previous = Restore(ACTIVE.replace(Some(AddressTrace::default())));
+    let result = run();
+    let trace = ACTIVE.take().unwrap_or_default();
+    drop(previous);
+    (result, trace)
+}
+
+pub(crate) fn enter_block(block: (i64, i64)) {
+    ACTIVE.with_borrow_mut(|active| {
+        if let Some(trace) = active {
+            trace.scheduled_block = Some(block);
+        }
+    });
+}
+
+pub(crate) fn active() -> bool {
+    ACTIVE.with_borrow(Option::is_some)
+}
+
+pub(crate) fn record(resolution: impl FnOnce() -> Resolution) {
+    ACTIVE.with_borrow_mut(|active| {
+        if let Some(trace) = active {
+            if trace.events.len() < LIMIT {
+                trace.events.push(Event {
+                    scheduled_block: trace.scheduled_block,
+                    resolution: resolution(),
+                });
+            } else {
+                trace.omitted = trace.omitted.saturating_add(1);
+            }
+        }
+    });
+}
