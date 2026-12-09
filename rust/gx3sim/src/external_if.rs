@@ -110,6 +110,8 @@ struct Site<'a> {
 struct PortRef<'a> {
     instance: &'a str,
     formal: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -138,7 +140,7 @@ fn operand_access(instruction: &Instruction) -> Option<&'static [Access]> {
         instruction.operation.as_str(),
         instruction.operands.len(),
     ) {
-        ("contact", "A" | "B", 1) => Some(&[Read]),
+        ("contact", "A", 1) | ("negated_contact", "B", 1) => Some(&[Read]),
         ("coil", "OUT", 1) | (_, "SET" | "RST", 1)
             if instruction.operands[0].type_code == "Abl" =>
         {
@@ -250,6 +252,7 @@ fn record_ports<'a>(
                 fb_port: Some(PortRef {
                     instance,
                     formal: port.formal,
+                    role: None,
                 }),
                 operation: "MOV",
                 operand: port.actual,
@@ -258,6 +261,42 @@ fn record_ports<'a>(
             },
         );
         all_resolved &= resolved && !port.actual.starts_with("tl{id=_iid/");
+    }
+    all_resolved
+}
+
+fn record_networks<'a>(
+    ir: &TrialIr,
+    uses: &mut UseIndex<'a>,
+    location: Location<'a>,
+    instance: &'a str,
+    networks: &[fb_ports::PinNetwork<'a>],
+) -> bool {
+    let mut all_resolved = true;
+    for network in networks {
+        for step in network.steps.iter().filter(|step| !step.pin_endpoint) {
+            if let (Some(operand), Some(access)) = (step.operand, step.access) {
+                all_resolved &= record(
+                    ir,
+                    uses,
+                    Site {
+                        location: Location {
+                            cell: Some(step.cell),
+                            ..location
+                        },
+                        fb_port: Some(PortRef {
+                            instance,
+                            formal: network.formal,
+                            role: Some(network.role),
+                        }),
+                        operation: step.operation,
+                        operand,
+                        mil_type: "Abl",
+                        access,
+                    },
+                );
+            }
+        }
     }
     all_resolved
 }
@@ -338,20 +377,25 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
                 _ => None,
             };
             if let Some(target) = callee.and_then(|id| owners.get(id)) {
-                let (ports, ports_complete) = if target.is_fb {
+                let ports = if target.is_fb {
                     fb_ports::ld(ir, target, call)
                 } else {
-                    (vec![], false)
+                    fb_ports::LdPorts::default()
                 };
-                if !ports_complete {
+                if !ports.complete {
                     incomplete.insert("unanalysed_ld_call_ports");
                 }
-                if !record_ports(ir, &mut uses, location, &call.target, &ports) {
+                let transfers_resolved =
+                    record_ports(ir, &mut uses, location, &call.target, &ports.transfers);
+                let networks_resolved =
+                    record_networks(ir, &mut uses, location, &call.target, &ports.networks);
+                if !transfers_resolved || !networks_resolved {
                     incomplete.insert("unresolved_fb_actuals");
                 }
                 calls.push(json!({"sheet":row.key, "program":program, "block":block,
                     "language":"LD", "caller_pou_id":caller_pou_id, "callee_pou_id":target.id,
-                    "operand":call.target, "ports":ports, "ports_complete":ports_complete}));
+                    "operand":call.target, "ports":ports.transfers, "pin_networks":ports.networks,
+                    "ports_complete":ports.complete}));
             } else {
                 incomplete.insert("unresolved_project_calls");
             }
