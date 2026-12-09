@@ -198,13 +198,15 @@ impl Callees {
                     self.st_references(&value, symbols)
                         .map_err(|e| format!("{name} ({id}): {e}"))?;
                     if let (Some(captured), Some(owner)) = (&mut captured, &owner) {
-                        captured.push(SheetMil::new(
+                        let mut saved = SheetMil::new(
                             (sheet.body_member.clone(), sheet.row_id.clone()),
                             Language::St,
                             Some(owner.clone()),
                             mil::mil_entries(&raw_mil)?,
                             symbols,
-                        ));
+                        );
+                        saved.st_fb_calls = SheetMil::bound_st_fb_calls(&value)?;
+                        captured.push(saved);
                     }
                     if is_fb {
                         self.st_fbs.insert(name.clone(), value);

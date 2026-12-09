@@ -405,33 +405,39 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
         };
         let mut port_moves = BTreeSet::new();
         let mut fb_bindings = BTreeMap::new();
-        if body.language == Language::Fbd {
-            for (position, frame) in fb_ports::frames(&body.entries) {
-                let Some(owner) = body
-                    .calls
-                    .get(&position)
-                    .and_then(|id| owners.get(id.as_str()))
-                    .filter(|owner| owner.is_fb)
-                else {
-                    continue;
-                };
-                let Some(instance) = frame.iter().find_map(|entry| match entry {
-                    MilEntry::Instruction {
-                        position: at,
-                        operands,
-                        ..
-                    } if *at == position => operands.first(),
-                    _ => None,
-                }) else {
-                    continue;
-                };
-                let (ports, complete) = fb_ports::fbd(ir, owner, frame, position, instance);
-                if !record_ports(ir, &mut uses, location, instance, &ports) {
-                    incomplete.insert("unresolved_fb_actuals");
-                }
-                port_moves.extend(ports.iter().map(|port| port.position));
-                fb_bindings.insert(position, (ports, complete));
+        for (position, frame) in fb_ports::frames(&body.entries) {
+            let Some(owner) = body
+                .calls
+                .get(&position)
+                .and_then(|id| owners.get(id.as_str()))
+                .filter(|owner| owner.is_fb)
+            else {
+                continue;
+            };
+            let Some(instance) = frame.iter().find_map(|entry| match entry {
+                MilEntry::Instruction {
+                    position: at,
+                    operands,
+                    ..
+                } if *at == position => operands.first(),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let (ports, complete) = if let Some(call) = body.st_fb_calls.get(&position) {
+                fb_ports::st(ir, owner, frame, position, instance, call)
+            } else if body.language == Language::Fbd
+                || sheet.is_some_and(|sheet| sheet.language == "FBD")
+            {
+                fb_ports::saved(ir, owner, frame, position, instance)
+            } else {
+                continue;
+            };
+            if !record_ports(ir, &mut uses, location, instance, &ports) {
+                incomplete.insert("unresolved_fb_actuals");
             }
+            port_moves.extend(ports.iter().map(|port| port.position));
+            fb_bindings.insert(position, (ports, complete));
         }
         for entry in &body.entries {
             let MilEntry::Instruction {
@@ -658,6 +664,7 @@ mod tests {
                     mil(9, "FBCALL", &["_lid/11/2"], &["fb"]),
                 ],
                 calls: [(3, "42".into()), (9, "42".into())].into(),
+                st_fb_calls: BTreeMap::new(),
             },
             SheetMil {
                 key: ("callable".into(), "fb-body".into()),
@@ -670,6 +677,7 @@ mod tests {
                 }),
                 entries: vec![mil(4, "FUNCALL", &["e{id=_pouid/43}"], &["fun"])],
                 calls: [(4, "43".into())].into(),
+                st_fb_calls: BTreeMap::new(),
             },
             SheetMil {
                 key: ("callable".into(), "fun-body".into()),
@@ -682,6 +690,7 @@ mod tests {
                 }),
                 entries: vec![mil(2, "MOV", &["D30", "D40"], &["A16s", "A16s"])],
                 calls: BTreeMap::new(),
+                st_fb_calls: BTreeMap::new(),
             },
         ];
         let result = report(

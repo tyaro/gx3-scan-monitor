@@ -76,6 +76,7 @@ pub struct SheetMil {
     pub owner: Option<CallablePou>,
     pub entries: Vec<MilEntry>,
     pub calls: BTreeMap<usize, String>,
+    pub st_fb_calls: BTreeMap<usize, gx3sim_ir::st::StCallBinding>,
 }
 
 #[derive(Clone)]
@@ -124,7 +125,24 @@ impl SheetMil {
                 Some((*position, target.to_owned()))
             })
             .collect();
-        Self { key, language, owner, entries, calls }
+        Self { key, language, owner, entries, calls, st_fb_calls: BTreeMap::new() }
+    }
+
+    fn bound_st_fb_calls(body: &Value) -> Result<BTreeMap<usize, gx3sim_ir::st::StCallBinding>> {
+        let mut calls = BTreeMap::new();
+        for raw in body["calls"]["calls"].as_array().into_iter().flatten() {
+            if raw["callee_origin"] != "project_fb" || raw["status"] != "bound" {
+                continue;
+            }
+            let call: gx3sim_ir::st::StCallBinding =
+                serde_json::from_value(raw.clone()).map_err(|error| error.to_string())?;
+            let position = usize::try_from(call.funcall_position)
+                .map_err(|_| "ST FBのMIL位置が不正")?;
+            if position == 0 || calls.insert(position, call).is_some() {
+                return Err("ST FBのMIL位置が空欄または重複しています".into());
+            }
+        }
+        Ok(calls)
     }
 }
 
@@ -274,6 +292,7 @@ fn convert_schedule(
         let raw_mil = saved_mil(archive, sheet).map_err(|e| format!("{place}: {e}"))?;
         let entries = mil::mil_entries(&raw_mil).map_err(|e| format!("{place}: {e}"))?;
         let saved_entries = mixed_mil.as_ref().map(|_| entries.clone());
+        let mut st_fb_calls = BTreeMap::new();
         let table = symbols
             .program_scope(&entries)
             .map_err(|e| format!("{place}: {e}"))?;
@@ -321,6 +340,9 @@ fn convert_schedule(
                     callees
                         .st_references(&body, symbols)
                         .map_err(|e| format!("{place}: {e}"))?;
+                    if saved_entries.is_some() {
+                        st_fb_calls = SheetMil::bound_st_fb_calls(&body)?;
+                    }
                     st_sheets.push(json!({ "key": versioned_key, "body": body }));
                     "ST"
                 }
@@ -355,7 +377,9 @@ fn convert_schedule(
         };
         order.insert(versioned_key.clone(), sheet.sheet_position);
         if let (Some(captured), Some(entries)) = (&mut mixed_mil, saved_entries) {
-            captured.push(SheetMil::new(versioned_key.clone(), sheet.language, None, entries, symbols));
+            let mut saved = SheetMil::new(versioned_key.clone(), sheet.language, None, entries, symbols);
+            saved.st_fb_calls = st_fb_calls;
+            captured.push(saved);
         }
         plan.sheets.push(json!({
             "program_position": sheet.program_position, "block_position": sheet.block_position - 1,

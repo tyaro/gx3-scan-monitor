@@ -1,6 +1,6 @@
 //! Bind scalar transfers to the same saved FB instance and call.
 use super::{device_operand, Access};
-use gx3sim_ir::{fbd::MilEntry as LdMilEntry, LdCall, TrialIr};
+use gx3sim_ir::{fbd::MilEntry as LdMilEntry, st::StCallBinding, LdCall, TrialIr};
 use gx3sim_reader::{CallablePou, MilEntry};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -9,6 +9,10 @@ use std::collections::BTreeMap;
 pub(super) struct Transfer<'a> {
     pub position: usize,
     pub formal: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    formal_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actual_source_span: Option<[i64; 2]>,
     direction: &'static str,
     pub actual: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,6 +110,8 @@ fn transfer<'a>(
     Some(Transfer {
         position,
         formal,
+        formal_name: None,
+        actual_source_span: None,
         direction,
         actual,
         address: device_operand(ir, actual).and_then(|(area, start)| {
@@ -204,7 +210,7 @@ pub(super) fn frames(entries: &[MilEntry]) -> BTreeMap<usize, &[MilEntry]> {
     frames
 }
 
-pub(super) fn fbd<'a>(
+pub(super) fn saved<'a>(
     ir: &TrialIr,
     owner: &CallablePou,
     frame: &'a [MilEntry],
@@ -218,15 +224,21 @@ pub(super) fn fbd<'a>(
             position,
             kind,
             operation,
+            logic_type,
+            condition,
             operands,
             operand_types,
-            ..
         } = entry
         else {
             continue;
         };
         if *position == call
-            || (kind == "lct" && operation == "A" && operands == &["d{s=SM:a=400:t=TRUE:vt=nn}"])
+            || (kind == "lct"
+                && operation == "A"
+                && logic_type == "l"
+                && condition == "a"
+                && operand_types == &["Abl"]
+                && (operands == &["d{s=SM:a=400:t=TRUE:vt=nn}"] || operands == &["SM400"]))
         {
             continue;
         }
@@ -253,6 +265,67 @@ pub(super) fn fbd<'a>(
     }
     complete &= complete_inout(&ports);
     (ports, complete)
+}
+
+pub(super) fn st<'a>(
+    ir: &TrialIr,
+    owner: &CallablePou,
+    frame: &'a [MilEntry],
+    position: usize,
+    instance: &str,
+    call: &'a StCallBinding,
+) -> (Vec<Transfer<'a>>, bool) {
+    if call.status != "bound"
+        || call.callee_origin != "project_fb"
+        || call.callee_pou != owner.id
+        || call.callee_table != owner.table
+        || call.fb_instance != instance_id(instance)
+        || usize::try_from(call.funcall_position) != Ok(position)
+    {
+        return (vec![], false);
+    }
+    let mut expected = BTreeMap::new();
+    for arg in &call.arguments {
+        let access = match (arg.direction.as_str(), arg.post_move_position) {
+            ("input", None) => Access::Read,
+            ("output", None) => Access::Write,
+            ("inout", Some(copy_back)) => {
+                if expected.insert(copy_back, (arg, Access::Write)).is_some() {
+                    return (vec![], false);
+                }
+                Access::Read
+            }
+            _ => return (vec![], false),
+        };
+        if expected.insert(arg.move_position, (arg, access)).is_some() {
+            return (vec![], false);
+        }
+    }
+    let (mut ports, mut complete) = saved(ir, owner, frame, position, instance);
+    ports.retain_mut(|port| {
+        let Ok(at) = i64::try_from(port.position) else {
+            complete = false;
+            return false;
+        };
+        let matches = expected.remove(&at).filter(|(arg, access)| {
+            call.frame_start < at
+                && at < call.frame_end
+                && *access == port.access
+                && port.direction == arg.direction
+                && port.formal == format!("_lid/{}/{}", owner.table, arg.formal_row)
+                && port.actual == arg.actual_operand
+                && arg.move_types == [port.wire_type, port.wire_type]
+        });
+        if let Some((arg, _)) = matches {
+            port.formal_name = Some(&arg.formal_name);
+            port.actual_source_span = Some([arg.start, arg.end]);
+            true
+        } else {
+            complete = false;
+            false
+        }
+    });
+    (ports, complete && expected.is_empty())
 }
 
 #[cfg(test)]
@@ -328,14 +401,38 @@ mod tests {
         let frames = frames(&entries);
         assert_eq!(frames.len(), 3);
         for (position, instance, actual) in [(3, "_lid/72/1", "D100"), (8, "_lid/72/2", "D102")] {
-            let (ports, complete) = fbd(&ir, &owner, frames[&position], position, instance);
+            let (ports, complete) = saved(&ir, &owner, frames[&position], position, instance);
             assert!(complete);
             assert_eq!(ports.len(), 2);
             assert!(ports
                 .iter()
                 .all(|port| port.actual == actual && port.mil_type == "A32s"));
         }
-        assert!(!fbd(&ir, &owner, frames[&3], 3, "_lid/72/2").1);
-        assert!(!fbd(&ir, &owner, frames[&13], 13, "_lid/72/1").1);
+        assert!(!saved(&ir, &owner, frames[&3], 3, "_lid/72/2").1);
+        assert!(!saved(&ir, &owner, frames[&13], 13, "_lid/72/1").1);
+
+        let mut bound: StCallBinding = serde_json::from_value(serde_json::json!({
+            "fb_instance":"_lid/72/1", "fb_type":"Trial", "start":0, "end":31,
+            "callee":"Probe", "status":"bound", "reason":"", "callee_table":"71",
+            "frame_start":1, "funcall_position":3, "frame_end":5,
+            "arguments":[{
+                "index":0, "kind":"argument", "formal_name_written":"Value",
+                "start":19, "end":23, "direction":"inout", "formal_row":1,
+                "formal_name":"Value", "formal_class":"VAR_IN_OUT",
+                "move_position":2, "post_move_position":4, "actual_operand":"D100",
+                "actual_source":[], "move_types":["A32","A32"]
+            }],
+            "result_reads":[], "formal_rows":[1], "result_uses":[], "result_types":[],
+            "callee_pou":"1", "callee_origin":"project_fb", "eno_reads":[], "eno_types":[]
+        }))
+        .unwrap();
+        let (ports, complete) = st(&ir, &owner, frames[&3], 3, "_lid/72/1", &bound);
+        assert!(complete);
+        assert_eq!(ports[1].formal_name, Some("Value"));
+        assert_eq!(ports[1].actual_source_span, Some([19, 23]));
+        bound.arguments[0].post_move_position = Some(6);
+        let (ports, complete) = st(&ir, &owner, frames[&3], 3, "_lid/72/1", &bound);
+        assert!(!complete);
+        assert!(ports.iter().all(|port| port.access == Access::Read));
     }
 }
