@@ -77,6 +77,28 @@ RESTは `POST /api/v1/scada/validate-bindings` に `standard` と `tagmap` の2�
 
 MCPクライアントには `gx3sim.exe --st-fb mcp .\validation` を標準入出力のサーバーとして登録します。ツール `gx3_validate_scada_bindings` に同じ2項目をファイル名で指定します。
 
+### 一般設備の外部IFを照合する
+
+外部IF定義に信号ID、番地、型、PLCから見た方向を書きます。次の定義は付属の `samples/contact-coil.gx3` で試せます。
+
+```json
+{
+  "version": 1,
+  "signals": [
+    { "id": "fan.start", "address": "M0", "type": "bool", "direction": "to_plc" },
+    { "id": "fan.running", "address": "M1", "type": "bool", "direction": "from_plc" }
+  ]
+}
+```
+
+```powershell
+.\gx3sim.exe --check-external-if .\samples\contact-coil.gx3 .\interface.json
+```
+
+補助ツリーが必要なら末尾に対応する圧縮GX3を指定します。RESTでは `POST /api/v1/scada/validate-external-if`、MCPでは `gx3_validate_external_if` を使います。JSONの `standard`、`definition`、任意の `compressed` に、作業フォルダーの `inputs` 内のファイル名を指定します。
+
+型は `bool`、`int`、`dint`、`real` に対応します。LDの接点、コイル、対応する転送・加減乗算から読み書きの根拠を取得し、`from_plc` として確認できた信号を `read_only_tags` に出力します。予備や保守用途は `maintenance: true` を指定します。ST・FBDや間接番地など、解析外に使用箇所があり得る信号は判定保留になります。この照合はCPU・ユニット容量の検査やHubへの登録を行いません。
+
 ## 配布用ZIPの作成
 
 GitHubの [Actions → Windows CI](https://github.com/tyaro/gx3-scan-monitor/actions/workflows/windows.yml) で **Run workflow** を実行します。成功した実行の **Artifacts → scan-monitor-windows-x64** に配布用ZIPとSHA-256ファイルが入ります。 `v<バージョン>` タグをプッシュした場合も同じビルドが走り、タグとデスクトップ版のバージョンを照合します。

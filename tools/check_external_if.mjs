@@ -1,0 +1,143 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+const [host] = process.argv.slice(2);
+assert(host, 'node tools/check_external_if.mjs <gx3sim.exe>');
+const directory = await mkdtemp(join(tmpdir(), 'gx3-external-if-'));
+const definition = join(directory, 'interface.json');
+const simple = 'samples/contact-coil.gx3';
+const mixed = 'samples/st-diagrams/permit/converted.gx3';
+const companion = 'samples/st-diagrams/companion.gx3';
+
+async function check(project, signals, exitCode = 0, tree) {
+  await writeFile(definition, JSON.stringify({ version: 1, signals }));
+  const args = ['--check-external-if', project, definition];
+  if (tree) args.push(tree);
+  const result = spawnSync(resolve(host), args, { encoding: 'utf8', timeout: 30000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, exitCode, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+const input = { id: 'fan.start', address: 'm000', type: 'bool', direction: 'to_plc' };
+const answer = { id: 'fan.running', address: 'M1', type: 'bool', direction: 'from_plc' };
+const status = (report, id) => report.findings.find(finding => finding.id === id).status;
+
+let server;
+try {
+  const signals = [input, answer, { ...answer, id: 'maintenance', address: 'M90', maintenance: true }];
+  const ready = await check(simple, signals);
+  assert.equal(ready.status, 'ready');
+  assert.deepEqual(ready, await check(simple, signals));
+  assert.deepEqual(ready.coverage.limitations, []);
+  assert.deepEqual(ready.read_only_tags, [
+    { signalId: 'fan.running', address: 'M1', dataType: 'bit', writable: false },
+  ]);
+  assert.equal(ready.findings[0].address, 'M0');
+  assert.equal(ready.findings[0].uses[0].access, 'read');
+  assert.equal(ready.findings[1].uses[0].access, 'write');
+  assert.equal(status(ready, 'maintenance'), 'maintenance');
+
+  const invalid = await check(simple, [
+    answer, { ...answer, id: 'orphan', address: 'M90' },
+    { ...answer, id: 'reversed', address: 'M0' },
+    { ...answer, id: 'wrong-type', type: 'real' },
+    { ...answer, id: 'overflow', address: 'D4294967295', type: 'real' },
+    { ...answer, id: 'indirect', address: 'D0Z0', type: 'int' },
+  ], 1);
+  assert.equal(invalid.read_only_tags, null);
+  assert.equal(status(invalid, 'orphan'), 'orphan_candidate');
+  assert.equal(status(invalid, 'reversed'), 'direction_conflict');
+  assert.equal(status(invalid, 'wrong-type'), 'type_conflict');
+  assert.equal(status(invalid, 'overflow'), 'invalid_range');
+  assert.equal(status(invalid, 'indirect'), 'unresolved_address');
+
+  const analog = { ...answer, id: 'fan.frequency', address: 'D121', type: 'int' };
+  const mixedReady = await check(mixed, [analog], 0, companion);
+  assert.equal(mixedReady.coverage.limitations.includes('non_ld_sheets'), true);
+  assert.equal(mixedReady.findings[0].uses[0].block, 'LadderTrial');
+  assert.deepEqual(mixedReady.read_only_tags, [
+    { signalId: 'fan.frequency', address: 'D121', dataType: 'i16', writable: false },
+  ]);
+  const pendingSignals = [analog, { ...answer, id: 'pending', address: 'M90' }];
+  const pending = await check(mixed, pendingSignals, 1, companion);
+  assert.equal(status(pending, 'pending'), 'unresolved');
+  console.log('Equipment IF: reproducible read-only tags, orphan candidate, type/direction/range diagnostics, and unresolved coverage');
+
+  const inputs = join(directory, 'inputs');
+  await mkdir(inputs);
+  await Promise.all([
+    copyFile(simple, join(inputs, 'simple.gx3')),
+    copyFile(mixed, join(inputs, 'mixed.gx3')),
+    copyFile(companion, join(inputs, 'tree.gx3')),
+    writeFile(join(inputs, 'ready.json'), JSON.stringify({ version: 1, signals })),
+    writeFile(join(inputs, 'pending.json'), JSON.stringify({ version: 1, signals: pendingSignals })),
+  ]);
+  server = spawn(resolve(host), ['--st-fb', 'rest', directory, '0'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const port = await new Promise((ready, reject) => {
+    let text = '';
+    const timer = setTimeout(() => reject(new Error(`REST startup: ${text}`)), 15000);
+    server.once('error', error => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    server.once('exit', code => {
+      clearTimeout(timer);
+      reject(new Error(`REST exited ${code}: ${text}`));
+    });
+    server.stderr.on('data', chunk => {
+      text += chunk;
+      const match = text.match(/http:\/\/127\.0\.0\.1:(\d+)\//);
+      if (match) {
+        clearTimeout(timer);
+        ready(match[1]);
+      }
+    });
+  });
+  const requests = [
+    { standard: 'simple.gx3', definition: 'ready.json' },
+    { standard: 'mixed.gx3', definition: 'pending.json', compressed: 'tree.gx3' },
+  ];
+  const expected = [ready, pending];
+  for (const [index, request] of requests.entries()) {
+    const reply = await fetch(`http://127.0.0.1:${port}/api/v1/scada/validate-external-if`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+      signal: AbortSignal.timeout(30000),
+    });
+    assert.equal(reply.status, 200);
+    assert.deepEqual(await reply.json(), expected[index]);
+  }
+  const commands = [
+    { id: 1, method: 'tools/list' },
+    ...requests.map((arguments_, index) => ({
+      id: index + 2, method: 'tools/call',
+      params: { name: 'gx3_validate_external_if', arguments: arguments_ },
+    })),
+  ];
+  const replies = execFileSync(resolve(host), ['--st-fb', 'mcp', directory], {
+    input: commands.map(command => JSON.stringify({ jsonrpc: '2.0', ...command })).join('\n') + '\n',
+    encoding: 'utf8',
+    timeout: 30000,
+  }).trim().split(/\r?\n/).map(line => JSON.parse(line));
+  const tool = replies[0].result.tools.find(item => item.name === 'gx3_validate_external_if');
+  assert.deepEqual(tool.inputSchema.required, ['standard', 'definition']);
+  assert.equal(tool.inputSchema.properties.compressed.type, 'string');
+  for (const [index, reply] of replies.slice(1).entries()) {
+    assert.equal(reply.result.isError, expected[index].status === 'rejected');
+    assert.deepEqual(reply.result.structuredContent, expected[index]);
+  }
+  console.log('Equipment IF: CLI, REST and MCP reports match for accepted and unresolved definitions');
+} finally {
+  if (server?.pid && server.exitCode === null && server.signalCode === null) {
+    const exit = once(server, 'exit');
+    server.kill();
+    await exit;
+  }
+  await rm(directory, { recursive: true });
+}

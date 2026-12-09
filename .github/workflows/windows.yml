@@ -121,6 +121,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_scada_bindings.mjs rust/target/release/gx3sim.exe
 
+      - name: Verify equipment interface with synthetic GX3
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_external_if.mjs rust/target/release/gx3sim.exe
+
       - name: Build the Windows desktop app
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: |

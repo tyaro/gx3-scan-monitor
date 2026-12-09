@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-const TOOLS: [(&str, &str, &str); 4] = [
+const TOOLS: [(&str, &str, &str); 5] = [
     (
         "generate",
         "st_fb_generate",
@@ -36,6 +36,11 @@ const TOOLS: [(&str, &str, &str); 4] = [
         "validate_scada_bindings",
         "gx3_validate_scada_bindings",
         "Compare a standard GX3 with a FADB or TAGMAP.csv and return read-only SCADA bindings when valid.",
+    ),
+    (
+        "validate_external_if",
+        "gx3_validate_external_if",
+        "Validate a declared equipment interface against LD device use in a GX3 and return read-only tags.",
     ),
 ];
 
@@ -68,6 +73,10 @@ async fn validate_scada_bindings(State(host): State<Host>, request: Request) -> 
     run_request(host, "validate_scada_bindings".into(), request).await
 }
 
+async fn validate_external_if(State(host): State<Host>, request: Request) -> Response {
+    run_request(host, "validate_external_if".into(), request).await
+}
+
 async fn run_request(host: Host, operation: String, request: Request) -> Response {
     let scada_request = operation == "validate_scada_bindings";
     let Ok(slot) = host.slots.clone().try_acquire_owned() else {
@@ -78,7 +87,7 @@ async fn run_request(host: Host, operation: String, request: Request) -> Respons
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("multipart/form-data"));
-    let result = if multipart && operation != "generate" {
+    let result = if multipart && !matches!(operation.as_str(), "generate" | "validate_external_if") {
         let form = match Multipart::from_request(request, &()).await {
             Ok(form) => form,
             Err(error) => {
@@ -186,6 +195,7 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>(service: Service) -> Rout
             "/api/v1/scada/validate-bindings",
             post(validate_scada_bindings).layer(DefaultBodyLimit::max(273 * 1024 * 1024)),
         )
+        .route("/api/v1/scada/validate-external-if", post(validate_external_if))
         .with_state(Host {
             service,
             slots: Arc::new(Semaphore::new(2)),
@@ -218,10 +228,14 @@ fn mcp_request(service: &Service, message: Value) -> Option<Value> {
             let keys: &[&str] = match *op {
                 "generate" => &[],
                 "validate_scada_bindings" => &["standard", "tagmap"],
+                "validate_external_if" => &["standard", "definition"],
                 _ => &["standard", "compressed"],
             };
-            let properties = keys.iter().map(|&key| (key.to_owned(), json!({"type":"string"})))
+            let mut properties = keys.iter().map(|&key| (key.to_owned(), json!({"type":"string"})))
                 .collect::<serde_json::Map<_, _>>();
+            if *op == "validate_external_if" {
+                properties.insert("compressed".into(), json!({"type":"string"}));
+            }
             json!({"name":name,"description":description,"inputSchema":{"type":"object","required":keys,"properties":properties,"additionalProperties":false}})
         }).collect::<Vec<_>>()}),
         "tools/call" => {

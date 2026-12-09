@@ -175,6 +175,19 @@ impl Service {
                 let tagmap = self.input(&args["tagmap"], &["fadb", "csv"])?;
                 scada::validate(&standard, &tagmap)
             }
+            "validate_external_if"
+                if args.contains_key("standard")
+                    && args.contains_key("definition")
+                    && args.keys().all(|key| matches!(key.as_str(), "standard" | "definition" | "compressed")) =>
+            {
+                let standard = self.input(&args["standard"], &["gx3"])?;
+                let definition = self.input(&args["definition"], &["json"])?;
+                let tree = args.get("compressed")
+                    .map(|value| self.input(value, &["gx3"]))
+                    .transpose()?;
+                crate::external_if::check(&standard, &definition, tree.as_deref())
+                    .map_err(|message| (422, message))
+            }
             _ => Err((400, "操作または引数が不正です".into())),
         }
     }
