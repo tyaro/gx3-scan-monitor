@@ -49,6 +49,7 @@ small,p { color:var(--banto-text-muted) }
 .history-pane > button {margin-bottom:8px}
 .address-trace-scroll {max-height:14rem;overflow:auto;margin-bottom:8px}
 .address-trace {border-collapse:collapse;white-space:nowrap}
+.trace-sheet-link {margin-inline-start:6px}
 .address-trace th,.address-trace td {text-align:left;padding:4px 10px;border-bottom:1px solid var(--banto-border)}
 .historical-mode {display:inline-block;margin:0 0 8px;padding:2px 7px;border:1px solid var(--banto-primary);border-radius:4px;font-size:12px;color:var(--banto-primary)}
 .operation-warning {margin:8px 0;padding:6px 10px;border:1px solid var(--banto-warning,#b45309);border-radius:6px;overflow-wrap:anywhere}
