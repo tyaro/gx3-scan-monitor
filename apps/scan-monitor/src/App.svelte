@@ -106,6 +106,8 @@
   const inputs = $derived((run?.manual_inputs ?? []).filter(name => name !== project?.equipment_fan?.control));
   const canReserveInputs = $derived(paused || run?.state === 'running' && Boolean(project?.equipment_fan?.control));
   const blocks = $derived(Map.groupBy(project?.blocks ?? [], block => block.program_position));
+  const traceBlocks = $derived(new Map((project?.blocks ?? []).map(block =>
+    [[block.program_position, block.block_position].join(':'), block])));
   const documentLabels = $derived(new Map((project?.blocks ?? []).flatMap(block =>
     (block.sheets ?? []).map(item => [item.id, { short: `${block.block_name ?? '本文'} · ${item.language} ${item.position}`,
       full: item.title }]))));
@@ -1047,21 +1049,42 @@
   <section class="pane history-pane">
     <button disabled={locked || !paused || Boolean(historyPick)}
       onclick={() => command('step', undefined, undefined, true)}>実効番地を記録して1回送り</button>
-    {#if run?.address_trace && !historyPick}
+    {#if run?.address_trace && run.project_id === project?.id && !historyPick}
       {@const trace = run.address_trace}
       <p>{run.state === 'failed' ? '確定前に停止したスキャン' : 'END ' + run.end} · {trace.events.length} 件{trace.omitted ? `（ほか ${trace.omitted} 件は記録上限を超過）` : ''}</p>
       {#if trace.events.length}
         <!-- svelte-ignore a11y_no_noninteractive_tabindex (記録一覧をキーボードでスクロールするため) -->
         <div class="address-trace-scroll" tabindex="0" role="region" aria-label="実効番地の記録">
           <table class="address-trace">
-            <thead><tr><th scope="col">操作</th><th scope="col">オペランド</th><th scope="col">実効番地</th><th scope="col">インデックス</th></tr></thead>
+            <thead>
+              <tr><th scope="col">操作</th><th scope="col">オペランド</th><th scope="col">実効番地</th>
+                <th scope="col">インデックス</th><th scope="col">実行ブロック</th></tr>
+            </thead>
             <tbody>
               {#each trace.events as event}
+                {@const source = event.scheduled_block}
+                {@const block = source && traceBlocks.get(source.join(':'))}
                 <tr>
                   <td>{addressAccess[event.access]}</td>
                   <td>{traceOperand(event)}</td>
                   <td>{event.effective_address ?? '未解決'}{event.error ? '（' + event.error + '）' : ''}</td>
                   <td>{event.index_register != null ? 'Z' + event.index_register + ' = ' + (event.index_value ?? '—') : '—'}</td>
+                  <td>
+                    {#if source}
+                      {block?.program_name ?? 'プログラム ' + source[0]}
+                      {#if block?.block_name !== block?.program_name || !block?.block_name}
+                        / {block?.block_name ?? 'ブロック ' + (source[1] + 1)}
+                      {/if}
+                      {#each block?.sheets ?? [] as item (item.id)}
+                        {#if !item.read_error}
+                          <button class="trace-sheet-link" title={item.title} aria-label={item.title + ' を開く'}
+                            onclick={() => { openSheet(item.id); dock?.showPane('circuit'); }}>{item.language} {item.position}</button>
+                        {/if}
+                      {/each}
+                    {:else}
+                      —
+                    {/if}
+                  </td>
                 </tr>
               {/each}
             </tbody>

@@ -102,6 +102,9 @@ async function checkMonitorTrace(project, expected, failedTrace) {
       assert.equal(rejected.ok, false);
       assert.match(await rejected.text(), /実効番地の記録は単独で1回送り/);
     }
+    const projectInfo = await (await fetch(origin + '/api/v1/projects/current', {
+      signal: AbortSignal.timeout(5000),
+    })).json();
     for (const [end, trace] of expected.entries()) {
       const response = await command('step', { trace_addresses: true });
       assert.equal(response.status, 200);
@@ -110,6 +113,21 @@ async function checkMonitorTrace(project, expected, failedTrace) {
       assert.equal(run.end, end);
       assert.equal(run.frame.virtual_time_ns, end * 10_000_000);
       assert.deepEqual(run.address_trace, trace);
+      for (const { scheduled_block: [program, position] } of trace.events) {
+        const block = projectInfo.blocks.find(item =>
+          item.program_position === program && item.block_position === position);
+        assert.ok(block?.sheets?.length, 'The scheduled block must have a drawing');
+        const [drawing] = block.sheets;
+        assert.equal(drawing.language, 'LD');
+        assert.equal(drawing.read_error, null);
+        const response = await fetch(origin + '/api/v1/projects/' + run.project_id +
+          '/sheets/' + encodeURIComponent(drawing.id), { signal: AbortSignal.timeout(5000) });
+        assert.equal(response.status, 200);
+        const sheet = await response.json();
+        assert.equal(sheet.id, drawing.id);
+        assert.equal(sheet.language, 'LD');
+        assert.ok(sheet.rungs.length > 0);
+      }
     }
     const ordinary = await command('step');
     assert.equal(ordinary.status, 200);
