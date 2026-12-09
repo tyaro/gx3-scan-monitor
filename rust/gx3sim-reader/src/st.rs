@@ -772,8 +772,7 @@ fn worksheet_entries(
                         && match a.as_str() {
                             "Ar32" => true,
                             "Ar64" => symbol != "**",
-                            "A16s" => matches!(symbol, "+" | "-" | "*"),
-                            "A32s" => symbol == "+",
+                            "A16s" | "A32s" => matches!(symbol, "+" | "-" | "*" | "/"),
                             _ => false,
                         } =>
                 {
@@ -927,6 +926,57 @@ mod tests {
         assert_eq!(body["operators"]["operators"][0]["operation"], "AND_CONTACTS");
         assert_eq!(body["operators"]["operators"][1]["operation"], "OR_CONTACTS");
         assert!(worksheet("contacts", source, &mil.replace("lt=o", "lt=a"), "", None).is_err());
+    }
+
+    #[test]
+    fn simple_assignment_accepts_dint_and_int_arithmetic() {
+        for (ty, vt, suffix) in [("A32s", "d", ":D"), ("A16s", "nn", "")] {
+            for (symbol, operation) in [("+", "StAddOp"), ("-", "StSubOp"), ("*", "StMulOp"), ("/", "StDivOp")] {
+                let source = format!("D300{suffix} := D100{suffix} {symbol} D200{suffix};");
+                let mil = format!(
+                    concat!(
+                        "V1:0:ms{{el=[mc{{op=lct{{op=A:lt=l:ct=a:as=[as{{vt=Abl}}]}}:as=[SM400]}}:",
+                        "mc{{op=m{{op={op}:as=[as{{vt={ty}}}:as{{vt={ty}}}:as{{vt={ty}}}]}}:",
+                        "as=[d{{s=D:a=100:vt={vt}}}:d{{s=D:a=200:vt={vt}}}:d{{s=D:a=300:vt={vt}}}]}}]}}"
+                    ),
+                    op = operation, ty = ty, vt = vt
+                );
+                let result = worksheet("calc", &source, &mil, "", None).unwrap();
+                assert_eq!(result["operators"]["assignments"][0]["status"], "fused", "{ty} {symbol}");
+            }
+        }
+    }
+
+    #[test]
+    fn elsif_contact_condition_enables_its_block() {
+        let source = "IF M0 THEN D0 := D1; ELSIF NOT M1 THEN D0 := D2; ELSIF M2 AND M3 THEN D0 := D3; END_IF;";
+        let load = |op: &str, device: &str, lt: &str| {
+            format!("mc{{op=lct{{op={op}:lt={lt}:ct=a:as=[as{{vt=Abl}}]}}:as=[{device}]}}")
+        };
+        let mov = |from: &str| {
+            format!("mc{{op=cl{{op=MOV:ct=a:as=[as{{vt=A16}}:as{{vt=A16}}]}}:as=[{from}:D0]}}")
+        };
+        let marker = |name: &str| format!("mc{{op=m{{op={name}}}}}");
+        let entries = [
+            marker("StIf"),
+            load("A", "SM400", "l"),
+            load("A", "M0", "l"),
+            marker("StThen"),
+            mov("D1"),
+            marker("StElsIf"),
+            load("B", "M1", "l"),
+            marker("StThen"),
+            mov("D2"),
+            marker("StElsIf"),
+            load("A", "M2", "l"),
+            load("A", "M3", "a"),
+            marker("StThen"),
+            mov("D3"),
+            marker("StEndIf"),
+        ]
+        .join(":");
+        let mil = format!("V1:0:ms{{el=[{entries}]}}");
+        worksheet("branches", source, &mil, "", None).unwrap();
     }
 
     #[test]

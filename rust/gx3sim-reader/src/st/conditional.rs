@@ -598,6 +598,7 @@ impl Statements {
                 }
                 expr if contacts => {
                     let (value, position, kind) = self.boolean_contacts(expr, entries, bindings, "l")?;
+                    self.on = true;
                     (position, value, kind, position)
                 }
                 expr if direct => {

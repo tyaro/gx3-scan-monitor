@@ -306,8 +306,15 @@ impl FunctionCall {
             } else if matches!(target, Address::Row(_, Code::Text)) {
                 let bytes = source.text(caller)?;
                 let Address::Row(row, _) = target else { unreachable!() };
-                let capacity = self.function.string_limits.get(row).ok_or("ST function STRING input capacity missing")?;
-                frame.write_text(target, bytes, *capacity)?;
+                match self.function.string_limits.get(row) {
+                    Some(capacity) => frame.write_text(target, bytes, *capacity)?,
+                    // The reader records capacities only for rows the body
+                    // references. An input the body never touches has no
+                    // capacity and can never be read, so the argument is
+                    // evaluated (errors still surface) and then dropped.
+                    None if !self.function.rows.contains(row) => {}
+                    None => return Err("ST function STRING input capacity missing".into()),
+                }
             } else {
                 let value = source.read(caller)?;
                 fc_trace::with_call(None, || frame.store(target, value))?;
@@ -478,6 +485,44 @@ mod tests {
         }
         let result = Arg::parse("_lid/10/-1", "Ass", false).unwrap();
         assert!(memory.read_text(&result).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unused_string_input_without_capacity_is_accepted() {
+        let input = Arg::parse("_lid/22/1", "Ass", true).unwrap();
+        let mut memory = Memory::default();
+        memory.write_text_with_limit(&input, b"abc".to_vec(), 32).unwrap();
+        let call = FunctionCall {
+            inputs: vec![(Address::Row(2, Code::Text), Expression::Address(Address::Shared(input.clone())))],
+            function: Arc::new(CompiledFunction {
+                pou: "22".into(),
+                table: "10".into(),
+                rows: [-1].into(),
+                string_limits: HashMap::new(),
+                program: StProgram {
+                    positions: vec![],
+                    block_span: None,
+                    statements: vec![Statement::Move(
+                        Address::Row(-1, Code::Word),
+                        Expression::Literal(Scalar::Int(7)),
+                    )],
+                },
+            }),
+            result: Code::Word,
+            consumer: Code::Signed16,
+            site: "ST".into(),
+        };
+        assert_eq!(call.read(&mut memory).unwrap(), Scalar::Int(7));
+        // A referenced STRING row with no capacity is still rejected.
+        let mut used = call;
+        used.function = Arc::new(CompiledFunction {
+            pou: "22".into(),
+            table: "10".into(),
+            rows: [-1, 2].into(),
+            string_limits: HashMap::new(),
+            program: StProgram::default(),
+        });
+        assert!(used.read(&mut memory).unwrap_err().contains("capacity missing"));
     }
 
     #[test]
