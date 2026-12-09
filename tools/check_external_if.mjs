@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -80,10 +80,70 @@ async function addressingFixture(name = 'addressing', indexedOutput = false) {
   return project;
 }
 
-async function checkMonitorTrace(project, expected, failedTrace) {
+async function fbdTraceFixture() {
+  const staging = await mkdtemp(join(directory, 'fbd-trace-'));
+  const members = execFileSync('tar', ['-tf', resolve(mixed)], { encoding: 'utf8' }).trim().split(/\r?\n/);
+  execFileSync('tar', ['-xf', resolve(mixed), '-C', staging]);
+  const drawingMember = members.find(name => /_FBDDB\.db$/i.test(name));
+  assert.ok(drawingMember);
+  const milMember = members.find(name =>
+    name.toLowerCase() === drawingMember.toLowerCase().replace('_fbddb.db', '_mildb.db'));
+  assert.ok(milMember);
+
+  const worksheet = new DatabaseSync(join(staging, drawingMember));
+  const secondId = '_guid/00000000-0000-0000-0000-000000000002';
+  let originalId;
+  try {
+    const { id, data } = worksheet.prepare('SELECT id, data FROM worksheet').get();
+    originalId = id;
+    const xml = Buffer.from(data).toString('utf16le');
+    const edited = xml.replace('<expression>D100</expression>', '<expression>D100Z2</expression>');
+    assert.notEqual(edited, xml);
+    assert.equal(worksheet.prepare('INSERT INTO worksheet (id, data) VALUES (?, ?)').run(
+      secondId, Buffer.from(edited, 'utf16le')).changes, 1);
+  } finally {
+    worksheet.close();
+  }
+
+  const mil = new DatabaseSync(join(staging, milMember));
+  try {
+    const { data } = mil.prepare('SELECT data FROM MIL WHERE id = ?').get(originalId);
+    // The first occurrence is M100; the next is D100 on the typed ADD call.
+    const operand = 'd{s=#:a=100:vt=nn}';
+    const first = data.indexOf(operand);
+    const address = data.indexOf(operand, first + operand.length);
+    assert.ok(first >= 0 && address > first);
+    const indexed = 'M{b=' + operand + ':m=d{s=Zs:a=2:vt=nn}}';
+    const edited = data.slice(0, address) + indexed + data.slice(address + operand.length);
+    assert.equal(mil.prepare('INSERT INTO MIL (id, pos, data, ConvTarget) ' +
+      'SELECT ?, pos + 1, ?, ConvTarget FROM MIL WHERE id = ?').run(secondId, edited, originalId).changes, 1);
+  } finally {
+    mil.close();
+  }
+
+  const stepId = id => '{' + id.slice('_guid/'.length).toUpperCase() + '}';
+  let inserted = 0;
+  for (const member of members.filter(name => /_stepinfo\.db$/i.test(name))) {
+    const step = new DatabaseSync(join(staging, member));
+    try {
+      inserted += step.prepare('INSERT INTO T_Block (Pos, BlockID, StepSize, BodyID) ' +
+        'SELECT Pos + 1, ?, StepSize, BodyID FROM T_Block WHERE BlockID = ?').run(
+        stepId(secondId), stepId(originalId)).changes;
+    } finally {
+      step.close();
+    }
+  }
+  assert.equal(inserted, 1);
+  const zip = join(directory, 'fbd-trace.zip');
+  execFileSync('tar', ['-a', '-cf', zip, '-C', staging, ...members]);
+  const project = join(directory, 'fbd-trace.gx3');
+  await copyFile(zip, project);
+  return project;
+}
+
+async function withTraceMonitor(project, args, verify) {
   const child = spawn(resolve(host), [
-    '--monitor', project, '--scan-ms', '10', '--operation-error', 'stop',
-    '--set', 'Z2=-1', '--set-at', '0.01:Z2=2', '--set-at', '0.03:Z2=-101',
+    '--monitor', project, '--scan-ms', '10', '--operation-error', 'stop', ...args,
   ], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
   const exited = once(child, 'close');
   const lines = createInterface({ input: child.stdout });
@@ -99,6 +159,7 @@ async function checkMonitorTrace(project, expected, failedTrace) {
       throw new Error('SCAN-MONITOR startup timed out');
     })]);
     const runPath = '/api/v1/runs/1';
+    const get = path => fetch(origin + path, { signal: AbortSignal.timeout(5000) });
     const post = (path, body) => fetch(origin + path, {
       method: 'POST',
       headers: { Origin: origin, 'Content-Type': 'application/json' },
@@ -107,71 +168,15 @@ async function checkMonitorTrace(project, expected, failedTrace) {
     });
     let run;
     for (let attempt = 0; attempt < 100; attempt++) {
-      run = await (await fetch(origin + runPath, { signal: AbortSignal.timeout(5000) })).json();
+      run = await (await get(runPath)).json();
       if (run.state === 'paused' || run.diagnostic) break;
       await delay(100);
     }
     assert.equal(run.state, 'paused', run.diagnostic);
-    const command = (action, options) => post(runPath + '/commands', {
-      generation: run.generation, expected_cursor: run.cursor, op_id: randomUUID(), action, ...options,
+    const command = (view, action, options) => post(runPath + '/commands', {
+      generation: view.generation, expected_cursor: view.cursor, op_id: randomUUID(), action, ...options,
     });
-    for (const [action, options] of [['run', {}], ['step', { trace_fc: '0' }]]) {
-      const rejected = await command(action, { trace_addresses: true, ...options });
-      assert.equal(rejected.ok, false);
-      assert.match(await rejected.text(), /実効番地の記録は単独で1回送り/);
-    }
-    const projectInfo = await (await fetch(origin + '/api/v1/projects/current', {
-      signal: AbortSignal.timeout(5000),
-    })).json();
-    for (const [end, trace] of expected.entries()) {
-      const response = await command('step', { trace_addresses: true });
-      assert.equal(response.status, 200);
-      run = await response.json();
-      assert.equal(run.state, 'paused');
-      assert.equal(run.end, end);
-      assert.equal(run.frame.virtual_time_ns, end * 10_000_000);
-      assert.deepEqual(run.address_trace, trace);
-      for (const { scheduled_block: [program, position], ld_row: [body, row] } of trace.events) {
-        const block = projectInfo.blocks.find(item =>
-          item.program_position === program && item.block_position === position);
-        assert.ok(block?.sheets?.length, 'The scheduled block must have a drawing');
-        const [drawing] = block.sheets;
-        assert.equal(drawing.language, 'LD');
-        assert.equal(drawing.body_member, body);
-        assert.equal(drawing.read_error, null);
-        const response = await fetch(origin + '/api/v1/projects/' + run.project_id +
-          '/sheets/' + encodeURIComponent(drawing.id), { signal: AbortSignal.timeout(5000) });
-        assert.equal(response.status, 200);
-        const sheet = await response.json();
-        assert.equal(sheet.id, drawing.id);
-        assert.equal(sheet.language, 'LD');
-        assert.equal(sheet.rungs.length, 2);
-        assert.equal(sheet.rungs[1].row_id, row);
-      }
-    }
-    const ordinary = await command('step');
-    assert.equal(ordinary.status, 200);
-    run = await ordinary.json();
-    assert.equal(run.end, expected.length);
-    assert.equal(Object.hasOwn(run, 'address_trace'), false);
-
-    const failed = await command('step', { trace_addresses: true });
-    assert.equal(failed.status, 409);
-    const { error, run: failedRun } = await failed.json();
-    assert.match(error, /device_out_of_range/);
-    assert.equal(failedRun.state, 'failed');
-    assert.equal(failedRun.end, run.end);
-    assert.equal(failedRun.cursor, run.cursor);
-    assert.deepEqual(failedRun.frame, run.frame);
-    assert.equal(failedRun.checkpoint_available, false);
-    assert.deepEqual(failedRun.address_trace, failedTrace);
-    assert.deepEqual(failedTrace.events[0].ld_row, expected[0].events[0].ld_row);
-    run = failedRun;
-    const reset = await command('reset');
-    assert.equal(reset.status, 200);
-    run = await reset.json();
-    assert.equal(run.state, 'paused');
-    assert.equal(Object.hasOwn(run, 'address_trace'), false);
+    await verify({ get, run, command });
     assert.equal((await post('/api/v1/shutdown', {})).status, 204);
     const [code] = await exited;
     assert.equal(code, 0);
@@ -180,6 +185,67 @@ async function checkMonitorTrace(project, expected, failedTrace) {
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await exited;
   }
+}
+
+async function checkMonitorTrace(project, expected, failedTrace) {
+  await withTraceMonitor(project, ['--set', 'Z2=-1', '--set-at', '0.01:Z2=2', '--set-at', '0.03:Z2=-101'],
+    async ({ get, run, command }) => {
+      for (const [action, options] of [['run', {}], ['step', { trace_fc: '0' }]]) {
+        const rejected = await command(run, action, { trace_addresses: true, ...options });
+        assert.equal(rejected.ok, false);
+        assert.match(await rejected.text(), /実効番地の記録は単独で1回送り/);
+      }
+      const projectInfo = await (await get('/api/v1/projects/current')).json();
+      for (const [end, trace] of expected.entries()) {
+        const response = await command(run, 'step', { trace_addresses: true });
+        assert.equal(response.status, 200);
+        run = await response.json();
+        assert.equal(run.state, 'paused');
+        assert.equal(run.end, end);
+        assert.equal(run.frame.virtual_time_ns, end * 10_000_000);
+        assert.deepEqual(run.address_trace, trace);
+        for (const { scheduled_block: [program, position], ld_row: [body, row] } of trace.events) {
+          const block = projectInfo.blocks.find(item =>
+            item.program_position === program && item.block_position === position);
+          assert.ok(block?.sheets?.length, 'The scheduled block must have a drawing');
+          const [drawing] = block.sheets;
+          assert.equal(drawing.language, 'LD');
+          assert.equal(drawing.body_member, body);
+          assert.equal(drawing.read_error, null);
+          const response = await get('/api/v1/projects/' + run.project_id +
+            '/sheets/' + encodeURIComponent(drawing.id));
+          assert.equal(response.status, 200);
+          const sheet = await response.json();
+          assert.equal(sheet.id, drawing.id);
+          assert.equal(sheet.language, 'LD');
+          assert.equal(sheet.rungs.length, 2);
+          assert.equal(sheet.rungs[1].row_id, row);
+        }
+      }
+      const ordinary = await command(run, 'step');
+      assert.equal(ordinary.status, 200);
+      run = await ordinary.json();
+      assert.equal(run.end, expected.length);
+      assert.equal(Object.hasOwn(run, 'address_trace'), false);
+
+      const failed = await command(run, 'step', { trace_addresses: true });
+      assert.equal(failed.status, 409);
+      const { error, run: failedRun } = await failed.json();
+      assert.match(error, /device_out_of_range/);
+      assert.equal(failedRun.state, 'failed');
+      assert.equal(failedRun.end, run.end);
+      assert.equal(failedRun.cursor, run.cursor);
+      assert.deepEqual(failedRun.frame, run.frame);
+      assert.equal(failedRun.checkpoint_available, false);
+      assert.deepEqual(failedRun.address_trace, failedTrace);
+      assert.deepEqual(failedTrace.events[0].ld_row, expected[0].events[0].ld_row);
+      run = failedRun;
+      const reset = await command(run, 'reset');
+      assert.equal(reset.status, 200);
+      run = await reset.json();
+      assert.equal(run.state, 'paused');
+      assert.equal(Object.hasOwn(run, 'address_trace'), false);
+    });
 }
 
 let server;
@@ -258,6 +324,49 @@ try {
     event.effective_address, event.error,
   ]), [['read', 'D100Z2', 2, -101, 10, null, 'device_out_of_range']]);
   await checkMonitorTrace(tracedProject, traces.map(({ trace }) => trace), failed.trace);
+
+  const mixedTrace = await fbdTraceFixture();
+  await withTraceMonitor(mixedTrace, ['--tree-from', companion, '--set', 'Z2=2'],
+    async ({ get, run, command }) => {
+      const project = await (await get('/api/v1/projects/current')).json();
+      const response = await command(run, 'step', { trace_addresses: true });
+      assert.equal(response.status, 200);
+      run = await response.json();
+      const [event] = run.address_trace.events;
+      assert.equal(run.address_trace.events.length, 1);
+      assert.equal(event.effective_address, 'D102');
+      const [program, position] = event.scheduled_block;
+      const block = project.blocks.find(item => item.program_position === program && item.block_position === position);
+      assert.deepEqual(block.sheets.map(sheet => sheet.language), ['FBD', 'FBD']);
+      assert.notDeepEqual(block.sheets[0].execution_key, event.scheduled_sheet);
+      assert.deepEqual(block.sheets[1].execution_key, event.scheduled_sheet);
+
+      const stBlock = project.blocks.find(item => item.sheets?.some(sheet => sheet.language === 'ST'));
+      assert.ok(stBlock);
+      const st = stBlock.sheets.find(sheet => sheet.language === 'ST');
+      const original = await (await get('/api/v1/projects/' + run.project_id +
+        '/sheets/' + encodeURIComponent(st.id))).json();
+      assert.equal(original.execution.language, 'ST');
+      assert.deepEqual(st.execution_key, original.execution.key);
+
+      // Exercise the ST executor with an indexed operand in IR. The archive
+      // reader does not yet accept that syntax directly in ST source.
+      const irPath = join(directory, 'st-trace.json');
+      execFileSync(resolve(host), [mixedTrace, '--tree-from', companion, '--scans', '1',
+        '--set', 'Z2=2', '--export-ir', irPath], { timeout: 30000 });
+      const ir = JSON.parse(await readFile(irPath, 'utf8'));
+      const stIr = ir.st.find(sheet => JSON.stringify(sheet.key) === JSON.stringify(st.execution_key));
+      const device = stIr.body.devices.find(([, , operand]) => operand === 'D100');
+      assert.ok(device);
+      device[2] = 'M{b=d{s=D:a=100:vt=nn}:m=d{s=Zs:a=2:vt=nn}}';
+      await writeFile(irPath, JSON.stringify(ir));
+      const stResult = JSON.parse(execFileSync(resolve(host), [irPath, '--trace-addresses'],
+        { encoding: 'utf8', timeout: 30000 }));
+      const hits = stResult.trace.events.filter(hit => hit.scheduled_block[0] === stBlock.program_position);
+      assert.equal(hits.length, 1);
+      assert.deepEqual(hits[0].scheduled_sheet, st.execution_key);
+      assert.equal(hits[0].effective_address, 'D102');
+    });
 
   const analog = { ...answer, id: 'fan.frequency', address: 'D121', type: 'int' };
   const mixedSignals = [

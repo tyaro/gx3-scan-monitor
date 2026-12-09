@@ -607,6 +607,13 @@
       : operand + bit;
   }
 
+  function scheduledDrawing(block, key) {
+    if (!key) return null;
+    const matches = block?.sheets?.filter(item => !item.read_error &&
+      item.execution_key?.[0] === key[0] && item.execution_key?.[1] === key[1]);
+    return matches?.length === 1 ? matches[0] : null;
+  }
+
   async function command(action, values, traceFc, traceAddresses) {
     if (locked) return;
     const before = revision;
@@ -1095,6 +1102,7 @@
                 {@const row = event.ld_row}
                 {@const drawings = row && traceLadderSheets.get(row[0])}
                 {@const direct = drawings?.length === 1 ? drawings[0] : null}
+                {@const scheduled = scheduledDrawing(block, event.scheduled_sheet)}
                 <tr>
                   <td>{addressAccess[event.access]}</td>
                   <td>{traceOperand(event)}</td>
@@ -1113,6 +1121,9 @@
                       <button class="trace-sheet-link" title={direct.title + ' の記録段へ'}
                         aria-label={direct.title + ' の記録段へ'}
                         onclick={() => openAddressSource(direct, row)}>記録段へ</button>
+                    {:else if scheduled}
+                      <button class="trace-sheet-link" title={scheduled.title} aria-label={scheduled.title + ' を開く'}
+                        onclick={() => openAddressSource(scheduled, null)}>{scheduled.language} {scheduled.position}</button>
                     {:else}
                       {#each block?.sheets ?? [] as item (item.id)}
                         {#if !item.read_error}

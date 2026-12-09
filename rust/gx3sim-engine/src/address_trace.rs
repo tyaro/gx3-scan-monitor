@@ -33,6 +33,8 @@ pub(crate) struct Resolution {
 struct Event {
     scheduled_block: Option<(i64, i64)>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    scheduled_sheet: Option<gx3sim_ir::Key>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ld_row: Option<gx3sim_ir::Key>,
     #[serde(flatten)]
     resolution: Resolution,
@@ -44,6 +46,8 @@ pub struct AddressTrace {
     omitted: usize,
     #[serde(skip)]
     scheduled_block: Option<(i64, i64)>,
+    #[serde(skip)]
+    scheduled_sheet: Option<gx3sim_ir::Key>,
     #[serde(skip)]
     ld_row: Option<gx3sim_ir::Key>,
 }
@@ -66,10 +70,11 @@ pub(crate) fn collect<T>(run: impl FnOnce() -> T) -> (T, AddressTrace) {
     (result, trace)
 }
 
-pub(crate) fn enter_block(block: (i64, i64)) {
+pub(crate) fn enter_block(block: (i64, i64), sheet: Option<&gx3sim_ir::Key>) {
     ACTIVE.with_borrow_mut(|active| {
         if let Some(trace) = active {
             trace.scheduled_block = Some(block);
+            trace.scheduled_sheet = sheet.cloned();
         }
     });
 }
@@ -104,6 +109,7 @@ pub(crate) fn record(resolution: impl FnOnce() -> Resolution) {
             if trace.events.len() < LIMIT {
                 trace.events.push(Event {
                     scheduled_block: trace.scheduled_block,
+                    scheduled_sheet: trace.scheduled_sheet.clone(),
                     ld_row: trace.ld_row.clone(),
                     resolution: resolution(),
                 });
