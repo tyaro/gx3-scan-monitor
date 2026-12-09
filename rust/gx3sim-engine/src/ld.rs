@@ -1970,6 +1970,7 @@ impl Row {
         mem: &mut Memory,
         edges: &mut [bool],
     ) -> Result<RowFlow<'a>> {
+        let _address_row = crate::address_trace::enter_ld_row(&self.key);
         let mut flow = RowFlow::Next;
         for step in &self.steps {
             if step.clear_edge {
@@ -2011,6 +2012,7 @@ impl Row {
         if state.next == 0 && mem.service.as_ref().is_some_and(|image| image.halted) {
             return Err("cpu_stopped: PABORT".into());
         }
+        let _address_row = crate::address_trace::enter_ld_row(&self.key);
         let rail = &mut state.rail;
         let trace_function = state.trace_function;
         let mut flow = RowFlow::Next;
