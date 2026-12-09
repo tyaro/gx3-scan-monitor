@@ -18,6 +18,8 @@ pub(crate) struct Resolution {
     pub kind: &'static str,
     pub operand: Option<String>,
     pub effective_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub mil_type: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_register: Option<u32>,

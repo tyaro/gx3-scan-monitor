@@ -1721,16 +1721,21 @@ impl Memory {
                 register,
                 word,
             } => {
-                let value = self.read_words("Z", *register, false)?.number()? as i16;
-                (
-                    Self::indexed_at(base, value, *word, arg.code)?,
-                    "indexed_device",
-                    Some(*register),
-                    Some(value),
-                )
+                let index = self
+                    .read_words("Z", *register, false)
+                    .and_then(|value| value.number().map(|number| number as i16));
+                let mut index_value = None;
+                let target = index.and_then(|value| {
+                    index_value = Some(value);
+                    Self::indexed_at(base, value, *word, arg.code)
+                });
+                (target, "indexed_device", Some(*register), index_value)
             }
             Place::Indirect(pointer, offset) => (
-                self.indirect_arg(pointer, *offset, arg.code)?, "pointer", None, None,
+                self.indirect_arg(pointer, *offset, arg.code),
+                "pointer",
+                None,
+                None,
             ),
             _ => return Ok(arg.clone()),
         };
@@ -1743,17 +1748,22 @@ impl Memory {
                 access,
                 kind,
                 operand,
-                effective_address: target.trace_target().map(|name| match bit {
-                    Some(bit) => format!("{name}.{bit:X}"),
-                    None => name,
-                }),
+                effective_address: target
+                    .as_ref()
+                    .ok()
+                    .and_then(Arg::trace_target)
+                    .map(|name| match bit {
+                        Some(bit) => format!("{name}.{bit:X}"),
+                        None => name,
+                    }),
+                error: target.as_ref().err().cloned(),
                 mil_type: if bit.is_some() { "Abl" } else { arg.code.name() },
                 index_register,
                 index_value,
                 word_bit: bit,
             }
         });
-        Ok(target)
+        target
     }
 
     pub fn resolve_word_address(&self, arg: &Arg) -> Result<Arg> {
@@ -3549,6 +3559,34 @@ mod tests {
         memory.write(&scalar, Scalar::Int(2)).unwrap();
         assert_eq!(memory.read(&block.word_at(0).unwrap()), Ok(Scalar::Int(2)));
         assert_eq!(memory.read(&block.word_at(1).unwrap()), Ok(Scalar::Int(0)));
+    }
+
+    #[test]
+    fn address_trace_records_an_unset_pointer_and_its_later_resolution() {
+        let pointer = Arg::parse("R10", "A32", true).unwrap();
+        let indirect = Arg {
+            place: Place::Indirect(Box::new(pointer.clone()), 2),
+            code: Code::Word,
+        };
+        let mut memory = Memory::default();
+        let (result, trace) = crate::address_trace::collect(|| memory.read(&indirect));
+        assert_eq!(result.unwrap_err(), "pointer_not_address");
+        let trace = serde_json::to_value(trace).unwrap();
+        let event = &trace["events"][0];
+        assert_eq!(event["kind"], "pointer");
+        assert_eq!(event["operand"], "@R10+2");
+        assert!(event["effective_address"].is_null());
+        assert_eq!(event["error"], "pointer_not_address");
+
+        memory
+            .store_address(&pointer, Address { base: "D100".into(), offset: 4 })
+            .unwrap();
+        let (result, trace) = crate::address_trace::collect(|| memory.read(&indirect));
+        assert_eq!(result.unwrap(), Scalar::Int(0));
+        let trace = serde_json::to_value(trace).unwrap();
+        let event = &trace["events"][0];
+        assert_eq!(event["effective_address"], "D106");
+        assert!(event.get("error").is_none());
     }
 
     #[test]

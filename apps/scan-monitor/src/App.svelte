@@ -1049,7 +1049,7 @@
       onclick={() => command('step', undefined, undefined, true)}>実効番地を記録して1回送り</button>
     {#if run?.address_trace && !historyPick}
       {@const trace = run.address_trace}
-      <p>END {run.end} · {trace.events.length} 件{trace.omitted ? `（ほか ${trace.omitted} 件は記録上限を超過）` : ''}</p>
+      <p>{run.state === 'failed' ? '確定前に停止したスキャン' : 'END ' + run.end} · {trace.events.length} 件{trace.omitted ? `（ほか ${trace.omitted} 件は記録上限を超過）` : ''}</p>
       {#if trace.events.length}
         <!-- svelte-ignore a11y_no_noninteractive_tabindex (記録一覧をキーボードでスクロールするため) -->
         <div class="address-trace-scroll" tabindex="0" role="region" aria-label="実効番地の記録">
@@ -1060,8 +1060,8 @@
                 <tr>
                   <td>{addressAccess[event.access]}</td>
                   <td>{traceOperand(event)}</td>
-                  <td>{event.effective_address ?? '未解決'}</td>
-                  <td>{event.index_register != null ? 'Z' + event.index_register + ' = ' + event.index_value : '—'}</td>
+                  <td>{event.effective_address ?? '未解決'}{event.error ? '（' + event.error + '）' : ''}</td>
+                  <td>{event.index_register != null ? 'Z' + event.index_register + ' = ' + (event.index_value ?? '—') : '—'}</td>
                 </tr>
               {/each}
             </tbody>
