@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -17,8 +17,8 @@ const simple = 'samples/contact-coil.gx3';
 const mixed = 'samples/st-diagrams/permit/converted.gx3';
 const companion = 'samples/st-diagrams/companion.gx3';
 
-async function check(project, signals, exitCode = 0, tree) {
-  await writeFile(definition, JSON.stringify({ version: 1, signals }));
+async function check(project, signals, exitCode = 0, tree, trial) {
+  await writeFile(definition, JSON.stringify({ version: 1, signals, trial }));
   const args = ['--check-external-if', project, definition];
   if (tree) args.push(tree);
   const result = spawnSync(resolve(host), args, { encoding: 'utf8', timeout: 30000 });
@@ -137,6 +137,50 @@ async function fbdTraceFixture() {
   const zip = join(directory, 'fbd-trace.zip');
   execFileSync('tar', ['-a', '-cf', zip, '-C', staging, ...members]);
   const project = join(directory, 'fbd-trace.gx3');
+  await copyFile(zip, project);
+  return project;
+}
+
+
+async function stTraceFixture(name, sourceIndex = 2) {
+  const staging = await mkdtemp(join(directory, 'st-trace-'));
+  const members = execFileSync('tar', ['-tf', resolve(mixed)], { encoding: 'utf8' }).trim().split(/\r?\n/);
+  execFileSync('tar', ['-xf', resolve(mixed), '-C', staging]);
+  const sourceMember = members.find(name => /_STDB\.db$/i.test(name));
+  assert.ok(sourceMember);
+  const milMember = members.find(name =>
+    name.toLowerCase() === sourceMember.toLowerCase().replace('_stdb.db', '_mildb.db'));
+  assert.ok(milMember);
+
+  const source = new DatabaseSync(join(staging, sourceMember));
+  try {
+    const { id, data } = source.prepare('SELECT id, data FROM StBlocks').get();
+    const edited = data.replace('D100 + D101', 'D100Z' + sourceIndex + ' + D101')
+      .replace('D111 :=', 'D50Z2 :=');
+    assert.notEqual(edited, data);
+    assert.equal(source.prepare('UPDATE StBlocks SET data = ? WHERE id = ?').run(edited, id).changes, 1);
+
+    const mil = new DatabaseSync(join(staging, milMember));
+    try {
+      const { data } = mil.prepare('SELECT data FROM MIL WHERE id = ?').get(id);
+      const d100 = 'd{s=#:a=100:vt=nn}';
+      const first = data.indexOf(d100);
+      const second = data.indexOf(d100, first + d100.length);
+      assert.ok(first >= 0 && second > first);
+      const index = device => 'M{b=' + device + ':m=d{s=Zs:a=2:vt=nn}}';
+      const edited = (data.slice(0, second) + index(d100) + data.slice(second + d100.length))
+        .replace('d{s=#:a=111:vt=nn}', index('d{s=#:a=50:vt=nn}'));
+      assert.equal(mil.prepare('UPDATE MIL SET data = ? WHERE id = ?').run(edited, id).changes, 1);
+    } finally {
+      mil.close();
+    }
+  } finally {
+    source.close();
+  }
+
+  const zip = join(directory, name + '.zip');
+  execFileSync('tar', ['-a', '-cf', zip, '-C', staging, ...members]);
+  const project = join(directory, name + '.gx3');
   await copyFile(zip, project);
   return project;
 }
@@ -262,6 +306,9 @@ try {
   assert.equal(ready.findings[0].uses[0].access, 'read');
   assert.equal(ready.findings[1].uses[0].access, 'write');
   assert.equal(status(ready, 'maintenance'), 'maintenance');
+  const directOnly = await check(simple, signals, 0, undefined, { scans: 1, scan_ms: 10 });
+  assert.deepEqual(directOnly.read_only_tags, ready.read_only_tags);
+  assert.equal(directOnly.findings[1].runtime.status, 'not_observed');
 
   const invalid = await check(simple, [
     answer, { ...answer, id: 'orphan', address: 'M90' },
@@ -341,32 +388,105 @@ try {
       assert.notDeepEqual(block.sheets[0].execution_key, event.scheduled_sheet);
       assert.deepEqual(block.sheets[1].execution_key, event.scheduled_sheet);
 
-      const stBlock = project.blocks.find(item => item.sheets?.some(sheet => sheet.language === 'ST'));
-      assert.ok(stBlock);
-      const st = stBlock.sheets.find(sheet => sheet.language === 'ST');
-      const original = await (await get('/api/v1/projects/' + run.project_id +
-        '/sheets/' + encodeURIComponent(st.id))).json();
-      assert.equal(original.execution.language, 'ST');
-      assert.deepEqual(st.execution_key, original.execution.key);
-
-      // Exercise the ST executor with an indexed operand in IR. The archive
-      // reader does not yet accept that syntax directly in ST source.
-      const irPath = join(directory, 'st-trace.json');
-      execFileSync(resolve(host), [mixedTrace, '--tree-from', companion, '--scans', '1',
-        '--set', 'Z2=2', '--export-ir', irPath], { timeout: 30000 });
-      const ir = JSON.parse(await readFile(irPath, 'utf8'));
-      const stIr = ir.st.find(sheet => JSON.stringify(sheet.key) === JSON.stringify(st.execution_key));
-      const device = stIr.body.devices.find(([, , operand]) => operand === 'D100');
-      assert.ok(device);
-      device[2] = 'M{b=d{s=D:a=100:vt=nn}:m=d{s=Zs:a=2:vt=nn}}';
-      await writeFile(irPath, JSON.stringify(ir));
-      const stResult = JSON.parse(execFileSync(resolve(host), [irPath, '--trace-addresses'],
-        { encoding: 'utf8', timeout: 30000 }));
-      const hits = stResult.trace.events.filter(hit => hit.scheduled_block[0] === stBlock.program_position);
-      assert.equal(hits.length, 1);
-      assert.deepEqual(hits[0].scheduled_sheet, st.execution_key);
-      assert.equal(hits[0].effective_address, 'D102');
     });
+
+
+  const stTrace = await stTraceFixture('st-indexed');
+  await withTraceMonitor(stTrace, [
+    '--tree-from', companion, '--set', 'D99=11', '--set', 'D100=20',
+    '--set', 'D102=30', '--set', 'D101=10',
+    '--watch', 'D49', '--watch', 'D50', '--watch', 'D52',
+    '--set', 'Z2=-1', '--set-at', '0.01:Z2=0', '--set-at', '0.02:Z2=2', '--set-at', '0.03:Z2=-51',
+  ], async ({ get, run, command }) => {
+    const project = await (await get('/api/v1/projects/current')).json();
+    const stBlock = project.blocks.find(item => item.sheets?.some(sheet => sheet.language === 'ST'));
+    assert.ok(stBlock);
+    const sheet = stBlock.sheets.find(sheet => sheet.language === 'ST');
+    const source = await (await get('/api/v1/projects/' + run.project_id +
+      '/sheets/' + encodeURIComponent(sheet.id))).json();
+    assert.equal(source.execution.language, 'ST');
+    assert.deepEqual(sheet.execution_key, source.execution.key);
+    assert.match(source.text, /D100Z2/);
+    assert.match(source.text, /D50Z2/);
+
+    for (const [index, read, write, value] of [[-1, 'D99', 'D49', 22], [0, 'D100', 'D50', 31], [2, 'D102', 'D52', 41]]) {
+      const response = await command(run, 'step', { trace_addresses: true });
+      assert.equal(response.status, 200);
+      run = await response.json();
+      assert.deepEqual(run.address_trace.events.map(event =>
+        [event.access, event.effective_address, event.index_value, event.scheduled_sheet]), [
+        ['read', read, index, sheet.execution_key], ['write', write, index, sheet.execution_key],
+      ]);
+      assert.equal(run.frame.points.find(point => point.name === write)?.value, value);
+    }
+
+    const response = await command(run, 'step', { trace_addresses: true });
+    assert.equal(response.status, 409);
+    const failed = await response.json();
+    assert.match(failed.error, /device_out_of_range/);
+    assert.deepEqual(failed.run.frame, run.frame);
+    assert.deepEqual(failed.run.address_trace.events.map(event =>
+      [event.access, event.effective_address, event.index_value, event.error ?? null]), [
+      ['read', 'D49', -51, null], ['write', null, -51, 'device_out_of_range'],
+    ]);
+  });
+
+  const failedRead = spawnSync(resolve(host), [
+    stTrace, '--tree-from', companion, '--operation-error', 'stop',
+    '--trace-addresses', '--scans', '1', '--set', 'Z2=-101',
+  ], { encoding: 'utf8', timeout: 30000 });
+  assert.ifError(failedRead.error);
+  assert.equal(failedRead.status, 1, failedRead.stderr);
+  const [invalidRead] = JSON.parse(failedRead.stdout).trace.events;
+  assert.equal(invalidRead.access, 'read');
+  assert.equal(invalidRead.effective_address, null);
+  assert.equal(invalidRead.error, 'device_out_of_range');
+
+  const mismatch = await stTraceFixture('st-wrong-index', 3);
+  const rejected = spawnSync(resolve(host), [mismatch, '--tree-from', companion, '--scans', '1'],
+    { encoding: 'utf8', timeout: 30000 });
+  assert.ifError(rejected.error);
+  assert.equal(rejected.status, 1, rejected.stderr);
+  assert.match(rejected.stderr, /STデバイス D100Z3 とMIL .* が不一致/);
+
+
+  const trialSignals = [
+    { ...input, id: 'indexed.input', address: 'D99', type: 'int' },
+    { ...answer, id: 'indexed.output', address: 'D49', type: 'int' },
+    { ...input, id: 'indexed.reversed', address: 'D50', type: 'int' },
+    { ...answer, id: 'indexed.wrong_type', address: 'D52', type: 'real' },
+    { ...answer, id: 'indexed.unseen', address: 'D220', type: 'int' },
+    { ...input, id: 'indexed.attempted', address: 'D49', type: 'int' },
+    { ...answer, id: 'indexed.out_of_range', address: 'D4294967295', type: 'real' },
+  ];
+  const trial = { scans: 3, scan_ms: 10, inputs: ['Z2=-1'],
+    timed_inputs: ['0.01:Z2=0', '0.02:Z2=2'] };
+  const staticTrial = await check(stTrace, trialSignals, 1, companion);
+  const observed = await check(stTrace, trialSignals, 1, companion, trial);
+  assert.equal(observed.runtime.status, 'completed');
+  assert.deepEqual(observed.runtime.settings, trial);
+  assert.deepEqual(observed.runtime.scans.map(scan => [scan.scan, scan.status, scan.events]),
+    [[1, 'completed', 2], [2, 'completed', 2], [3, 'completed', 2]]);
+  assert.deepEqual(observed.findings.map(({ runtime }) => runtime.status),
+    ['observed', 'observed', 'observed_mismatch', 'observed_mismatch', 'not_observed',
+      'observed_mismatch', 'not_applicable']);
+  assert.equal(status(observed, 'indexed.out_of_range'), 'invalid_range');
+  assert.deepEqual(observed.findings[1].runtime.uses, [{
+    address: 'D49', start: 49, end: 49, word_bit: null, mil_type: 'A16s',
+    access: 'write', count: 1, first_scan: 1, last_scan: 1,
+  }]);
+  const { runtime, findings, ...staticPart } = observed;
+  assert.deepEqual({ ...staticPart, findings: findings.map(({ runtime, ...finding }) => finding) }, staticTrial);
+  assert.equal(observed.read_only_tags, null);
+
+  const stoppedTrial = { scans: 3, scan_ms: 10, inputs: ['Z2=2'], timed_inputs: ['0.01:Z2=-51'] };
+  const stopped = await check(stTrace, trialSignals, 1, companion, stoppedTrial);
+  assert.equal(stopped.runtime.status, 'stopped');
+  assert.deepEqual(stopped.runtime.scans.map(scan => scan.status), ['completed', 'stopped']);
+  assert.equal(stopped.findings[5].runtime.status, 'inconclusive');
+  assert.deepEqual(stopped.findings[5].runtime.uses, []);
+  assert.equal(stopped.runtime.stopped_trace.events[0].effective_address, 'D49');
+  assert.equal(stopped.runtime.stopped_trace.events.at(-1).error, 'device_out_of_range');
 
   const analog = { ...answer, id: 'fan.frequency', address: 'D121', type: 'int' };
   const mixedSignals = [
@@ -408,11 +528,14 @@ try {
     copyFile(simple, join(inputs, 'simple.gx3')),
     copyFile(addressed, join(inputs, 'addressing.gx3')),
     copyFile(mixed, join(inputs, 'mixed.gx3')),
+    copyFile(stTrace, join(inputs, 'st-indexed.gx3')),
     copyFile(companion, join(inputs, 'tree.gx3')),
     writeFile(join(inputs, 'ready.json'), JSON.stringify({ version: 1, signals })),
     writeFile(join(inputs, 'addressing.json'), JSON.stringify({ version: 1, signals: indexedSignals })),
     writeFile(join(inputs, 'mixed-ready.json'), JSON.stringify({ version: 1, signals: mixedSignals })),
     writeFile(join(inputs, 'pending.json'), JSON.stringify({ version: 1, signals: pendingSignals })),
+    writeFile(join(inputs, 'trial.json'), JSON.stringify({ version: 1, signals: trialSignals, trial })),
+    writeFile(join(inputs, 'stopped.json'), JSON.stringify({ version: 1, signals: trialSignals, trial: stoppedTrial })),
   ]);
   server = spawn(resolve(host), ['--st-fb', 'rest', directory, '0'], { stdio: ['ignore', 'ignore', 'pipe'] });
   const port = await new Promise((ready, reject) => {
@@ -440,8 +563,10 @@ try {
     { standard: 'addressing.gx3', definition: 'addressing.json' },
     { standard: 'mixed.gx3', definition: 'mixed-ready.json', compressed: 'tree.gx3' },
     { standard: 'mixed.gx3', definition: 'pending.json', compressed: 'tree.gx3' },
+    { standard: 'st-indexed.gx3', definition: 'trial.json', compressed: 'tree.gx3' },
+    { standard: 'st-indexed.gx3', definition: 'stopped.json', compressed: 'tree.gx3' },
   ];
-  const expected = [ready, indexed, mixedReady, pending];
+  const expected = [ready, indexed, mixedReady, pending, observed, stopped];
   for (const [index, request] of requests.entries()) {
     const reply = await fetch(`http://127.0.0.1:${port}/api/v1/scada/validate-external-if`, {
       method: 'POST',

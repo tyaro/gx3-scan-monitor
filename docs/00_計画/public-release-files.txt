@@ -236,6 +236,7 @@ rust/gx3sim/src/main.rs
 rust/gx3sim/src/external_if.rs
 rust/gx3sim/src/external_if/addressing.rs
 rust/gx3sim/src/external_if/fb_ports.rs
+rust/gx3sim/src/external_if/runtime.rs
 rust/gx3sim/src/monitor.rs
 rust/gx3sim/src/monitor/checkpoint.rs
 rust/gx3sim/src/monitor/circuits.rs

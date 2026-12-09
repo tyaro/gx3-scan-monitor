@@ -181,7 +181,7 @@ impl Span<'_> {
             if saved.starts_with("A{") {
                 return self.array_element(saved, code, bindings);
             }
-            if saved.starts_with("M{") {
+            if saved.starts_with("M{b=l{id=") {
                 return self.word_bit(saved, code, bindings);
             }
             if saved.starts_with("I{") {
@@ -211,8 +211,17 @@ impl Span<'_> {
             .split_once(':')
             .map_or((self.raw, None), |(base, suffix)| (base, Some(suffix)));
         let name = base.to_ascii_uppercase();
-        let device = crate::device::parse(&name)
-            .ok_or_else(|| format!("STの直接デバイスが未対応 {}", self.raw))?;
+        let (device, index) = if let Some(device) = crate::device::parse(&name) {
+            (device, None)
+        } else {
+            let indexed = name.rsplit_once('Z').and_then(|(base, index)| {
+                if index.is_empty() || !index.bytes().all(|digit| digit.is_ascii_digit()) {
+                    return None;
+                }
+                Some((crate::device::parse(base)?, Some(index.parse::<u32>().ok()?)))
+            });
+            indexed.ok_or_else(|| format!("STの直接デバイスが未対応 {}", self.raw))?
+        };
         let area = device.area;
         let bit = device.bit;
         let address = device.address;
@@ -220,7 +229,7 @@ impl Span<'_> {
             (None, "Abl") if bit => "nn",
             (None, "A16" | "A16s" | "A16u") if !bit => "nn",
             (Some("E"), "Ar32") if matches!(area, "D" | "W") => "r",
-            (Some("ED"), "Ar64") if matches!(area, "D" | "W") => "lr",
+            (Some("ED"), "Ar64") if index.is_none() && matches!(area, "D" | "W") => "lr",
             (Some("D"), "A32s" | "A32") if matches!(area, "D" | "W") => "d",
             (Some("U"), "A16") if matches!(area, "D" | "W") => "u",
             (Some("UD"), "A32") if matches!(area, "D" | "W") => "ud",
@@ -228,14 +237,23 @@ impl Span<'_> {
         };
         let canonical = device.name();
         let raw = format!("d{{s={area}:a={address}:vt={view}}}");
-        if saved != raw && !(view == "nn" && saved == canonical) {
+        let expected = if let Some(index) = index {
+            format!("M{{b={raw}:m=d{{s=Zs:a={index}:vt=nn}}}}")
+        } else {
+            raw
+        };
+        if saved != expected && !(index.is_none() && view == "nn" && saved == canonical) {
             return Err(format!("STデバイス {} とMIL {saved} が不一致", self.raw));
         }
-        let bound_operand = if suffix.is_some() { raw } else { canonical };
+        let bound_operand = if index.is_some() || suffix.is_some() {
+            expected
+        } else {
+            canonical
+        };
         bindings
             .devices
             .insert((self.start, self.start + base.len(), bound_operand.clone()));
-        if let Some(refs) = &mut bindings.monitor {
+        if let Some(refs) = bindings.monitor.as_mut().filter(|_| index.is_none()) {
             let watch = match (view, code) {
                 ("nn", "Abl") => Some(("", "bool")),
                 ("nn" | "u", "A16" | "A16u") => Some(("", "u16")),

@@ -2,7 +2,7 @@
 //! Each instruction is prepared once from the saved signature and model version.
 mod address_cells;
 mod address_trace;
-pub use address_trace::AddressTrace;
+pub use address_trace::{Access as AddressAccess, AddressTrace, Resolution as AddressResolution};
 pub mod audit;
 mod checkpoint;
 mod clock;
