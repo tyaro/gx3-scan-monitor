@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 
 const [host] = process.argv.slice(2);
@@ -57,6 +60,69 @@ async function addressingFixture(name = 'addressing', indexedOutput = false) {
   const project = join(directory, `${name}.gx3`);
   await copyFile(zip, project);
   return project;
+}
+
+async function checkMonitorTrace(project, expected) {
+  const child = spawn(resolve(host), [
+    '--monitor', project, '--scan-ms', '10', '--set', 'Z2=-1', '--set-at', '0.01:Z2=2',
+  ], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
+  const exited = once(child, 'close');
+  const lines = createInterface({ input: child.stdout });
+  const startup = (async () => {
+    for await (const line of lines) {
+      const match = /^SCAN-monitor (http:\/\/127\.0\.0\.1:\d+)$/.exec(line);
+      if (match) return match[1];
+    }
+    throw new Error('SCAN-MONITOR exited before startup');
+  })();
+  try {
+    const origin = await Promise.race([startup, delay(20_000, undefined, { ref: false }).then(() => {
+      throw new Error('SCAN-MONITOR startup timed out');
+    })]);
+    const runPath = '/api/v1/runs/1';
+    const post = (path, body) => fetch(origin + path, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(5000),
+    });
+    let run;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      run = await (await fetch(origin + runPath, { signal: AbortSignal.timeout(5000) })).json();
+      if (run.state === 'paused' || run.diagnostic) break;
+      await delay(100);
+    }
+    assert.equal(run.state, 'paused', run.diagnostic);
+    const command = (action, options) => post(runPath + '/commands', {
+      generation: run.generation, expected_cursor: run.cursor, op_id: randomUUID(), action, ...options,
+    });
+    for (const [action, options] of [['run', {}], ['step', { trace_fc: '0' }]]) {
+      const rejected = await command(action, { trace_addresses: true, ...options });
+      assert.equal(rejected.ok, false);
+      assert.match(await rejected.text(), /実効番地の記録は単独で1回送り/);
+    }
+    for (const [end, trace] of expected.entries()) {
+      const response = await command('step', { trace_addresses: true });
+      assert.equal(response.status, 200);
+      run = await response.json();
+      assert.equal(run.state, 'paused');
+      assert.equal(run.end, end);
+      assert.equal(run.frame.virtual_time_ns, end * 10_000_000);
+      assert.deepEqual(run.address_trace, trace);
+    }
+    const ordinary = await command('step');
+    assert.equal(ordinary.status, 200);
+    run = await ordinary.json();
+    assert.equal(run.end, expected.length);
+    assert.equal(Object.hasOwn(run, 'address_trace'), false);
+    assert.equal((await post('/api/v1/shutdown', {})).status, 204);
+    const [code] = await exited;
+    assert.equal(code, 0);
+  } finally {
+    lines.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  }
 }
 
 let server;
@@ -119,6 +185,8 @@ try {
     [['read', 2, -1, 'D99.A'], ['write', 2, -1, 'D199.3']],
     [['read', 2, 2, 'D102.A'], ['write', 2, 2, 'D202.3']],
   ]);
+
+  await checkMonitorTrace(tracedProject, traces.map(({ trace }) => trace));
 
   const analog = { ...answer, id: 'fan.frequency', address: 'D121', type: 'int' };
   const mixedSignals = [

@@ -158,6 +158,8 @@ pub(crate) struct View {
     frame: Option<Arc<Frame>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fc_trace: Option<Arc<gx3sim_engine::fc_trace::Trace>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address_trace: Option<Arc<gx3sim_engine::AddressTrace>>,
     manual_inputs: Vec<String>,
     manual_input_types: BTreeMap<String, &'static str>,
     pending_inputs: Vec<Input>,
@@ -180,6 +182,7 @@ impl View {
             latest_operation_warning: None,
             frame: None,
             fc_trace: None,
+            address_trace: None,
             manual_inputs: vec![],
             manual_input_types: BTreeMap::new(),
             pending_inputs: vec![],
@@ -256,6 +259,8 @@ pub(crate) struct Command {
     inputs: Vec<Input>,
     #[serde(default)]
     trace_fc: Option<String>,
+    #[serde(default)]
+    trace_addresses: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -580,6 +585,9 @@ impl Session {
         if request.action != Action::Reserve && !request.inputs.is_empty() {
             return Err("入力は予約操作に指定してください".into());
         }
+        if request.trace_addresses && (request.action != Action::Step || request.trace_fc.is_some()) {
+            return Err("実効番地の記録は単独で1回送りを指定してください".into());
+        }
         if request.trace_fc.as_ref().is_some_and(|id| {
             request.action != Action::Step
                 || !(id.len() <= 20 && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
@@ -606,7 +614,9 @@ impl Session {
             (Action::Pause, "running") => self.view.state = "paused",
             (Action::Pause, "paused") => (),
             (Action::Run, "paused") => self.view.state = "running",
-            (Action::Step, "paused") => self.advance(request.trace_fc.as_deref())?,
+            (Action::Step, "paused") => {
+                self.advance(request.trace_fc.as_deref(), request.trace_addresses)?
+            }
             (Action::Restart, "paused") | (Action::Reset, "paused" | "failed") => {
                 let runner = if request.action == Action::Restart {
                     self.runner.restart(&self.doc)?
@@ -709,14 +719,14 @@ impl Session {
     }
 
     fn step(&mut self) -> Result<(), String> {
-        self.advance(None)
+        self.advance(None, false)
     }
 
     fn has_analog_equipment(&self) -> bool {
         self.valve.is_some() || self.fan.as_ref().is_some_and(Fan::has_analog)
     }
 
-    fn advance(&mut self, trace_fc: Option<&str>) -> Result<(), String> {
+    fn advance(&mut self, trace_fc: Option<&str>, trace_addresses: bool) -> Result<(), String> {
         let next = self
             .view
             .cursor
@@ -754,23 +764,30 @@ impl Session {
         self.reserved.clear();
         self.view.pending_inputs.clear();
         self.view.fc_trace = None;
+        self.view.address_trace = None;
         let observed = match trace_fc {
             Some(pou) => self
                 .runner
                 .scan_with_fc_trace_and_field_inputs(&inputs, &module_inputs, &self.ranges, pou)
-                .map(|(end, values, trace)| (end, values, Some(trace))),
+                .map(|(end, values, trace)| (end, values, Some(trace), None)),
+            None if trace_addresses => self
+                .runner
+                .scan_with_address_trace_and_field_inputs(&inputs, &module_inputs, &self.ranges)
+                .map(|(end, values, trace)| (end, values, None, Some(trace))),
             None => self
                 .runner
                 .scan_observed_with_field_inputs(&inputs, &module_inputs, &self.ranges)
-                .map(|(end, values)| (end, values, None)),
+                .map(|(end, values)| (end, values, None, None)),
         };
-        let (end, values, digest, trace) = match observed.and_then(|(end, values, trace)| {
-            let digest = self
-                .end_digests
-                .then(|| self.runner.end_digest())
-                .transpose()?;
-            Ok((end, values, digest, trace))
-        }) {
+        let (end, values, digest, fc_trace, address_trace) = match observed.and_then(
+            |(end, values, fc_trace, address_trace)| {
+                let digest = self
+                    .end_digests
+                    .then(|| self.runner.end_digest())
+                    .transpose()?;
+                Ok((end, values, digest, fc_trace, address_trace))
+            },
+        ) {
             Ok(result) => result,
             Err(error) => {
                 self.view.state = "failed";
@@ -791,7 +808,8 @@ impl Session {
             digest,
             self.view.fan_faults,
         );
-        self.view.fc_trace = trace.map(Arc::new);
+        self.view.fc_trace = fc_trace.map(Arc::new);
+        self.view.address_trace = address_trace.map(Arc::new);
         if end.operation_warnings.count != 0 {
             self.view.latest_operation_warning = Some(WarningAtEnd {
                 end: end.scan,
@@ -812,6 +830,7 @@ impl Session {
         fan_faults: Faults,
     ) {
         self.view.fc_trace = None;
+        self.view.address_trace = None;
         self.history.push(next, end, virtual_time_ns, &values);
         self.view.end = Some(end);
         self.view.cursor = Some(next);
@@ -1021,6 +1040,7 @@ mod checkpoint_tests {
                 action: Action::Reserve,
                 inputs: vec![input("M0", json!(on))],
                 trace_fc: None,
+                trace_addresses: false,
             }).unwrap();
         };
 
@@ -1066,6 +1086,7 @@ mod checkpoint_tests {
                 action: Action::Reserve,
                 inputs: vec![input("X0", json!(on))],
                 trace_fc: None,
+                trace_addresses: false,
             }).unwrap();
         };
         live.step().unwrap();
@@ -1109,6 +1130,7 @@ mod checkpoint_tests {
                     action,
                     inputs,
                     trace_fc: None,
+                    trace_addresses: false,
                 })
                 .unwrap();
         };
@@ -1165,6 +1187,7 @@ mod checkpoint_tests {
                     action,
                     inputs,
                     trace_fc: None,
+                    trace_addresses: false,
                 })
                 .unwrap();
         };
