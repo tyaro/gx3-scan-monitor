@@ -4,6 +4,7 @@ use gx3sim_engine::scan_boundary::{DeviceWrite, ModuleWordWrite, ScanRunner};
 use gx3sim_ir::TrialIr;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 mod module_analog;
@@ -21,7 +22,20 @@ pub(super) struct Definition {
     pub analog: Option<AnalogDefinition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub module_analog: Option<ModuleDefinition>,
+    /// Further bit answers returned automatically from PLC outputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<AnswerDefinition>,
 }
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AnswerDefinition {
+    pub command: String,
+    pub feedback: String,
+    pub delay_ms: u64,
+}
+
+const ANSWER_LIMIT: usize = 32;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -71,12 +85,42 @@ impl AnalogDefinition {
     }
 }
 
-#[derive(Clone, Copy, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AnswerFault {
+    StuckOff,
+    StuckOn,
+}
+
+/// Injected faults. The primary answer keeps its flat flags; further answers
+/// are keyed by their feedback address.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(super) struct Faults {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub fan_stuck_off: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fan_stuck_on: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub fan_analog_frozen: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub fan_answer_faults: BTreeMap<String, AnswerFault>,
+}
+
+impl Faults {
+    pub fn primary(&self) -> Option<AnswerFault> {
+        if self.fan_stuck_off {
+            Some(AnswerFault::StuckOff)
+        } else if self.fan_stuck_on {
+            Some(AnswerFault::StuckOn)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_primary(&mut self, fault: Option<AnswerFault>) {
+        self.fan_stuck_off = fault == Some(AnswerFault::StuckOff);
+        self.fan_stuck_on = fault == Some(AnswerFault::StuckOn);
+    }
 }
 
 impl Definition {
@@ -99,12 +143,38 @@ impl Definition {
         if feedback.range.area != "X" {
             return Err("運転アンサーの書込先にはXのビット番地を指定してください".into());
         }
-        definition.feedback = feedback.name;
+        definition.feedback = feedback.name.clone();
         if let Some(running) = &mut definition.running {
             *running = Self::plc_output(running)?.name;
         }
-        if definition.running.as_ref() == Some(&definition.command) {
-            return Err("運転指令とPLC取込値には異なる番地を指定してください".into());
+        if definition.answers.len() > ANSWER_LIMIT {
+            return Err(format!("追加の運転アンサーは{ANSWER_LIMIT}件までです"));
+        }
+        let mut feedbacks = vec![feedback];
+        for answer in &mut definition.answers {
+            if answer.delay_ms > 60_000 {
+                return Err("始動遅れは0〜60000 msで指定してください".into());
+            }
+            answer.command = Self::plc_output(&answer.command)?.name;
+            let point = Point::parse(&answer.feedback)?;
+            if point.range.area != "X" {
+                return Err("運転アンサーの書込先にはXのビット番地を指定してください".into());
+            }
+            if feedbacks.iter().any(|other| other.overlaps(&point)) {
+                return Err(format!(
+                    "運転アンサーの書込先が重複しています: {}",
+                    point.name
+                ));
+            }
+            answer.feedback = point.name.clone();
+            feedbacks.push(point);
+        }
+        if let Some(running) = &definition.running {
+            let commands = std::iter::once(&definition.command)
+                .chain(definition.answers.iter().map(|answer| &answer.command));
+            if commands.into_iter().any(|command| command == running) {
+                return Err("運転指令とPLC取込値には異なる番地を指定してください".into());
+            }
         }
         if let Some(analog) = &mut definition.analog {
             let [command, frequency, current] = analog.points()?;
@@ -135,6 +205,11 @@ impl Definition {
         [self.command.as_str(), self.feedback.as_str()]
             .into_iter()
             .chain(self.running.as_deref())
+            .chain(
+                self.answers
+                    .iter()
+                    .flat_map(|answer| [answer.command.as_str(), answer.feedback.as_str()]),
+            )
             .chain(self.analog.iter().flat_map(AnalogDefinition::names))
             .chain(self.module_analog.iter().flat_map(ModuleDefinition::names))
     }
@@ -183,15 +258,157 @@ mod tests {
         }
         assert!(Definition::parse(&config.replace("D104:E", "D103:E")).is_err());
     }
+
+    const TWO_ANSWERS: &str = r#"{"version":1,"command":"Y70","feedback":"X50","delay_ms":400,
+        "answers":[{"command":"y072","feedback":"x055","delay_ms":200}]}"#;
+
+    /// Steps a fan through 100 ms ENDs and returns the answers of each END.
+    fn run(fan: &mut Fan, faults: &Faults, commands: &[[bool; 2]], from_ns: u64) -> Vec<Vec<bool>> {
+        commands
+            .iter()
+            .enumerate()
+            .map(|(index, commands)| {
+                let time_ns = from_ns + index as u64 * 100_000_000;
+                let previous = time_ns.checked_sub(100_000_000);
+                let response = fan.respond(commands, previous, time_ns, faults);
+                fan.started_at_ns = response.started;
+                response.feedback
+            })
+            .collect()
+    }
+
+    #[test]
+    fn definitions_without_answers_load_unchanged() {
+        let config = r#"{"version":1,"command":"Y0","feedback":"X1","delay_ms":400}"#;
+        let definition = Definition::parse(config).unwrap();
+        assert!(definition.answers.is_empty());
+        assert_eq!(
+            serde_json::to_string(&definition)
+                .unwrap()
+                .contains("answers"),
+            false
+        );
+        assert_eq!(
+            Fan::new(&definition)
+                .unwrap()
+                .feedback_names()
+                .collect::<Vec<_>>(),
+            ["X1"]
+        );
+    }
+
+    #[test]
+    fn further_answers_follow_their_own_command_and_delay() {
+        let definition = Definition::parse(TWO_ANSWERS).unwrap();
+        assert_eq!(
+            definition.watch_names().collect::<Vec<_>>(),
+            ["Y70", "X50", "Y72", "X55"]
+        );
+        let mut fan = Fan::new(&definition).unwrap();
+        assert!(fan.check_input(&Point::parse("X55").unwrap()).is_err());
+        let on = [true, true];
+        let answers = run(
+            &mut fan,
+            &Faults::default(),
+            &[on, on, on, on, on, on, [false, false]],
+            0,
+        );
+        let primary: Vec<_> = answers.iter().map(|a| a[0]).collect();
+        let second: Vec<_> = answers.iter().map(|a| a[1]).collect();
+        // The command counts from the END before the first observed ON.
+        assert_eq!(primary, [false, false, false, false, true, true, false]);
+        assert_eq!(second, [false, false, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn duplicate_or_overlapping_feedback_is_rejected() {
+        for invalid in [
+            TWO_ANSWERS.replace("x055", "X50"),
+            TWO_ANSWERS.replace("x055", "D55"),
+            TWO_ANSWERS.replace("y072", "X72"),
+            TWO_ANSWERS.replace("200", "60001"),
+            TWO_ANSWERS.replace("\"delay_ms\":200", "\"delay_ms\":200,\"extra\":1"),
+            TWO_ANSWERS.replace("\"delay_ms\":400", "\"delay_ms\":400,\"running\":\"Y72\""),
+        ] {
+            assert!(Definition::parse(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn stuck_on_keeps_an_answer_on_after_stop_until_recovered() {
+        let mut fan = Fan::new(&Definition::parse(TWO_ANSWERS).unwrap()).unwrap();
+        let mut faults = Faults::default();
+        let on = [true, true];
+        run(&mut fan, &faults, &[on, on, on, on, on, on], 0);
+        let index = fan.answer_index(Some("x55")).unwrap();
+        assert_eq!(index, 1);
+        fan.set_fault(&mut faults, index, Some(AnswerFault::StuckOn));
+        assert_eq!(
+            serde_json::to_value(&faults).unwrap(),
+            json!({"fan_answer_faults": {"X55": "stuck_on"}})
+        );
+        let off = [false, false];
+        let answers = run(&mut fan, &faults, &[off, off], 600_000_000);
+        assert_eq!(answers, [[false, true], [false, true]]);
+        fan.set_fault(&mut faults, index, None);
+        assert_eq!(faults, Faults::default());
+        assert_eq!(
+            run(&mut fan, &faults, &[off], 800_000_000),
+            [[false, false]]
+        );
+    }
+
+    #[test]
+    fn faults_target_one_answer_and_default_to_the_primary() {
+        let fan = Fan::new(&Definition::parse(TWO_ANSWERS).unwrap()).unwrap();
+        let mut faults = Faults::default();
+        assert!(fan.answer_index(Some("X56")).is_err());
+        fan.set_fault(
+            &mut faults,
+            fan.answer_index(None).unwrap(),
+            Some(AnswerFault::StuckOff),
+        );
+        fan.set_fault(&mut faults, 1, Some(AnswerFault::StuckOff));
+        fan.set_fault(&mut faults, 0, Some(AnswerFault::StuckOn));
+        assert!(faults.fan_stuck_on && !faults.fan_stuck_off);
+        assert_eq!(fan.fault(&faults, 1), Some(AnswerFault::StuckOff));
+        fan.check_faults(&faults).unwrap();
+        // Start jam on the second answer, stop jam on the primary.
+        let response = fan.respond(&[false, true], Some(0), 1_000_000_000, &faults);
+        assert_eq!(response.feedback, [true, false]);
+        assert!(
+            !response.primary_running,
+            "a stuck-on sensor does not start the fan"
+        );
+        let mut unknown = faults.clone();
+        unknown
+            .fan_answer_faults
+            .insert("X50".into(), AnswerFault::StuckOn);
+        assert!(fan.check_faults(&unknown).is_err());
+    }
 }
 
 pub(super) struct Fan {
+    /// The primary answer comes first.
+    answers: Vec<Answer>,
+    /// When each answer's command was first seen ON, in answer order.
+    pub started_at_ns: Vec<Option<u64>>,
+    analog: Option<Analog>,
+    module_analog: Option<ModuleAnalog>,
+}
+
+struct Answer {
     command: Point,
     feedback: Point,
     delay_ns: u64,
-    pub started_at_ns: Option<u64>,
-    analog: Option<Analog>,
-    module_analog: Option<ModuleAnalog>,
+}
+
+/// One END's answer evaluation, before the writes are built.
+struct Response {
+    started: Vec<Option<u64>>,
+    /// Whether the primary fan is really running (drives the analog parts).
+    primary_running: bool,
+    feedback: Vec<bool>,
 }
 
 struct Analog {
@@ -264,11 +481,23 @@ impl Analog {
 
 impl Fan {
     pub fn new(definition: &Definition) -> Result<Self, String> {
-        Ok(Self {
+        let primary = Answer {
             command: Point::parse(&definition.command)?,
             feedback: Point::parse(&definition.feedback)?,
             delay_ns: definition.delay_ms * 1_000_000,
-            started_at_ns: None,
+        };
+        let answers = std::iter::once(Ok(primary))
+            .chain(definition.answers.iter().map(|answer| {
+                Ok(Answer {
+                    command: Point::parse(&answer.command)?,
+                    feedback: Point::parse(&answer.feedback)?,
+                    delay_ns: answer.delay_ms * 1_000_000,
+                })
+            }))
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self {
+            started_at_ns: vec![None; answers.len()],
+            answers,
             analog: definition.analog.as_ref().map(Analog::new).transpose()?,
             module_analog: definition
                 .module_analog
@@ -312,11 +541,17 @@ impl Fan {
     }
 
     fn check_input_range(&self, area: &str, address: u32, count: u32) -> Result<(), String> {
-        if self.feedback.range.area == area && self.feedback.range.start == address {
-            return Err(format!(
-                "運転アンサー {} は設備モデルが駆動します。入力の割付が重複しています",
-                self.feedback.name
-            ));
+        for answer in &self.answers {
+            let feedback = &answer.feedback;
+            if feedback.range.area == area
+                && address <= feedback.range.start
+                && feedback.range.start <= address.saturating_add(count - 1)
+            {
+                return Err(format!(
+                    "運転アンサー {} は設備モデルが駆動します。入力の割付が重複しています",
+                    feedback.name
+                ));
+            }
         }
         if let Some(analog) = &self.analog {
             for output in [&analog.frequency, &analog.current] {
@@ -334,26 +569,142 @@ impl Fan {
         Ok(())
     }
 
+    /// Feedback addresses in answer order; the primary answer comes first.
+    pub fn feedback_names(&self) -> impl Iterator<Item = &str> {
+        self.answers
+            .iter()
+            .map(|answer| answer.feedback.name.as_str())
+    }
+
+    pub fn reset_started(&mut self) {
+        self.started_at_ns
+            .iter_mut()
+            .for_each(|start| *start = None);
+    }
+
+    /// Resolves a fault target; `None` is the primary answer.
+    pub fn answer_index(&self, feedback: Option<&str>) -> Result<usize, String> {
+        let Some(raw) = feedback else {
+            return Ok(0);
+        };
+        let name = Point::parse(raw)
+            .map(|point| point.name)
+            .unwrap_or_else(|_| raw.to_owned());
+        self.answers
+            .iter()
+            .position(|answer| answer.feedback.name == name)
+            .ok_or_else(|| format!("設備モデルにない運転アンサーです: {raw}"))
+    }
+
+    pub fn fault(&self, faults: &Faults, index: usize) -> Option<AnswerFault> {
+        if index == 0 {
+            faults.primary()
+        } else {
+            faults
+                .fan_answer_faults
+                .get(&self.answers[index].feedback.name)
+                .copied()
+        }
+    }
+
+    pub fn set_fault(&self, faults: &mut Faults, index: usize, fault: Option<AnswerFault>) {
+        if index == 0 {
+            faults.set_primary(fault);
+            return;
+        }
+        let name = self.answers[index].feedback.name.clone();
+        match fault {
+            Some(fault) => faults.fan_answer_faults.insert(name, fault),
+            None => faults.fan_answer_faults.remove(&name),
+        };
+    }
+
+    /// Checks faults read back from a saved state against this model.
+    pub fn check_faults(&self, faults: &Faults) -> Result<(), String> {
+        let extra = |name: &String| self.answer_index(Some(name)).is_ok_and(|index| index != 0);
+        if faults.fan_stuck_off && faults.fan_stuck_on
+            || !faults.fan_answer_faults.keys().all(extra)
+        {
+            return Err("状態ファイルの運転アンサーの故障が設備モデルと一致しません".into());
+        }
+        Ok(())
+    }
+
+    /// Answer i is ON once its command has stayed ON for its delay and goes
+    /// OFF as soon as the command is OFF; a fault overrides the sensor only.
+    fn respond(
+        &self,
+        commands: &[bool],
+        previous_ns: Option<u64>,
+        time_ns: u64,
+        faults: &Faults,
+    ) -> Response {
+        let started: Vec<_> = self
+            .answers
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let previous_ns = previous_ns?;
+                commands[index].then_some(self.started_at_ns[index].unwrap_or(previous_ns))
+            })
+            .collect();
+        let running: Vec<_> = self
+            .answers
+            .iter()
+            .zip(&started)
+            .map(|(answer, start)| start.is_some_and(|start| time_ns - start >= answer.delay_ns))
+            .collect();
+        let feedback = running
+            .iter()
+            .enumerate()
+            .map(|(index, running)| match self.fault(faults, index) {
+                Some(AnswerFault::StuckOff) => false,
+                Some(AnswerFault::StuckOn) => true,
+                None => *running,
+            })
+            .collect();
+        // A stuck-off sensor also hides the analog return; a stuck-on sensor
+        // does not start the fan, so the analog return follows the command.
+        let primary_running = running[0] && !faults.fan_stuck_off;
+        Response {
+            started,
+            primary_running,
+            feedback,
+        }
+    }
+
     pub fn input(
         &self,
         runner: &ScanRunner,
         previous_ns: Option<u64>,
         time_ns: u64,
-        faults: Faults,
-    ) -> Result<(Option<u64>, Vec<DeviceWrite>, Vec<ModuleWordWrite>), String> {
-        let started = if let Some(previous_ns) = previous_ns {
-            let command = runner
-                .observe_end(std::slice::from_ref(&self.command.range))?
-                .pop()
-                .ok_or("送風機の指令を取得できません")?;
-            (command?.as_slice() == [1]).then_some(self.started_at_ns.unwrap_or(previous_ns))
+        faults: &Faults,
+    ) -> Result<(Vec<Option<u64>>, Vec<DeviceWrite>, Vec<ModuleWordWrite>), String> {
+        let commands = if previous_ns.is_some() {
+            let ranges: Vec<_> = self
+                .answers
+                .iter()
+                .map(|answer| answer.command.range.clone())
+                .collect();
+            runner
+                .observe_end(&ranges)?
+                .into_iter()
+                .map(|words| Ok(words?.as_slice() == [1]))
+                .collect::<Result<Vec<_>, String>>()?
         } else {
-            None
+            vec![false; self.answers.len()]
         };
-        // The sensor can fail independently of the fan's startup.
-        let on =
-            !faults.fan_stuck_off && started.is_some_and(|start| time_ns - start >= self.delay_ns);
-        let mut writes = vec![self.feedback.write(&json!(on))?];
+        if commands.len() != self.answers.len() {
+            return Err("送風機の指令を取得できません".into());
+        }
+        let response = self.respond(&commands, previous_ns, time_ns, faults);
+        let on = response.primary_running;
+        let mut writes = self
+            .answers
+            .iter()
+            .zip(&response.feedback)
+            .map(|(answer, on)| answer.feedback.write(&json!(on)))
+            .collect::<Result<Vec<_>, _>>()?;
         if let Some(analog) = &self.analog {
             writes.extend(analog.inputs(
                 runner,
@@ -375,6 +726,6 @@ impl Fan {
             })
             .transpose()?
             .unwrap_or_default();
-        Ok((started, writes, module_writes))
+        Ok((response.started, writes, module_writes))
     }
 }

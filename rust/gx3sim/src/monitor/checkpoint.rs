@@ -1,4 +1,5 @@
 //! Versioned host envelope and atomic local storage for a single PLC state.
+use super::fan::AnswerFault;
 use super::session::{Input, View};
 use super::{error, Host, Message};
 use axum::body::Bytes;
@@ -8,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -33,6 +35,17 @@ pub(super) struct Bookmark {
     pub fan_stuck_off: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fan_stuck_off_at_end: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fan_stuck_on: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fan_stuck_on_at_end: bool,
+    /// Further answers, keyed by feedback address.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fan_answer_started_at_ns: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fan_answer_faults: BTreeMap<String, AnswerFault>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fan_answer_faults_at_end: BTreeMap<String, AnswerFault>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fan_analog_frozen: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

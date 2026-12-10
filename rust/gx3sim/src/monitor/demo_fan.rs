@@ -66,6 +66,7 @@ pub(super) fn prepare(
         running: Some(RUNNING.into()),
         delay_ms,
         module_analog: None,
+        answers: Vec::new(),
         analog: analog.then(|| AnalogDefinition {
             speed_command: SPEED.into(),
             frequency: "D102:E".into(),

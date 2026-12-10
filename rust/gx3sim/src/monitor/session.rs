@@ -1,6 +1,6 @@
 //! Single-PLC monitor session. The owner loop serializes commands and scanning.
 use super::{
-    checkpoint, device_monitor, fan::{Fan, Faults}, history::History, reject_selection, Circuits, Message,
+    checkpoint, device_monitor, fan::{AnswerFault, Fan, Faults}, history::History, reject_selection, Circuits, Message,
 };
 use crate::slmp::{RemoteControl, RunClear, REMOTE_STATE};
 use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, DeviceWrite, ScanIo, ScanRunner};
@@ -311,6 +311,9 @@ pub(crate) struct Command {
     trace_fc: Option<String>,
     #[serde(default)]
     trace_addresses: bool,
+    /// Target answer of a fan sensor fault; absent means the primary answer.
+    #[serde(default)]
+    feedback: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -323,6 +326,7 @@ enum Action {
     Restart,
     Reserve,
     FanStuckOff,
+    FanStuckOn,
     FanRecover,
     FanFreezeAnalog,
     FanRecoverAnalog,
@@ -537,9 +541,24 @@ impl Session {
             virtual_time_ns: frame.virtual_time_ns,
             applied_through: frame.applied_through,
             pending_inputs: self.view.pending_inputs.clone(),
-            fan_started_at_ns: self.fan.as_ref().and_then(|fan| fan.started_at_ns),
+            fan_started_at_ns: self.fan.as_ref().and_then(|fan| fan.started_at_ns[0]),
+            fan_answer_started_at_ns: self
+                .fan
+                .as_ref()
+                .map(|fan| {
+                    fan.feedback_names()
+                        .zip(&fan.started_at_ns)
+                        .skip(1)
+                        .filter_map(|(name, start)| Some((name.to_owned(), (*start)?)))
+                        .collect()
+                })
+                .unwrap_or_default(),
             fan_stuck_off: self.view.fan_faults.fan_stuck_off,
             fan_stuck_off_at_end: frame.fan_faults.fan_stuck_off,
+            fan_stuck_on: self.view.fan_faults.fan_stuck_on,
+            fan_stuck_on_at_end: frame.fan_faults.fan_stuck_on,
+            fan_answer_faults: self.view.fan_faults.fan_answer_faults.clone(),
+            fan_answer_faults_at_end: frame.fan_faults.fan_answer_faults.clone(),
             fan_analog_frozen: self.view.fan_faults.fan_analog_frozen,
             fan_analog_frozen_at_end: frame.fan_faults.fan_analog_frozen,
         };
@@ -573,11 +592,50 @@ impl Session {
                     || start > bookmark.virtual_time_ns
                     || u128::from(start) % self.period.as_nanos() != 0
             })
-            || self.fan.is_none() && (bookmark.fan_stuck_off || bookmark.fan_stuck_off_at_end)
+            || self.fan.is_none()
+                && (bookmark.fan_stuck_off
+                    || bookmark.fan_stuck_off_at_end
+                    || bookmark.fan_stuck_on
+                    || bookmark.fan_stuck_on_at_end
+                    || !bookmark.fan_answer_started_at_ns.is_empty())
             || !self.has_analog_equipment()
                 && (bookmark.fan_analog_frozen || bookmark.fan_analog_frozen_at_end)
         {
             return Err("状態ファイルの確定ENDまたは仮想時刻が不正です".into());
+        }
+        let faults = Faults {
+            fan_stuck_off: bookmark.fan_stuck_off,
+            fan_stuck_on: bookmark.fan_stuck_on,
+            fan_analog_frozen: bookmark.fan_analog_frozen,
+            fan_answer_faults: bookmark.fan_answer_faults,
+        };
+        let faults_at_end = Faults {
+            fan_stuck_off: bookmark.fan_stuck_off_at_end,
+            fan_stuck_on: bookmark.fan_stuck_on_at_end,
+            fan_analog_frozen: bookmark.fan_analog_frozen_at_end,
+            fan_answer_faults: bookmark.fan_answer_faults_at_end,
+        };
+        let mut started = Vec::new();
+        if let Some(fan) = &self.fan {
+            fan.check_faults(&faults)?;
+            fan.check_faults(&faults_at_end)?;
+            started = fan
+                .feedback_names()
+                .map(|name| bookmark.fan_answer_started_at_ns.get(name).copied())
+                .collect();
+            started[0] = bookmark.fan_started_at_ns;
+            let known = started.iter().skip(1).flatten().count();
+            if known != bookmark.fan_answer_started_at_ns.len()
+                || started.iter().skip(1).flatten().any(|start| {
+                    *start > bookmark.virtual_time_ns
+                        || u128::from(*start) % self.period.as_nanos() != 0
+                })
+            {
+                return Err("状態ファイルの確定ENDまたは仮想時刻が不正です".into());
+            }
+        } else if !faults.fan_answer_faults.is_empty() || !faults_at_end.fan_answer_faults.is_empty()
+        {
+            return Err("状態ファイルの運転アンサーの故障が設備モデルと一致しません".into());
         }
         // Exclusions were reported when the labels were first enabled.
         runner.set_labels(self.slmp_labels.clone())?;
@@ -585,7 +643,7 @@ impl Session {
         let digest = self.end_digests.then(|| runner.end_digest()).transpose()?;
         self.runner = runner;
         if let Some(fan) = &mut self.fan {
-            fan.started_at_ns = bookmark.fan_started_at_ns;
+            fan.started_at_ns = started;
         }
         self.reserved = reserved;
         self.scenario = None;
@@ -597,10 +655,7 @@ impl Session {
         self.view.diagnostic = None;
         self.view.latest_operation_warning = None;
         self.view.pending_inputs = bookmark.pending_inputs;
-        self.view.fan_faults = Faults {
-            fan_stuck_off: bookmark.fan_stuck_off,
-            fan_analog_frozen: bookmark.fan_analog_frozen,
-        };
+        self.view.fan_faults = faults;
         self.record_end(
             bookmark.cursor,
             bookmark.end,
@@ -608,10 +663,7 @@ impl Session {
             bookmark.applied_through,
             values,
             digest,
-            Faults {
-                fan_stuck_off: bookmark.fan_stuck_off_at_end,
-                fan_analog_frozen: bookmark.fan_analog_frozen_at_end,
-            },
+            faults_at_end,
         );
         self.view.checkpoint_available = true;
         Ok(self.view.clone())
@@ -648,8 +700,20 @@ impl Session {
         }
         let fan_fault = matches!(
             request.action,
-            Action::FanStuckOff | Action::FanRecover | Action::FanFreezeAnalog | Action::FanRecoverAnalog
+            Action::FanStuckOff
+                | Action::FanStuckOn
+                | Action::FanRecover
+                | Action::FanFreezeAnalog
+                | Action::FanRecoverAnalog
         );
+        if request.feedback.is_some()
+            && !matches!(
+                request.action,
+                Action::FanStuckOff | Action::FanStuckOn | Action::FanRecover
+            )
+        {
+            return Err("運転アンサーの指定は応答の固着と解除に限ります".into());
+        }
         let running_fan_input = self.view.state == "running"
             && (fan_fault || request.action == Action::Reserve && (self.sample_controls || self.loopback_socket.is_some()));
         if (fan_fault
@@ -707,10 +771,18 @@ impl Session {
             }
             (Action::Reserve, "paused") => self.reserve(&request.inputs)?,
             (Action::Reserve, "running") if self.sample_controls || self.loopback_socket.is_some() => self.reserve(&request.inputs)?,
-            (Action::FanStuckOff | Action::FanRecover, "paused" | "running")
-                if self.fan.is_some() =>
-            {
-                self.view.fan_faults.fan_stuck_off = request.action == Action::FanStuckOff;
+            (
+                Action::FanStuckOff | Action::FanStuckOn | Action::FanRecover,
+                "paused" | "running",
+            ) if self.fan.is_some() => {
+                let fan = self.fan.as_ref().expect("checked by the guard");
+                let index = fan.answer_index(request.feedback.as_deref())?;
+                let fault = match request.action {
+                    Action::FanStuckOff => Some(AnswerFault::StuckOff),
+                    Action::FanStuckOn => Some(AnswerFault::StuckOn),
+                    _ => None,
+                };
+                fan.set_fault(&mut self.view.fan_faults, index, fault);
             }
             (Action::FanFreezeAnalog | Action::FanRecoverAnalog, "paused" | "running")
                 if self.has_analog_equipment() =>
@@ -732,7 +804,7 @@ impl Session {
         runner.set_labels(self.slmp_labels.clone())?;
         self.runner = runner;
         if let Some(fan) = &mut self.fan {
-            fan.started_at_ns = None;
+            fan.reset_started();
         }
         self.reserved.clear();
         self.scenario = None;
@@ -871,11 +943,11 @@ impl Session {
         let (fan_started, module_inputs) = if let Some(fan) = &self.fan {
             let previous_ns = self.view.frame.as_ref().map(|frame| frame.virtual_time_ns);
             let (started, feedback, module_inputs) =
-                fan.input(&self.runner, previous_ns, virtual_time_ns, self.view.fan_faults)?;
+                fan.input(&self.runner, previous_ns, virtual_time_ns, &self.view.fan_faults)?;
             inputs.extend(feedback);
             (started, module_inputs)
         } else {
-            (None, Vec::new())
+            (Vec::new(), Vec::new())
         };
         if let Some(valve) = &self.valve {
             let elapsed = self.view.frame.as_ref().map(|frame| virtual_time_ns - frame.virtual_time_ns);
@@ -933,7 +1005,7 @@ impl Session {
             end.applied_through,
             values,
             digest,
-            self.view.fan_faults,
+            self.view.fan_faults.clone(),
         );
         self.view.fc_trace = fc_trace.map(Arc::new);
         self.view.address_trace = address_trace;
@@ -1180,7 +1252,7 @@ mod checkpoint_tests {
                 action: Action::Reserve,
                 inputs: vec![input("M0", json!(on))],
                 trace_fc: None,
-                trace_addresses: false,
+                trace_addresses: false, feedback: None,
             }).unwrap();
         };
 
@@ -1285,7 +1357,7 @@ mod checkpoint_tests {
                 action: Action::Reserve,
                 inputs: vec![input("X0", json!(on))],
                 trace_fc: None,
-                trace_addresses: false,
+                trace_addresses: false, feedback: None,
             }).unwrap();
         };
         live.step().unwrap();
@@ -1330,6 +1402,7 @@ mod checkpoint_tests {
                     inputs,
                     trace_fc: None,
                     trace_addresses: false,
+                    feedback: None,
                 })
                 .unwrap();
         };
@@ -1374,6 +1447,85 @@ mod checkpoint_tests {
     }
 
     #[test]
+    fn fan_answers_stick_on_per_feedback_and_survive_a_checkpoint() {
+        let definition = crate::monitor::fan::Definition::parse(
+            r#"{"version":1,"command":"Y0","feedback":"X1","running":"M0","delay_ms":400,
+            "answers":[{"command":"Y0","feedback":"X2","delay_ms":100}]}"#,
+        )
+        .unwrap();
+        let open = || {
+            let mut session =
+                crate::monitor::demo_fan::prepare(400, None, false, &[]).unwrap().session;
+            session.fan = Some(Fan::new(&definition).unwrap());
+            session
+        };
+        let apply = |session: &mut Session, action, inputs, feedback: Option<&str>| {
+            session.action(&Command {
+                generation: session.view.generation,
+                expected_cursor: session.view.cursor,
+                op_id: "fan-answer-test".into(),
+                action,
+                inputs,
+                trace_fc: None,
+                trace_addresses: false,
+                feedback: feedback.map(str::to_owned),
+            })
+        };
+        let primary = |session: &Session| {
+            let frame = session.view.frame.as_ref().unwrap();
+            assert_eq!(frame.points[2]["name"], "X1");
+            (frame.end, frame.points[2]["value"].as_bool().unwrap())
+        };
+
+        let mut session = open();
+        apply(&mut session, Action::Reserve, vec![input("X0", json!(true))], None).unwrap();
+        for _ in 0..3 {
+            session.step().unwrap();
+        }
+        assert_eq!(primary(&session), (2, true));
+        assert!(apply(&mut session, Action::FanStuckOn, vec![], Some("X9")).is_err());
+        assert!(apply(&mut session, Action::FanFreezeAnalog, vec![], Some("X2")).is_err());
+        apply(&mut session, Action::FanStuckOff, vec![], Some("x2")).unwrap();
+        apply(&mut session, Action::FanStuckOn, vec![], None).unwrap();
+        let faults = serde_json::to_value(&session.view).unwrap();
+        assert_eq!(faults["fan_stuck_on"], true);
+        assert_eq!(faults["fan_answer_faults"], json!({"X2": "stuck_off"}));
+        apply(&mut session, Action::Reserve, vec![input("X0", json!(false))], None).unwrap();
+        for end in 3..6 {
+            session.step().unwrap();
+            assert_eq!(primary(&session), (end, true), "stop jam keeps the answer ON");
+        }
+        assert_eq!(session.fan.as_ref().unwrap().started_at_ns, [None, None]);
+        apply(&mut session, Action::Reserve, vec![input("X0", json!(true))], None).unwrap();
+        session.step().unwrap();
+        session.step().unwrap();
+        let file = session
+            .save_checkpoint(checkpoint::SaveRequest {
+                generation: session.view.generation,
+                expected_cursor: 7,
+                save_and_exit: false,
+            })
+            .unwrap();
+        let mut restored = open();
+        restored.restore_checkpoint(0, &file).unwrap();
+        assert_eq!(restored.view.fan_faults, session.view.fan_faults);
+        assert_eq!(
+            restored.view.frame.as_ref().unwrap().fan_faults,
+            session.view.frame.as_ref().unwrap().fan_faults
+        );
+        assert_eq!(
+            restored.fan.as_ref().unwrap().started_at_ns,
+            session.fan.as_ref().unwrap().started_at_ns
+        );
+        assert!(session.fan.as_ref().unwrap().started_at_ns[1].is_some());
+        for session in [&mut session, &mut restored] {
+            apply(session, Action::FanRecover, vec![], Some("X2")).unwrap();
+            apply(session, Action::FanRecover, vec![], None).unwrap();
+            assert_eq!(session.view.fan_faults, Faults::default());
+        }
+    }
+
+    #[test]
     fn fan_analog_follows_speed_only_while_answering_and_replays_a_frozen_reading() {
         let open = || crate::monitor::demo_fan::prepare(400, None, true, &[]).unwrap().session;
         let mut live = open();
@@ -1387,6 +1539,7 @@ mod checkpoint_tests {
                     inputs,
                     trace_fc: None,
                     trace_addresses: false,
+                    feedback: None,
                 })
                 .unwrap();
         };
