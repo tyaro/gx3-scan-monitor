@@ -98,6 +98,9 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_plc_clock_handshake.mjs rust/target/release/gx3sim
 
+      - name: Verify members of a structure array label
+        run: node tools/check_structure_array_members.mjs rust/target/release/gx3sim
+
       - name: Verify read-only SCADA bindings through REST and MCP
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_scada_bindings.mjs rust/target/release/gx3sim

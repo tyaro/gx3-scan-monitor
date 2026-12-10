@@ -17,6 +17,8 @@ Windows x64とMicrosoft Edge WebView2 Runtimeを使います。アプリの起�
 
 手元にGX3がない場合は、ZIPに入っている [`samples/contact-coil.gx3`](samples/contact-coil.gx3) を開きます。補助ツリーは不要です。**ウォッチリスト** に `M0` と `M1` を登録すると、1回送りの結果を確認できます。
 
+構造体の配列のラベルを使う回路の見本として [`samples/structure-array-members.gx3`](samples/structure-array-members.gx3)（GX Works3 で作成、R08EN）も入っています。構造体の配列 `STORE` のメンバーに、添字が定数（`STORE[1].ID`）と index レジスタ（`STORE[Z0].ID`）の両方で書き込みます。`STORE[1].ID` は `D100` に写すので、`D100` をウォッチすると回路が書いた値を確かめられます。
+
 ![単局試走の初期画面。GX3と試走条件を入力でき、設備シミュレーション欄は折りたたまれている](docs/images/windows-open-gx3.jpg)
 
 **プロジェクト → 原本情報** を開くと、原本のSHA-256、ユニット構成、実行順、タイマ時限、ラッチ範囲、デバイス点数、CC-Link IE Controlの割付とリフレッシュ、POU、ラベルと保存時のデバイス割付を確認できます。圧縮GX3を一緒に開くと、取得できた補助ツリーの情報も表示します。**収録データ** には、設定値の解釈にまだ対応していない内部ファイルも含めて表示します。詳細は表示項目を選んだときに読み込みます。保存されたデバイス割付は、条件に合う行を100件ずつ表示します。同じ内容はREST APIの `/api/v1/projects/{id}/original/{section}` でも取得できます。
