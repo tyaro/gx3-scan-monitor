@@ -2624,6 +2624,10 @@ impl Memory {
     }
 
     pub fn output_bit(&mut self, arg: &Arg, on: bool, reset: bool) -> Result<()> {
+        // A label assigned to a device is that device, annunciators (F) included.
+        if let Some(device) = self.device_alias(arg)? {
+            return self.output_bit(&device, on, reset);
+        }
         let Place::Bit((area, number)) = &arg.place else {
             return self.write(arg, Scalar::Bool(on));
         };
@@ -4267,6 +4271,39 @@ mod tests {
         );
         assert!(memory.read(&Arg::parse(id, "A16", false).unwrap()).is_err());
         assert!(memory.labels.is_empty());
+    }
+
+    #[test]
+    fn a_label_assigned_to_an_annunciator_keeps_the_annunciator_table() {
+        // GX Works3 global label BOOL -> F5, driven by OUT/SET/RST through the label.
+        let flag = "_lid/9/5";
+        let shapes = gx3sim_ir::LabelShapes {
+            declarations: BTreeMap::from([(flag.into(), (Some(1), vec![]))]),
+            fb_tables: vec![],
+            member_locations: vec![],
+            member_at: vec![],
+        };
+        let mut through_label = Memory::default();
+        through_label.label_device_aliases = BTreeMap::from([(flag.into(), ("F".into(), 5))]);
+        through_label.load_member_layout(&shapes);
+        let mut direct = Memory::default();
+        let arg = |raw: &str| Arg::parse(raw, "Abl", true).unwrap();
+        let table = |memory: &Memory| {
+            ["SM62", "SD62", "SD63", "SD64"]
+                .map(|name| {
+                    let code = if name.starts_with("SM") { "Abl" } else { "A16" };
+                    memory.read(&Arg::parse(name, code, false).unwrap()).unwrap()
+                })
+                .to_vec()
+        };
+        through_label.output_bit(&arg(flag), true, false).unwrap();
+        direct.output_bit(&arg("F5"), true, false).unwrap();
+        assert_eq!(table(&through_label), table(&direct));
+        assert_eq!(table(&direct)[2], Scalar::Int(1), "one annunciator in the table");
+        through_label.output_bit(&arg(flag), false, true).unwrap();
+        direct.output_bit(&arg("F5"), false, true).unwrap();
+        assert_eq!(table(&through_label), table(&direct));
+        assert_eq!(table(&direct)[2], Scalar::Int(0), "the reset removed it");
     }
 
     #[test]
