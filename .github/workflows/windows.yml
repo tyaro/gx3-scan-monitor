@@ -129,6 +129,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_slmp_plc_clock.mjs rust/target/release/gx3sim.exe
 
+      - name: Run the banto-hub clock set sequence against the special relays
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_slmp_plc_clock_hub.mjs rust/target/release/gx3sim.exe
+
       - name: Answer SLMP writes after the END that applies them
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_slmp_reply_after_end.mjs rust/target/release/gx3sim.exe

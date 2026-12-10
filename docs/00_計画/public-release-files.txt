@@ -318,3 +318,4 @@ tools/check_slmp_plc_clock.mjs
 tools/check_slmp_reply_after_end.mjs
 samples/plc-clock-handshake.gx3
 tools/check_plc_clock_handshake.mjs
+tools/check_slmp_plc_clock_hub.mjs
