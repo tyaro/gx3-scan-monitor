@@ -42,7 +42,7 @@ use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::StreamExt;
 
-const USAGE: &str = "使い方: gx3sim --monitor 標準GX3 [--tree-from 圧縮GX3] [--initial 初期化方式] [--dm-member 保存メモリ] [--operation-error skip-zero|stop|skip] [--scan-ms 周期] [--set-file 入力] [--watch 番地] [--manual-input 番地] [--layout レイアウトJSON] [--assets 配信ディレクトリ] [--state-file 保存先.gx3state] [--resume 保存済み.gx3state] [--scan-timing] [--end-digests] [--slmp [IPアドレス:]ポート [--slmp-write 番地|先頭-末尾]... [--slmp-remote-control]] [--listen [IPアドレス:]ポート] [--allow-host ホスト名]...\n       gx3sim --monitor --open --assets 配信ディレクトリ [--state-file 保存先.gx3state]";
+const USAGE: &str = "使い方: gx3sim --monitor 標準GX3 [--tree-from 圧縮GX3] [--initial 初期化方式] [--dm-member 保存メモリ] [--operation-error skip-zero|stop|skip] [--scan-ms 周期] [--set-file 入力] [--watch 番地] [--manual-input 番地] [--layout レイアウトJSON] [--assets 配信ディレクトリ] [--state-file 保存先.gx3state] [--resume 保存済み.gx3state] [--scan-timing] [--end-digests] [--slmp [IPアドレス:]ポート [--slmp-write 番地|先頭-末尾]... [--slmp-remote-control] [--slmp-reply-after-end]] [--listen [IPアドレス:]ポート] [--allow-host ホスト名]...\n       gx3sim --monitor --open --assets 配信ディレクトリ [--state-file 保存先.gx3state]";
 
 const EQUIPMENT_USAGE: &str = "設備の追加: gx3sim --monitor 標準GX3 --fan-model 設備設定.json [監視オプション...]\n       gx3sim --monitor --demo-fan --assets 配信ディレクトリ [--fan-analog] [--fan-delay-ms 始動遅れ] [--resume 保存済み.gx3state] [--slmp ポート [--slmp-write 番地]...]";
 type LoopbackSocket = (u32, u16, SocketAddr);
@@ -67,6 +67,7 @@ struct Config {
     slmp_port: Option<SocketAddr>,
     slmp_writes: Vec<Point>,
     slmp_remote_control: bool,
+    slmp_reply_after_end: bool,
     loopback_socket: Option<LoopbackSocket>,
     listen: SocketAddr,
     allowed_hosts: Vec<String>,
@@ -118,6 +119,7 @@ impl Config {
             slmp_port: None,
             slmp_writes: Vec::new(),
             slmp_remote_control: false,
+            slmp_reply_after_end: false,
             loopback_socket: None,
             listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             allowed_hosts: Vec::new(),
@@ -125,7 +127,7 @@ impl Config {
         while let Some(flag) = args.next() {
             let flag = flag.to_str().ok_or(USAGE)?;
             if config.demo_fan_delay_ms.is_some()
-                && !matches!(flag, "--fan-delay-ms" | "--fan-analog" | "--assets" | "--state-file" | "--resume" | "--slmp" | "--slmp-write" | "--slmp-remote-control")
+                && !matches!(flag, "--fan-delay-ms" | "--fan-analog" | "--assets" | "--state-file" | "--resume" | "--slmp" | "--slmp-write" | "--slmp-remote-control" | "--slmp-reply-after-end")
             {
                 return Err(format!("送風機サンプルでは未対応の設定です: {flag}"));
             }
@@ -182,6 +184,7 @@ impl Config {
                     Self::add_point(&mut config.slmp_writes, point, true, true)?;
                 }
                 "--slmp-remote-control" => config.slmp_remote_control = true,
+                "--slmp-reply-after-end" => config.slmp_reply_after_end = true,
                 "--loopback-socket" => {
                     let value = project_input::argument(flag, &mut args)?;
                     let (unit, rest) = value
@@ -259,6 +262,9 @@ impl Config {
         }
         if config.slmp_port.is_none() && config.slmp_remote_control {
             return Err("--slmp-remote-control には --slmp を指定してください".into());
+        }
+        if config.slmp_port.is_none() && config.slmp_reply_after_end {
+            return Err("--slmp-reply-after-end には --slmp を指定してください".into());
         }
         if config.slmp_port.is_some() && config.path.as_os_str().is_empty() {
             return Err("SLMP試走には起動時の原本を指定してください".into());
@@ -1022,6 +1028,7 @@ async fn open_project(State(host): State<Host>, form: Multipart) -> Response {
         slmp_port: None,
         slmp_writes: Vec::new(),
         slmp_remote_control: false,
+        slmp_reply_after_end: false,
         loopback_socket: None,
         listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         allowed_hosts: Vec::new(),
@@ -1409,7 +1416,8 @@ async fn serve(config: Config, attached: bool) -> Result<(), String> {
                     result.recv().unwrap_or(Err(crate::slmp::REMOTE_STATE))
                 }
             });
-            crate::slmp::serve_monitor(listener, io, allowed, control).map_err(|e| e.to_string())?;
+            crate::slmp::serve_monitor(listener, io, allowed, control, config.slmp_reply_after_end)
+                .map_err(|e| e.to_string())?;
             Ok(SlmpMonitor { address, current, remote_control: config.slmp_remote_control })
         })
         .transpose()?;

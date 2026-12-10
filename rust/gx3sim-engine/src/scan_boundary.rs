@@ -4,7 +4,7 @@ use crate::memory::external::{area_is_bit, DeviceSnapshot, ExternalCell, Refresh
 use crate::memory::Memory;
 use crate::{CpuState, Engine, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub(crate) type Released = HashMap<String, HashSet<u32>>;
@@ -94,6 +94,8 @@ struct Shared {
 #[derive(Clone)]
 pub struct ScanIo {
     shared: Arc<Mutex<Shared>>,
+    // Signalled after each END publishes and when the runner stops.
+    published: Arc<Condvar>,
     cpu_model: Option<Arc<str>>,
 }
 
@@ -154,10 +156,31 @@ impl ScanIo {
         Ok(sequence)
     }
 
+    /// Block until an END has applied the write request `sequence` (from [`Self::accept`]).
+    /// Fails if the runner stops first, as when the run is replaced; the write may then
+    /// never apply.
+    pub fn wait_applied(&self, sequence: u64) -> Result<()> {
+        let mut state = self.lock()?;
+        loop {
+            if state.sequence - state.pending.len() as u64 >= sequence {
+                return Ok(());
+            }
+            if state.stopped {
+                return Err("scan runner stopped".into());
+            }
+            state = self
+                .published
+                .wait_timeout(state, Duration::from_millis(200))
+                .map_err(|_| "scan I/O lock poisoned")?
+                .0;
+        }
+    }
+
     fn stop(&self) {
         if let Ok(mut state) = self.lock() {
             state.stopped = true;
         }
+        self.published.notify_all();
     }
 }
 
@@ -258,6 +281,7 @@ impl ScanRunner {
                 sequence: 0,
                 stopped: false,
             })),
+            published: Arc::default(),
         };
         Self { engine, io }
     }
@@ -547,6 +571,7 @@ impl ScanRunner {
         }
         let previous = std::mem::replace(&mut state.visible, visible);
         drop(state);
+        self.io.published.notify_all();
         let publish_held = publish_locked.elapsed();
         drop(previous);
 
@@ -775,6 +800,33 @@ mod tests {
         assert!(runner.checkpoint().is_err());
         assert!(runner.scan().is_err());
         assert!(io.accept(&[words(40, &[30])]).is_err());
+    }
+
+    #[test]
+    fn a_writer_can_wait_for_the_end_that_applies_its_request() {
+        let mut runner = runner("relay.json");
+        let io = runner.io();
+        let sequence = io.accept(&[words(40, &[7])]).unwrap();
+        let waiter = {
+            let io = io.clone();
+            thread::spawn(move || io.wait_applied(sequence))
+        };
+        thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished(), "The wait lasts until an END applies the request");
+        runner.scan().unwrap();
+        waiter.join().unwrap().unwrap();
+        // Already applied: returns at once.
+        io.wait_applied(sequence).unwrap();
+
+        // A runner that stops before the next END releases the waiting writer with an error.
+        let sequence = io.accept(&[words(40, &[8])]).unwrap();
+        let waiter = {
+            let io = io.clone();
+            thread::spawn(move || io.wait_applied(sequence))
+        };
+        thread::sleep(Duration::from_millis(50));
+        io.stop();
+        assert!(waiter.join().unwrap().is_err());
     }
 
     #[test]

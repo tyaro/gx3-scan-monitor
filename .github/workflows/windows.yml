@@ -129,6 +129,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_slmp_plc_clock.mjs rust/target/release/gx3sim.exe
 
+      - name: Answer SLMP writes after the END that applies them
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_slmp_reply_after_end.mjs rust/target/release/gx3sim.exe
+
       - name: Set the PLC clock through the sample circuit over SLMP
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_plc_clock_handshake.mjs rust/target/release/gx3sim.exe
