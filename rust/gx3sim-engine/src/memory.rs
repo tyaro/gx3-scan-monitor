@@ -337,6 +337,9 @@ struct IndexedElement {
     index: Box<Arg>,
     first: i64,
     count: i64,
+    /// The member of a structure element, as in `STORE[Z0].ID`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member: Option<String>,
 }
 
 impl IndexedElement {
@@ -353,10 +356,12 @@ impl IndexedElement {
 
     fn resolve(&self, memory: &Memory, code: Code) -> Result<Arg> {
         let index = self.current_index(memory)?;
-        Ok(Arg {
-            place: Place::Label(element_key(&self.label, index).into()),
-            code,
-        })
+        let element = element_key(&self.label, index);
+        let key = match &self.member {
+            Some(member) => format!("I{{b={element}:m=pl{{id={member}}}}}"),
+            None => element,
+        };
+        Ok(Arg { place: Place::Label(key.into()), code })
     }
 }
 
@@ -397,6 +402,7 @@ fn declared_array_place(raw: &str, code: &str, labels: &gx3sim_ir::LabelShapes) 
             }),
             first: *first,
             count: *count,
+            member: None,
         }));
     }
     let (owner, array) = member_fields(base)?;
@@ -428,6 +434,40 @@ fn declared_array_place(raw: &str, code: &str, labels: &gx3sim_ir::LabelShapes) 
         }),
         first: *first,
         count: *count,
+        member: None,
+    }))
+}
+
+/// `STORE[Z0].ID`: a member of a structure array element chosen by an index register.
+/// A constant element (`STORE[1].ID`) is an ordinary label cell and is not handled here.
+fn indexed_member_place(raw: &str, labels: &gx3sim_ir::LabelShapes) -> Option<Place> {
+    let fields = node_fields(raw, "I").filter(|fields| fields.len() == 2)?;
+    let member = fields.get("m")?.strip_prefix("pl{id=")?.strip_suffix('}')?;
+    let (base, index) = array_fields(fields.get("b")?)?;
+    let base = base.strip_prefix("l{id=")?.strip_suffix('}')?;
+    if !scalar_label_id(base) || !scalar_label_id(member) {
+        return None;
+    }
+    let register = index.strip_prefix("d{s=Z:a=")?.strip_suffix(":vt=nn}")?;
+    if register.is_empty() || !register.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (_, dims) = labels.declarations.get(base)?;
+    let [(first, count)] = dims.as_slice() else {
+        return None;
+    };
+    if !labels.declarations.get(member)?.1.is_empty() {
+        return None;
+    }
+    Some(Place::IndexedElement(IndexedElement {
+        label: base.into(),
+        index: Box::new(Arg {
+            place: Place::Word(("Z".into(), register.parse().ok()?)),
+            code: Code::Signed16,
+        }),
+        first: *first,
+        count: *count,
+        member: Some(member.into()),
     }))
 }
 
@@ -477,9 +517,12 @@ pub(crate) fn structure_member(mut raw: &str) -> Option<&str> {
             }
         }
     }
-    raw.strip_prefix("l{id=")?
-        .strip_suffix('}')
-        .filter(|id| scalar_label_id(id))?;
+    // A member of a constant element of a structure array: STORE[1].ID.
+    let id = match array_element(raw) {
+        Some((base, _)) => base,
+        None => raw.strip_prefix("l{id=")?.strip_suffix('}')?,
+    };
+    scalar_label_id(id).then_some(())?;
     leaf
 }
 
@@ -855,6 +898,14 @@ impl Arg {
         target: bool,
         labels: &gx3sim_ir::LabelShapes,
     ) -> Result<Self> {
+        if raw.starts_with("I{b=A{") {
+            if let Some(place) = indexed_member_place(raw, labels) {
+                return Ok(Self {
+                    place,
+                    code: Code::parse(code)?,
+                });
+            }
+        }
         if raw.starts_with("A{") {
             if let Some(place) = declared_array_place(raw, code, labels) {
                 return Ok(Self {
@@ -1430,6 +1481,9 @@ impl Arg {
         count: u16,
     ) -> Result<std::borrow::Cow<'_, Self>> {
         if let Place::IndexedElement(element) = &self.place {
+            if count != 0 && element.member.is_some() {
+                return Err(format!("block_unresolved: {} member block", element.label));
+            }
             if count != 0 {
                 let first = element.current_index(memory)?;
                 let remaining = element.count - (i64::from(first) - element.first);
@@ -3426,6 +3480,50 @@ mod tests {
         assert_eq!(mem.read(&first).unwrap(), Scalar::Bool(true));
         assert!(Arg::for_ld(&raw, "A16", false, &labels).is_err());
         assert!(Arg::for_ld(&raw.replace("s=Z:", "s=D:"), "Abl", false, &labels).is_err());
+    }
+
+    #[test]
+    fn structure_array_members_share_cells_between_constant_and_z_indexes() {
+        let store = "_lid/50/1";
+        let labels = gx3sim_ir::LabelShapes {
+            declarations: [
+                (store.into(), (Some(99), vec![(0, 3)])),
+                ("_lid/60/1".into(), (Some(4), vec![])),
+                ("_lid/60/2".into(), (Some(1), vec![])),
+                ("_lid/60/3".into(), (Some(5), vec![])),
+            ]
+            .into(),
+            fb_tables: vec![],
+            member_locations: vec![],
+            member_at: vec![],
+        };
+        let member = |index: &str, leaf: u8| {
+            format!("I{{b=A{{a=l{{id={store}}}:i=[{index}]}}:m=pl{{id=_lid/60/{leaf}}}}}")
+        };
+        let constant = |i: i16| format!("c{{s=K_1:v={i}:t={i}:si=s}}");
+        let z0 = "d{s=Z:a=0:vt=nn}";
+        let id1 = Arg::for_ld(&member(&constant(1), 1), "A16s", true, &labels).unwrap();
+        let id2 = Arg::for_ld(&member(&constant(2), 1), "A16s", false, &labels).unwrap();
+        let id_z = Arg::for_ld(&member(z0, 1), "A16s", true, &labels).unwrap();
+        let z = Arg::parse("Z0", "A16s", true).unwrap();
+        let mut mem = Memory::default();
+        mem.write(&id1, Scalar::Int(123)).unwrap();
+        mem.write(&z, Scalar::Int(1)).unwrap();
+        assert_eq!(mem.read(&id_z).unwrap(), Scalar::Int(123));
+        mem.write(&z, Scalar::Int(2)).unwrap();
+        mem.write(&id_z, Scalar::Int(456)).unwrap();
+        assert_eq!(mem.read(&id2).unwrap(), Scalar::Int(456));
+        assert_eq!(mem.read(&id1).unwrap(), Scalar::Int(123));
+        mem.write(&z, Scalar::Int(3)).unwrap();
+        assert!(mem.read(&id_z).unwrap_err().contains("address_out_of_range"));
+
+        let count = Arg::for_ld(&member(&constant(0), 3), "A32s", true, &labels).unwrap();
+        mem.write(&count, Scalar::Int(70000)).unwrap();
+        assert_eq!(mem.read(&count).unwrap(), Scalar::Int(70000));
+        let flag = Arg::for_ld(&member(&constant(2), 2), "Abl", true, &labels).unwrap();
+        mem.write(&flag, Scalar::Bool(true)).unwrap();
+        assert_eq!(mem.read(&flag).unwrap(), Scalar::Bool(true));
+        assert!(Arg::for_ld(&member(&z0.replace("s=Z:", "s=D:"), 1), "A16s", false, &labels).is_err());
     }
 
     #[test]
