@@ -40,6 +40,61 @@ impl InputLabels {
         }
     }
 
+    /// Every scalar cell an external device can name: `(name, operand, type code)` for each
+    /// global label with "Access from External Device", its structure members, and each
+    /// element of a one-dimensional array. Structure-member arrays and non-scalar leaves
+    /// (strings and the like) are left out. Each name goes through [`Self::resolve_external`],
+    /// so the operand is spelled exactly as for a single name.
+    pub fn external_leaves(&self) -> Vec<(String, String, &'static str)> {
+        let mut leaves = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (key, declaration) in self
+            .0
+            .declarations()
+            .filter(|(_, d)| d.row > 0 && d.external && self.0.global(&d.table))
+        {
+            if !seen.insert(declaration.name.to_ascii_uppercase()) {
+                continue;
+            }
+            let names = if declaration.array {
+                match self.0.array_dimensions(key) {
+                    Some([(first, count)]) => (0..*count)
+                        .map(|offset| format!("{}[{}]", declaration.name, first + offset))
+                        .collect(),
+                    _ => continue,
+                }
+            } else {
+                vec![declaration.name.clone()]
+            };
+            for name in names {
+                self.collect_leaves(name, declaration, 0, &mut leaves);
+            }
+        }
+        leaves
+    }
+
+    fn collect_leaves(
+        &self,
+        name: String,
+        declaration: &crate::symbols::Declaration,
+        depth: usize,
+        leaves: &mut Vec<(String, String, &'static str)>,
+    ) {
+        let members = declaration.target_table.as_deref().filter(|_| declaration.type_id == 99);
+        if let Some(table) = members {
+            if depth >= 16 {
+                return;
+            }
+            for (_, member) in self.0.declarations().filter(|(_, m)| {
+                m.row > 0 && m.table == table && !m.array && self.0.structure(&m.table)
+            }) {
+                self.collect_leaves(format!("{name}.{}", member.name), member, depth + 1, leaves);
+            }
+        } else if let Ok((operand, code)) = self.resolve_external(&name) {
+            leaves.push((name, operand, code));
+        }
+    }
+
     /// `A.B`, `A[1].B` or `A[1]`: a global label, then structure members. Array indexes are
     /// constants within the declared one-dimensional range. The flag is the global label's
     /// "Access from External Device".
@@ -176,5 +231,24 @@ mod sample_tests {
         assert!(labels.resolve_external("HIDDEN").is_err());
         assert_eq!(labels.resolve_external("RVAL").unwrap().1, "Ar32");
         assert_eq!(labels.resolve_external("STORE[2].ID").unwrap(), labels.resolve("STORE[2].ID").unwrap());
+    }
+
+    #[test]
+    fn external_leaves_list_every_cell_a_device_can_name() {
+        let labels = sample();
+        let leaves = labels.external_leaves();
+        let mut names: Vec<_> = leaves.iter().map(|(name, _, _)| name.to_ascii_uppercase()).collect();
+        names.sort();
+        let mut expected = vec!["RVAL".to_owned(), "WVAL".to_owned()];
+        for index in 0..3 {
+            for member in ["COUNT", "FLAG", "ID"] {
+                expected.push(format!("STORE[{index}].{member}"));
+            }
+        }
+        expected.sort();
+        assert_eq!(names, expected);
+        for (name, operand, code) in &leaves {
+            assert_eq!(labels.resolve_external(name).unwrap(), (operand.clone(), *code), "{name}");
+        }
     }
 }

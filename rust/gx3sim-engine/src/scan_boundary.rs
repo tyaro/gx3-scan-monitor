@@ -1,7 +1,7 @@
 //! Offline scan and END boundary for external device access.
 
 use crate::memory::external::{area_is_bit, DeviceSnapshot, ExternalCell, RefreshRange};
-use crate::memory::Memory;
+use crate::memory::{Arg, Memory, Scalar};
 use crate::{CpuState, Engine, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -81,10 +81,77 @@ pub struct ScanEnd {
     pub lock_held: Duration,
 }
 
+/// One accepted external write request, applied whole at an END in arrival order.
+#[derive(Clone)]
+enum Request {
+    Devices(Arc<[ExternalCell]>),
+    Labels(Arc<[(usize, Scalar)]>),
+}
+
+/// Scalar labels external devices may name (SLMP label access), with each operand
+/// parsed once. Names are kept in upper case for case-insensitive lookup.
+#[derive(Default)]
+struct LabelTable {
+    names: HashMap<String, usize>,
+    cells: Vec<(Arg, &'static str)>,
+}
+
+/// Bytes of one label value on the wire: BOOL as a word 0/1, integers in their
+/// width, REAL and LREAL as IEEE patterns, all little-endian.
+fn label_width(code: &str) -> Option<usize> {
+    match code {
+        "Abl" | "A16" | "A16s" => Some(2),
+        "A32" | "A32s" | "Ar32" => Some(4),
+        "Ar64" => Some(8),
+        _ => None,
+    }
+}
+
+fn encode_label(code: &str, value: Scalar) -> Result<Vec<u8>> {
+    Ok(match code {
+        "Abl" => u16::from(value.bit()?).to_le_bytes().to_vec(),
+        "A16" | "A16s" => (value.integer()? as u16).to_le_bytes().to_vec(),
+        "A32" | "A32s" => (value.integer()? as u32).to_le_bytes().to_vec(),
+        "Ar32" => value.real()?.bits().to_le_bytes().to_vec(),
+        "Ar64" => value.long_real()?.to_le_bytes().to_vec(),
+        _ => return Err(format!("unsupported label type: {code}")),
+    })
+}
+
+fn decode_label(code: &str, bytes: &[u8]) -> Result<Scalar> {
+    if label_width(code) != Some(bytes.len()) {
+        return Err(format!("label data length {} does not fit {code}", bytes.len()));
+    }
+    let word = || u16::from_le_bytes([bytes[0], bytes[1]]);
+    let double = || u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    Ok(match code {
+        "Abl" => match word() {
+            0 => Scalar::Bool(false),
+            1 => Scalar::Bool(true),
+            _ => return Err("bit label value must be zero or one".into()),
+        },
+        "A16" => Scalar::Int(i64::from(word())),
+        "A16s" => Scalar::Int(i64::from(word() as i16)),
+        "A32" => Scalar::Int(i64::from(double())),
+        "A32s" => Scalar::Int(i64::from(double() as i32)),
+        "Ar32" => Scalar::Float(crate::real::Real32::from_bits(double())?),
+        _ => {
+            let value = f64::from_le_bytes(bytes.try_into().map_err(|_| "label data length")?);
+            if !value.is_finite() {
+                return Err(format!("non_finite_real: {value}"));
+            }
+            Scalar::LongReal(value)
+        }
+    })
+}
+
 struct Shared {
     // The last successful publication with all waiting requests overlaid.
     visible: DeviceSnapshot,
-    pending: VecDeque<Arc<[ExternalCell]>>,
+    // Label values from the same publication, one per `labels.cells` entry.
+    label_values: Vec<Vec<u8>>,
+    labels: Arc<LabelTable>,
+    pending: VecDeque<Request>,
     released: Arc<Released>,
     sequence: u64,
     stopped: bool,
@@ -151,7 +218,67 @@ impl ScanIo {
                 .or_default()
                 .insert(*number);
         }
-        state.pending.push_back(cells.into());
+        state.pending.push_back(Request::Devices(cells.into()));
+        state.sequence = sequence;
+        Ok(sequence)
+    }
+
+    /// Find a label set with [`ScanRunner::set_labels`], ignoring ASCII case:
+    /// its index and type code.
+    pub fn find_label(&self, name: &str) -> Result<Option<(usize, &'static str)>> {
+        let state = self.lock()?;
+        Ok(state
+            .labels
+            .names
+            .get(&name.to_ascii_uppercase())
+            .map(|&index| (index, state.labels.cells[index].1)))
+    }
+
+    /// Read labels from the last published END with waiting label writes overlaid,
+    /// as little-endian bytes (see [`ScanRunner::set_labels`]).
+    pub fn read_labels(&self, indexes: &[usize]) -> Result<Vec<Vec<u8>>> {
+        let state = self.lock()?;
+        indexes
+            .iter()
+            .map(|&index| {
+                state
+                    .label_values
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown label index {index}"))
+            })
+            .collect()
+    }
+
+    /// Validate and accept one whole label write request, in the same sequence as
+    /// [`Self::accept`]. Nothing is accepted if any value does not fit its label.
+    pub fn accept_labels(&self, writes: &[(usize, Vec<u8>)]) -> Result<u64> {
+        if writes.is_empty() {
+            return Err("empty external write request".into());
+        }
+        let mut state = self.lock()?;
+        if state.stopped {
+            return Err("scan runner stopped".into());
+        }
+        let cells = writes
+            .iter()
+            .map(|(index, bytes)| {
+                let (_, code) = state
+                    .labels
+                    .cells
+                    .get(*index)
+                    .ok_or_else(|| format!("unknown label index {index}"))?;
+                Ok((*index, decode_label(code, bytes)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let sequence = state
+            .sequence
+            .checked_add(1)
+            .ok_or("write sequence exhausted")?;
+        for (index, bytes) in writes {
+            state.label_values[*index] = bytes.clone();
+        }
+        state.pending.push_back(Request::Labels(cells.into()));
         state.sequence = sequence;
         Ok(sequence)
     }
@@ -276,6 +403,8 @@ impl ScanRunner {
             cpu_model: engine.program.cpu_model.clone(),
             shared: Arc::new(Mutex::new(Shared {
                 visible,
+                label_values: Vec::new(),
+                labels: Arc::default(),
                 pending: VecDeque::new(),
                 released: Arc::default(),
                 sequence: 0,
@@ -340,6 +469,45 @@ impl ScanRunner {
 
     pub fn io(&self) -> ScanIo {
         self.io.clone()
+    }
+
+    /// Publish these labels to external devices: `(name, operand, type code)` with
+    /// scalar codes only (`Abl`, `A16`, `A16s`, `A32`, `A32s`, `Ar32`, `Ar64`). Values
+    /// are snapshotted at every END from then on; an empty list costs nothing.
+    /// A label this CPU cannot read is left out and returned with the reason, so
+    /// one odd declaration does not take the others away. Call with no external
+    /// writes waiting.
+    pub fn set_labels(&mut self, labels: Vec<(String, String, &'static str)>) -> Result<Vec<String>> {
+        let mut table = LabelTable::default();
+        let mut values = Vec::new();
+        let mut skipped = Vec::new();
+        let memory = &self.engine.state.memory;
+        for (name, operand, code) in labels {
+            let key = name.to_ascii_uppercase();
+            let cell = if table.names.contains_key(&key) {
+                Err("duplicate label".into())
+            } else {
+                Arg::parse(&operand, code, true).and_then(|arg| {
+                    let value = read_label(memory, &arg, code)?;
+                    Ok((arg, value))
+                })
+            };
+            match cell {
+                Ok((arg, value)) => {
+                    table.names.insert(key, table.cells.len());
+                    table.cells.push((arg, code));
+                    values.push(value);
+                }
+                Err(error) => skipped.push(format!("{name}: {error}")),
+            }
+        }
+        let mut state = self.io.lock()?;
+        if !state.pending.is_empty() {
+            return Err("labels must be set with no external writes waiting".into());
+        }
+        state.labels = Arc::new(table);
+        state.label_values = values;
+        Ok(skipped)
     }
 
     pub fn scan(&mut self) -> Result<ScanEnd> {
@@ -541,6 +709,7 @@ impl ScanRunner {
         let state = self.io.lock()?;
         let cutoff_locked = Instant::now();
         let accepted: Vec<_> = state.pending.iter().cloned().collect();
+        let labels = Arc::clone(&state.labels);
         let applied_through = state.sequence;
         drop(state);
         let cutoff_held = cutoff_locked.elapsed();
@@ -548,8 +717,25 @@ impl ScanRunner {
         self.engine.submit_socket()?;
 
         let started = Instant::now();
-        for cell in accepted.iter().flat_map(|request| request.iter()) {
-            cell.apply(&mut self.engine.state.memory);
+        for request in &accepted {
+            match request {
+                Request::Devices(cells) => {
+                    for cell in cells.iter() {
+                        cell.apply(&mut self.engine.state.memory);
+                    }
+                }
+                Request::Labels(cells) => {
+                    for (index, value) in cells.iter() {
+                        // The value was checked against the label's type when accepted,
+                        // and the operand was readable when the labels were set.
+                        let _ = self
+                            .engine
+                            .state
+                            .memory
+                            .write(&labels.cells[*index].0, *value);
+                    }
+                }
+            }
         }
         // A clock set request written by a client takes effect in the same END,
         // so a client that reads SM210 after this END sees the result.
@@ -560,14 +746,34 @@ impl ScanRunner {
 
         let started = Instant::now();
         let mut visible = self.engine.state.memory.device_snapshot();
+        let mut label_values = (!labels.cells.is_empty())
+            .then(|| label_snapshot_at_end(&self.engine.state.memory, &labels));
         let snapshot_copy = started.elapsed();
 
         let before_publish = Instant::now();
         let mut state = self.io.lock()?;
         let publish_locked = Instant::now();
         state.pending.drain(..accepted.len());
-        for cell in state.pending.iter().flat_map(|request| request.iter()) {
-            cell.apply_snapshot(&mut visible);
+        for request in state.pending.iter() {
+            match request {
+                Request::Devices(cells) => {
+                    for cell in cells.iter() {
+                        cell.apply_snapshot(&mut visible);
+                    }
+                }
+                Request::Labels(cells) => {
+                    if let Some(values) = label_values.as_mut().filter(|_| Arc::ptr_eq(&labels, &state.labels)) {
+                        for (index, value) in cells.iter() {
+                            if let Ok(bytes) = encode_label(labels.cells[*index].1, *value) {
+                                values[*index] = bytes;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(values) = label_values.filter(|_| Arc::ptr_eq(&labels, &state.labels)) {
+            state.label_values = values;
         }
         let previous = std::mem::replace(&mut state.visible, visible);
         drop(state);
@@ -632,6 +838,24 @@ impl Drop for ScanRunner {
     }
 }
 
+/// A label never written reads as its initial value, which may be a bare zero.
+fn read_label(memory: &Memory, arg: &Arg, code: &str) -> Result<Vec<u8>> {
+    encode_label(code, arg.code.normalize(memory.read(arg)?)?)
+}
+
+/// At END a label that cannot be read shows zero rather than stopping the CPU;
+/// [`ScanRunner::set_labels`] already read every label once.
+fn label_snapshot_at_end(memory: &Memory, table: &LabelTable) -> Vec<Vec<u8>> {
+    table
+        .cells
+        .iter()
+        .map(|(arg, code)| {
+            read_label(memory, arg, code)
+                .unwrap_or_else(|_| vec![0; label_width(code).unwrap_or(0)])
+        })
+        .collect()
+}
+
 fn apply_refresh(memory: &mut Memory, refresh: &[RefreshRange]) {
     for range in refresh {
         range.apply(memory);
@@ -676,6 +900,60 @@ mod tests {
         .unwrap()
         .pop()
         .unwrap()
+    }
+
+    #[test]
+    fn labels_are_read_from_the_published_end_and_written_whole_at_the_next() {
+        let mut cpu = runner("relay.json");
+        let skipped = cpu
+            .set_labels(vec![
+                ("Word".into(), "D110".into(), "A16s"),
+                ("Double".into(), "D120".into(), "A32s"),
+                ("Flag".into(), "M105".into(), "Abl"),
+                ("Real".into(), "D130".into(), "Ar32"),
+                ("word".into(), "D111".into(), "A16s"),
+            ])
+            .unwrap();
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        let io = cpu.io();
+        assert_eq!(io.find_label("WORD").unwrap(), Some((0, "A16s")));
+        assert_eq!(io.find_label("real").unwrap(), Some((3, "Ar32")));
+        assert_eq!(io.find_label("none").unwrap(), None);
+        assert_eq!(io.read_labels(&[0, 2]).unwrap(), [vec![0, 0], vec![0, 0]]);
+
+        // A wrong width or a bit other than 0/1 refuses the whole request.
+        assert!(io.accept_labels(&[(0, vec![1, 0]), (1, vec![1, 0])]).is_err());
+        assert!(io.accept_labels(&[(2, vec![2, 0])]).is_err());
+        assert!(io.accept_labels(&[(9, vec![0, 0])]).is_err());
+        assert_eq!(io.read_labels(&[0]).unwrap(), [vec![0, 0]]);
+
+        let sequence = io
+            .accept_labels(&[
+                (0, (-5i16).to_le_bytes().to_vec()),
+                (1, 70000i32.to_le_bytes().to_vec()),
+                (2, vec![1, 0]),
+                (3, 1.5f32.to_le_bytes().to_vec()),
+            ])
+            .unwrap();
+        assert_eq!(sequence, 1);
+        // Waiting writes are visible to the next read, as device writes are.
+        assert_eq!(io.read_labels(&[0]).unwrap(), [(-5i16).to_le_bytes().to_vec()]);
+        assert_eq!(read_words(&io, "D", 110, 1), [0]);
+
+        let end = cpu.scan().unwrap();
+        assert_eq!(end.applied_through, 1);
+        io.wait_applied(sequence).unwrap();
+        assert_eq!(
+            io.read_labels(&[0, 1, 2, 3]).unwrap(),
+            [
+                (-5i16).to_le_bytes().to_vec(),
+                70000i32.to_le_bytes().to_vec(),
+                vec![1, 0],
+                1.5f32.to_le_bytes().to_vec(),
+            ]
+        );
+        assert_eq!(read_words(&io, "D", 110, 1), [(-5i16) as u16]);
+        assert_eq!(read_words(&io, "D", 120, 2), [70000u32 as u16, (70000u32 >> 16) as u16]);
     }
 
     #[test]

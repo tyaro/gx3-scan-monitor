@@ -42,7 +42,7 @@ use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::StreamExt;
 
-const USAGE: &str = "使い方: gx3sim --monitor 標準GX3 [--tree-from 圧縮GX3] [--initial 初期化方式] [--dm-member 保存メモリ] [--operation-error skip-zero|stop|skip] [--scan-ms 周期] [--set-file 入力] [--watch 番地] [--manual-input 番地] [--layout レイアウトJSON] [--assets 配信ディレクトリ] [--state-file 保存先.gx3state] [--resume 保存済み.gx3state] [--scan-timing] [--end-digests] [--slmp [IPアドレス:]ポート [--slmp-write 番地|先頭-末尾]... [--slmp-remote-control] [--slmp-reply-after-end]] [--listen [IPアドレス:]ポート] [--allow-host ホスト名]...\n       gx3sim --monitor --open --assets 配信ディレクトリ [--state-file 保存先.gx3state]";
+const USAGE: &str = "使い方: gx3sim --monitor 標準GX3 [--tree-from 圧縮GX3] [--initial 初期化方式] [--dm-member 保存メモリ] [--operation-error skip-zero|stop|skip] [--scan-ms 周期] [--set-file 入力] [--watch 番地] [--manual-input 番地] [--layout レイアウトJSON] [--assets 配信ディレクトリ] [--state-file 保存先.gx3state] [--resume 保存済み.gx3state] [--scan-timing] [--end-digests] [--slmp [IPアドレス:]ポート [--slmp-write 番地|先頭-末尾]... [--slmp-label-write ラベル名]... [--slmp-remote-control] [--slmp-reply-after-end]] [--listen [IPアドレス:]ポート] [--allow-host ホスト名]...\n       gx3sim --monitor --open --assets 配信ディレクトリ [--state-file 保存先.gx3state]";
 
 const EQUIPMENT_USAGE: &str = "設備の追加: gx3sim --monitor 標準GX3 --fan-model 設備設定.json [監視オプション...]\n       gx3sim --monitor --demo-fan --assets 配信ディレクトリ [--fan-analog] [--fan-delay-ms 始動遅れ] [--resume 保存済み.gx3state] [--slmp ポート [--slmp-write 番地]...]";
 type LoopbackSocket = (u32, u16, SocketAddr);
@@ -66,6 +66,8 @@ struct Config {
     end_digests: bool,
     slmp_port: Option<SocketAddr>,
     slmp_writes: Vec<Point>,
+    // Upper-case label names (a label and everything under it) SLMP may write.
+    slmp_label_writes: Vec<String>,
     slmp_remote_control: bool,
     slmp_reply_after_end: bool,
     loopback_socket: Option<LoopbackSocket>,
@@ -118,6 +120,7 @@ impl Config {
             end_digests: false,
             slmp_port: None,
             slmp_writes: Vec::new(),
+            slmp_label_writes: Vec::new(),
             slmp_remote_control: false,
             slmp_reply_after_end: false,
             loopback_socket: None,
@@ -182,6 +185,13 @@ impl Config {
                         Point::parse(&value)?
                     };
                     Self::add_point(&mut config.slmp_writes, point, true, true)?;
+                }
+                "--slmp-label-write" => {
+                    let name = project_input::argument(flag, &mut args)?.to_ascii_uppercase();
+                    if name.is_empty() || config.slmp_label_writes.len() >= 512 || config.slmp_label_writes.contains(&name) {
+                        return Err(format!("SLMPで書き込むラベルが空か、上限を超えたか重複しています: {name}"));
+                    }
+                    config.slmp_label_writes.push(name);
                 }
                 "--slmp-remote-control" => config.slmp_remote_control = true,
                 "--slmp-reply-after-end" => config.slmp_reply_after_end = true,
@@ -259,6 +269,12 @@ impl Config {
         }
         if config.slmp_port.is_none() && !config.slmp_writes.is_empty() {
             return Err("--slmp-write には --slmp を指定してください".into());
+        }
+        if config.slmp_port.is_none() && !config.slmp_label_writes.is_empty() {
+            return Err("--slmp-label-write には --slmp を指定してください".into());
+        }
+        if !config.slmp_label_writes.is_empty() && !config.options.timed_inputs.is_empty() {
+            return Err("時刻指定入力の試走ではSLMPを読取り専用にしてください".into());
         }
         if config.slmp_port.is_none() && config.slmp_remote_control {
             return Err("--slmp-remote-control には --slmp を指定してください".into());
@@ -545,6 +561,9 @@ fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Pre
         session.configure_loopback_socket(socket)?;
     }
     session.load_device_limits(&config.path);
+    if config.slmp_port.is_some() {
+        session.enable_slmp_labels()?;
+    }
     if let Some(path) = config.resume {
         session.restore_checkpoint(0, &checkpoint::read_file(&path)?)?;
     }
@@ -1027,6 +1046,7 @@ async fn open_project(State(host): State<Host>, form: Multipart) -> Response {
         end_digests: false,
         slmp_port: None,
         slmp_writes: Vec::new(),
+        slmp_label_writes: Vec::new(),
         slmp_remote_control: false,
         slmp_reply_after_end: false,
         loopback_socket: None,
@@ -1375,6 +1395,25 @@ async fn file(root: Option<&Path>, name: &str) -> Response {
     }
 }
 
+/// Each `--slmp-label-write` entry must name an external-access label of the GX3,
+/// or a structure or array element above one.
+fn slmp_label_writes(path: &Path, names: &[String]) -> Result<Vec<String>, String> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let leaves = gx3sim_reader::input_labels::InputLabels::open(path)
+        .map_err(|error| format!("--slmp-label-write のラベルを原本から読めません: {error}"))?
+        .external_leaves();
+    for name in names {
+        if !leaves.iter().any(|(leaf, _, _)| crate::slmp::label_covers(name, &leaf.to_ascii_uppercase())) {
+            return Err(format!(
+                "--slmp-label-write のラベルが原本にないか、外部機器からのアクセスが許可されていません: {name}"
+            ));
+        }
+    }
+    Ok(names.to_vec())
+}
+
 #[tokio::main]
 async fn serve(config: Config, attached: bool) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(config.listen)
@@ -1400,6 +1439,7 @@ async fn serve(config: Config, attached: bool) -> Result<(), String> {
             let listener = TcpListener::bind(address)
                 .map_err(|e| format!("監視用SLMP: {e}"))?;
             let address = listener.local_addr().map_err(|e| e.to_string())?;
+            let label_writes = slmp_label_writes(&config.path, &config.slmp_label_writes)?;
             let (current, io) = watch::channel(None);
             let allowed = config
                 .slmp_writes
@@ -1416,7 +1456,7 @@ async fn serve(config: Config, attached: bool) -> Result<(), String> {
                     result.recv().unwrap_or(Err(crate::slmp::REMOTE_STATE))
                 }
             });
-            crate::slmp::serve_monitor(listener, io, allowed, control, config.slmp_reply_after_end)
+            crate::slmp::serve_monitor(listener, io, allowed, label_writes, control, config.slmp_reply_after_end)
                 .map_err(|e| e.to_string())?;
             Ok(SlmpMonitor { address, current, remote_control: config.slmp_remote_control })
         })
@@ -1687,6 +1727,10 @@ mod tests {
             assert!(parse(&["--slmp", "0", "--slmp-write", bad]).is_err(), "{bad}");
         }
         assert!(parse(&["--manual-input", "SD210"]).is_err(), "manual inputs stay plain devices");
+        let config = parse(&["--slmp", "0", "--slmp-label-write", "store[0]", "--slmp-label-write", "WVAL"]).unwrap();
+        assert_eq!(config.slmp_label_writes, ["STORE[0]", "WVAL"]);
+        assert!(parse(&["--slmp-label-write", "WVAL"]).is_err(), "label writes need --slmp");
+        assert!(parse(&["--slmp", "0", "--slmp-label-write", "WVAL", "--slmp-label-write", "wval"]).is_err());
     }
 
     #[test]

@@ -11,6 +11,9 @@ const COMMAND: u16 = 0xc059;
 const DEVICE: u16 = 0xc056;
 const LENGTH: u16 = 0xc061;
 const CONTENT: u16 = 0xc05c;
+// A label that is missing or lacks "Access from External Device". Taken from the
+// hub's SLMP mock; the code a real iQ-R CPU answers is not confirmed yet.
+const LABEL: u16 = 0x40c0;
 const MAX_DATA: usize = u16::MAX as usize - 2;
 
 type Reply = Result<Vec<u8>, u16>;
@@ -156,17 +159,128 @@ fn read_type_name(model: &str) -> Reply {
     Ok(reply)
 }
 
+/// Label write allowlist entry `entry` covers `name` (both upper case): the label
+/// itself, or anything under it (`STORE` covers `STORE[1].ID`, `STORE[1]` its members).
+pub(crate) fn label_covers(entry: &str, name: &str) -> bool {
+    name.strip_prefix(entry)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+}
+
+// SLMP data type IDs for label access.
+fn label_type_id(code: &str) -> Option<u8> {
+    Some(match code {
+        "Abl" => 1,
+        "A16" => 2,
+        "A32" => 3,
+        "A16s" => 4,
+        "A32s" => 5,
+        "Ar32" => 6,
+        "Ar64" => 7,
+        _ => return None,
+    })
+}
+
+fn label_data_len(code: &str) -> usize {
+    match code {
+        "Ar64" => 8,
+        "A32" | "A32s" | "Ar32" => 4,
+        _ => 2,
+    }
+}
+
+/// Array label read (041C) and write (141B), subcommand 0000, without abbreviations.
+/// A whole request is answered or applied, or refused with nothing written.
+fn labels(
+    io: &ScanIo,
+    write: bool,
+    payload: &[u8],
+    label_writes: Option<&[String]>,
+    reply_after_end: bool,
+) -> Reply {
+    let mut data = Data(payload);
+    let count = usize::from(data.word()?);
+    if data.word()? != 0 || count == 0 {
+        return Err(CONTENT);
+    }
+    let mut items = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let length = usize::from(data.word()?);
+        let units: Vec<u16> = data
+            .take(length * 2)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        let name = String::from_utf16(&units).map_err(|_| CONTENT)?;
+        let value = if write {
+            let length = usize::from(data.word()?);
+            Some(data.take(length)?)
+        } else {
+            None
+        };
+        items.push((name.to_ascii_uppercase(), value));
+    }
+    data.end()?;
+    let mut found = Vec::with_capacity(items.len());
+    for (name, value) in &items {
+        let (index, code) = io.find_label(name).map_err(|_| LABEL)?.ok_or(LABEL)?;
+        let type_id = label_type_id(code).ok_or(LABEL)?;
+        if value.is_some_and(|value| value.len() != label_data_len(code)) {
+            return Err(LENGTH);
+        }
+        found.push((index, type_id));
+    }
+    if write {
+        if label_writes.is_some_and(|entries| {
+            items
+                .iter()
+                .any(|(name, _)| !entries.iter().any(|entry| label_covers(entry, name)))
+        }) {
+            return Err(DEVICE);
+        }
+        let writes: Vec<_> = found
+            .iter()
+            .zip(&items)
+            .map(|((index, _), (_, value))| (*index, value.unwrap_or_default().to_vec()))
+            .collect();
+        let sequence = io.accept_labels(&writes).map_err(|_| CONTENT)?;
+        // A CPU answers a write after the END that applied it.
+        if reply_after_end {
+            io.wait_applied(sequence).map_err(|_| DEVICE)?;
+        }
+        return Ok(Vec::new());
+    }
+    let indexes: Vec<_> = found.iter().map(|(index, _)| *index).collect();
+    let values = io.read_labels(&indexes).map_err(|_| LABEL)?;
+    let mut reply = (count as u16).to_le_bytes().to_vec();
+    for ((_, type_id), value) in found.iter().zip(values) {
+        reply.extend([*type_id, 0]);
+        reply.extend((value.len() as u16).to_le_bytes());
+        reply.extend(value);
+        if reply.len() > MAX_DATA {
+            return Err(LENGTH);
+        }
+    }
+    Ok(reply)
+}
+
 fn command(
     io: &ScanIo,
     opcode: u16,
     sub: u16,
     payload: &[u8],
     allowed: Option<&[DeviceRange]>,
+    label_writes: Option<&[String]>,
     reply_after_end: bool,
 ) -> Reply {
     let mut data = Data(payload);
     match (opcode, sub) {
         (0x0101, 0) => return read_type_name(io.cpu_model().ok_or(COMMAND)?),
+        (0x041c, 0) => return labels(io, false, payload, label_writes, reply_after_end),
+        (0x141b, 0) => return labels(io, true, payload, label_writes, reply_after_end),
+        (0x041c | 0x141b, _) => return Err(COMMAND),
         (0x0619, _) => {
             let points = usize::from(data.word()?);
             data.take(points)?;
@@ -308,13 +422,14 @@ fn header_len(prefix: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 fn handle(io: &ScanIo, request: &[u8]) -> Option<Vec<u8>> {
-    handle_with_policy(Some(io), request, None, None, false)
+    handle_with_policy(Some(io), request, None, None, None, false)
 }
 
 fn handle_with_policy(
     io: Option<&ScanIo>,
     request: &[u8],
     allowed: Option<&[DeviceRange]>,
+    label_writes: Option<&[String]>,
     control: Option<&dyn Fn(RemoteControl) -> Result<(), u16>>,
     reply_after_end: bool,
 ) -> Option<Vec<u8>> {
@@ -339,7 +454,7 @@ fn handle_with_policy(
             _ => Err(COMMAND),
         }
     } else {
-        command(io?, opcode, sub, &body[6..], allowed, reply_after_end)
+        command(io?, opcode, sub, &body[6..], allowed, label_writes, reply_after_end)
     };
     let (end, data) = match result {
         Ok(data) if data.len() <= MAX_DATA => (0, data),
@@ -387,7 +502,7 @@ fn respond(mut stream: TcpStream, handle: impl Fn(&[u8]) -> Option<Vec<u8>>) -> 
 
 pub(crate) fn serve(listener: TcpListener, io: ScanIo) -> io::Result<()> {
     serve_requests(listener, move |request| {
-        handle_with_policy(Some(&io), request, None, None, false)
+        handle_with_policy(Some(&io), request, None, None, None, false)
     })
 }
 
@@ -395,6 +510,7 @@ pub(crate) fn serve_monitor(
     listener: TcpListener,
     current: tokio::sync::watch::Receiver<Option<ScanIo>>,
     allowed: Vec<DeviceRange>,
+    label_writes: Vec<String>,
     control: Option<impl Fn(RemoteControl) -> Result<(), u16> + Send + Sync + 'static>,
     reply_after_end: bool,
 ) -> io::Result<()> {
@@ -405,6 +521,7 @@ pub(crate) fn serve_monitor(
             io.as_ref(),
             request,
             Some(&allowed),
+            Some(&label_writes),
             control
                 .as_ref()
                 .map(|control| control as &dyn Fn(RemoteControl) -> Result<(), u16>),
@@ -451,8 +568,11 @@ pub(crate) fn bind(endpoint: &str) -> Result<TcpListener, String> {
     TcpListener::bind(&endpoint).map_err(|e| format!("SLMP {endpoint}: {e}"))
 }
 
+/// Plain SLMP mode: every device is writable, so every external-access label in
+/// `labels` (from [`gx3sim_reader::input_labels::InputLabels::external_leaves`]) is too.
 pub(crate) fn run(
     engine: Engine,
+    labels: Vec<(String, String, &'static str)>,
     endpoint: &str,
     scan_ms: f64,
     count: Option<u64>,
@@ -463,6 +583,9 @@ pub(crate) fn run(
     let listener = bind(endpoint)?;
     let address = listener.local_addr().map_err(|e| e.to_string())?;
     let mut runner = ScanRunner::new(engine);
+    for skipped in runner.set_labels(labels)? {
+        eprintln!("SLMPのラベルアクセスから除外しました: {skipped}");
+    }
     serve(listener, runner.io()).map_err(|e| e.to_string())?;
     eprintln!("SLMP TCP {address} 待受開始");
     for scan in 0..count.unwrap_or(u64::MAX) {
@@ -530,7 +653,7 @@ mod tests {
         };
         let dispatch = |opcode, sub, payload: &[u8]| {
             let frame = request(&[0x50, 0], opcode, sub, payload);
-            handle_with_policy(Some(&io), &frame, Some(&[]), Some(&execute), false)
+            handle_with_policy(Some(&io), &frame, Some(&[]), None, Some(&execute), false)
         };
         assert_eq!(word(&dispatch(0x1001, 0, &[3, 0, 1, 0]).unwrap()[9..]), 0);
         assert_eq!(word(&dispatch(0x1002, 0, &[1, 0]).unwrap()[9..]), 0);
@@ -603,6 +726,89 @@ mod tests {
         );
     }
 
+    fn label_request(names: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+        let mut data = (names.len() as u16).to_le_bytes().to_vec();
+        data.extend([0, 0]);
+        for (name, value) in names {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            data.extend((units.len() as u16).to_le_bytes());
+            data.extend(units.into_iter().flat_map(u16::to_le_bytes));
+            if let Some(value) = value {
+                data.extend((value.len() as u16).to_le_bytes());
+                data.extend(*value);
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn label_read_and_write_answer_whole_requests_by_name() {
+        let mut runner = runner();
+        let skipped = runner
+            .set_labels(vec![
+                ("STORE[0].ID".into(), "D110".into(), "A16s"),
+                ("STORE[0].COUNT".into(), "D120".into(), "A32s"),
+                ("STORE[0].FLAG".into(), "M105".into(), "Abl"),
+                ("RVAL".into(), "D130".into(), "Ar32"),
+                ("UWORD".into(), "D140".into(), "A16"),
+            ])
+            .unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let io = runner.io();
+        let allowed = ["STORE[0]".to_owned()];
+        let exchange = |opcode, data: &[u8]| {
+            let request = request(&[0x50, 0], opcode, 0, data);
+            let reply = handle_with_policy(Some(&io), &request, Some(&[]), Some(&allowed), None, false).unwrap();
+            (word(&reply[9..]), reply[11..].to_vec())
+        };
+        let read = label_request(&[("store[0].id", None), ("STORE[0].COUNT", None), ("STORE[0].FLAG", None), ("RVAL", None)]);
+        assert_eq!(
+            exchange(0x041c, &read),
+            (0, [&[4, 0][..], &[4, 0, 2, 0, 0, 0], &[5, 0, 4, 0, 0, 0, 0, 0], &[1, 0, 2, 0, 0, 0], &[6, 0, 4, 0, 0, 0, 0, 0]].concat())
+        );
+        // A missing label refuses the whole request.
+        assert_eq!(exchange(0x041c, &label_request(&[("RVAL", None), ("NOPE", None)])).0, LABEL);
+        // Abbreviations, an empty request and a short frame.
+        let mut abbreviated = label_request(&[("RVAL", None)]);
+        abbreviated[2] = 1;
+        assert_eq!(exchange(0x041c, &abbreviated).0, CONTENT);
+        assert_eq!(exchange(0x041c, &[0, 0, 0, 0]).0, CONTENT);
+        assert_eq!(exchange(0x041c, &read[..read.len() - 1]).0, LENGTH);
+        assert_eq!(query(&io, 0x041c, 2, &read).0, COMMAND);
+
+        let id = 777i16.to_le_bytes();
+        let flag = [1, 0];
+        let write = label_request(&[("STORE[0].ID", Some(&id)), ("store[0].flag", Some(&flag))]);
+        // Outside the allowlist, a wrong width or a bad bit: nothing is written.
+        assert_eq!(exchange(0x141b, &label_request(&[("STORE[0].ID", Some(&id)), ("UWORD", Some(&[1, 0]))])).0, DEVICE);
+        assert_eq!(exchange(0x141b, &label_request(&[("STORE[0].ID", Some(&[1, 0, 0, 0]))])).0, LENGTH);
+        assert_eq!(exchange(0x141b, &label_request(&[("STORE[0].FLAG", Some(&[2, 0]))])).0, CONTENT);
+        assert_eq!(exchange(0x141b, &label_request(&[("NOPE", Some(&id))])).0, LABEL);
+        assert_eq!(runner.scan().unwrap().applied_through, 0);
+
+        assert_eq!(exchange(0x141b, &write), (0, vec![]));
+        let after = label_request(&[("STORE[0].ID", None), ("STORE[0].FLAG", None)]);
+        let expected = [&[2, 0][..], &[4, 0, 2, 0], &id, &[1, 0, 2, 0, 1, 0]].concat();
+        assert_eq!(exchange(0x041c, &after), (0, expected.clone()));
+        assert_eq!(runner.scan().unwrap().applied_through, 1);
+        assert_eq!(exchange(0x041c, &after), (0, expected));
+        assert_eq!(query(&io, 0x0401, 0, &[110, 0, 0, 0xa8, 1, 0]), (0, id.to_vec()));
+
+        // Plain SLMP mode has no label allowlist.
+        assert_eq!(query(&io, 0x141b, 0, &label_request(&[("UWORD", Some(&[0x34, 0x12]))])), (0, vec![]));
+    }
+
+    #[test]
+    fn label_allowlist_covers_a_label_and_everything_under_it() {
+        assert!(label_covers("STORE", "STORE[1].ID"));
+        assert!(label_covers("STORE[1]", "STORE[1].ID"));
+        assert!(label_covers("STORE[1].ID", "STORE[1].ID"));
+        assert!(label_covers("WVAL", "WVAL"));
+        assert!(!label_covers("STORE[1]", "STORE[10].ID"));
+        assert!(!label_covers("STORE", "STORES"));
+        assert!(!label_covers("STORE[1].ID", "STORE[1]"));
+    }
+
     #[test]
     fn monitor_allowlist_rejects_whole_out_of_range_write() {
         let mut runner = runner();
@@ -615,7 +821,7 @@ mod tests {
         }];
         let exchange = |opcode, sub, data: &[u8]| {
             let request = request(&[0x50, 0], opcode, sub, data);
-            handle_with_policy(Some(&io), &request, Some(&allowed), None, false).unwrap()
+            handle_with_policy(Some(&io), &request, Some(&allowed), None, None, false).unwrap()
         };
         let write_two = [0, 0, 0, 0x9c, 2, 0, 0x11];
         let write_output = [0, 0, 0, 0x9d, 1, 0, 0x10];
