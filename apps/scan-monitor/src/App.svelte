@@ -465,7 +465,8 @@
         speed_command: model?.analog?.speed_command ?? '', frequency: model?.analog?.frequency ?? '',
         current: model?.analog?.current ?? '', rated_hz: model?.analog?.rated_hz ?? 60,
         rated_amps: model?.analog?.rated_amps ?? 12, ramp_hz_per_sec: model?.analog?.ramp_hz_per_sec ?? 25,
-        module_analog: model?.module_analog
+        module_analog: model?.module_analog,
+        answers: model?.answers
       };
     }
     fanPanel = !fanPanel;
