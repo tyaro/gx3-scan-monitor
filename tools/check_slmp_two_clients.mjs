@@ -44,10 +44,23 @@ class Client {
         const reply = this.buffer.subarray(0, length);
         this.buffer = this.buffer.subarray(length);
         assert.equal(reply.readUInt16LE(0), 0x00d0, 'SLMP 3E response subheader');
-        this.waiting.shift()?.resolve([reply.readUInt16LE(9), reply.subarray(11)]);
+        const entry = this.waiting.shift();
+        if (entry) {
+          clearTimeout(entry.timer);
+          entry.resolve([reply.readUInt16LE(9), reply.subarray(11)]);
+        }
       }
     });
-    socket.on('error', (error) => this.waiting.splice(0).forEach((entry) => entry.reject(error)));
+    socket.on('error', (error) => this.fail(error));
+    socket.on('close', () => this.fail(new Error('SLMP connection closed before the reply')));
+  }
+
+  // Settle every waiting request so a silent or closed server fails the check promptly.
+  fail(error) {
+    for (const entry of this.waiting.splice(0)) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
   }
 
   static open(host, port) {
@@ -61,7 +74,8 @@ class Client {
     const body = Buffer.concat([u16(0x10), u16(command), u16(sub), data]);
     const frame = Buffer.concat([Buffer.from([0x50, 0x00, 0x00, 0xff, 0xff, 0x03, 0x00]), u16(body.length), body]);
     return new Promise((resolve, reject) => {
-      this.waiting.push({ resolve, reject });
+      const timer = setTimeout(() => this.fail(new Error('SLMP reply timed out')), 5_000);
+      this.waiting.push({ resolve, reject, timer });
       this.socket.write(frame);
     });
   }
