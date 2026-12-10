@@ -74,10 +74,10 @@ struct Config {
 
 impl Config {
     fn add_watch(points: &mut Vec<Point>, name: &str, manual: bool) -> Result<(), String> {
-        Self::add_point(points, Point::parse(name)?, manual)
+        Self::add_point(points, Point::parse(name)?, manual, false)
     }
 
-    fn add_point(points: &mut Vec<Point>, point: Point, manual: bool) -> Result<(), String> {
+    fn add_point(points: &mut Vec<Point>, point: Point, manual: bool, slmp: bool) -> Result<(), String> {
         if points.len() >= 512 || points.iter().any(|p| p.name == point.name) {
             return Err(format!(
                 "監視点が上限を超えたか重複しています: {}",
@@ -88,7 +88,11 @@ impl Config {
             if points.iter().any(|p| p.overlaps(&point)) {
                 return Err(format!("入力の割付範囲が重複しています: {}", point.name));
             }
-            point.validate_input()?;
+            if slmp {
+                point.validate_slmp_write()?;
+            } else {
+                point.validate_input()?;
+            }
         }
         points.push(point);
         Ok(())
@@ -175,7 +179,7 @@ impl Config {
                     } else {
                         Point::parse(&value)?
                     };
-                    Self::add_point(&mut config.slmp_writes, point, true)?;
+                    Self::add_point(&mut config.slmp_writes, point, true, true)?;
                 }
                 "--slmp-remote-control" => config.slmp_remote_control = true,
                 "--loopback-socket" => {
@@ -1665,6 +1669,16 @@ mod tests {
         assert_eq!(config.listen, "0.0.0.0:0".parse().unwrap());
         assert_eq!(config.slmp_port, "0.0.0.0:5000".parse().ok());
         assert_eq!(config.allowed_hosts, ["sim-1"]);
+    }
+
+    #[test]
+    fn slmp_may_write_the_clock_set_data_and_relays() {
+        let parse = |args: &[&str]| Config::parse(PathBuf::from("trial.gx3"), args.iter().map(OsString::from));
+        assert!(parse(&["--slmp", "0", "--slmp-write", "SD210-SD216", "--slmp-write", "SM210", "--slmp-write", "SM213"]).is_ok());
+        for bad in ["SD209-SD216", "SD210-SD217", "SD0", "SM211", "SM400", "SM210-SM213"] {
+            assert!(parse(&["--slmp", "0", "--slmp-write", bad]).is_err(), "{bad}");
+        }
+        assert!(parse(&["--manual-input", "SD210"]).is_err(), "manual inputs stay plain devices");
     }
 
     #[test]
