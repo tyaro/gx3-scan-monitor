@@ -225,6 +225,20 @@ mod sample_tests {
     }
 
     #[test]
+    fn scalar_labels_assigned_to_data_registers_alias_those_devices() {
+        // label-device-alias.gx3: global INT labels ALIASR -> D210, ALIASW -> D200.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/label-device-alias.gx3");
+        let archive = Archive::open(&path).unwrap();
+        let labels = InputLabels::from_archive(&archive).unwrap();
+        let (_, aliases) = crate::settings::labels(&archive).unwrap();
+        for (name, address) in [("ALIASR", 210), ("ALIASW", 200)] {
+            let (operand, code) = labels.resolve(name).unwrap();
+            assert_eq!(code, "A16s", "{name}");
+            assert_eq!(aliases.get(&operand), Some(&("D".to_owned(), address)), "{name}");
+        }
+    }
+
+    #[test]
     fn external_access_follows_the_global_label_check_box() {
         let labels = sample();
         assert_eq!(labels.resolve("HIDDEN").unwrap().1, "A16s");

@@ -13,6 +13,22 @@ pub fn valid_word_array_device_alias((first, count): (i64, i64), address: u32) -
         && u32::try_from(count - 1).is_ok_and(|offset| address.checked_add(offset).is_some())
 }
 
+/// A scalar global label directly assigned to a plain device is that device.
+/// Kind codes: 1 BOOL, 2 WORD, 3 DWORD, 4 INT, 5 DINT, 6 REAL, 7 LREAL.
+/// Bits go to ordinary bit areas and words to ordinary word areas; system
+/// areas (SM, SD), index registers (Z) and direct I/O (DX, DY) stay apart.
+/// A multi-word value must fit below the end of the address space.
+pub fn valid_scalar_device_alias(area: &str, kind: Option<i64>, address: u32) -> bool {
+    let words = match kind {
+        Some(1) => return matches!(area, "X" | "Y" | "M" | "L" | "F" | "V" | "B" | "SB"),
+        Some(2 | 4) => 1,
+        Some(3 | 5 | 6) => 2,
+        Some(7) => 4,
+        _ => return false,
+    };
+    matches!(area, "D" | "W" | "R" | "ZR" | "SW") && address.checked_add(words - 1).is_some()
+}
+
 pub mod database;
 pub mod fbd;
 pub mod module_io;

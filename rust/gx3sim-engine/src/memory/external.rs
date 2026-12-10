@@ -177,14 +177,15 @@ impl Memory {
         let Some(((area, n), bit)) = self.alias_input_cell(arg)? else {
             return Ok(operand.into());
         };
-        let name = if area == "D" {
-            format!("{area}{n}")
-        } else {
+        let name = if matches!(area.as_str(), "X" | "Y" | "B" | "W" | "SB" | "SW" | "DX" | "DY") {
             format!("{area}{n:X}")
+        } else {
+            format!("{area}{n}")
         };
         Ok(match bit {
             Some(bit) => format!("{name}.{bit:X}"),
             None if arg.code.double() => format!("{name}:32"),
+            None if arg.code == super::Code::Real64 => format!("{name}:64"),
             None => name,
         })
     }
