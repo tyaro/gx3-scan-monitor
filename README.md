@@ -156,15 +156,28 @@ cargo build --locked --manifest-path rust/Cargo.toml --release -p gx3sim
 rust/target/release/gx3sim --monitor samples/contact-coil.gx3 --watch M0 --watch M1 --scan-ms 200 --slmp 5000 --slmp-write M0
 ```
 
-- 起動すると、標準出力に `SCAN-monitor http://127.0.0.1:<ポート>` を1行出します。RESTのポートは毎回変わるので、この行から読み取ります。
+- 起動すると、標準出力に `SCAN-monitor http://127.0.0.1:<ポート>` を1行出します。RESTのポートは、`--listen` で決めない限り毎回変わるので、この行から読み取ります。
 - SLMPのアドレスは `GET /api/v1/projects/{id}` の `slmp_address` でも確認できます。`--slmp 0` にすると空いているポートを使います。
-- RESTもSLMPも `127.0.0.1` だけで受け付けます。同じコンテナまたは同じホストのネットワークから接続してください。
-- RESTの `POST` には、`Origin` ヘッダーに上のURL（`http://127.0.0.1:<ポート>`）を付けます。
+- 指定しなければ、RESTもSLMPも `127.0.0.1` だけで受け付けます。
+- RESTの `POST` には、`Origin` ヘッダーに接続先のURL（例: `http://127.0.0.1:<ポート>`）を付けます。
 - SLMPで書き込めるのは `--slmp-write` で指定した範囲だけです。範囲の外への書込みはエラーで断ります。
 - 開いた直後は一時停止しています。`POST /api/v1/runs/1/commands` の `step` で1スキャンずつ進めます。SLMPで書いた値は次の1回送りのEND処理で反映されるので、回路が読むのはその次のスキャンからです。
 - 終了するときは `POST /api/v1/shutdown` を送ります。
 
-起動、RESTでの1回送り、SLMPでの書込み・読出し、終了までの流れは [`tools/check_headless_slmp.mjs`](tools/check_headless_slmp.mjs) にまとめてあり、Linux CIで毎回実行しています。
+### 別のコンテナ・ホストから接続する
+
+hubやLEAPSを別のコンテナで動かす場合は、受け付けるアドレスを `IPアドレス:ポート` で指定します。
+
+```sh
+rust/target/release/gx3sim --monitor plant.gx3 --listen 0.0.0.0:8080 --allow-host gx3sim --slmp 0.0.0.0:5000 --slmp-write ZR0:E
+```
+
+- `--listen` はRESTの、`--slmp` はSLMPの受け口です。`0.0.0.0` はすべてのネットワークで受け付けます。ポートだけを書くと、これまでどおり `127.0.0.1` で受け付けます。ホスト名は書けません。
+- RESTは、DNSリバインディング対策のため、リクエストの `Host` ヘッダーを確かめます。受け付けるのは、`--listen` に書いたアドレス、`0.0.0.0` やループバックで受け付けたときの `127.0.0.1`・`localhost`、そして `--allow-host` で指定したホスト名（例: Docker Composeのサービス名）です。いずれもポートまで一致する必要があります。`--allow-host` は16個まで指定できます。
+- `POST` の `Origin` ヘッダーには、`Host` と同じ名前のURL（例: `http://gx3sim:8080`）を付けます。
+- REST・SLMPには認証がありません。`127.0.0.1` 以外で受け付けると、標準エラーに注意を出します。信頼できるネットワークの中だけで使い、ポートをインターネットに公開しないでください。
+
+起動、RESTでの1回送り、SLMPでの書込み・読出し、`--listen` での別アドレスからの接続、終了までの流れは [`tools/check_headless_slmp.mjs`](tools/check_headless_slmp.mjs) にまとめてあり、Linux CIで毎回実行しています。
 
 ## 配布用ZIPの作成
 

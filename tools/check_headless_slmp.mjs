@@ -1,10 +1,14 @@
 // Start the simulator without the browser UI, then drive it over REST and SLMP.
 // Usage: node tools/check_headless_slmp.mjs <gx3sim> [sample.gx3]
+// The second part listens on every interface, as a container would, and connects through a
+// non-loopback address of this machine with a host name given by --allow-host.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -134,4 +138,67 @@ try {
   lines.close();
   if (child.exitCode === null && child.signalCode === null) child.kill();
   await exited;
+}
+
+// Listen on every interface, as in a container, and connect from a non-loopback address.
+const external = Object.values(networkInterfaces()).flat()
+  .find((entry) => entry && entry.family === 'IPv4' && !entry.internal)?.address;
+if (!external) {
+  console.log('No non-loopback IPv4 address; skipped the --listen check.');
+} else {
+  const host = spawn(resolve(executable), [
+    '--monitor', sample, '--scan-ms', '200',
+    '--listen', '0.0.0.0:0', '--allow-host', 'gx3sim-test', '--slmp', '0.0.0.0:0',
+  ], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const hostExited = once(host, 'close');
+  let stderr = '';
+  host.stderr.on('data', (chunk) => { stderr += chunk; });
+  const output = createInterface({ input: host.stdout });
+  try {
+    const local = await Promise.race([(async () => {
+      for await (const line of output) {
+        const match = /^SCAN-monitor http:\/\/127\.0\.0\.1:(\d+)$/.exec(line);
+        if (match) return Number(match[1]);
+      }
+      throw new Error(`gx3sim --listen exited before startup: ${stderr}`);
+    })(), timeout('gx3sim --listen startup timed out')]);
+    assert.match(stderr, /認証がありません/, 'Listening beyond loopback prints a warning');
+    const call = (path, name, method = 'GET') => new Promise((done, fail) => {
+      const headers = { Host: `${name}:${local}` };
+      if (method === 'POST') Object.assign(headers, { Origin: `http://${name}:${local}`, 'Content-Type': 'application/json' });
+      const req = httpRequest({ host: external, port: local, path, method, headers, timeout: 5_000 }, (response) => {
+        let body = '';
+        response.on('data', (chunk) => { body += chunk; });
+        response.on('end', () => done([response.statusCode, body]));
+      });
+      req.on('timeout', () => req.destroy(new Error(`${path} timed out`)));
+      req.on('error', fail);
+      req.end(method === 'POST' ? '{}' : undefined);
+    });
+    let run;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const [status, body] = await call(runPath, 'gx3sim-test');
+      assert.equal(status, 200, body);
+      run = JSON.parse(body);
+      if (run.state === 'paused' || run.diagnostic) break;
+      await delay(100);
+    }
+    assert.equal(run.state, 'paused', run.diagnostic ?? 'GX3 did not load');
+    const [refusedStatus] = await call(runPath, 'evil.example');
+    assert.equal(refusedStatus, 403, 'A host name outside --allow-host is refused');
+    const [, infoBody] = await call(`/api/v1/projects/${run.project_id}`, 'gx3sim-test');
+    const slmpPort = JSON.parse(infoBody).slmp_address?.split(':').at(-1);
+    assert.ok(slmpPort, 'The project reports its SLMP address');
+    const [readCode] = await slmp(`${external}:${slmpPort}`, 0x0401, 0x0001, bitDevice(1));
+    assert.equal(readCode, 0, 'SLMP answers on a non-loopback address');
+    const [shutdown] = await call('/api/v1/shutdown', 'gx3sim-test', 'POST');
+    assert.equal(shutdown, 204);
+    const [code, signal] = await Promise.race([hostExited, timeout('gx3sim --listen shutdown timed out')]);
+    assert.equal(code, 0, signal ?? 'gx3sim --listen did not exit cleanly');
+    console.log(`--listen passed: REST and SLMP answered on ${external} with an allowed host name.`);
+  } finally {
+    output.close();
+    if (host.exitCode === null && host.signalCode === null) host.kill();
+    await hostExited;
+  }
 }

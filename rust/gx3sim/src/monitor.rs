@@ -1,4 +1,4 @@
-//! Loopback-only single-station monitor host for GX3 originals.
+//! Single-station monitor host for GX3 originals. Listens on loopback unless --listen says otherwise.
 mod checkpoint;
 mod demo_fan;
 mod fan;
@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::future::{Future, IntoFuture};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -41,7 +41,7 @@ use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::StreamExt;
 
-const USAGE: &str = "使い方: gx3sim --monitor 標準GX3 [--tree-from 圧縮GX3] [--initial 初期化方式] [--dm-member 保存メモリ] [--operation-error skip-zero|stop|skip] [--scan-ms 周期] [--set-file 入力] [--watch 番地] [--manual-input 番地] [--layout レイアウトJSON] [--assets 配信ディレクトリ] [--state-file 保存先.gx3state] [--resume 保存済み.gx3state] [--scan-timing] [--end-digests] [--slmp ポート [--slmp-write 番地]... [--slmp-remote-control]]\n       gx3sim --monitor --open --assets 配信ディレクトリ [--state-file 保存先.gx3state]";
+const USAGE: &str = "使い方: gx3sim --monitor 標準GX3 [--tree-from 圧縮GX3] [--initial 初期化方式] [--dm-member 保存メモリ] [--operation-error skip-zero|stop|skip] [--scan-ms 周期] [--set-file 入力] [--watch 番地] [--manual-input 番地] [--layout レイアウトJSON] [--assets 配信ディレクトリ] [--state-file 保存先.gx3state] [--resume 保存済み.gx3state] [--scan-timing] [--end-digests] [--slmp [IPアドレス:]ポート [--slmp-write 番地]... [--slmp-remote-control]] [--listen [IPアドレス:]ポート] [--allow-host ホスト名]...\n       gx3sim --monitor --open --assets 配信ディレクトリ [--state-file 保存先.gx3state]";
 
 const EQUIPMENT_USAGE: &str = "設備の追加: gx3sim --monitor 標準GX3 --fan-model 設備設定.json [監視オプション...]\n       gx3sim --monitor --demo-fan --assets 配信ディレクトリ [--fan-analog] [--fan-delay-ms 始動遅れ] [--resume 保存済み.gx3state] [--slmp ポート [--slmp-write 番地]...]";
 type LoopbackSocket = (u32, u16, SocketAddr);
@@ -63,10 +63,12 @@ struct Config {
     resume: Option<PathBuf>,
     timing: bool,
     end_digests: bool,
-    slmp_port: Option<u16>,
+    slmp_port: Option<SocketAddr>,
     slmp_writes: Vec<Point>,
     slmp_remote_control: bool,
     loopback_socket: Option<LoopbackSocket>,
+    listen: SocketAddr,
+    allowed_hosts: Vec<String>,
 }
 
 impl Config {
@@ -109,6 +111,8 @@ impl Config {
             slmp_writes: Vec::new(),
             slmp_remote_control: false,
             loopback_socket: None,
+            listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            allowed_hosts: Vec::new(),
         };
         while let Some(flag) = args.next() {
             let flag = flag.to_str().ok_or(USAGE)?;
@@ -141,10 +145,24 @@ impl Config {
                 "--end-digests" => config.end_digests = true,
                 "--slmp" if config.slmp_port.is_none() => {
                     config.slmp_port = Some(
-                        project_input::argument(flag, &mut args)?
-                            .parse()
-                            .map_err(|_| "監視用SLMPのポートは0〜65535で指定してください")?,
+                        listen_address(&project_input::argument(flag, &mut args)?)
+                            .ok_or("監視用SLMPは ポート または IPアドレス:ポート で指定してください")?,
                     );
+                }
+                "--listen" => {
+                    config.listen = listen_address(&project_input::argument(flag, &mut args)?)
+                        .ok_or("--listen は ポート または IPアドレス:ポート で指定してください")?;
+                }
+                "--allow-host" => {
+                    let name = project_input::argument(flag, &mut args)?;
+                    if name.is_empty()
+                        || name.len() > 253
+                        || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                        || config.allowed_hosts.len() >= 16
+                    {
+                        return Err(format!("--allow-host にはホスト名だけを指定してください: {name}"));
+                    }
+                    config.allowed_hosts.push(name.to_ascii_lowercase());
                 }
                 "--slmp-write" => Self::add_watch(
                     &mut config.slmp_writes,
@@ -796,8 +814,7 @@ fn run_owner(
 
 #[derive(Clone)]
 struct Host {
-    authority: String,
-    origin: String,
+    authorities: Arc<[String]>,
     project: watch::Receiver<Project>,
     updates: watch::Receiver<View>,
     commands: SyncSender<Message>,
@@ -810,7 +827,39 @@ struct Host {
 }
 
 fn accepts_origin(host: &Host, headers: &HeaderMap, mutation: bool) -> bool {
-    accepts_local_origin(&host.authority, &host.origin, headers, mutation)
+    accepts_known_host(&host.authorities, headers, mutation)
+}
+
+fn accepts_known_host(authorities: &[String], headers: &HeaderMap, mutation: bool) -> bool {
+    let Some(authority) = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .filter(|authority| authorities.iter().any(|known| known.eq_ignore_ascii_case(authority)))
+    else {
+        return false;
+    };
+    accepts_local_origin(authority, &format!("http://{authority}"), headers, mutation)
+}
+
+/// `PORT` binds 127.0.0.1; `IP:PORT` binds that address. Host names are not resolved.
+fn listen_address(value: &str) -> Option<SocketAddr> {
+    match value.parse::<u16>() {
+        Ok(port) => Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
+        Err(_) => value.parse().ok(),
+    }
+}
+
+/// Host headers the REST API accepts. Requests must name the bound address, or a
+/// loopback name when bound to every interface, or a name given with --allow-host.
+fn accepted_authorities(bound: SocketAddr, allowed_hosts: &[String]) -> Vec<String> {
+    let port = bound.port();
+    let mut names = vec![bound.to_string()];
+    if bound.ip().is_unspecified() || bound.ip().is_loopback() {
+        names.extend([format!("127.0.0.1:{port}"), format!("localhost:{port}")]);
+    }
+    names.extend(allowed_hosts.iter().map(|name| format!("{name}:{port}")));
+    names.dedup();
+    names
 }
 
 fn accepts_local_origin(
@@ -953,6 +1002,8 @@ async fn open_project(State(host): State<Host>, form: Multipart) -> Response {
         slmp_writes: Vec::new(),
         slmp_remote_control: false,
         loopback_socket: None,
+        listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        allowed_hosts: Vec::new(),
     };
     if let Some(ms) = upload.scan_ms {
         config.options.scan_ms = ms;
@@ -1261,20 +1312,27 @@ async fn file(root: Option<&Path>, name: &str) -> Response {
 
 #[tokio::main]
 async fn serve(config: Config, attached: bool) -> Result<(), String> {
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    let listener = tokio::net::TcpListener::bind(config.listen)
         .await
-        .map_err(|e| e.to_string())?;
-    let authority = listener
-        .local_addr()
-        .map_err(|e| e.to_string())?
-        .to_string();
-    let origin = format!("http://{authority}");
+        .map_err(|e| format!("REST {}: {e}", config.listen))?;
+    let bound = listener.local_addr().map_err(|e| e.to_string())?;
+    let authorities: Arc<[String]> = accepted_authorities(bound, &config.allowed_hosts).into();
+    // The printed URL must be reachable from this machine, so an unspecified address becomes loopback.
+    let origin = if bound.ip().is_unspecified() {
+        format!("http://127.0.0.1:{}", bound.port())
+    } else {
+        format!("http://{bound}")
+    };
+    let exposed = |ip: IpAddr| !ip.is_loopback();
+    if exposed(bound.ip()) || config.slmp_port.is_some_and(|address| exposed(address.ip())) {
+        eprintln!("注意: REST・SLMPには認証がありません。信頼できるネットワークの中だけで使ってください。");
+    }
     let asset_root = config.assets.clone();
     let (commands, receive) = mpsc::sync_channel(32);
     let slmp = config
         .slmp_port
-        .map(|port| -> Result<SlmpMonitor, String> {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .map(|address| -> Result<SlmpMonitor, String> {
+            let listener = TcpListener::bind(address)
                 .map_err(|e| format!("監視用SLMP: {e}"))?;
             let address = listener.local_addr().map_err(|e| e.to_string())?;
             let (current, io) = watch::channel(None);
@@ -1347,8 +1405,7 @@ async fn serve(config: Config, attached: bool) -> Result<(), String> {
             .map_err(|_| "試走スレッドを起動できません")?;
     }
     let host = Host {
-        authority,
-        origin: origin.clone(),
+        authorities,
         project: project_rx,
         updates: run,
         commands: commands.clone(),
@@ -1503,6 +1560,42 @@ mod tests {
         assert!(parse("D10:E", "D11").err().unwrap().contains("重複"));
         assert!(parse("ZR8331", "ZR8344:E").is_ok());
         assert!(parse("ZR8344:E", "ZR8345").err().unwrap().contains("重複"));
+    }
+
+    #[test]
+    fn listen_addresses_default_to_loopback_and_accept_only_known_hosts() {
+        assert_eq!(listen_address("5000"), Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 5000))));
+        assert_eq!(listen_address("0.0.0.0:8080"), "0.0.0.0:8080".parse().ok());
+        assert_eq!(listen_address("[::]:8080"), "[::]:8080".parse().ok());
+        assert_eq!(listen_address("gx3sim:8080"), None);
+
+        let headers = |host: &str, origin: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, host.parse().unwrap());
+            if let Some(origin) = origin {
+                headers.insert(header::ORIGIN, origin.parse().unwrap());
+            }
+            headers
+        };
+        let loopback = accepted_authorities("127.0.0.1:8080".parse().unwrap(), &[]);
+        assert!(accepts_known_host(&loopback, &headers("127.0.0.1:8080", None), false));
+        assert!(accepts_known_host(&loopback, &headers("localhost:8080", Some("http://localhost:8080")), true));
+        assert!(!accepts_known_host(&loopback, &headers("evil.example:8080", None), false));
+
+        let all = accepted_authorities("0.0.0.0:8080".parse().unwrap(), &["gx3sim".into()]);
+        assert!(accepts_known_host(&all, &headers("127.0.0.1:8080", None), false));
+        assert!(accepts_known_host(&all, &headers("GX3SIM:8080", Some("http://GX3SIM:8080")), true));
+        // A browser on another site must not drive the host, even with a known Host header.
+        assert!(!accepts_known_host(&all, &headers("gx3sim:8080", Some("http://evil.example")), true));
+        assert!(!accepts_known_host(&all, &headers("gx3sim:8080", None), true));
+        assert!(!accepts_known_host(&all, &headers("gx3sim:9090", None), false));
+
+        let parse = |args: &[&str]| Config::parse(PathBuf::from("trial.gx3"), args.iter().map(OsString::from));
+        assert!(parse(&["--allow-host", "gx3sim:8080"]).err().unwrap().contains("ホスト名だけ"));
+        let config = parse(&["--listen", "0.0.0.0:0", "--slmp", "0.0.0.0:5000", "--allow-host", "Sim-1"]).unwrap();
+        assert_eq!(config.listen, "0.0.0.0:0".parse().unwrap());
+        assert_eq!(config.slmp_port, "0.0.0.0:5000".parse().ok());
+        assert_eq!(config.allowed_hosts, ["sim-1"]);
     }
 
     #[test]
