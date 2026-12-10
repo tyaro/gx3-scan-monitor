@@ -82,6 +82,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_slmp_zr_bulk.mjs rust/target/release/gx3sim
 
+      - name: Set and read the PLC clock through SM210, SM211 and SM213 over SLMP
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_slmp_plc_clock.mjs rust/target/release/gx3sim
+
       - name: Verify read-only SCADA bindings through REST and MCP
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_scada_bindings.mjs rust/target/release/gx3sim
