@@ -666,6 +666,14 @@ fn manually_assigned_word_array_and_direct_device_share_storage() {
 }
 
 impl Arg {
+    /// The label cell this operand names directly, if any (not an indexed or device access).
+    pub(crate) fn label_name(&self) -> Option<&str> {
+        match &self.place {
+            Place::Label(key) => Some(key.name()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn trace_target(&self) -> Option<String> {
         let device = |area: &str, address: u32| {
             if matches!(area, "X" | "Y" | "B" | "W" | "SB" | "SW" | "DX" | "DY") {

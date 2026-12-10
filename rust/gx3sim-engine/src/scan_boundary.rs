@@ -7,7 +7,19 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-pub(crate) type Released = HashMap<String, HashSet<u32>>;
+/// Trial inputs an external client has taken over: device numbers per area, and label
+/// cells by name (an SLMP label write).
+#[derive(Clone, Default)]
+pub(crate) struct Released {
+    pub(crate) devices: HashMap<String, HashSet<u32>>,
+    pub(crate) labels: HashSet<String>,
+}
+
+impl Released {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.devices.is_empty() && self.labels.is_empty()
+    }
+}
 
 /// Word access packs 16 consecutive points when the area is a bit device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -214,6 +226,7 @@ impl ScanIo {
             cell.apply_snapshot(&mut state.visible);
             let (area, number) = cell.key();
             Arc::make_mut(&mut state.released)
+                .devices
                 .entry(area.clone())
                 .or_default()
                 .insert(*number);
@@ -277,6 +290,10 @@ impl ScanIo {
             .ok_or("write sequence exhausted")?;
         for (index, bytes) in writes {
             state.label_values[*index] = bytes.clone();
+            // A trial input held on this label stops overriding it, as for device writes.
+            if let Some(name) = state.labels.cells[*index].0.label_name().map(str::to_owned) {
+                Arc::make_mut(&mut state.released).labels.insert(name);
+            }
         }
         state.pending.push_back(Request::Labels(cells.into()));
         state.sequence = sequence;
@@ -900,6 +917,21 @@ mod tests {
         .unwrap()
         .pop()
         .unwrap()
+    }
+
+    #[test]
+    fn a_label_write_releases_a_trial_input_held_on_that_label() {
+        let mut cpu = runner("relay.json");
+        let skipped = cpu.set_labels(vec![("L".into(), "_lid/9/1".into(), "A16s")]).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let io = cpu.io();
+        assert!(io.lock().unwrap().released.is_empty());
+        io.accept_labels(&[(0, 7i16.to_le_bytes().to_vec())]).unwrap();
+        let released = Arc::clone(&io.lock().unwrap().released);
+        assert!(released.labels.contains("_lid/9/1"));
+        assert!(released.devices.is_empty());
+        // Like a device write, the release keeps the run from being checkpointed.
+        assert!(cpu.checkpoint().is_err());
     }
 
     #[test]

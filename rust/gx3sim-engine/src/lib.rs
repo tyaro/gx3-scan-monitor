@@ -615,8 +615,12 @@ impl ProgramImage {
         for &index in state.active_inputs.iter().flatten() {
             let input = &self.inputs[index];
             if let Some(released) = released.filter(|released| !released.is_empty()) {
+                if input.target.label_name().is_some_and(|name| released.labels.contains(name)) {
+                    continue;
+                }
                 if let Some((area, first, last)) = state.memory.held_devices(&input.target) {
                     if released
+                        .devices
                         .get(&area)
                         .is_some_and(|numbers| (first..=last).any(|n| numbers.contains(&n)))
                     {

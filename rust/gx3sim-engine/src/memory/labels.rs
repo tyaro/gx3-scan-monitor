@@ -30,6 +30,10 @@ pub(super) enum Binding {
 }
 
 impl LabelRef {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn slot(&self) -> Option<usize> {
         match self.binding.as_deref() {
             Some(Binding::Scalar { slot, .. }) => Some(*slot),
