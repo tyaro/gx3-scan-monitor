@@ -40,6 +40,15 @@ Windows x64とMicrosoft Edge WebView2 Runtimeを使います。アプリの起�
 
 保存した設定を適用するには、**プロジェクト → 原本を開く → 設備シミュレーション（任意）** の **設備設定ファイル** からJSONを1件選び、GX3と一緒に開きます。v0.1.0で保存した送風機・バルブの設定も使えます。設定を適用した試走を再開するときは、同じ設備設定も指定してください。
 
+送風機の設定（`--fan-model 設備設定.json`）では、`command`・`feedback`・`delay_ms` が主の運転アンサーです。ほかにも指令から自動で返すアンサーがあるときは、任意の `answers` に並べます。各アンサーは、指令がONのまま `delay_ms` 経つとONになり、指令がOFFになるとすぐOFFになります。アンサーの書込先（X）は重複できません。
+
+```json
+{ "version": 1, "command": "Y70", "feedback": "X50", "delay_ms": 400,
+  "answers": [ { "command": "Y72", "feedback": "X55", "delay_ms": 200 } ] }
+```
+
+応答の故障は `POST /api/v1/runs/1/commands` の `fan_stuck_off`（OFF固着: 始動しても返らない）、`fan_stuck_on`（ON固着: 停止後も返り続ける）、`fan_recover`（解除）で入れます。`"feedback": "X55"` で対象のアンサーを選び、省略すると主のアンサーです。設備にない番地は拒否します。状態の `fan_stuck_off`・`fan_stuck_on` は主のアンサー、`fan_answer_faults`（例: `{"X55": "stuck_on"}`）はほかのアンサーの故障です。ON固着はセンサーだけの故障なので、アナログ応答は指令に従い、停止中は0です。
+
 ![GX3を開く画面で設備シミュレーションを展開すると、共通の設備設定ファイル欄が表示される](docs/images/windows-equipment-settings.jpg)
 
 ## 主な機能

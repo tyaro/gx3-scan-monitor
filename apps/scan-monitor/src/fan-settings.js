@@ -44,6 +44,8 @@ export function fanDefinition(draft) {
   }
   const definition = { version: 1, command, feedback, ...(running ? { running } : {}), delay_ms: draft.delay_ms };
   if (draft.module_analog) definition.module_analog = draft.module_analog;
+  // 複数の運転アンサーは編集画面では変えず、読み込んだ定義のまま保存し直す。
+  if (draft.answers?.length) definition.answers = draft.answers;
   if (draft.analog_enabled) {
     const bindings = fanAnalogRoles.map(([role, label]) => {
       const name = fanDevice(role, draft[role]);
