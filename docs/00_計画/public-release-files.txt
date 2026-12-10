@@ -313,3 +313,4 @@ rust/gx3sim/src/monitor/original.rs
 tools/check_headless_slmp.mjs
 rust/gx3sim/src/monitor/scenario.rs
 tools/check_slmp_two_clients.mjs
+tools/check_slmp_zr_bulk.mjs
