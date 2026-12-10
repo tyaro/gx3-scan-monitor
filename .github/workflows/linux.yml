@@ -3,12 +3,28 @@ name: Linux CI
 on:
   push:
     branches: [main]
+    # Changes to documents alone do not run CI. The public file list decides what is built.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/**'
+      - 'docs/00_計画/public-release-files.txt'
   pull_request:
     branches: [main]
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/**'
+      - 'docs/00_計画/public-release-files.txt'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# A newer push to the same pull request cancels the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   linux:
@@ -58,6 +74,12 @@ jobs:
           sudo apt-get install --yes --no-install-recommends libxml2-dev libsqlite3-dev libarchive-tools
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
+
+      # Dependencies built on main are reused. Pull requests read the cache but do not save it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .public-build/rust -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and test the Rust simulator
         working-directory: ${{ env.PUBLIC_SOURCE }}
