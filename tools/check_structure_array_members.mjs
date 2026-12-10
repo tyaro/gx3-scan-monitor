@@ -3,7 +3,7 @@
 //   MOV K123 STORE[1].ID / OUT STORE[2].FLAG / DMOV K70000 STORE[0].COUNT
 //   MOV K11 WVAL / MOV K22 HIDDEN / EMOV E1.5 RVAL
 //   MOV STORE[1].ID D100 / MOV K2 Z0 / MOV K456 STORE[Z0].ID
-// The check runs it and reads back what the circuit wrote, including STORE[1].ID through D100.
+// The check runs it and reads back what the circuit wrote, by device (D100) and by label name.
 // Usage: node tools/check_structure_array_members.mjs <gx3sim> [samples/structure-array-members.gx3]
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -67,12 +67,24 @@ try {
     { name: 'WVAL', kind: 'auto' },
     { name: 'HIDDEN', kind: 'auto' },
     { name: 'RVAL', kind: 'auto' },
+    { name: 'STORE[1].ID', kind: 'auto' },
+    { name: 'STORE[2].ID', kind: 'auto' },
+    { name: 'STORE[0].COUNT', kind: 'auto' },
+    { name: 'STORE[2].FLAG', kind: 'auto' },
+    { name: 'STORE[0].FLAG', kind: 'auto' },
   ]);
+  // STORE[2].ID is written through STORE[Z0].ID with Z0 = 2.
   assert.deepEqual(watch.points.map(({ value, reason }) => value ?? reason),
-    [123, 2, 11, 22, 1.5], 'D100, Z0, WVAL, HIDDEN, RVAL');
+    [123, 2, 11, 22, 1.5, 123, 456, 70000, true, false],
+    'D100, Z0, WVAL, HIDDEN, RVAL, STORE[1].ID, STORE[2].ID, STORE[0].COUNT, STORE[2].FLAG, STORE[0].FLAG');
+  const rejected = await request(`/api/v1/projects/${run.project_id}/watch/${run.generation}`, [
+    { name: 'STORE[3].ID', kind: 'auto' },
+    { name: 'STORE.ID', kind: 'auto' },
+  ]);
+  assert.ok(rejected.points.every(({ reason }) => reason), 'Out-of-range and unindexed array names are rejected');
   assert.equal(await request('/api/v1/shutdown', {}), null);
   await Promise.race([exited, timeout('gx3sim shutdown timed out')]);
-  console.log('Structure array members passed: STORE[1].ID read back through D100 = 123.');
+  console.log('Structure array members passed: D100 = STORE[1].ID = 123, STORE[2].ID = 456 through Z0.');
 } finally {
   if (child.exitCode === null) child.kill();
 }

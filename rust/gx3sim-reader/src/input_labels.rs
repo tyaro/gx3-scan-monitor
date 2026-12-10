@@ -28,13 +28,32 @@ impl InputLabels {
                 .ok_or_else(|| format!("試走入力のプログラムローカルVARを特定できません {name}"))?;
             return Ok((key, scalar_type(name, Some(declaration.type_id))?));
         }
+        self.resolve_global(name).map(|(operand, code, _)| (operand, code))
+    }
+
+    /// Resolve a global label for an external device (SLMP label access). A label without
+    /// "Access from External Device" is answered as if it did not exist, as a CPU does.
+    pub fn resolve_external(&self, name: &str) -> Result<(String, &'static str), String> {
+        match self.resolve_global(name)? {
+            (operand, code, true) => Ok((operand, code)),
+            _ => Err(format!("外部機器からのアクセスが許可されていないラベルです {name}")),
+        }
+    }
+
+    /// `A.B`, `A[1].B` or `A[1]`: a global label, then structure members. Array indexes are
+    /// constants within the declared one-dimensional range. The flag is the global label's
+    /// "Access from External Device".
+    fn resolve_global(&self, name: &str) -> Result<(String, &'static str, bool), String> {
         let mut operand = String::new();
         let mut target_table = None;
         let mut leaf = None;
+        let mut external = false;
         for part in name.split('.') {
+            let (label, index) = split_index(part)
+                .ok_or_else(|| format!("試走入力のラベルの添字を読めません {name} ({part})"))?;
             let mut matches = self.0.declarations().filter(|(_, d)| {
                 d.row > 0
-                    && d.name.eq_ignore_ascii_case(part)
+                    && d.name.eq_ignore_ascii_case(label)
                     && if operand.is_empty() {
                         self.0.global(&d.table)
                     } else {
@@ -44,15 +63,36 @@ impl InputLabels {
             let Some((key, declaration)) = matches.next() else {
                 return Err(format!("試走入力のラベルを特定できません {name} ({part})"));
             };
-            if matches.next().is_some() || declaration.array {
-                return Err(format!(
-                    "試走入力のラベルが複数または配列です {name} ({part})"
-                ));
+            if matches.next().is_some() {
+                return Err(format!("試走入力のラベルが複数あります {name} ({part})"));
             }
+            if operand.is_empty() {
+                external = declaration.external;
+            }
+            let cell = match (index, declaration.array) {
+                (None, false) => format!("l{{id={key}}}"),
+                (Some(index), true) if operand.is_empty() => {
+                    let in_range = matches!(self.0.array_dimensions(key), Some([(first, count)])
+                        if (0..*count).contains(&(i64::from(index) - first)));
+                    if !in_range {
+                        return Err(format!("試走入力のラベルの添字が範囲外です {name} ({part})"));
+                    }
+                    format!("A{{a=l{{id={key}}}:i=[c{{s=K_1:v={index}:t={index}:si=s}}]}}")
+                }
+                (Some(_), true) => {
+                    return Err(format!("構造体メンバーの配列は未対応です {name} ({part})"))
+                }
+                (None, true) => {
+                    return Err(format!("試走入力のラベルが配列です。添字を付けてください {name} ({part})"))
+                }
+                (Some(_), false) => {
+                    return Err(format!("試走入力のラベルは配列ではありません {name} ({part})"))
+                }
+            };
             operand = if operand.is_empty() {
-                key.to_owned()
+                cell.strip_prefix("l{id=").and_then(|c| c.strip_suffix('}')).unwrap_or(&cell).to_owned()
             } else {
-                let base = if operand.starts_with("I{") {
+                let base = if operand.starts_with("I{") || operand.starts_with("A{") {
                     operand
                 } else {
                     format!("l{{id={operand}}}")
@@ -65,8 +105,18 @@ impl InputLabels {
                 .filter(|_| declaration.type_id == 99);
             leaf = Some(declaration.type_id);
         }
-        Ok((operand, scalar_type(name, leaf)?))
+        Ok((operand, scalar_type(name, leaf)?, external))
     }
+}
+
+/// `NAME` or `NAME[index]` with a decimal, possibly negative, index.
+fn split_index(part: &str) -> Option<(&str, Option<i16>)> {
+    let Some(open) = part.find('[') else {
+        return (!part.is_empty() && !part.contains(']')).then_some((part, None));
+    };
+    let index = part[open + 1..].strip_suffix(']')?;
+    (open > 0).then_some(())?;
+    Some((&part[..open], Some(index.trim().parse().ok()?)))
 }
 
 fn scalar_type(name: &str, type_id: Option<i64>) -> Result<&'static str, String> {
@@ -89,4 +139,42 @@ mod tests {
 
     #[cfg(gx3sim_private_regressions)]
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../private-regressions/gx3sim-reader/input_labels-1.rs"));
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::*;
+
+    fn sample() -> InputLabels {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/structure-array-members.gx3");
+        InputLabels::open(&path).unwrap()
+    }
+
+    #[test]
+    fn structure_array_members_resolve_to_the_spelling_the_circuit_uses() {
+        let labels = sample();
+        // GX Works3 saves MOV K123 STORE[1].ID with exactly this operand.
+        assert_eq!(
+            labels.resolve("STORE[1].ID").unwrap(),
+            (
+                "I{b=A{a=l{id=_lid/669554587792821562/1}:i=[c{s=K_1:v=1:t=1:si=s}]}:m=pl{id=_lid/13266899546921168153/1}}".into(),
+                "A16s"
+            )
+        );
+        assert_eq!(labels.resolve("store[0].count").unwrap().1, "A32s");
+        assert_eq!(labels.resolve("STORE[2].FLAG").unwrap().1, "Abl");
+        assert_eq!(labels.resolve("WVAL").unwrap(), ("_lid/669554587792821562/2".into(), "A16s"));
+        for rejected in ["STORE[3].ID", "STORE[-1].ID", "STORE.ID", "STORE", "STORE[1]", "WVAL[0]", "STORE[x].ID", "STORE[1].NONE"] {
+            assert!(labels.resolve(rejected).is_err(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn external_access_follows_the_global_label_check_box() {
+        let labels = sample();
+        assert_eq!(labels.resolve("HIDDEN").unwrap().1, "A16s");
+        assert!(labels.resolve_external("HIDDEN").is_err());
+        assert_eq!(labels.resolve_external("RVAL").unwrap().1, "Ar32");
+        assert_eq!(labels.resolve_external("STORE[2].ID").unwrap(), labels.resolve("STORE[2].ID").unwrap());
+    }
 }

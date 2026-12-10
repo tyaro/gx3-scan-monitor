@@ -29,6 +29,8 @@ pub(crate) struct Declaration {
     pub type_name: String,
     pub target_table: Option<String>,
     pub array: bool,
+    /// GX Works3's "Access from External Device" check box (column 29 of a global label).
+    pub external: bool,
 }
 
 impl Declaration {
@@ -104,9 +106,10 @@ impl Symbols {
                     }
                 }
             }
-            for data in db.query("SELECT n.LabelID,n.RowID,n.ColumnStrValue,t.ColumnIntValue,t.ColumnStrValue,c.ColumnStrValue
+            for data in db.query("SELECT n.LabelID,n.RowID,n.ColumnStrValue,t.ColumnIntValue,t.ColumnStrValue,c.ColumnStrValue,x.ColumnStrValue
                 FROM ColumnDataTbl n JOIN ColumnDataTbl t ON t.LabelID=n.LabelID AND t.RowID=n.RowID AND t.ColumnID=3
                 LEFT JOIN ColumnDataTbl c ON c.LabelID=n.LabelID AND c.RowID=n.RowID AND c.ColumnID=1
+                LEFT JOIN ColumnDataTbl x ON x.LabelID=n.LabelID AND x.RowID=n.RowID AND x.ColumnID=29
                 WHERE n.ColumnID=2 AND n.ColumnStrValue<>''")? {
                 let (Some(table), Some(row), Some(name), Some(type_id)) =
                     (data[0].text(), data[1].integer(), data[2].text(), data[3].integer()) else { continue; };
@@ -114,7 +117,7 @@ impl Symbols {
                 let target_table = related.get(&key).filter(|r| r.len() == 1).and_then(|r| r.first().cloned());
                 let declaration = Declaration { table: table.into(), row, name: name.into(), type_id,
                     class: data[5].text().unwrap_or_default().into(), type_name: data[4].text().unwrap_or_default().into(),
-                    target_table, array: arrays.contains(&key) };
+                    target_table, array: arrays.contains(&key), external: data[6].text() == Some("1") };
                 if symbols.declarations.insert(key.clone(), declaration).is_some() {
                     return Err(format!("ラベル宣言が重複 {key}"));
                 }
