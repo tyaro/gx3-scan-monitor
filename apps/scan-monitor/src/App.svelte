@@ -134,6 +134,7 @@
   const reading = value => value === true ? 'ON' : value === false ? 'OFF' : value ?? '—';
   const analogFormat = new Intl.NumberFormat('ja-JP', {maximumFractionDigits: 3});
   const analogReading = (value, unit) => Number.isFinite(value) ? analogFormat.format(value) + ' ' + unit : '—';
+  const faultLabel = fault => fault === 'stuck_off' ? 'OFF固着' : fault === 'stuck_on' ? 'ON固着' : '正常';
 
   async function responseBody(response) {
     const text = await response.text();
@@ -616,7 +617,7 @@
     return matches?.length === 1 ? matches[0] : null;
   }
 
-  async function command(action, values, traceFc, traceAddresses) {
+  async function command(action, values, traceFc, traceAddresses, feedback) {
     if (locked) return;
     const before = revision;
     const selected = activeId;
@@ -626,7 +627,7 @@
       const response = await fetch(runUrl + '/commands', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ generation: run.generation, expected_cursor: run.cursor,
-          op_id: crypto.randomUUID(), action, inputs: values ?? [], trace_fc: traceFc, trace_addresses: traceAddresses })
+          op_id: crypto.randomUUID(), action, inputs: values ?? [], trace_fc: traceFc, trace_addresses: traceAddresses, feedback })
       });
       const next = await responseBody(response);
       if (selected !== activeId) return;
@@ -994,6 +995,8 @@
       {@const live = run?.frame?.points ?? []}
       {@const stuckOff = Boolean(run?.fan_stuck_off)}
       {@const stuckOffAtEnd = Boolean(run?.frame?.fan_stuck_off)}
+      {@const stuckOn = Boolean(run?.fan_stuck_on)}
+      {@const stuckOnAtEnd = Boolean(run?.frame?.fan_stuck_on)}
       {@const frozen = Boolean(run?.fan_analog_frozen)}
       {@const frozenAtEnd = Boolean(run?.frame?.fan_analog_frozen)}
       <h3>送風機の設備応答</h3>
@@ -1009,15 +1012,33 @@
       <div class="actions" role="group" aria-label="送風機の故障試験">
         <button disabled={locked || (!paused && run?.state !== 'running') || stuckOff}
           onclick={() => command('fan_stuck_off')}>応答をOFFに固着</button>
-        <button disabled={locked || (!paused && run?.state !== 'running') || !stuckOff}
+        <button disabled={locked || (!paused && run?.state !== 'running') || stuckOn}
+          onclick={() => command('fan_stuck_on')}>応答をONに固着</button>
+        <button disabled={locked || (!paused && run?.state !== 'running') || !stuckOff && !stuckOn}
           onclick={() => command('fan_recover')}>固着を解除</button>
       </div>
-      <p role="status">応答センサー {stuckOffAtEnd ? 'OFF固着' : '正常'}
-        {#if stuckOff !== stuckOffAtEnd} · 次のスキャンで{stuckOff ? '固着' : '復帰'}{/if}
+      <p role="status">応答センサー {faultLabel(stuckOffAtEnd ? 'stuck_off' : stuckOnAtEnd ? 'stuck_on' : undefined)}
+        {#if stuckOff !== stuckOffAtEnd || stuckOn !== stuckOnAtEnd} · 次のスキャンで{stuckOff || stuckOn ? '固着' : '復帰'}{/if}
       </p>
       <ul>
         <li>PLCの指令 {fan.command}　{reading(live.find(point => point.name === fan.command)?.value)}</li>
         <li>設備の運転アンサー {fan.feedback}　{reading(live.find(point => point.name === fan.feedback)?.value)}</li>
+        {#each fan.answers ?? [] as answer (answer.feedback)}
+          {@const fault = run?.fan_answer_faults?.[answer.feedback]}
+          {@const faultAtEnd = run?.frame?.fan_answer_faults?.[answer.feedback]}
+          <li>指令 {answer.command}　{reading(live.find(point => point.name === answer.command)?.value)}
+            → アンサー {answer.feedback}　{reading(live.find(point => point.name === answer.feedback)?.value)}
+            （始動遅れ {answer.delay_ms} ms・{faultLabel(faultAtEnd)}{#if fault !== faultAtEnd} · 次のスキャンで{fault ? '固着' : '復帰'}{/if}）
+            <span class="actions" role="group" aria-label={`運転アンサー ${answer.feedback} の故障試験`}>
+              <button disabled={locked || (!paused && run?.state !== 'running') || fault === 'stuck_off'}
+                onclick={() => command('fan_stuck_off', undefined, undefined, undefined, answer.feedback)}>OFF固着</button>
+              <button disabled={locked || (!paused && run?.state !== 'running') || fault === 'stuck_on'}
+                onclick={() => command('fan_stuck_on', undefined, undefined, undefined, answer.feedback)}>ON固着</button>
+              <button disabled={locked || (!paused && run?.state !== 'running') || !fault}
+                onclick={() => command('fan_recover', undefined, undefined, undefined, answer.feedback)}>解除</button>
+            </span>
+          </li>
+        {/each}
         {#if fan.running}
           <li>PLC取込値 {fan.running}　{reading(live.find(point => point.name === fan.running)?.value)}</li>
         {/if}
