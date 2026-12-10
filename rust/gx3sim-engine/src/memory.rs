@@ -1111,7 +1111,17 @@ impl Arg {
                         })
                 })
         };
-        if code == Code::Real64 && label.is_none() && member_fields(raw).is_none() && !direct_word()
+        // STORE[1].ARR[2]: a constant element of an array member is one label cell.
+        let constant_member_array = || {
+            member_array_fields(raw).is_some_and(|(_, outer, _, inner)| {
+                constant_array_index(outer).is_some() && constant_array_index(inner).is_some()
+            })
+        };
+        if code == Code::Real64
+            && label.is_none()
+            && member_fields(raw).is_none()
+            && !direct_word()
+            && !constant_member_array()
         {
             return Err(invalid());
         }
@@ -3684,6 +3694,17 @@ mod tests {
         mem.write(&flag, Scalar::Bool(true)).unwrap();
         assert_eq!(mem.read(&flag).unwrap(), Scalar::Bool(true));
         assert!(Arg::for_ld(&member(&z0.replace("s=Z:", "s=D:"), 1), "A16s", false, &labels).is_err());
+    }
+
+    #[test]
+    fn a_constant_lreal_member_array_element_parses_as_a_label_cell() {
+        // CarrierData.LR: LREAL[0..3]; SLMP and trial inputs reach STORE[1].LR[2] through parse.
+        let raw = "A{a=I{b=A{a=l{id=_lid/50/1}:i=[c{s=K_1:v=1:t=1:si=s}]}:m=pl{id=_lid/60/5}}:i=[c{s=K_1:v=2:t=2:si=s}]}";
+        let arg = Arg::parse(raw, "Ar64", true).unwrap();
+        assert!(matches!(&arg.place, Place::Label(_)));
+        let mut memory = Memory::default();
+        memory.write(&arg, Scalar::LongReal(2.5)).unwrap();
+        assert_eq!(memory.read(&arg), Ok(Scalar::LongReal(2.5)));
     }
 
     #[test]
