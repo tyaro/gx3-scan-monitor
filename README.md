@@ -161,6 +161,7 @@ rust/target/release/gx3sim --monitor samples/contact-coil.gx3 --watch M0 --watch
 - 指定しなければ、RESTもSLMPも `127.0.0.1` だけで受け付けます。
 - RESTの `POST` には、`Origin` ヘッダーに接続先のURL（例: `http://127.0.0.1:<ポート>`）を付けます。
 - SLMPで書き込めるのは `--slmp-write` で指定した範囲だけです。範囲の外への書込みはエラーで断ります。
+- SLMPのクライアントは複数つなげます（接続ごとに受け付けます）。書込みはどの接続からでも届いた順に受け付け、次のEND処理でその順に反映します。同じ番地への書込みが同じENDに重なったときは、あとに受け付けたほうが残ります。読出しには、まだENDで反映していない書込みも重ねて見えます。[`tools/check_slmp_two_clients.mjs`](tools/check_slmp_two_clients.mjs) で、2つのクライアントがそれぞれの範囲を書き、同じ範囲を読む形をCIで確かめています。
 - 開いた直後は一時停止しています。`POST /api/v1/runs/1/commands` の `step` で1スキャンずつ進めます。SLMPで書いた値は次の1回送りのEND処理で反映されるので、回路が読むのはその次のスキャンからです。
 - 終了するときは `POST /api/v1/shutdown` を送ります。
 
