@@ -42,7 +42,8 @@ impl InputLabels {
 
     /// Every scalar cell an external device can name: `(name, operand, type code)` for each
     /// global label with "Access from External Device", its structure members, and each
-    /// element of a one-dimensional array. Structure-member arrays and non-scalar leaves
+    /// element of a one-dimensional array, including a scalar array member of a structure
+    /// array element (`STORE[1].ARR[2]`). Other structure-member arrays and non-scalar leaves
     /// (strings and the like) are left out. Each name goes through [`Self::resolve_external`],
     /// so the operand is spelled exactly as for a single name.
     pub fn external_leaves(&self) -> Vec<(String, String, &'static str)> {
@@ -85,18 +86,27 @@ impl InputLabels {
             if depth >= 16 {
                 return;
             }
-            for (_, member) in self.0.declarations().filter(|(_, m)| {
-                m.row > 0 && m.table == table && !m.array && self.0.structure(&m.table)
+            for (key, member) in self.0.declarations().filter(|(_, m)| {
+                m.row > 0 && m.table == table && self.0.structure(&m.table)
             }) {
-                self.collect_leaves(format!("{name}.{}", member.name), member, depth + 1, leaves);
+                let name = format!("{name}.{}", member.name);
+                if !member.array {
+                    self.collect_leaves(name, member, depth + 1, leaves);
+                } else if let Some([(first, count)]) = self.0.array_dimensions(key) {
+                    // Each element of a member array; resolve_external refuses the shapes
+                    // the circuit cannot address (see resolve_global).
+                    for offset in 0..*count {
+                        self.collect_leaves(format!("{name}[{}]", first + offset), member, depth + 1, leaves);
+                    }
+                }
             }
         } else if let Ok((operand, code)) = self.resolve_external(&name) {
             leaves.push((name, operand, code));
         }
     }
 
-    /// `A.B`, `A[1].B` or `A[1]`: a global label, then structure members. Array indexes are
-    /// constants within the declared one-dimensional range. The flag is the global label's
+    /// `A.B`, `A[1].B`, `A[1]` or `A[1].B[2]`: a global label, then structure members. Array
+    /// indexes are constants within the declared one-dimensional range. The flag is the global label's
     /// "Access from External Device".
     fn resolve_global(&self, name: &str) -> Result<(String, &'static str, bool), String> {
         let mut operand = String::new();
@@ -124,18 +134,21 @@ impl InputLabels {
             if operand.is_empty() {
                 external = declaration.external;
             }
-            let cell = match (index, declaration.array) {
-                (None, false) => format!("l{{id={key}}}"),
-                (Some(index), true) if operand.is_empty() => {
+            match (index, declaration.array) {
+                (None, false) => {}
+                (Some(index), true) => {
+                    // A member array only as the scalar array member of a structure array
+                    // element, as in STORE[1].ARR[2].
+                    if !operand.is_empty()
+                        && (!operand.starts_with("A{a=l{id=") || declaration.type_id == 99)
+                    {
+                        return Err(format!("構造体メンバーの配列は未対応です {name} ({part})"));
+                    }
                     let in_range = matches!(self.0.array_dimensions(key), Some([(first, count)])
                         if (0..*count).contains(&(i64::from(index) - first)));
                     if !in_range {
                         return Err(format!("試走入力のラベルの添字が範囲外です {name} ({part})"));
                     }
-                    format!("A{{a=l{{id={key}}}:i=[c{{s=K_1:v={index}:t={index}:si=s}}]}}")
-                }
-                (Some(_), true) => {
-                    return Err(format!("構造体メンバーの配列は未対応です {name} ({part})"))
                 }
                 (None, true) => {
                     return Err(format!("試走入力のラベルが配列です。添字を付けてください {name} ({part})"))
@@ -143,9 +156,10 @@ impl InputLabels {
                 (Some(_), false) => {
                     return Err(format!("試走入力のラベルは配列ではありません {name} ({part})"))
                 }
-            };
-            operand = if operand.is_empty() {
-                cell.strip_prefix("l{id=").and_then(|c| c.strip_suffix('}')).unwrap_or(&cell).to_owned()
+            }
+            // GX Works3 saves STORE[1].ARR[2] as the member access wrapped in an array access.
+            let access = if operand.is_empty() {
+                format!("l{{id={key}}}")
             } else {
                 let base = if operand.starts_with("I{") || operand.starts_with("A{") {
                     operand
@@ -153,6 +167,14 @@ impl InputLabels {
                     format!("l{{id={operand}}}")
                 };
                 format!("I{{b={base}:m=pl{{id={key}}}}}")
+            };
+            operand = match index {
+                Some(index) => format!("A{{a={access}:i=[c{{s=K_1:v={index}:t={index}:si=s}}]}}"),
+                None => access
+                    .strip_prefix("l{id=")
+                    .and_then(|c| c.strip_suffix('}'))
+                    .unwrap_or(&access)
+                    .to_owned(),
             };
             target_table = declaration
                 .target_table
@@ -263,6 +285,80 @@ mod sample_tests {
         assert_eq!(names, expected);
         for (name, operand, code) in &leaves {
             assert_eq!(labels.resolve_external(name).unwrap(), (operand.clone(), *code), "{name}");
+        }
+    }
+
+    // struct-member-arrays.gx3: structure-array-members.gx3 plus CarrierData.ARR (INT, 0..3).
+    const MEMBER_ARRAYS: &str = "../../samples/struct-member-arrays.gx3";
+    const STORE: &str = "_lid/669554587792821562/1";
+    const ARR: &str = "_lid/13266899546921168153/4";
+
+    fn member_array_element(outer: &str, inner: &str) -> String {
+        format!("A{{a=I{{b=A{{a=l{{id={STORE}}}:i=[{outer}]}}:m=pl{{id={ARR}}}}}:i=[{inner}]}}")
+    }
+
+    fn constant(index: i16) -> String {
+        format!("c{{s=K_1:v={index}:t={index}:si=s}}")
+    }
+
+    #[test]
+    fn structure_member_array_elements_resolve_to_the_spelling_the_circuit_uses() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(MEMBER_ARRAYS);
+        let labels = InputLabels::open(&path).unwrap();
+        // GX Works3 saves MOV K41 STORE[1].ARR[2] with exactly this operand.
+        let expected = (member_array_element(&constant(1), &constant(2)), "A16s");
+        assert_eq!(labels.resolve("STORE[1].ARR[2]").unwrap(), expected);
+        assert_eq!(labels.resolve("store[1].arr[2]").unwrap(), expected);
+        assert_eq!(labels.resolve_external("Store[1].Arr[2]").unwrap(), expected);
+        assert_eq!(labels.resolve("STORE[1].ID").unwrap().1, "A16s");
+        for rejected in [
+            "STORE[0].ARR[4]",
+            "STORE[0].ARR[-1]",
+            "STORE[3].ARR[0]",
+            "STORE[0].ARR",
+            "STORE[0].ID[0]",
+            "STORE[0].ARR[0].ID",
+        ] {
+            assert!(labels.resolve(rejected).is_err(), "{rejected}");
+        }
+
+        let leaves = labels.external_leaves();
+        let mut names: Vec<_> = leaves.iter().map(|(name, _, _)| name.to_ascii_uppercase()).collect();
+        names.sort();
+        let mut expected = vec!["RVAL".to_owned(), "WVAL".to_owned()];
+        for index in 0..3 {
+            for member in ["COUNT", "FLAG", "ID"] {
+                expected.push(format!("STORE[{index}].{member}"));
+            }
+            expected.extend((0..4).map(|element| format!("STORE[{index}].ARR[{element}]")));
+        }
+        expected.sort();
+        assert_eq!(names, expected);
+        for (name, operand, code) in &leaves {
+            assert_eq!(labels.resolve_external(name).unwrap(), (operand.clone(), *code), "{name}");
+        }
+    }
+
+    #[test]
+    fn structure_member_arrays_load_with_their_shape_and_saved_operands() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(MEMBER_ARRAYS);
+        let (_, ir) = crate::convert(&path, &crate::Options::default()).unwrap();
+        assert_eq!(ir.labels.declarations.get(ARR), Some(&(Some(4), vec![(0, 4)])));
+        assert_eq!(ir.labels.declarations.get(STORE), Some(&(Some(99), vec![(0, 3)])));
+        let operands: std::collections::HashSet<_> = ir
+            .rows
+            .iter()
+            .flat_map(|row| &row.instructions)
+            .flat_map(|step| &step.operands)
+            .map(|operand| operand.operand.as_str())
+            .collect();
+        let (z0, z1) = ("d{s=Z:a=0:vt=nn}", "d{s=Z:a=1:vt=nn}");
+        for operand in [
+            member_array_element(&constant(1), &constant(2)),
+            member_array_element(z0, &constant(1)),
+            member_array_element(&constant(0), z1),
+        ] {
+            assert!(operands.contains(operand.as_str()), "{operand}");
         }
     }
 }
