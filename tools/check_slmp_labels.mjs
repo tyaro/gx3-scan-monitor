@@ -247,7 +247,8 @@ await withMonitor('samples/label-device-alias.gx3', 'ALIASW', async ({ client, s
   // A label write lands in D200, which the circuit reads both by device and by label.
   const [written] = await client.writeLabels([['ALIASW', int16(99)]]);
   assert.equal(written, 0, `ALIASW write end code 0x${written.toString(16)}`);
-  await step();
+  // The first END applies the write after that scan's circuit; the next scan's circuit uses it.
+  await step(2);
   assert.deepEqual(await client.readD(200, 3), [99, 99, 99], 'D200 (ALIASW), D201 = D200, D202 = ALIASW');
   assert.equal(await readOne('ALIASW'), hex(Buffer.concat([u16(1), item(4, int16(99))])));
   console.log(`SLMP labels assigned to devices passed on ${process.platform}: ALIASR = D210 = 33, ALIASW = 99 reached D200 through D202.`);
