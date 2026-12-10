@@ -19,6 +19,8 @@ Windows x64とMicrosoft Edge WebView2 Runtimeを使います。アプリの起�
 
 構造体の配列のラベルを使う回路の見本として [`samples/structure-array-members.gx3`](samples/structure-array-members.gx3)（GX Works3 で作成、R08EN）も入っています。構造体の配列 `STORE` のメンバーに、添字が定数（`STORE[1].ID`）と index レジスタ（`STORE[Z0].ID`）の両方で書き込みます。`STORE[1].ID` は `D100` にも写します。**ウォッチリスト** にはラベル名を `STORE[1].ID` のように添字（定数）付きで登録できます。
 
+構造体メンバーの配列の見本として [`samples/struct-member-arrays.gx3`](samples/struct-member-arrays.gx3)（GX Works3 で作成、R08EN）も入っています。上の見本の構造体に INT の配列のメンバー `ARR`（0..3）を足し、`STORE[1].ARR[2]` に定数の添字で、`STORE[Z0].ARR[1]` と `STORE[0].ARR[Z1]` にそれぞれ一方を index レジスタにして書き込みます。`STORE[1].ARR[2]` は `D110` にも写します。ラベル名は `STORE[1].ARR[2]` のように、どちらの添字も定数で指定します。
+
 ![単局試走の初期画面。GX3と試走条件を入力でき、設備シミュレーション欄は折りたたまれている](docs/images/windows-open-gx3.jpg)
 
 **プロジェクト → 原本情報** を開くと、原本のSHA-256、ユニット構成、実行順、タイマ時限、ラッチ範囲、デバイス点数、CC-Link IE Controlの割付とリフレッシュ、POU、ラベルと保存時のデバイス割付を確認できます。圧縮GX3を一緒に開くと、取得できた補助ツリーの情報も表示します。**収録データ** には、設定値の解釈にまだ対応していない内部ファイルも含めて表示します。詳細は表示項目を選んだときに読み込みます。保存されたデバイス割付は、条件に合う行を100件ずつ表示します。同じ内容はREST APIの `/api/v1/projects/{id}/original/{section}` でも取得できます。
@@ -224,7 +226,7 @@ banto-hubの時計合わせ（SM210・SM211を読む → SD210〜SD216を書く 
 
 GX3のグローバルラベルを、SLMPのラベル指定で読み書きできます（ラベル一括読出し 041C、ラベル一括書込み 141B、サブコマンド0000、略称指定なし）。
 
-- 名前は `STORE[1].ID`・`WVAL` のように、グローバルラベル、構造体のメンバー、1次元配列の要素（添字は定数）で指定します。大文字と小文字は区別しません。構造体メンバーの配列と、文字列などスカラーでない型は扱いません。
+- 名前は `STORE[1].ID`・`STORE[1].ARR[2]`・`WVAL` のように、グローバルラベル、構造体のメンバー、1次元配列の要素（添字は定数）で指定します。構造体の配列の要素が持つ1次元配列のメンバー（`STORE[1].ARR[2]`）も指定できます。大文字と小文字は区別しません。それ以外の形の構造体メンバーの配列（配列でない構造体のメンバーの配列、構造体の配列のメンバーなど）と、文字列などスカラーでない型は扱いません。
 - 読み書きできるのは、GX Works3のグローバルラベルで「外部機器からのアクセス」にチェックを付けたラベルだけです。チェックのないラベル、ないラベル、範囲外の添字を含む要求は、要求全体を終了コード `0x40C0` で断ります。この終了コードはbanto-hubの模擬サーバーに合わせたもので、実機のCPUが返すコードはまだ確かめていません。
 - 読出しは、最後のEND処理の値を返します（まだENDで反映していない書込みも重ねて見えます）。ENDを待たずに応答します。
 - 監視モードでの書込みは `--slmp-label-write ラベル名` で許可したラベルだけです（繰り返し指定できます）。指定したラベルの下もすべて許可します（`--slmp-label-write STORE` で `STORE[1].ID` も、`STORE[1]` でそのメンバーも書けます）。許可の外のラベルを含む要求は、`--slmp-write` の範囲外と同じ終了コード（`0xC056`）で全体を断ります。データ長がラベルの型と合わないときは `0xC061` で断ります。どちらも何も書きません。`--monitor` を使わない `--slmp` 試走では、デバイスと同じく、外部アクセスを許したラベルはすべて書けます。
@@ -235,7 +237,7 @@ GX3のグローバルラベルを、SLMPのラベル指定で読み書きでき�
 rust/target/release/gx3sim --monitor samples/structure-array-members.gx3 --slmp 5000 --slmp-label-write STORE[0]
 ```
 
-[`tools/check_slmp_labels.mjs`](tools/check_slmp_labels.mjs) で、hubと同じ要求（4Eフレーム）を送ってCIで確かめています。デバイスを割り付けたラベルは、見本 `samples/label-device-alias.gx3`（GX Works3で作成）で確かめています。
+[`tools/check_slmp_labels.mjs`](tools/check_slmp_labels.mjs) で、hubと同じ要求（4Eフレーム）を送ってCIで確かめています。デバイスを割り付けたラベルは、見本 `samples/label-device-alias.gx3`（GX Works3で作成）で、構造体メンバーの配列は見本 `samples/struct-member-arrays.gx3` で確かめています。
 
 ### 別のコンテナ・ホストから接続する
 

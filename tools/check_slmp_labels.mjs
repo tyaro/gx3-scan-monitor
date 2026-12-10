@@ -6,6 +6,9 @@
 // Then samples/label-device-alias.gx3: global labels assigned to devices, ALIASR (INT, D210)
 // and ALIASW (INT, D200), both with external access. Its circuit runs MOV K33 D210,
 // MOV D200 D201 and MOV ALIASW D202, so a label and its device must be one cell.
+// Then samples/struct-member-arrays.gx3: the first sample plus CarrierData.ARR (INT, 0..3),
+// written by MOV K41 STORE[1].ARR[2], MOV K42 STORE[Z0].ARR[1] (Z0=2), MOV K3 Z1,
+// MOV K43 STORE[0].ARR[Z1] and read back by MOV STORE[1].ARR[2] D110.
 // Usage: node tools/check_slmp_labels.mjs <gx3sim> [sample.gx3]
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -252,4 +255,32 @@ await withMonitor('samples/label-device-alias.gx3', 'ALIASW', async ({ client, s
   assert.deepEqual(await client.readD(200, 3), [99, 99, 99], 'D200 (ALIASW), D201 = D200, D202 = ALIASW');
   assert.equal(await readOne('ALIASW'), hex(Buffer.concat([u16(1), item(4, int16(99))])));
   console.log(`SLMP labels assigned to devices passed on ${process.platform}: ALIASR = D210 = 33, ALIASW = 99 reached D200 through D202.`);
+});
+
+await withMonitor('samples/struct-member-arrays.gx3', 'STORE[0]', async ({ client, step, readOne }) => {
+  // Elements of an array member, written with constant and Z indexes on either level.
+  const [end, data] = await client.readLabels(['STORE[1].ARR[2]', 'store[2].arr[1]', 'STORE[0].ARR[3]', 'STORE[0].ARR[0]']);
+  assert.equal(end, 0, `Member array read end code 0x${end.toString(16)}`);
+  assert.equal(hex(data), hex(Buffer.concat([
+    u16(4), item(4, int16(41)), item(4, int16(42)), item(4, int16(43)), item(4, int16(0)),
+  ])), 'Member array read reply');
+  assert.deepEqual(await client.readD(110, 1), [41], 'D110 = STORE[1].ARR[2]');
+
+  // Indexes out of either declared range are answered as missing labels.
+  for (const missing of ['STORE[0].ARR[4]', 'STORE[0].ARR[-1]', 'STORE[3].ARR[0]', 'STORE[0].ARR']) {
+    const [code] = await client.readLabels([missing]);
+    assert.equal(code, LABEL, `${missing}: end code 0x${code.toString(16)}`);
+  }
+
+  // --slmp-label-write STORE[0] covers its member array elements, and only those.
+  const [written] = await client.writeLabels([['STORE[0].ARR[0]', int16(555)]]);
+  assert.equal(written, 0, `STORE[0].ARR[0] write end code 0x${written.toString(16)}`);
+  const [outside] = await client.writeLabels([['STORE[1].ARR[0]', int16(1)]]);
+  assert.notEqual(outside, 0, 'A write outside the allowlist is refused');
+  // The first END applies the write after that scan's circuit; the next scan keeps it.
+  await step(2);
+  assert.equal(await readOne('STORE[0].ARR[0]'), hex(Buffer.concat([u16(1), item(4, int16(555))])));
+  assert.equal(await readOne('STORE[1].ARR[0]'), hex(Buffer.concat([u16(1), item(4, int16(0))])));
+  assert.equal(await readOne('STORE[1].ARR[2]'), hex(Buffer.concat([u16(1), item(4, int16(41))])));
+  console.log(`SLMP structure member arrays passed on ${process.platform}: STORE[1].ARR[2] = 41, STORE[2].ARR[1] = 42, STORE[0].ARR[3] = 43, D110 = 41, STORE[0].ARR[0] written.`);
 });

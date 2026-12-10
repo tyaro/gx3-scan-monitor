@@ -321,5 +321,6 @@ tools/check_plc_clock_handshake.mjs
 tools/check_slmp_plc_clock_hub.mjs
 samples/structure-array-members.gx3
 samples/label-device-alias.gx3
+samples/struct-member-arrays.gx3
 tools/check_structure_array_members.mjs
 tools/check_slmp_labels.mjs
