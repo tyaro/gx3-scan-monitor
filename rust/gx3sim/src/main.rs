@@ -428,8 +428,17 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if let Some(endpoint) = slmp_endpoint {
+        // Labels come from the GX3's LabelData.db; other inputs have none to offer.
+        let labels = if gx3 {
+            gx3sim_reader::input_labels::InputLabels::open(&path)
+                .map(|labels| labels.external_leaves())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         return slmp::run(
             engine,
+            labels,
             &endpoint,
             document.trial.scan_ms,
             scan_override,

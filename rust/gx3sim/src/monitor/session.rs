@@ -346,6 +346,8 @@ pub(crate) struct Session {
     end_digests: bool,
     device_limits: BTreeMap<String, u32>,
     watch_labels: Option<gx3sim_reader::input_labels::InputLabels>,
+    // Labels published to SLMP label access, set on every runner this session installs.
+    slmp_labels: Vec<(String, String, &'static str)>,
     pub(super) fan: Option<Fan>,
     pub(super) valve: Option<super::valve::Valve>,
     pub(super) sample_controls: bool,
@@ -407,6 +409,7 @@ impl Session {
             end_digests,
             device_limits: BTreeMap::new(),
             watch_labels: None,
+            slmp_labels: Vec::new(),
             fan: None,
             valve: None,
             sample_controls: false,
@@ -421,6 +424,19 @@ impl Session {
             self.device_limits = device_monitor::limits_from_archive(&archive);
             self.watch_labels = gx3sim_reader::input_labels::InputLabels::from_archive(&archive).ok();
         }
+    }
+
+    /// Publish every external-access label of the loaded GX3 to SLMP label access.
+    pub(super) fn enable_slmp_labels(&mut self) -> Result<(), String> {
+        self.slmp_labels = self
+            .watch_labels
+            .as_ref()
+            .map(|labels| labels.external_leaves())
+            .unwrap_or_default();
+        for skipped in self.runner.set_labels(self.slmp_labels.clone())? {
+            eprintln!("SLMPのラベルアクセスから除外しました: {skipped}");
+        }
+        Ok(())
     }
 
     fn watch_values(&self, project: u64, generation: u64, rows: &[super::WatchItem]) -> Result<Value, String> {
@@ -547,7 +563,7 @@ impl Session {
         }
         let next_generation = generation.checked_add(1).ok_or("世代番号の上限")?;
         let reserved = self.validate_inputs(&bookmark.pending_inputs)?;
-        let runner = ScanRunner::from_checkpoint(&self.doc, engine)?;
+        let mut runner = ScanRunner::from_checkpoint(&self.doc, engine)?;
         if bookmark.end.checked_add(1) != Some(runner.scan_number())
             || u64::try_from(bookmark.end) != Ok(bookmark.cursor)
             || self.period.as_nanos().checked_mul(bookmark.cursor.into())
@@ -563,6 +579,8 @@ impl Session {
         {
             return Err("状態ファイルの確定ENDまたは仮想時刻が不正です".into());
         }
+        // Exclusions were reported when the labels were first enabled.
+        runner.set_labels(self.slmp_labels.clone())?;
         let values = runner.observe_end(&self.ranges)?;
         let digest = self.end_digests.then(|| runner.end_digest()).transpose()?;
         self.runner = runner;
@@ -710,6 +728,8 @@ impl Session {
         if let Some((unit, connection, endpoint)) = self.loopback_socket {
             runner.configure_loopback_socket(unit, connection, endpoint)?;
         }
+        // Exclusions were reported when the labels were first enabled.
+        runner.set_labels(self.slmp_labels.clone())?;
         self.runner = runner;
         if let Some(fan) = &mut self.fan {
             fan.started_at_ns = None;
