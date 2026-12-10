@@ -551,6 +551,11 @@ impl ScanRunner {
         for cell in accepted.iter().flat_map(|request| request.iter()) {
             cell.apply(&mut self.engine.state.memory);
         }
+        // A clock set request written by a client takes effect in the same END,
+        // so a client that reads SM210 after this END sees the result.
+        if !accepted.is_empty() {
+            self.engine.state.memory.clock_end_processing();
+        }
         let write_apply = started.elapsed();
 
         let started = Instant::now();

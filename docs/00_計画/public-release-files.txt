@@ -314,6 +314,7 @@ tools/check_headless_slmp.mjs
 rust/gx3sim/src/monitor/scenario.rs
 tools/check_slmp_two_clients.mjs
 tools/check_slmp_zr_bulk.mjs
+tools/check_slmp_plc_clock.mjs
 tools/check_slmp_reply_after_end.mjs
 samples/plc-clock-handshake.gx3
 tools/check_plc_clock_handshake.mjs

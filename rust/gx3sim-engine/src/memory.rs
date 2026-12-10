@@ -2262,7 +2262,36 @@ impl Memory {
         state.counter_on = coil;
     }
 
+    /// END processing of the iQ-R clock relays. SM210 ON sets the clock from SD210-SD216
+    /// (year, month, day, hour, minute, second, weekday as BIN), turns SM211 ON when the
+    /// value is rejected and OFF when it is accepted, and turns SM210 OFF. Then, while
+    /// SM213 is ON, the clock is copied into SD210-SD216 at every END. A set therefore
+    /// lands before the copy of the same END.
+    pub(crate) fn clock_end_processing(&mut self) {
+        if self.clock.is_none() {
+            return;
+        }
+        let on = |bits: &DeviceBank<BitCell>, number| matches!(bits.get("SM", number), Some(BitCell::Known(true)));
+        if on(&self.bits, 210) {
+            let words: [i32; 7] = std::array::from_fn(|offset| {
+                self.link_value(&("SD".into(), 210 + offset as u32), false)
+                    .map_or(-1, i32::from)
+            });
+            let rejected = self.clock.as_mut().is_some_and(|clock| clock.write(words).is_err());
+            self.bits.insert("SM", 210, false.into());
+            self.bits.insert("SM", 211, rejected.into());
+        }
+        if on(&self.bits, 213) {
+            if let Some(clock) = &self.clock {
+                for (offset, value) in clock.read().into_iter().enumerate() {
+                    self.words.insert("SD", 210 + offset as u32, WordCell::Number(value as u16));
+                }
+            }
+        }
+    }
+
     pub(crate) fn apply_end_devices(&mut self) -> Result<()> {
+        self.clock_end_processing();
         crate::ld::sequence_clock::Runtime::finish(self)?;
         crate::ld::service::ServiceImage::finish(self)?;
         crate::ld::database::Runtime::finish(self)?;
@@ -3844,6 +3873,54 @@ mod tests {
         assert_eq!(memory.read(&contact).unwrap(), Scalar::Bool(false));
         memory.timer_coil("C0", kind, false, 2, false).unwrap();
         assert_eq!(memory.read(&contact).unwrap(), Scalar::Bool(true));
+    }
+
+    #[test]
+    fn clock_relays_set_and_read_the_cpu_clock_at_end() {
+        let mut memory = Memory {
+            clock: Some(CpuClock::new([2026, 11, 26, 12, 0, 0, 4]).unwrap()),
+            ..Memory::default()
+        };
+        let sd = |memory: &Memory| -> Vec<u16> {
+            (210..217).map(|n| memory.link_value(&("SD".into(), n), false).unwrap()).collect()
+        };
+        let sm = |memory: &Memory, n| memory.link_value(&("SM".into(), n), true).unwrap();
+        let set = |memory: &mut Memory, words: [u16; 7], relays: &[u32]| {
+            for (offset, word) in words.into_iter().enumerate() {
+                memory.words.insert("SD", 210 + offset as u32, WordCell::Number(word));
+            }
+            for &relay in relays {
+                memory.bits.insert("SM", relay, true.into());
+            }
+        };
+
+        // SM213 OFF: SD210-SD216 keep whatever was there.
+        memory.clock_end_processing();
+        assert_eq!(sd(&memory), [0; 7]);
+
+        // SM210 with SM213: the new clock lands first and the copy shows it in the same END.
+        set(&mut memory, [2030, 1, 2, 3, 4, 5, 3], &[210, 213]);
+        memory.clock_end_processing();
+        assert_eq!((sm(&memory, 210), sm(&memory, 211)), (0, 0));
+        assert_eq!(sd(&memory), [2030, 1, 2, 3, 4, 5, 3]);
+        memory.tick_clock(61_000.0).unwrap();
+        memory.clock_end_processing();
+        assert_eq!(sd(&memory), [2030, 1, 2, 3, 5, 6, 3]);
+        assert_eq!(memory.clock_fields().unwrap(), [2030, 1, 2, 3, 5, 6, 3]);
+
+        // A date outside the calendar or a wrong weekday is refused with SM211, clock unchanged.
+        memory.bits.insert("SM", 213, false.into());
+        for words in [[2030, 2, 30, 0, 0, 0, 6], [2030, 13, 1, 0, 0, 0, 0], [2030, 1, 2, 3, 4, 5, 4]] {
+            set(&mut memory, words, &[210]);
+            memory.clock_end_processing();
+            assert_eq!((sm(&memory, 210), sm(&memory, 211)), (0, 1), "{words:?}");
+            assert_eq!(memory.clock_fields().unwrap(), [2030, 1, 2, 3, 5, 6, 3]);
+        }
+        // The next accepted set turns SM211 OFF again.
+        set(&mut memory, [2031, 6, 7, 8, 9, 10, 6], &[210]);
+        memory.clock_end_processing();
+        assert_eq!((sm(&memory, 210), sm(&memory, 211)), (0, 0));
+        assert_eq!(memory.clock_fields().unwrap(), [2031, 6, 7, 8, 9, 10, 6]);
     }
 
     #[test]

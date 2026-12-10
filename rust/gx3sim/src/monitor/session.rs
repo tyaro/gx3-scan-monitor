@@ -97,6 +97,23 @@ impl Point {
         }
     }
 
+    /// SLMP may also write the clock set data (SD210-SD216) and the clock relays a client
+    /// requests (SM210 set, SM213 read), so a hub can set the PLC clock directly.
+    pub fn validate_slmp_write(&self) -> Result<(), String> {
+        let last = self.range.start.saturating_add(self.range.points as u32 - 1);
+        let clock = match self.range.area.as_str() {
+            "SD" => (210..=216).contains(&self.range.start) && last <= 216,
+            "SM" => self.range.points == 1 && matches!(self.range.start, 210 | 213),
+            _ => false,
+        };
+        if clock {
+            Ok(())
+        } else {
+            self.validate_input()
+                .map_err(|_| format!("SLMPで書き込めない番地です（入力に使える番地か、SD210〜SD216・SM210・SM213）: {}", self.name))
+        }
+    }
+
     pub fn overlaps(&self, other: &Self) -> bool {
         let last = self
             .range
