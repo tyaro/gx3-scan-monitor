@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 
 const STEP_LIMIT: usize = 4096;
 const INPUT_LIMIT: usize = 65_536;
+/// Room for the step and input limits, even pretty-printed (about 3 MB compact).
+pub(super) const BODY_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1490,7 +1490,13 @@ async fn serve(config: Config, attached: bool) -> Result<(), String> {
         .route("/api/v1/runs/1/history", get(history::index))
         .route("/api/v1/runs/1/history/{cursor}", get(history::detail))
         .route("/api/v1/runs/1/commands", post(command))
-        .route("/api/v1/runs/1/scenario", get(get_scenario).put(load_scenario).delete(clear_scenario))
+        .route(
+            "/api/v1/runs/1/scenario",
+            get(get_scenario)
+                .put(load_scenario)
+                .delete(clear_scenario)
+                .layer(DefaultBodyLimit::max(scenario::BODY_LIMIT)),
+        )
         .route("/api/v1/runs/1/events", get(events))
         .route(
             "/api/v1/runs/1/checkpoint",

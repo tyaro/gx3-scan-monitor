@@ -242,6 +242,13 @@ if (!external) {
       generation: run.generation, steps: [{ end: 3, inputs: [{ name: 'M1', value: true }] }],
     });
     assert.equal(rejected, 409, 'Only --manual-input devices can be scheduled');
+    // The largest step count fits the body limit of the scenario route (about 200 KB here).
+    const [largest, large] = await call(scenarioPath, 'PUT', {
+      generation: run.generation,
+      steps: Array.from({ length: 4096 }, (_, index) => ({ end: index + 10, inputs: [{ name: 'M0', value: index % 2 === 0 }] })),
+    });
+    assert.equal(largest, 200, JSON.stringify(large).slice(0, 200));
+    assert.equal(large.progress.steps, 4096);
     const [loaded, plan] = await call(scenarioPath, 'PUT', {
       generation: run.generation,
       pause_after_last: true,
