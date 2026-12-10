@@ -163,6 +163,8 @@ pub(crate) struct View {
     manual_inputs: Vec<String>,
     manual_input_types: BTreeMap<String, &'static str>,
     pending_inputs: Vec<Input>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scenario: Option<super::scenario::Progress>,
     #[serde(flatten)]
     fan_faults: Faults,
     checkpoint_available: bool,
@@ -186,6 +188,7 @@ impl View {
             manual_inputs: vec![],
             manual_input_types: BTreeMap::new(),
             pending_inputs: vec![],
+            scenario: None,
             fan_faults: Faults::default(),
             checkpoint_available: false,
         }
@@ -244,8 +247,8 @@ struct Frame {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Input {
-    name: String,
-    value: Value,
+    pub(super) name: String,
+    pub(super) value: Value,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -288,6 +291,7 @@ pub(crate) struct Session {
     history: History,
     manual: Vec<Point>,
     reserved: BTreeMap<String, Input>,
+    scenario: Option<super::scenario::Scenario>,
     receipts: VecDeque<(Command, Reply)>,
     view: View,
     period: Duration,
@@ -348,6 +352,7 @@ impl Session {
             history,
             manual,
             reserved: BTreeMap::new(),
+            scenario: None,
             receipts: VecDeque::new(),
             view,
             period,
@@ -518,6 +523,8 @@ impl Session {
             fan.started_at_ns = bookmark.fan_started_at_ns;
         }
         self.reserved = reserved;
+        self.scenario = None;
+        self.view.scenario = None;
         self.receipts.clear();
         self.history.clear();
         self.view.generation = next_generation;
@@ -661,6 +668,7 @@ impl Session {
             fan.started_at_ns = None;
         }
         self.reserved.clear();
+        self.scenario = None;
         self.receipts.clear();
         self.history.clear();
         self.view = View {
@@ -711,6 +719,35 @@ impl Session {
         Ok(())
     }
 
+    fn scenario(&mut self, operation: super::scenario::Operation) -> Result<Value, String> {
+        use super::scenario::{empty_report, Operation, Scenario};
+        let generation = self.view.generation;
+        match operation {
+            Operation::Get => {}
+            Operation::Load(request) => {
+                if request.generation != generation {
+                    return Err("実行世代が変わりました".into());
+                }
+                if !matches!(self.view.state, "paused" | "running") {
+                    return Err("現在の試走状態では台本を読み込めません".into());
+                }
+                let first_end = self.view.cursor.map_or(Some(0), |cursor| cursor.checked_add(1)).ok_or("スキャン番号の上限")?;
+                let period_ns = u64::try_from(self.period.as_nanos()).map_err(|_| "スキャン周期が範囲外です")?;
+                let scenario = Scenario::new(request, first_end, period_ns, |inputs| self.validate_inputs(inputs).map(drop))?;
+                self.view.scenario = Some(scenario.progress());
+                self.scenario = Some(scenario);
+            }
+            Operation::Clear(expected) => {
+                if expected != generation {
+                    return Err("実行世代が変わりました".into());
+                }
+                self.scenario = None;
+                self.view.scenario = None;
+            }
+        }
+        Ok(self.scenario.as_ref().map_or_else(|| empty_report(generation), |scenario| scenario.report(generation)))
+    }
+
     fn validate_inputs(&self, inputs: &[Input]) -> Result<BTreeMap<String, Input>, String> {
         let mut validated = BTreeMap::new();
         for input in inputs {
@@ -750,11 +787,16 @@ impl Session {
                 .ok_or("仮想時刻の上限")?,
         )
         .map_err(|_| "仮想時刻の上限")?;
+        // A scheduled step for this END overrides a reservation of the same input.
+        let mut pending = self.reserved.clone();
+        if let Some(scheduled) = self.scenario.as_ref().and_then(|scenario| scenario.due(next)) {
+            pending.extend(scheduled.iter().map(|input| (input.name.clone(), input.clone())));
+        }
         let mut inputs = self
             .manual
             .iter()
             .filter_map(|point| {
-                self.reserved
+                pending
                     .get(&point.name)
                     .map(|input| point.write(&input.value))
             })
@@ -828,6 +870,14 @@ impl Session {
         );
         self.view.fc_trace = fc_trace.map(Arc::new);
         self.view.address_trace = address_trace;
+        if let Some(scenario) = &mut self.scenario {
+            if scenario.applied(next, virtual_time_ns) {
+                // Same as an explicit pause: the completed END can be saved.
+                self.view.state = "paused";
+                self.view.checkpoint_available = self.loopback_socket.is_none();
+            }
+            self.view.scenario = Some(scenario.progress());
+        }
         if end.operation_warnings.count != 0 {
             self.view.latest_operation_warning = Some(WarningAtEnd {
                 end: end.scan,
@@ -982,6 +1032,11 @@ impl Session {
                 Message::History(request, reply) => {
                     let _ = reply.send(self.history.read(request, &self.view, &self.points));
                 }
+                Message::Scenario(operation, reply) => {
+                    let result = self.scenario(operation);
+                    updates.send_replace(self.view.clone());
+                    let _ = reply.send(result);
+                }
                 Message::SaveCheckpoint(request, destination, reply) => {
                     let result = self.save_checkpoint(request);
                     if let Some((path, stop)) = destination {
@@ -1081,6 +1136,65 @@ mod checkpoint_tests {
             session.step().unwrap();
             assert_eq!(snapshot(session), (2, 400_000_000, false, false));
         }
+    }
+
+    #[test]
+    fn scenario_writes_inputs_at_their_end_and_pauses_after_the_last_step() {
+        use crate::monitor::scenario::Operation;
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");
+        let options = ["--watch", "M0", "--watch", "M1", "--manual-input", "M0", "--scan-ms", "200"]
+            .into_iter()
+            .map(std::ffi::OsString::from);
+        let mut session = prepare(Config::parse(path, options).unwrap(), "contact-coil.gx3", None)
+            .unwrap()
+            .session;
+        let m1 = |session: &Session| {
+            let frame = session.view.frame.as_ref().unwrap();
+            let value = frame.points.iter().find(|point| point["name"] == "M1").unwrap()["value"].as_bool().unwrap();
+            (frame.end, value)
+        };
+        let load = |session: &mut Session, steps: Value| {
+            let request = serde_json::from_value(json!({
+                "generation": session.view.generation, "steps": steps, "pause_after_last": true,
+            }))
+            .unwrap();
+            session.scenario(Operation::Load(request))
+        };
+        session.step().unwrap();
+        assert!(load(&mut session, json!([{"end": 0, "inputs": [{"name": "M0", "value": true}]}]))
+            .err().unwrap().contains("次のEND 1"));
+        assert!(load(&mut session, json!([{"end": 2, "inputs": [{"name": "M1", "value": true}]}]))
+            .err().unwrap().contains("試験設定にない入力"));
+        let report = load(&mut session, json!([
+            {"end": 2, "inputs": [{"name": "M0", "value": true}]},
+            {"time_ns": 700_000_000, "inputs": [{"name": "M0", "value": false}]},
+        ])).unwrap();
+        assert_eq!(report["steps"][1]["end"], 4);
+        assert_eq!(report["progress"]["next_end"], 2);
+
+        session.step().unwrap();
+        assert_eq!(m1(&session), (1, false));
+        session.step().unwrap();
+        assert_eq!(m1(&session), (2, true));
+        assert_eq!(session.view.scenario.as_ref().unwrap(), &crate::monitor::scenario::Progress::for_test(2, 1, Some(4)));
+        session.step().unwrap();
+        assert_eq!(m1(&session), (3, true));
+        // A reservation for the same END loses to the scenario, and the last step pauses the run.
+        session.reserve(&[input("M0", json!(true))]).unwrap();
+        session.view.state = "running";
+        session.view.checkpoint_available = false;
+        session.step().unwrap();
+        assert_eq!((m1(&session), session.view.state), ((4, false), "paused"));
+        assert!(session.view.checkpoint_available);
+        let report = session.scenario(Operation::Get).unwrap();
+        assert_eq!(report["done"], true);
+        assert_eq!(report["steps"][0]["applied_end"], 2);
+        assert_eq!(report["steps"][1]["applied_time_ns"], 800_000_000);
+
+        let generation = session.view.generation;
+        assert!(session.scenario(Operation::Clear(generation + 1)).is_err());
+        assert_eq!(session.scenario(Operation::Clear(generation)).unwrap()["steps"], json!([]));
+        assert!(session.view.scenario.is_none());
     }
 
     #[test]

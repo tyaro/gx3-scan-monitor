@@ -177,7 +177,28 @@ rust/target/release/gx3sim --monitor plant.gx3 --listen 0.0.0.0:8080 --allow-hos
 - `POST` の `Origin` ヘッダーには、`Host` と同じ名前のURL（例: `http://gx3sim:8080`）を付けます。
 - REST・SLMPには認証がありません。`127.0.0.1` 以外で受け付けると、標準エラーに注意を出します。信頼できるネットワークの中だけで使い、ポートをインターネットに公開しないでください。
 
-起動、RESTでの1回送り、SLMPでの書込み・読出し、`--listen` での別アドレスからの接続、終了までの流れは [`tools/check_headless_slmp.mjs`](tools/check_headless_slmp.mjs) にまとめてあり、Linux CIで毎回実行しています。
+### 台本で入力を予約して流す
+
+「END n（または仮想時刻 t）に、この入力へこの値を書く」を並べて予約し、1回送りでも連続運転でもその通りに流せます。書ける入力は `--manual-input` で指定したもの（X・M・B・D・W・ZR）です。リンクで受け取るW・Bも、単局のまま外から与えられます。
+
+```sh
+curl -X PUT http://127.0.0.1:<ポート>/api/v1/runs/1/scenario \
+  -H 'Origin: http://127.0.0.1:<ポート>' -H 'Content-Type: application/json' \
+  -d '{"generation": 0, "pause_after_last": true, "steps": [
+        {"end": 10, "inputs": [{"name": "W100", "value": 1}, {"name": "B20", "value": true}]},
+        {"time_ns": 5000000000, "inputs": [{"name": "B20", "value": false}]}]}'
+```
+
+- `generation` には `GET /api/v1/runs/1` の `generation` を指定します。
+- 入力の名前は、`GET /api/v1/runs/1` の `manual_inputs` に出る名前（`--manual-input` を大文字にしたもの。型の指定 `:S` などを含む）と同じにします。
+- 各手順には `end`（そのENDのスキャンで入力を読む）か `time_ns`（その仮想時刻以降の最初のEND）のどちらか一方を書きます。手順はENDの順に並べ、同じENDの入力は1つの手順にまとめます。まだ実行していないENDだけを指定できます。
+- 予約した手順の入力は、`reserve` で同じENDに予約した入力より優先します。
+- 流すときは、`POST /api/v1/runs/1/commands` の `run`（連続運転）か `step`（1回送り）を使い、止めるときは `pause` を使います。`pause_after_last` を `true` にすると、最後の手順を反映したENDで一時停止します。
+- `GET /api/v1/runs/1/scenario` で、各手順を反映したEND（`applied_end`）と仮想時刻（`applied_time_ns`）、`done` を確認できます。`GET /api/v1/runs/1` の `scenario` にも、手順の数・反映済みの数・次のENDを載せます。
+- `DELETE /api/v1/runs/1/scenario`（本文 `{"generation": …}`）で取り消します。リセット・再起動・状態ファイルの読込みでも取り消されます。状態ファイルには保存しません。
+- 手順は4096件、入力は合わせて65536件までです。
+
+起動、RESTでの1回送り、SLMPでの書込み・読出し、`--listen` での別アドレスからの接続、台本、終了までの流れは [`tools/check_headless_slmp.mjs`](tools/check_headless_slmp.mjs) にまとめてあり、Linux CIで毎回実行しています。
 
 ## 配布用ZIPの作成
 

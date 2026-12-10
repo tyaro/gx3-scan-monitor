@@ -311,3 +311,4 @@ rust/gx3sim-reader/src/original_info.rs
 rust/gx3sim/src/monitor/original.rs
 .github/workflows/linux.yml
 tools/check_headless_slmp.mjs
+rust/gx3sim/src/monitor/scenario.rs
