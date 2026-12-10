@@ -838,7 +838,11 @@ fn accepts_known_host(authorities: &[String], headers: &HeaderMap, mutation: boo
     else {
         return false;
     };
-    accepts_local_origin(authority, &format!("http://{authority}"), headers, mutation)
+    // HTTP clients drop the default port, so "name:80" and "name" are the same authority.
+    let bare = authority.strip_suffix(":80").unwrap_or(authority);
+    [format!("http://{bare}"), format!("http://{bare}:80")]
+        .iter()
+        .any(|origin| accepts_local_origin(authority, origin, headers, mutation))
 }
 
 /// `PORT` binds 127.0.0.1; `IP:PORT` binds that address. Host names are not resolved.
@@ -858,6 +862,10 @@ fn accepted_authorities(bound: SocketAddr, allowed_hosts: &[String]) -> Vec<Stri
         names.extend([format!("127.0.0.1:{port}"), format!("localhost:{port}")]);
     }
     names.extend(allowed_hosts.iter().map(|name| format!("{name}:{port}")));
+    if port == 80 {
+        let bare: Vec<_> = names.iter().filter_map(|name| name.strip_suffix(":80").map(str::to_owned)).collect();
+        names.extend(bare);
+    }
     names.dedup();
     names
 }
@@ -1589,6 +1597,14 @@ mod tests {
         assert!(!accepts_known_host(&all, &headers("gx3sim:8080", Some("http://evil.example")), true));
         assert!(!accepts_known_host(&all, &headers("gx3sim:8080", None), true));
         assert!(!accepts_known_host(&all, &headers("gx3sim:9090", None), false));
+
+        // Port 80 may be left out of Host and Origin.
+        let web = accepted_authorities("0.0.0.0:80".parse().unwrap(), &["gx3sim".into()]);
+        assert!(accepts_known_host(&web, &headers("gx3sim", Some("http://gx3sim")), true));
+        assert!(accepts_known_host(&web, &headers("gx3sim:80", Some("http://gx3sim")), true));
+        assert!(accepts_known_host(&web, &headers("127.0.0.1", None), false));
+        assert!(!accepts_known_host(&web, &headers("gx3sim", Some("http://gx3sim:8080")), true));
+        assert!(!accepts_known_host(&all, &headers("gx3sim", None), false));
 
         let parse = |args: &[&str]| Config::parse(PathBuf::from("trial.gx3"), args.iter().map(OsString::from));
         assert!(parse(&["--allow-host", "gx3sim:8080"]).err().unwrap().contains("ホスト名だけ"));
