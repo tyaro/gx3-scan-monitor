@@ -620,12 +620,35 @@ impl WordArray {
     }
 }
 
+/// A label assigned to a device behaves like a device operand of the same type
+/// there: a multi-word value occupies consecutive words, low word first. The
+/// areas match `gx3sim_ir::valid_scalar_device_alias`.
 fn alias_place(key: &str, device: &Device, code: Code, storage: Option<Code>) -> Result<Place> {
-    match (device.0.as_str(), code, storage == Some(Code::Real32)) {
-        ("B", Code::Bool, false) => Ok(Place::Bit(device.clone())),
-        ("D" | "W", Code::Word | Code::Signed16 | Code::Unsigned16, false)
-        | ("D" | "W", Code::Real32, true) => Ok(Place::Word(device.clone())),
+    let bit_area = matches!(device.0.as_str(), "X" | "Y" | "M" | "L" | "F" | "V" | "B" | "SB");
+    let word_area = matches!(device.0.as_str(), "D" | "W" | "R" | "ZR" | "SW");
+    match (code, storage) {
+        (Code::Bool, None) if bit_area => Ok(Place::Bit(device.clone())),
+        (Code::Word | Code::Signed16 | Code::Unsigned16, None | Some(Code::Word))
+        | (
+            Code::Double | Code::Unsigned32 | Code::Signed32,
+            Some(Code::Double | Code::Signed32),
+        )
+        | (Code::Real32, Some(Code::Real32))
+        | (Code::Real64, Some(Code::Real64))
+            if word_area =>
+        {
+            Ok(Place::Word(device.clone()))
+        }
         _ => Err(format!("type_mismatch: {key} as {}", code.name())),
+    }
+}
+
+/// Declared storage of a scalar label for its device assignment. LREAL is kept
+/// out of `scalar_storage`, whose word-addressing users do not cover it.
+fn alias_storage(shape: &gx3sim_ir::LabelShape) -> Option<Code> {
+    match (&shape.0, shape.1.as_slice()) {
+        (Some(7), []) => Some(Code::Real64),
+        _ => scalar_storage(shape),
     }
 }
 
@@ -725,7 +748,7 @@ impl Arg {
                 }
                 if let Some(device) = assigned_device(&doc.label_device_aliases, id) {
                     let storage = doc.labels.declarations.get(structure_member(id).unwrap_or(id))
-                        .and_then(scalar_storage);
+                        .and_then(alias_storage);
                     key.binding = Some(Arc::new(LabelBinding::Alias {
                         device: device.clone(),
                         storage,
@@ -1619,6 +1642,8 @@ pub(crate) struct Memory {
     #[serde(skip)]
     scalar_storage: BTreeMap<String, Code>,
     #[serde(skip)]
+    long_real_scalars: BTreeSet<String>,
+    #[serde(skip)]
     member_locations: BTreeMap<String, (i64, i64)>,
     #[serde(skip)]
     member_at: BTreeMap<(String, i64, i64), String>,
@@ -1701,6 +1726,7 @@ impl Memory {
         self.declared_real_arrays = initial.declared_real_arrays;
         self.allocated_word_arrays = initial.allocated_word_arrays;
         self.scalar_storage = initial.scalar_storage;
+        self.long_real_scalars = initial.long_real_scalars;
         self.member_locations = initial.member_locations;
         self.member_at = initial.member_at;
         self.initial_labels = initial.initial_labels;
@@ -1731,6 +1757,8 @@ impl Memory {
         for (leaf, shape) in &labels.declarations {
             if let Some(storage) = scalar_storage(shape) {
                 self.scalar_storage.insert(leaf.clone(), storage);
+            } else if alias_storage(shape) == Some(Code::Real64) {
+                self.long_real_scalars.insert(leaf.clone());
             } else if let Some(array) = WordArray::from_shape(shape) {
                 self.declared_word_arrays.insert(leaf.clone(), array);
             } else if let Some(array) = WordArray::real_from_shape(shape) {
@@ -2137,7 +2165,10 @@ impl Memory {
         let Some(device) = assigned_device(&self.label_device_aliases, key) else {
             return Ok(None);
         };
-        let storage = self.scalar_storage.get(structure_member(key).unwrap_or(key)).copied();
+        let leaf = structure_member(key).unwrap_or(key);
+        let storage = self.scalar_storage.get(leaf).copied().or_else(|| {
+            self.long_real_scalars.contains(leaf).then_some(Code::Real64)
+        });
         let place = alias_place(key, device, arg.code, storage)?;
         Ok(Some(Arg {
             place,
@@ -2145,12 +2176,46 @@ impl Memory {
         }))
     }
 
+    /// The device of a DWORD/DINT label assigned to a word device, if `arg` names one.
+    fn double_word_alias(&self, arg: &Arg) -> Option<Device> {
+        let Place::Label(raw) = &arg.place else {
+            return None;
+        };
+        let (device, storage) = match raw.binding.as_deref() {
+            Some(LabelBinding::Alias { device, storage }) => (device.clone(), *storage),
+            Some(LabelBinding::Scalar { .. }) => return None,
+            None => {
+                let key = raw
+                    .strip_prefix("l{id=")
+                    .and_then(|key| key.strip_suffix('}'))
+                    .unwrap_or(raw);
+                let device = assigned_device(&self.label_device_aliases, key)?.clone();
+                let leaf = structure_member(key).unwrap_or(key);
+                (device, self.scalar_storage.get(leaf).copied())
+            }
+        };
+        (matches!(storage, Some(Code::Double | Code::Signed32))
+            && matches!(device.0.as_str(), "D" | "W" | "R" | "ZR" | "SW"))
+        .then_some(device)
+    }
+
+    /// The storage of a bit selector and the bit within it. A bit of a DWORD/DINT label
+    /// assigned to a device lies in its low word (0-15) or high word (16-31).
     fn word_bit_key(
         &self,
         word: &Arg,
         bit: u8,
         access: Option<AddressAccess>,
-    ) -> Result<Option<StorageKey>> {
+    ) -> Result<(Option<StorageKey>, u8)> {
+        if let Some((area, start)) = self.double_word_alias(word) {
+            if bit >= 32 {
+                return Err(format!("word_bit_out_of_range: {bit}"));
+            }
+            let address = start
+                .checked_add(u32::from(bit / 16))
+                .ok_or_else(|| format!("word_bit_out_of_range: {bit}"))?;
+            return Ok((Some(StorageKey::Word((area, address))), bit % 16));
+        }
         let key = match access {
             Some(access) if matches!(word.place, Place::Indexed { word: true, .. } | Place::Indirect(..)) => {
                 self.storage_key(&self.resolve_device_access(word, access, Some(bit))?)?
@@ -2161,7 +2226,7 @@ impl Memory {
         if bit >= 16 && matches!(key, Some(StorageKey::Word(_))) {
             return Err(format!("word_bit_out_of_range: {bit}"));
         }
-        Ok(key)
+        Ok((key, bit))
     }
 
     fn storage_key(&self, arg: &Arg) -> Result<Option<StorageKey>> {
@@ -2559,6 +2624,10 @@ impl Memory {
     }
 
     pub fn output_bit(&mut self, arg: &Arg, on: bool, reset: bool) -> Result<()> {
+        // A label assigned to a device is that device, annunciators (F) included.
+        if let Some(device) = self.device_alias(arg)? {
+            return self.output_bit(&device, on, reset);
+        }
         let Place::Bit((area, number)) = &arg.place else {
             return self.write(arg, Scalar::Bool(on));
         };
@@ -2681,12 +2750,12 @@ impl Memory {
                 self.first_run_scan,
             )?),
             Place::WordBit(word, bit) => match self.word_bit_key(word, *bit, Some(AddressAccess::Read))? {
-                Some(StorageKey::Word(key)) => {
+                (Some(StorageKey::Word(key)), bit) => {
                     let empty = WordCell::default();
                     let cell = self.words.get(&key.0, key.1).unwrap_or(&empty);
-                    Scalar::Bool(cell.read_bit(*bit, &key.0, key.1)?)
+                    Scalar::Bool(cell.read_bit(bit, &key.0, key.1)?)
                 }
-                Some(StorageKey::Label(key)) => {
+                (Some(StorageKey::Label(key)), _) => {
                     self.functions.read(&key, 1 << bit)?;
                     if let Some((LabelValue::Unknown(value), _)) = self.labels.get(&key) {
                         if value.mask & (1 << bit) != 0 {
@@ -2699,7 +2768,7 @@ impl Memory {
                         .map_or(Ok(Scalar::Int(0)), |cell| cell.0.scalar())?;
                     Scalar::Bool((value.integer()? >> bit) & 1 != 0)
                 }
-                None => Scalar::Bool((self.read(word)?.integer()? >> bit) & 1 != 0),
+                (None, _) => Scalar::Bool((self.read(word)?.integer()? >> bit) & 1 != 0),
             },
             Place::Digits((area, address), width) => {
                 let mut value = 0;
@@ -2853,7 +2922,7 @@ impl Memory {
             _ => {}
         }
         if let Place::WordBit(base, bit) = &arg.place {
-            if let Some(StorageKey::Label(key)) = self.word_bit_key(base, *bit, None)? {
+            if let (Some(StorageKey::Label(key)), _) = self.word_bit_key(base, *bit, None)? {
                 let flag = 1 << bit;
                 if self.functions.unwritten(&key, flag).is_some() {
                     let source = format!("M{{b=l{{id={key}}}:m=c{{s=Dots:v={bit}}}}}");
@@ -3072,18 +3141,18 @@ impl Memory {
             Place::WordBit(word, bit) => {
                 let on = normalized.bit()?;
                 match self.word_bit_key(word, *bit, Some(AddressAccess::Write))? {
-                    Some(StorageKey::Word(key)) => self
+                    (Some(StorageKey::Word(key)), bit) => self
                         .words
                         .get_or_insert(&key.0, key.1, WordCell::default)
-                        .write_bit(*bit, on),
-                    Some(StorageKey::Label(key)) => {
+                        .write_bit(bit, on),
+                    (Some(StorageKey::Label(key)), _) => {
                         let value = self.labels.word_value_mut(&key);
                         *value = LabelValue::Scalar(Scalar::Int(
                             (value.scalar()?.integer()? & !(1 << bit)) | (i64::from(on) << bit),
                         ));
                         self.functions.write(&key, 1 << bit);
                     }
-                    None => {
+                    (None, _) => {
                         let before = self.read(word)?.integer()?;
                         self.write(
                             word,
@@ -4202,6 +4271,191 @@ mod tests {
         );
         assert!(memory.read(&Arg::parse(id, "A16", false).unwrap()).is_err());
         assert!(memory.labels.is_empty());
+    }
+
+    #[test]
+    fn a_label_assigned_to_an_annunciator_keeps_the_annunciator_table() {
+        // GX Works3 global label BOOL -> F5, driven by OUT/SET/RST through the label.
+        let flag = "_lid/9/5";
+        let shapes = gx3sim_ir::LabelShapes {
+            declarations: BTreeMap::from([(flag.into(), (Some(1), vec![]))]),
+            fb_tables: vec![],
+            member_locations: vec![],
+            member_at: vec![],
+        };
+        let mut through_label = Memory::default();
+        through_label.label_device_aliases = BTreeMap::from([(flag.into(), ("F".into(), 5))]);
+        through_label.load_member_layout(&shapes);
+        let mut direct = Memory::default();
+        let arg = |raw: &str| Arg::parse(raw, "Abl", true).unwrap();
+        let table = |memory: &Memory| {
+            ["SM62", "SD62", "SD63", "SD64"]
+                .map(|name| {
+                    let code = if name.starts_with("SM") { "Abl" } else { "A16" };
+                    memory.read(&Arg::parse(name, code, false).unwrap()).unwrap()
+                })
+                .to_vec()
+        };
+        through_label.output_bit(&arg(flag), true, false).unwrap();
+        direct.output_bit(&arg("F5"), true, false).unwrap();
+        assert_eq!(table(&through_label), table(&direct));
+        assert_eq!(table(&direct)[2], Scalar::Int(1), "one annunciator in the table");
+        through_label.output_bit(&arg(flag), false, true).unwrap();
+        direct.output_bit(&arg("F5"), false, true).unwrap();
+        assert_eq!(table(&through_label), table(&direct));
+        assert_eq!(table(&direct)[2], Scalar::Int(0), "the reset removed it");
+    }
+
+    #[test]
+    fn bit_selectors_on_an_assigned_dint_reach_its_low_and_high_words() {
+        // GX Works3 global label DINT -> D300, read and written as DINTLABEL.n.
+        let mut memory = Memory::default();
+        let dint = "_lid/9/2";
+        memory.label_device_aliases = BTreeMap::from([(dint.into(), ("D".into(), 300))]);
+        memory.load_member_layout(&gx3sim_ir::LabelShapes {
+            declarations: BTreeMap::from([(dint.into(), (Some(5), vec![]))]),
+            fb_tables: vec![],
+            member_locations: vec![],
+            member_at: vec![],
+        });
+        let arg = |raw: &str, code: &str| Arg::parse(raw, code, true).unwrap();
+        let bit = |n: u8| arg(&format!("M{{b=l{{id={dint}}}:m=c{{s=Dots:v={n}}}}}"), "Abl");
+        for n in [0, 15, 16, 31] {
+            memory.write(&bit(n), Scalar::Bool(true)).unwrap();
+        }
+        assert_eq!(memory.device_snapshot().word(&("D".into(), 300)), Ok(0x8001));
+        assert_eq!(memory.device_snapshot().word(&("D".into(), 301)), Ok(0x8001));
+        assert_eq!(memory.read(&arg(dint, "A32u")), Ok(Scalar::Int(0x8001_8001)));
+        memory.write(&arg("D301", "A16u"), Scalar::Int(4)).unwrap();
+        assert_eq!(memory.read(&bit(18)), Ok(Scalar::Bool(true)));
+        assert_eq!(memory.read(&bit(16)), Ok(Scalar::Bool(false)));
+        assert_eq!(memory.read(&bit(0)), Ok(Scalar::Bool(true)));
+
+        // A trial input on DINTLABEL.17 is held on D301 bit 1, and its slot names it so.
+        assert_eq!(memory.held_devices(&bit(17)), Some(("D".into(), 301, 301)));
+        assert_eq!(memory.input_slot(&bit(17), "DINTLABEL.17").unwrap(), "D301.1");
+        assert_eq!(memory.input_slot(&bit(3), "DINTLABEL.3").unwrap(), "D300.3");
+    }
+
+    #[test]
+    fn assigned_scalars_on_decimal_devices_behave_like_device_operands() {
+        // GX Works3 global labels: INT -> D210, DINT -> D300, REAL -> D310,
+        // LREAL -> R400, BOOL -> M120.
+        let mut memory = Memory::default();
+        let (int, dint, real, lreal, flag) =
+            ("_lid/9/1", "_lid/9/2", "_lid/9/3", "_lid/9/4", "_lid/9/5");
+        memory.label_device_aliases = BTreeMap::from([
+            (int.into(), ("D".into(), 210)),
+            (dint.into(), ("D".into(), 300)),
+            (real.into(), ("D".into(), 310)),
+            (lreal.into(), ("R".into(), 400)),
+            (flag.into(), ("M".into(), 120)),
+        ]);
+        memory.load_member_layout(&gx3sim_ir::LabelShapes {
+            declarations: BTreeMap::from([
+                (int.into(), (Some(4), vec![])),
+                (dint.into(), (Some(5), vec![])),
+                (real.into(), (Some(6), vec![])),
+                (lreal.into(), (Some(7), vec![])),
+                (flag.into(), (Some(1), vec![])),
+            ]),
+            fb_tables: vec![],
+            member_locations: vec![],
+            member_at: vec![],
+        });
+        let arg = |raw: &str, code: &str| Arg::parse(raw, code, true).unwrap();
+        fn memory_word(memory: &Memory, area: &str, n: u32) -> Result<u16> {
+            memory.device_snapshot().word(&(area.into(), n))
+        }
+
+        // INT: label write reaches D210, and a D210 write shows in the label.
+        memory.write(&arg(int, "A16s"), Scalar::Int(-5)).unwrap();
+        assert_eq!(memory.read(&arg("D210", "A16u")), Ok(Scalar::Int(65531)));
+        memory.write(&arg("D210", "A16s"), Scalar::Int(33)).unwrap();
+        assert_eq!(memory.read(&arg(int, "A16s")), Ok(Scalar::Int(33)));
+
+        // DINT: low word first, exactly like DMOV K70000 D300.
+        memory.write(&arg(dint, "A32s"), Scalar::Int(70000)).unwrap();
+        assert_eq!(memory_word(&memory, "D", 300), Ok(4464));
+        assert_eq!(memory_word(&memory, "D", 301), Ok(1));
+        assert_eq!(memory.read(&arg("D300", "A32s")), Ok(Scalar::Int(70000)));
+        memory.write(&arg("D300", "A32s"), Scalar::Int(-70000)).unwrap();
+        assert_eq!(memory.read(&arg(dint, "A32s")), Ok(Scalar::Int(-70000)));
+        assert_eq!(
+            memory.held_devices(&arg(dint, "A32s")),
+            Some(("D".into(), 300, 301))
+        );
+        assert_eq!(memory.input_slot(&arg(dint, "A32s"), dint).unwrap(), "D300:32");
+        assert!(memory.read(&arg(dint, "A16s")).is_err());
+        assert!(memory.read(&arg(int, "A32s")).is_err());
+
+        // REAL: two words, shared both ways.
+        let value = Scalar::Float(Real32::from_bits(1.5f32.to_bits()).unwrap());
+        memory.write(&arg(real, "Ar32"), value).unwrap();
+        assert_eq!(memory.read(&arg("D310", "Ar32")), Ok(value));
+        assert_eq!(memory_word(&memory, "D", 311), Ok(0x3fc0));
+        memory.write(&arg("D311", "A16"), Scalar::Int(0x4000)).unwrap();
+        assert_eq!(
+            memory.read(&arg(real, "Ar32")),
+            Ok(Scalar::Float(Real32::from_bits(0x4000_0000).unwrap()))
+        );
+        assert_eq!(
+            memory.held_devices(&arg(real, "Ar32")),
+            Some(("D".into(), 310, 311))
+        );
+
+        // LREAL: four words on R.
+        memory.write(&arg(lreal, "Ar64"), Scalar::LongReal(-2.25)).unwrap();
+        assert_eq!(memory.read(&arg("R400", "Ar64")), Ok(Scalar::LongReal(-2.25)));
+        assert_eq!(memory_word(&memory, "R", 403), Ok(0xc002));
+        assert_eq!(
+            memory.held_devices(&arg(lreal, "Ar64")),
+            Some(("R".into(), 400, 403))
+        );
+        assert_eq!(memory.input_slot(&arg(lreal, "Ar64"), lreal).unwrap(), "R400:64");
+
+        // BOOL on M, with the decimal M spelling in the input slot.
+        memory.write(&arg(flag, "Abl"), Scalar::Bool(true)).unwrap();
+        assert_eq!(memory.read(&arg("M120", "Abl")), Ok(Scalar::Bool(true)));
+        memory.write(&arg("M120", "Abl"), Scalar::Bool(false)).unwrap();
+        assert_eq!(memory.read(&arg(flag, "Abl")), Ok(Scalar::Bool(false)));
+        assert_eq!(
+            memory.held_devices(&arg(flag, "Abl")),
+            Some(("M".into(), 120, 120))
+        );
+        assert_eq!(memory.input_slot(&arg(flag, "Abl"), flag).unwrap(), "M120");
+        assert!(memory.read(&arg(flag, "A16")).is_err());
+
+        // No label cell was made; the digest matches plain device writes.
+        assert!(memory.labels.is_empty());
+        let mut direct = Memory::default();
+        direct.write(&arg("D210", "A16s"), Scalar::Int(33)).unwrap();
+        direct.write(&arg("D300", "A32s"), Scalar::Int(-70000)).unwrap();
+        direct.write(&arg("D310", "Ar32"), value).unwrap();
+        direct.write(&arg("D311", "A16"), Scalar::Int(0x4000)).unwrap();
+        direct.write(&arg("R400", "Ar64"), Scalar::LongReal(-2.25)).unwrap();
+        direct.write(&arg("M120", "Abl"), Scalar::Bool(false)).unwrap();
+        assert_eq!(memory.digest(), direct.digest());
+    }
+
+    #[test]
+    fn assigned_scalar_outside_supported_areas_is_refused() {
+        let mut memory = Memory::default();
+        memory.label_device_aliases = BTreeMap::from([
+            ("_lid/9/1".into(), ("SD".into(), 210)),
+            ("_lid/9/2".into(), ("SM".into(), 400)),
+            ("_lid/9/3".into(), ("Z".into(), 0)),
+        ]);
+        for (id, code) in [("_lid/9/1", "A16"), ("_lid/9/2", "Abl"), ("_lid/9/3", "A16")] {
+            assert!(memory.read(&Arg::parse(id, code, true).unwrap()).is_err());
+        }
+        assert!(gx3sim_ir::valid_scalar_device_alias("ZR", Some(5), 10));
+        assert!(gx3sim_ir::valid_scalar_device_alias("X", Some(1), 0x10));
+        assert!(!gx3sim_ir::valid_scalar_device_alias("D", Some(1), 0));
+        assert!(!gx3sim_ir::valid_scalar_device_alias("M", Some(4), 0));
+        assert!(!gx3sim_ir::valid_scalar_device_alias("SD", Some(4), 0));
+        assert!(!gx3sim_ir::valid_scalar_device_alias("D", Some(7), u32::MAX - 2));
+        assert!(gx3sim_ir::valid_scalar_device_alias("D", Some(7), u32::MAX - 3));
     }
 
     #[test]

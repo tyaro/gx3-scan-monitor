@@ -165,8 +165,7 @@ fn device_aliases(db: &Database, declarations: &Shapes) -> Result<DeviceAliases>
             .filter(|device| {
                 row[3].integer() == Some(0)
                     && match dims.as_slice() {
-                        [] => matches!((device.area, kind), ("B", Some(1)) | ("W", Some(2 | 4 | 6)))
-                            && (*kind != Some(6) || device.address < u32::MAX),
+                        [] => gx3sim_ir::valid_scalar_device_alias(device.area, *kind, device.address),
                         [bounds] => matches!((device.area, kind), ("D", Some(2 | 4)))
                             && row[4].integer() == Some(1)
                             && gx3sim_ir::valid_word_array_device_alias(*bounds, device.address),

@@ -106,6 +106,9 @@ enum Request {
 struct LabelTable {
     names: HashMap<String, usize>,
     cells: Vec<(Arg, &'static str)>,
+    /// The devices a label assigned to devices occupies (area, first, last), so a
+    /// label write releases trial inputs held on them as a device write would.
+    held: Vec<Option<(String, u32, u32)>>,
 }
 
 /// Bytes of one label value on the wire: BOOL as a word 0/1, integers in their
@@ -291,8 +294,13 @@ impl ScanIo {
         for (index, bytes) in writes {
             state.label_values[*index] = bytes.clone();
             // A trial input held on this label stops overriding it, as for device writes.
-            if let Some(name) = state.labels.cells[*index].0.label_name().map(str::to_owned) {
-                Arc::make_mut(&mut state.released).labels.insert(name);
+            let labels = Arc::clone(&state.labels);
+            let released = Arc::make_mut(&mut state.released);
+            if let Some(name) = labels.cells[*index].0.label_name() {
+                released.labels.insert(name.to_owned());
+            }
+            if let Some((area, first, last)) = &labels.held[*index] {
+                released.devices.entry(area.clone()).or_default().extend(*first..=*last);
             }
         }
         state.pending.push_back(Request::Labels(cells.into()));
@@ -512,6 +520,7 @@ impl ScanRunner {
             match cell {
                 Ok((arg, value)) => {
                     table.names.insert(key, table.cells.len());
+                    table.held.push(memory.held_devices(&arg));
                     table.cells.push((arg, code));
                     values.push(value);
                 }
@@ -883,6 +892,7 @@ fn apply_refresh(memory: &mut Memory, refresh: &[RefreshRange]) {
 mod tests {
     use super::*;
     use crate::memory::{Arg, Scalar};
+    use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::mpsc;
     use std::thread;
@@ -932,6 +942,39 @@ mod tests {
         assert!(released.devices.is_empty());
         // Like a device write, the release keeps the run from being checkpointed.
         assert!(cpu.checkpoint().is_err());
+    }
+
+    #[test]
+    fn a_label_assigned_to_devices_reads_and_writes_them_and_releases_them() {
+        let mut cpu = runner("relay.json");
+        // GX Works3: global label ALIAS (INT) assigned to D200.
+        cpu.engine.state.memory.label_device_aliases =
+            BTreeMap::from([("_lid/9/5".into(), ("D".into(), 200))]);
+        let skipped = cpu
+            .set_labels(vec![
+                ("ALIAS".into(), "_lid/9/5".into(), "A16s"),
+            ])
+            .unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let io = cpu.io();
+        let sequence = io
+            .accept_labels(&[(0, 77i16.to_le_bytes().to_vec())])
+            .unwrap();
+        {
+            let released = Arc::clone(&io.lock().unwrap().released);
+            let numbers = released.devices.get("D").unwrap();
+            assert!(numbers.contains(&200), "{numbers:?}");
+            assert!(!numbers.contains(&201));
+        }
+        cpu.scan().unwrap();
+        io.wait_applied(sequence).unwrap();
+        // The write landed in the devices, which a device read sees.
+        assert_eq!(read_words(&io, "D", 200, 1), [77]);
+        // A device write shows through the label at the next END.
+        let write = words(200, &[5]);
+        io.accept(&[write]).unwrap();
+        cpu.scan().unwrap();
+        assert_eq!(io.read_labels(&[0]).unwrap(), [5i16.to_le_bytes().to_vec()]);
     }
 
     #[test]

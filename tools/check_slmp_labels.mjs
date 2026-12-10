@@ -3,6 +3,9 @@
 // The sample's circuit sets STORE[1].ID=123, STORE[2].ID=456 (through Z0), STORE[0].COUNT=70000,
 // STORE[2].FLAG ON, WVAL=11, HIDDEN=22 (no external access) and RVAL=1.5 every scan.
 // Nothing writes STORE[0].ID or STORE[1].COUNT. Writes are allowed under STORE[0] only.
+// Then samples/label-device-alias.gx3: global labels assigned to devices, ALIASR (INT, D210)
+// and ALIASW (INT, D200), both with external access. Its circuit runs MOV K33 D210,
+// MOV D200 D201 and MOV ALIASW D202, so a label and its device must be one cell.
 // Usage: node tools/check_slmp_labels.mjs <gx3sim> [sample.gx3]
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -97,6 +100,16 @@ class Client {
     return this.request(0x041c, 0x0000, readRequest(names));
   }
 
+  // Batch read (0401) of words from D.
+  async readD(start, points) {
+    const address = Buffer.alloc(4);
+    address.writeUIntLE(start, 0, 3);
+    address[3] = 0xa8;
+    const [code, data] = await this.request(0x0401, 0x0000, Buffer.concat([address, u16(points)]));
+    assert.equal(code, 0, `D${start} read end code 0x${code.toString(16)}`);
+    return Array.from({ length: points }, (_, index) => data.readInt16LE(index * 2));
+  }
+
   writeLabels(items) {
     return this.request(0x141b, 0x0000, writeRequest(items));
   }
@@ -125,51 +138,71 @@ const real = (value) => {
 };
 const hex = (buffer) => buffer.toString('hex');
 
-const child = spawn(resolve(executable), [
-  '--monitor', sample, '--scan-ms', '200', '--slmp', '0', '--slmp-label-write', 'STORE[0]',
-], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
-const exited = once(child, 'close');
-const lines = createInterface({ input: child.stdout });
-let client;
+// Start the monitor paused on a sample, step two scans and hand the SLMP client to `test`.
+async function withMonitor(project, labelWrites, test) {
+  const child = spawn(resolve(executable), [
+    '--monitor', project, '--scan-ms', '200', '--slmp', '0', '--slmp-label-write', labelWrites,
+  ], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
+  const exited = once(child, 'close');
+  const lines = createInterface({ input: child.stdout });
+  let client;
 
-try {
-  const origin = await Promise.race([(async () => {
-    for await (const line of lines) {
-      const match = /^SCAN-monitor (http:\/\/127\.0\.0\.1:\d+)$/.exec(line);
-      if (match) return match[1];
-    }
-    throw new Error('gx3sim exited before startup');
-  })(), timeout('gx3sim startup timed out')]);
-  const request = async (path, data) => {
-    const response = await fetch(new URL(path, origin), {
-      signal: AbortSignal.timeout(10_000),
-      ...(data && {
-        method: 'POST',
-        headers: { Origin: origin, 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
-      }),
-    });
-    if (!response.ok) throw new Error(`${path}: HTTP ${response.status} ${await response.text()}`);
-    return response.status === 204 ? null : response.json();
-  };
-  let run;
-  for (let attempt = 0; attempt < 100; attempt++) {
-    run = await request(runPath);
-    if (run.state === 'paused' || run.diagnostic) break;
-    await delay(100);
-  }
-  assert.equal(run.state, 'paused', run.diagnostic ?? 'GX3 did not load');
-  const info = await request(`/api/v1/projects/${run.project_id}`);
-  client = await Client.open('127.0.0.1', Number(info.slmp_address.split(':').at(-1)));
-  const step = async (count = 1) => {
-    for (let index = 0; index < count; index++) {
-      run = await request(`${runPath}/commands`, {
-        generation: run.generation, expected_cursor: run.cursor, op_id: randomUUID(), action: 'step', inputs: [],
+  try {
+    const origin = await Promise.race([(async () => {
+      for await (const line of lines) {
+        const match = /^SCAN-monitor (http:\/\/127\.0\.0\.1:\d+)$/.exec(line);
+        if (match) return match[1];
+      }
+      throw new Error('gx3sim exited before startup');
+    })(), timeout('gx3sim startup timed out')]);
+    const request = async (path, data) => {
+      const response = await fetch(new URL(path, origin), {
+        signal: AbortSignal.timeout(10_000),
+        ...(data && {
+          method: 'POST',
+          headers: { Origin: origin, 'Content-Type': 'application/json' },
+          body: JSON.stringify(data),
+        }),
       });
+      if (!response.ok) throw new Error(`${path}: HTTP ${response.status} ${await response.text()}`);
+      return response.status === 204 ? null : response.json();
+    };
+    let run;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      run = await request(runPath);
+      if (run.state === 'paused' || run.diagnostic) break;
+      await delay(100);
     }
-  };
-  await step(2);
+    assert.equal(run.state, 'paused', run.diagnostic ?? 'GX3 did not load');
+    const info = await request(`/api/v1/projects/${run.project_id}`);
+    client = await Client.open('127.0.0.1', Number(info.slmp_address.split(':').at(-1)));
+    const step = async (count = 1) => {
+      for (let index = 0; index < count; index++) {
+        run = await request(`${runPath}/commands`, {
+          generation: run.generation, expected_cursor: run.cursor, op_id: randomUUID(), action: 'step', inputs: [],
+        });
+      }
+    };
+    await step(2);
+    const readOne = async (label) => {
+      const [code, reply] = await client.readLabels([label]);
+      assert.equal(code, 0, `${label}: end code 0x${code.toString(16)}`);
+      return hex(reply);
+    };
+    await test({ client, step, readOne });
 
+    await request('/api/v1/shutdown', {});
+    const [code, signal] = await Promise.race([exited, timeout('gx3sim shutdown timed out')]);
+    assert.equal(code, 0, signal ?? 'gx3sim did not exit cleanly');
+  } finally {
+    client?.close();
+    lines.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  }
+}
+
+await withMonitor(sample, 'STORE[0]', async ({ client, step, readOne }) => {
   // One read of six labels: names are matched without regard to case.
   const [end, data] = await client.readLabels(['STORE[1].ID', 'STORE[2].ID', 'store[0].count', 'STORE[2].FLAG', 'RVAL', 'WVAL']);
   assert.equal(end, 0, `Label read end code 0x${end.toString(16)}`);
@@ -189,11 +222,6 @@ try {
     assert.equal(code, LABEL, `${missing}: end code 0x${code.toString(16)}`);
   }
 
-  const readOne = async (label) => {
-    const [code, reply] = await client.readLabels([label]);
-    assert.equal(code, 0, `${label}: end code 0x${code.toString(16)}`);
-    return hex(reply);
-  };
   const [written] = await client.writeLabels([['STORE[0].ID', int16(777)]]);
   assert.equal(written, 0, `Label write end code 0x${written.toString(16)}`);
   const id777 = hex(Buffer.concat([u16(1), item(4, int16(777))]));
@@ -211,13 +239,17 @@ try {
   assert.equal(await readOne('STORE[1].COUNT'), hex(Buffer.concat([u16(1), item(5, int32(0))])));
   assert.equal(await readOne('STORE[0].ID'), id777, 'Refused requests write nothing');
   console.log(`SLMP label read/write passed on ${process.platform}: end codes outside the allowlist 0x${outside.toString(16)}, wrong length 0x${length.toString(16)}.`);
+});
 
-  await request('/api/v1/shutdown', {});
-  const [code, signal] = await Promise.race([exited, timeout('gx3sim shutdown timed out')]);
-  assert.equal(code, 0, signal ?? 'gx3sim did not exit cleanly');
-} finally {
-  client?.close();
-  lines.close();
-  if (child.exitCode === null && child.signalCode === null) child.kill();
-  await exited;
-}
+await withMonitor('samples/label-device-alias.gx3', 'ALIASW', async ({ client, step, readOne }) => {
+  // The circuit writes D210; the label assigned to it reads the same value.
+  assert.equal(await readOne('ALIASR'), hex(Buffer.concat([u16(1), item(4, int16(33))])), 'ALIASR reads D210');
+  // A label write lands in D200, which the circuit reads both by device and by label.
+  const [written] = await client.writeLabels([['ALIASW', int16(99)]]);
+  assert.equal(written, 0, `ALIASW write end code 0x${written.toString(16)}`);
+  // The first END applies the write after that scan's circuit; the next scan's circuit uses it.
+  await step(2);
+  assert.deepEqual(await client.readD(200, 3), [99, 99, 99], 'D200 (ALIASW), D201 = D200, D202 = ALIASW');
+  assert.equal(await readOne('ALIASW'), hex(Buffer.concat([u16(1), item(4, int16(99))])));
+  console.log(`SLMP labels assigned to devices passed on ${process.platform}: ALIASR = D210 = 33, ALIASW = 99 reached D200 through D202.`);
+});

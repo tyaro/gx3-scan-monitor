@@ -154,7 +154,19 @@ impl Memory {
             return Ok(None);
         }
         let (base, bit) = match &arg.place {
-            Place::WordBit(word, bit) => (word.as_ref(), Some(*bit)),
+            Place::WordBit(word, bit) => {
+                // A bit of a DWORD/DINT label assigned to a device: low or high word.
+                if let Some((area, start)) = self.double_word_alias(word) {
+                    if *bit >= 32 {
+                        return Err(format!("word_bit_out_of_range: {bit}"));
+                    }
+                    let address = start
+                        .checked_add(u32::from(*bit / 16))
+                        .ok_or_else(|| format!("word_bit_out_of_range: {bit}"))?;
+                    return Ok(Some(((area, address), Some(*bit % 16))));
+                }
+                (word.as_ref(), Some(*bit))
+            }
             _ => (arg, None),
         };
         let alias = self.device_alias(base)?;
@@ -177,14 +189,15 @@ impl Memory {
         let Some(((area, n), bit)) = self.alias_input_cell(arg)? else {
             return Ok(operand.into());
         };
-        let name = if area == "D" {
-            format!("{area}{n}")
-        } else {
+        let name = if matches!(area.as_str(), "X" | "Y" | "B" | "W" | "SB" | "SW" | "DX" | "DY") {
             format!("{area}{n:X}")
+        } else {
+            format!("{area}{n}")
         };
         Ok(match bit {
             Some(bit) => format!("{name}.{bit:X}"),
             None if arg.code.double() => format!("{name}:32"),
+            None if arg.code == super::Code::Real64 => format!("{name}:64"),
             None => name,
         })
     }

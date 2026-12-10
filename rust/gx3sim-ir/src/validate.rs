@@ -197,10 +197,7 @@ impl TrialIr {
                 .get(key)
                 .is_some_and(|(kind, dims)| {
                     match dims.as_slice() {
-                        [] => matches!(
-                            (area.as_str(), kind),
-                            ("B", Some(1)) | ("W", Some(2 | 4 | 6))
-                        ) && (*kind != Some(6) || *address < u32::MAX),
+                        [] => crate::valid_scalar_device_alias(area, *kind, *address),
                         [bounds] => area == "D" && matches!(kind, Some(2 | 4))
                             && crate::valid_word_array_device_alias(*bounds, *address),
                         _ => false,

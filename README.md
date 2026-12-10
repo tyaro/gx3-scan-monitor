@@ -229,12 +229,13 @@ GX3のグローバルラベルを、SLMPのラベル指定で読み書きでき�
 - 読出しは、最後のEND処理の値を返します（まだENDで反映していない書込みも重ねて見えます）。ENDを待たずに応答します。
 - 監視モードでの書込みは `--slmp-label-write ラベル名` で許可したラベルだけです（繰り返し指定できます）。指定したラベルの下もすべて許可します（`--slmp-label-write STORE` で `STORE[1].ID` も、`STORE[1]` でそのメンバーも書けます）。許可の外のラベルを含む要求は、`--slmp-write` の範囲外と同じ終了コード（`0xC056`）で全体を断ります。データ長がラベルの型と合わないときは `0xC061` で断ります。どちらも何も書きません。`--monitor` を使わない `--slmp` 試走では、デバイスと同じく、外部アクセスを許したラベルはすべて書けます。
 - 書込みはデバイスの書込みと同じ順番で受け付け、次のEND処理で反映します。`--slmp-reply-after-end` を付けると、反映したENDの後に応答します。
+- デバイスを割り付けたラベル（GX Works3でラベルにデバイスを指定したもの）は、そのデバイスを読み書きします。回路がデバイス名で書いた値もラベル名で読めます。ラベルの書込みは、そのデバイスに掛けた試走入力も解放します。割付けで扱える型とデバイスは、BOOL（X・Y・M・L・F・V・B・SB）と、WORD・INT（1ワード）、DWORD・DINT・REAL（2ワード）、LREAL（4ワード）（D・W・R・ZR・SW）です。2ワード以上の値は、同じ型でデバイスを指定したときと同じく、割り付けたデバイスから下位ワードを先に連続して置きます。SM・SD・Zへの割付け、ワードのビット指定（D0.1など）の割付け、配列の割付け（Dに手動で割り付けたWORD・INTの1次元配列を除く）は、デバイスとは別のラベルとして扱います。
 
 ```sh
 rust/target/release/gx3sim --monitor samples/structure-array-members.gx3 --slmp 5000 --slmp-label-write STORE[0]
 ```
 
-[`tools/check_slmp_labels.mjs`](tools/check_slmp_labels.mjs) で、hubと同じ要求（4Eフレーム）を送ってCIで確かめています。
+[`tools/check_slmp_labels.mjs`](tools/check_slmp_labels.mjs) で、hubと同じ要求（4Eフレーム）を送ってCIで確かめています。デバイスを割り付けたラベルは、見本 `samples/label-device-alias.gx3`（GX Works3で作成）で確かめています。
 
 ### 別のコンテナ・ホストから接続する
 
