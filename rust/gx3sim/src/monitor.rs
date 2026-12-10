@@ -42,7 +42,7 @@ use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::StreamExt;
 
-const USAGE: &str = "使い方: gx3sim --monitor 標準GX3 [--tree-from 圧縮GX3] [--initial 初期化方式] [--dm-member 保存メモリ] [--operation-error skip-zero|stop|skip] [--scan-ms 周期] [--set-file 入力] [--watch 番地] [--manual-input 番地] [--layout レイアウトJSON] [--assets 配信ディレクトリ] [--state-file 保存先.gx3state] [--resume 保存済み.gx3state] [--scan-timing] [--end-digests] [--slmp [IPアドレス:]ポート [--slmp-write 番地]... [--slmp-remote-control]] [--listen [IPアドレス:]ポート] [--allow-host ホスト名]...\n       gx3sim --monitor --open --assets 配信ディレクトリ [--state-file 保存先.gx3state]";
+const USAGE: &str = "使い方: gx3sim --monitor 標準GX3 [--tree-from 圧縮GX3] [--initial 初期化方式] [--dm-member 保存メモリ] [--operation-error skip-zero|stop|skip] [--scan-ms 周期] [--set-file 入力] [--watch 番地] [--manual-input 番地] [--layout レイアウトJSON] [--assets 配信ディレクトリ] [--state-file 保存先.gx3state] [--resume 保存済み.gx3state] [--scan-timing] [--end-digests] [--slmp [IPアドレス:]ポート [--slmp-write 番地|先頭-末尾]... [--slmp-remote-control]] [--listen [IPアドレス:]ポート] [--allow-host ホスト名]...\n       gx3sim --monitor --open --assets 配信ディレクトリ [--state-file 保存先.gx3state]";
 
 const EQUIPMENT_USAGE: &str = "設備の追加: gx3sim --monitor 標準GX3 --fan-model 設備設定.json [監視オプション...]\n       gx3sim --monitor --demo-fan --assets 配信ディレクトリ [--fan-analog] [--fan-delay-ms 始動遅れ] [--resume 保存済み.gx3state] [--slmp ポート [--slmp-write 番地]...]";
 type LoopbackSocket = (u32, u16, SocketAddr);
@@ -74,7 +74,10 @@ struct Config {
 
 impl Config {
     fn add_watch(points: &mut Vec<Point>, name: &str, manual: bool) -> Result<(), String> {
-        let point = Point::parse(name)?;
+        Self::add_point(points, Point::parse(name)?, manual)
+    }
+
+    fn add_point(points: &mut Vec<Point>, point: Point, manual: bool) -> Result<(), String> {
         if points.len() >= 512 || points.iter().any(|p| p.name == point.name) {
             return Err(format!(
                 "監視点が上限を超えたか重複しています: {}",
@@ -165,11 +168,15 @@ impl Config {
                     }
                     config.allowed_hosts.push(name.to_ascii_lowercase());
                 }
-                "--slmp-write" => Self::add_watch(
-                    &mut config.slmp_writes,
-                    &project_input::argument(flag, &mut args)?,
-                    true,
-                )?,
+                "--slmp-write" => {
+                    let value = project_input::argument(flag, &mut args)?;
+                    let point = if value.contains('-') {
+                        Point::parse_span(&value)?
+                    } else {
+                        Point::parse(&value)?
+                    };
+                    Self::add_point(&mut config.slmp_writes, point, true)?;
+                }
                 "--slmp-remote-control" => config.slmp_remote_control = true,
                 "--loopback-socket" => {
                     let value = project_input::argument(flag, &mut args)?;
@@ -1658,6 +1665,22 @@ mod tests {
         assert_eq!(config.listen, "0.0.0.0:0".parse().unwrap());
         assert_eq!(config.slmp_port, "0.0.0.0:5000".parse().ok());
         assert_eq!(config.allowed_hosts, ["sim-1"]);
+    }
+
+    #[test]
+    fn slmp_write_spans_cover_contiguous_words() {
+        let parse = |args: &[&str]| Config::parse(PathBuf::from("trial.gx3"), args.iter().map(OsString::from));
+        let config = parse(&["--slmp", "0", "--slmp-write", "zr0-ZR10239", "--slmp-write", "D100"]).unwrap();
+        let span = &config.slmp_writes[0];
+        assert_eq!((span.name.as_str(), span.range.area.as_str(), span.range.start, span.range.points),
+            ("ZR0-ZR10239", "ZR", 0, 10240));
+        assert_eq!(span.range.unit, gx3sim_engine::scan_boundary::AccessUnit::Word);
+        for bad in ["M0-M15", "D0-W5", "ZR10-ZR9", "ZR0-", "ZR0-ZR1048576"] {
+            assert!(parse(&["--slmp", "0", "--slmp-write", bad]).is_err(), "{bad}");
+        }
+        assert!(parse(&["--slmp", "0", "--slmp-write", "ZR0-ZR1048575"]).is_ok());
+        let overlap = parse(&["--manual-input", "ZR5", "--slmp", "0", "--slmp-write", "ZR0-ZR9"]);
+        assert!(overlap.err().unwrap().contains("重複"));
     }
 
     #[test]

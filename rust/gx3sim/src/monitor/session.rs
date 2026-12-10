@@ -53,6 +53,36 @@ impl Point {
         })
     }
 
+    /// `ZR0-ZR10239`: one contiguous word range, inclusive, for SLMP write permission.
+    pub fn parse_span(raw: &str) -> Result<Self, String> {
+        const SPAN_LIMIT: usize = 1 << 20;
+        let raw = raw.to_ascii_uppercase();
+        let invalid = || format!("書込み範囲は 先頭-末尾 の形で、同じ種類のワードデバイスを指定してください: {raw}");
+        let (first, last) = raw.split_once('-').ok_or_else(invalid)?;
+        let first = gx3sim_reader::device::parse(first).ok_or_else(invalid)?;
+        let last = gx3sim_reader::device::parse(last).ok_or_else(invalid)?;
+        if first.bit || last.bit || first.area != last.area {
+            return Err(invalid());
+        }
+        let points = last
+            .address
+            .checked_sub(first.address)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .map(|offset| offset + 1)
+            .filter(|points| *points <= SPAN_LIMIT)
+            .ok_or_else(|| format!("書込み範囲は先頭から末尾へ{SPAN_LIMIT}ワードまでです: {raw}"))?;
+        Ok(Self {
+            name: format!("{}-{}", first.name(), last.name()),
+            kind: "u16",
+            range: DeviceRange {
+                area: first.area.into(),
+                start: first.address,
+                points,
+                unit: AccessUnit::Word,
+            },
+        })
+    }
+
     pub fn validate_input(&self) -> Result<(), String> {
         if matches!(self.range.area.as_str(), "X" | "M" | "B" | "D" | "W" | "ZR")
             && self
