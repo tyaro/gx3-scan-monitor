@@ -324,14 +324,15 @@ impl ScanIo {
         }
         // Same shape as a known leaf (or as a structure above one) with another
         // index: the index is out of range. So `STORE[5]` with STORE 0..2 is an
-        // index error (OutOfRange), not a whole, because no real `STORE[5]` exists.
+        // index error (OutOfRange), not a whole, because no real `STORE[5]` exists;
+        // so is `STORE[5].ARR`. A name with no index at all cannot be out of range.
         let shape = label_shape(&name);
         let out_of_range = known().any(|known| {
             let known = label_shape(known);
             known == shape
                 || known
                     .strip_prefix(&shape)
-                    .is_some_and(|rest| shape.ends_with(']') && rest.starts_with(['.', '[']))
+                    .is_some_and(|rest| shape.contains('[') && rest.starts_with(['.', '[']))
         });
         Ok(if out_of_range { LabelLookup::OutOfRange } else { LabelLookup::Missing })
     }
@@ -1093,6 +1094,8 @@ mod tests {
         assert_eq!(look("STORE[0].ARR"), LabelLookup::Whole);
         // Out of range wins on a whole that does not exist.
         assert_eq!(look("STORE[5]"), LabelLookup::OutOfRange);
+        // A bad outer index before a whole member array is still an index error.
+        assert_eq!(look("STORE[5].ARR"), LabelLookup::OutOfRange);
         // Unknown names; other bracket contents are not normalised.
         assert_eq!(look("NOPE"), LabelLookup::Missing);
         assert_eq!(look("WVAL.X"), LabelLookup::Missing);
