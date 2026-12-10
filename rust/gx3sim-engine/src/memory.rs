@@ -4293,6 +4293,11 @@ mod tests {
         assert_eq!(memory.read(&bit(18)), Ok(Scalar::Bool(true)));
         assert_eq!(memory.read(&bit(16)), Ok(Scalar::Bool(false)));
         assert_eq!(memory.read(&bit(0)), Ok(Scalar::Bool(true)));
+
+        // A trial input on DINTLABEL.17 is held on D301 bit 1, and its slot names it so.
+        assert_eq!(memory.held_devices(&bit(17)), Some(("D".into(), 301, 301)));
+        assert_eq!(memory.input_slot(&bit(17), "DINTLABEL.17").unwrap(), "D301.1");
+        assert_eq!(memory.input_slot(&bit(3), "DINTLABEL.3").unwrap(), "D300.3");
     }
 
     #[test]
