@@ -52,6 +52,15 @@ impl Kind {
         }
     }
 
+    /// Typed codes must match exactly; untyped A16 / A32 do not fix a type.
+    fn accepts_mil(self, code: &str) -> bool {
+        match code {
+            "A16" => self == Self::Int,
+            "A32" => matches!(self, Self::Dint | Self::Real),
+            _ => Self::from_mil(code) == Some(self),
+        }
+    }
+
     fn words(self) -> u32 {
         if matches!(self, Self::Dint | Self::Real) {
             2
@@ -159,7 +168,9 @@ fn operand_access(instruction: &Instruction) -> Option<&'static [Access]> {
         {
             Some(&[Write])
         }
-        ("transfer", "MOV", 2) => Some(&[Read, Write]),
+        ("transfer", "MOV", 2) | ("convert" | "cpu_conversion", "INT2INT", 2) => {
+            Some(&[Read, Write])
+        }
         ("arithmetic", "AddOpe" | "SubOpe" | "MulOpe", 3) => Some(&[Read, Read, Write]),
         _ => None,
     }
@@ -611,7 +622,10 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
     if !uses.indirect.is_empty() {
         incomplete.insert("effective_address_unresolved");
     }
-    let observed = definition.trial.as_ref().map(|settings| runtime::observe(ir, settings));
+    let observed = definition
+        .trial
+        .as_ref()
+        .map(|settings| runtime::observe(ir, settings));
     let mut ids = BTreeSet::new();
     let mut findings = Vec::new();
     let mut tags = Vec::new();
@@ -660,7 +674,7 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
         };
         let matched = evidence.iter().any(|usage| {
             usage.site.access == expected
-                && Kind::from_mil(usage.site.mil_type) == Some(signal.kind)
+                && signal.kind.accepts_mil(usage.site.mil_type)
                 && usage.word_bit == word_bit
                 && span.is_some_and(|(_, start, _)| usage.start == start)
         });
@@ -994,5 +1008,135 @@ mod tests {
         assert_eq!(overlap["findings"][0]["status"], "type_conflict");
         assert_eq!(overlap["findings"][0]["uses"][0]["end"], 17);
         assert!(overlap["read_only_tags"].is_null());
+    }
+
+    fn push_ld(
+        ir: &mut gx3sim_ir::TrialIr,
+        operation: &str,
+        ld_operation: &str,
+        model: &str,
+        operands: &[(&str, &str)],
+    ) {
+        ir.rows[0].instructions.push(Instruction {
+            kind: "data".into(),
+            operation: operation.into(),
+            cell: "2,0".into(),
+            ld_category: "cl".into(),
+            ld_operation: ld_operation.into(),
+            logic_type: String::new(),
+            condition: "a".into(),
+            operands: operands
+                .iter()
+                .map(|(operand, type_code)| Operand {
+                    operand: (*operand).into(),
+                    type_code: (*type_code).into(),
+                })
+                .collect(),
+            model: ModelBinding::Bound {
+                name: model.into(),
+                version: "test".into(),
+                pulse: false,
+            },
+        });
+    }
+
+    fn one_signal(
+        ir: &gx3sim_ir::TrialIr,
+        address: &str,
+        kind: Kind,
+        direction: Direction,
+    ) -> Value {
+        report(
+            ir,
+            &[],
+            Definition {
+                version: 1,
+                trial: None,
+                signals: vec![Signal {
+                    id: "sig".into(),
+                    address: address.into(),
+                    kind,
+                    direction,
+                    maintenance: false,
+                }],
+            },
+        )
+        .unwrap()
+    }
+
+    fn sample_ir() -> gx3sim_ir::TrialIr {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");
+        gx3sim_reader::convert(&sample, &Options::default())
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn untyped_a16_mov_source_confirms_an_int_to_plc_signal() {
+        let mut ir = sample_ir();
+        push_ld(
+            &mut ir,
+            "MOV",
+            "MOV",
+            "transfer",
+            &[("D10", "A16"), ("D20", "A16")],
+        );
+        let ok = one_signal(&ir, "D10", Kind::Int, Direction::ToPlc);
+        assert_eq!(ok["findings"][0]["status"], "confirmed");
+        let other = one_signal(&ir, "D10", Kind::Dint, Direction::ToPlc);
+        assert_ne!(other["findings"][0]["status"], "confirmed");
+    }
+
+    #[test]
+    fn ld_integer_conversion_reads_source_and_writes_destination() {
+        let mut ir = sample_ir();
+        push_ld(
+            &mut ir,
+            "INT2INT",
+            "DINT2INT",
+            "convert",
+            &[("D10", "A32s"), ("D20", "A16s")],
+        );
+        let out = one_signal(&ir, "D20", Kind::Int, Direction::FromPlc);
+        assert_eq!(out["findings"][0]["status"], "confirmed");
+        assert_eq!(out["read_only_tags"][0]["address"], "D20");
+        let input = one_signal(&ir, "D10", Kind::Dint, Direction::ToPlc);
+        assert_eq!(input["findings"][0]["status"], "confirmed");
+    }
+
+    #[test]
+    fn registry_bound_pulse_conversion_writes_destination() {
+        // DINT2INTP and the unsigned conversions are bound to cpu_conversion.
+        let mut ir = sample_ir();
+        push_ld(
+            &mut ir,
+            "INT2INT",
+            "DINT2INTP",
+            "cpu_conversion",
+            &[("D10", "A32s"), ("D20", "A16s")],
+        );
+        let out = one_signal(&ir, "D20", Kind::Int, Direction::FromPlc);
+        assert_eq!(out["findings"][0]["status"], "confirmed");
+        assert_eq!(out["read_only_tags"][0]["address"], "D20");
+        let input = one_signal(&ir, "D10", Kind::Dint, Direction::ToPlc);
+        assert_eq!(input["findings"][0]["status"], "confirmed");
+    }
+
+    #[test]
+    fn untyped_a32_matches_dint_or_real_but_not_int() {
+        let mut ir = sample_ir();
+        push_ld(
+            &mut ir,
+            "MOV",
+            "DMOV",
+            "transfer",
+            &[("D10", "A32"), ("D20", "A32")],
+        );
+        let real = one_signal(&ir, "D10", Kind::Real, Direction::ToPlc);
+        assert_eq!(real["findings"][0]["status"], "confirmed");
+        let dint = one_signal(&ir, "D10", Kind::Dint, Direction::ToPlc);
+        assert_eq!(dint["findings"][0]["status"], "confirmed");
+        let int = one_signal(&ir, "D10", Kind::Int, Direction::ToPlc);
+        assert_ne!(int["findings"][0]["status"], "confirmed");
     }
 }

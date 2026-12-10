@@ -103,7 +103,7 @@ MCPクライアントには `gx3sim.exe --st-fb mcp .\validation` を標準入�
 
 補助ツリーが必要なら末尾に対応する圧縮GX3を指定します。RESTでは `POST /api/v1/scada/validate-external-if`、MCPでは `gx3_validate_external_if` を使います。JSONの `standard`、`definition`、任意の `compressed` に、作業フォルダーの `inputs` 内のファイル名を指定します。
 
-型は `bool`、`int`、`dint`、`real` に対応します。LD・ST・FBDの対応する接点、コイル、代入、論理演算、加減乗算から直接番地の読み書きを照合します。結果にはLDの回路セル、ST・FBDは変換済み命令（MIL）の位置が入ります。呼び出されるFB・FUNの内部で見つかった使用箇所には `pou_id` が入り、`callable_pous` と `calls` から本体と呼出し元を確認できます。
+型は `bool`、`int`、`dint`、`real` に対応します。LD・ST・FBDの対応する接点、コイル、代入、論理演算、加減乗算から直接番地の読み書きを照合します。LDの整数変換命令（DINT2INT など）も対象です。型を持たない16・32ビットのオペランド（例: MOV の転送元）は、`int`、`dint`・`real` として照合します。結果にはLDの回路セル、ST・FBDは変換済み命令（MIL）の位置が入ります。呼び出されるFB・FUNの内部で見つかった使用箇所には `pou_id` が入り、`callable_pous` と `calls` から本体と呼出し元を確認できます。
 
 LD・ST・FBDのFB呼出しでは、変換済みの転送から仮引数と実引数を `calls[].ports` に出します。各転送には命令位置、宣言上の入出力区分、読み込み・書戻しの方向が入ります。ST本文と命令を照合できた呼出しには、引数名と本文中の実引数の範囲も入ります。同じFB実体を再利用しても、呼出し箇所ごとに確認できます。
 
