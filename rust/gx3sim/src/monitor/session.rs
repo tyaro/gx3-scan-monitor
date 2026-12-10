@@ -872,7 +872,9 @@ impl Session {
         self.view.address_trace = address_trace;
         if let Some(scenario) = &mut self.scenario {
             if scenario.applied(next, virtual_time_ns) {
+                // Same as an explicit pause: the completed END can be saved.
                 self.view.state = "paused";
+                self.view.checkpoint_available = self.loopback_socket.is_none();
             }
             self.view.scenario = Some(scenario.progress());
         }
@@ -1180,8 +1182,10 @@ mod checkpoint_tests {
         // A reservation for the same END loses to the scenario, and the last step pauses the run.
         session.reserve(&[input("M0", json!(true))]).unwrap();
         session.view.state = "running";
+        session.view.checkpoint_available = false;
         session.step().unwrap();
         assert_eq!((m1(&session), session.view.state), ((4, false), "paused"));
+        assert!(session.view.checkpoint_available);
         let report = session.scenario(Operation::Get).unwrap();
         assert_eq!(report["done"], true);
         assert_eq!(report["steps"][0]["applied_end"], 2);

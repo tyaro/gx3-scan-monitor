@@ -162,6 +162,8 @@ if (!external) {
       }
       throw new Error(`gx3sim --listen exited before startup: ${stderr}`);
     })(), timeout('gx3sim --listen startup timed out')]);
+    // stderr and stdout are separate pipes, so the warning may arrive after the URL.
+    for (let attempt = 0; attempt < 50 && !/認証がありません/.test(stderr); attempt++) await delay(100);
     assert.match(stderr, /認証がありません/, 'Listening beyond loopback prints a warning');
     const call = (path, name, method = 'GET') => new Promise((done, fail) => {
       const headers = { Host: `${name}:${local}` };
@@ -225,7 +227,8 @@ if (!external) {
         ...(data && { headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(data) }),
         ...(method !== 'GET' && !data && { headers: { Origin: origin } }),
       });
-      return [response.status, await response.json()];
+      const text = await response.text();
+      return [response.status, text ? JSON.parse(text) : null];
     };
     let run;
     for (let attempt = 0; attempt < 100; attempt++) {
