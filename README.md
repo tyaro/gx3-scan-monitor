@@ -166,6 +166,32 @@ rust/target/release/gx3sim --monitor samples/contact-coil.gx3 --watch M0 --watch
 - 開いた直後は一時停止しています。`POST /api/v1/runs/1/commands` の `step` で1スキャンずつ進めます。SLMPで書いた値は次の1回送りのEND処理で反映されるので、回路が読むのはその次のスキャンからです。
 - 終了するときは `POST /api/v1/shutdown` を送ります。
 
+### PLCの時計をPLCの回路で合わせる
+
+CPUの時計は仮想時間で進みます。電源を入れた時点は 2026年11月26日（木）12:00:00 で、スキャンごとにスキャン時間（`--scan-ms`）だけ進みます。一時停止中は止まり、1回送りでは1スキャン分だけ進み、状態ファイルから再開すると保存した時刻から続きます。回路の `DATERD`・`DATEWR` はこの時計を読み書きします。
+
+PCからPLCの時計を合わせるときは、時計の扱いをPLCの回路に任せ、PCは依頼の値と合図を書いて結果を読むだけにします。付属の [`samples/plc-clock-handshake.gx3`](samples/plc-clock-handshake.gx3) は次の3つの回路を持つ見本です。
+
+| 回路 | 役割 |
+| --- | --- |
+| `SM400` → `DATERD D3010` | 毎スキャン、時計をD3010〜D3016（年・月・日・時・分・秒・曜日）に入れる |
+| `M1000` → `DATEWRP D3000` | M1000が立ち上がったスキャンで1回だけ、D3000〜D3006の値で時計を合わせる |
+| `M1000` → `OUT M1001` | 時計を合わせたスキャンからM1001（完了）をONにする |
+
+PC側の手順は次のとおりです。
+
+1. D3000〜D3006に合わせたい時刻（年4桁・月・日・時・分・秒・曜日 0=日曜）を書く。
+2. M1000をONにする。
+3. M1001がONになるまで読む。
+4. M1000をOFFにする（M1001もOFFに戻る）。
+5. 時計はD3010〜D3016から読む。
+
+```powershell
+.\gx3sim.exe --monitor .\samples\plc-clock-handshake.gx3 --slmp 5000 --slmp-write D3000-D3006 --slmp-write M1000
+```
+
+PC側は、暦にある日付と、日付に合う曜日を書きます。見本の回路は値を確かめません。範囲外の値を `DATEWR` に渡すと演算エラーになり、試走はそこで止まります。[`tools/check_plc_clock_handshake.mjs`](tools/check_plc_clock_handshake.mjs) で、1回送りと連続運転の両方でこの手順をCIで確かめています。
+
 ### 別のコンテナ・ホストから接続する
 
 hubやLEAPSを別のコンテナで動かす場合は、受け付けるアドレスを `IPアドレス:ポート` で指定します。
