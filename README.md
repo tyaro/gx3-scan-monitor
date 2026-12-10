@@ -17,7 +17,7 @@ Windows x64とMicrosoft Edge WebView2 Runtimeを使います。アプリの起�
 
 手元にGX3がない場合は、ZIPに入っている [`samples/contact-coil.gx3`](samples/contact-coil.gx3) を開きます。補助ツリーは不要です。**ウォッチリスト** に `M0` と `M1` を登録すると、1回送りの結果を確認できます。
 
-構造体の配列のラベルを使う回路の見本として [`samples/structure-array-members.gx3`](samples/structure-array-members.gx3)（GX Works3 で作成、R08EN）も入っています。構造体の配列 `STORE` のメンバーに、添字が定数（`STORE[1].ID`）と index レジスタ（`STORE[Z0].ID`）の両方で書き込みます。`STORE[1].ID` は `D100` に写すので、`D100` をウォッチすると回路が書いた値を確かめられます。
+構造体の配列のラベルを使う回路の見本として [`samples/structure-array-members.gx3`](samples/structure-array-members.gx3)（GX Works3 で作成、R08EN）も入っています。構造体の配列 `STORE` のメンバーに、添字が定数（`STORE[1].ID`）と index レジスタ（`STORE[Z0].ID`）の両方で書き込みます。`STORE[1].ID` は `D100` にも写します。**ウォッチリスト** にはラベル名を `STORE[1].ID` のように添字（定数）付きで登録できます。
 
 ![単局試走の初期画面。GX3と試走条件を入力でき、設備シミュレーション欄は折りたたまれている](docs/images/windows-open-gx3.jpg)
 
