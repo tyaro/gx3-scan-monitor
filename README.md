@@ -139,7 +139,7 @@ GX3の保存STにある `D100Z2` のような直接デバイスのインデッ�
 .\gx3sim.exe trial.gx3 --trace-addresses --scans 2 --scan-ms 10 --set Z2=-1 --set-at 0.01:Z2=2
 ```
 
-`from_plc` として確認できた信号は `read_only_tags` に出力します。予備や保守用途は `maintenance: true` を指定します。未対応命令、配列の物理番地、間接番地などに使用箇所があり得る信号は判定保留になります。この照合は静的な回路調査です。実際のスキャンでの通過、CPU・ユニット容量、Hubへの登録は別途確認してください。
+`from_plc` として確認できた信号は `read_only_tags` に出力します。PLCの入力をSCADAが監視するだけの信号は、`to_plc` に `monitor: true` を指定すると、確認できたときに `read_only_tags` に出力します。`from_plc` や `maintenance` との併用はエラーです。予備や保守用途は `maintenance: true` を指定します。未対応命令、配列の物理番地、間接番地などに使用箇所があり得る信号は判定保留になります。この照合は静的な回路調査です。実際のスキャンでの通過、CPU・ユニット容量、Hubへの登録は別途確認してください。
 
 ## Linuxで画面なしで動かす
 

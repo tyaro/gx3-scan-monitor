@@ -30,6 +30,8 @@ struct Signal {
     direction: Direction,
     #[serde(default)]
     maintenance: bool,
+    #[serde(default)]
+    monitor: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
@@ -364,6 +366,20 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
     if definition.version != 1 || definition.signals.is_empty() || definition.signals.len() > 2048 {
         return Err("外部IF定義は version 1 で、信号数は1～2048件を指定してください".into());
     }
+    for signal in &definition.signals {
+        if signal.monitor && signal.direction != Direction::ToPlc {
+            return Err(format!(
+                "外部IF定義の信号 {} は monitor: true を to_plc 以外に指定できません",
+                signal.id
+            ));
+        }
+        if signal.monitor && signal.maintenance {
+            return Err(format!(
+                "外部IF定義の信号 {} は monitor と maintenance を併用できません",
+                signal.id
+            ));
+        }
+    }
     let mut incomplete = BTreeSet::new();
     if ir.rows.is_empty() && compiled.is_empty() {
         incomplete.insert("no_supported_sheets");
@@ -694,7 +710,10 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
         if !matches!(status, "confirmed" | "maintenance") {
             ready = false;
         }
-        if status == "confirmed" && signal.direction == Direction::FromPlc {
+        if status == "confirmed"
+            && (signal.direction == Direction::FromPlc
+                || (signal.direction == Direction::ToPlc && signal.monitor))
+        {
             let mut tag = json!({
                 "signalId":signal.id, "address":canonical,
                 "dataType":signal.kind.hub_type(), "writable":false,
@@ -806,6 +825,7 @@ mod tests {
             kind: Kind::Bool,
             direction: Direction::FromPlc,
             maintenance: false,
+            monitor: false,
         };
         let definition = |signals| Definition {
             version: 1,
@@ -910,6 +930,7 @@ mod tests {
                     kind: Kind::Int,
                     direction: Direction::FromPlc,
                     maintenance: false,
+                    monitor: false,
                 }],
             },
         )
@@ -978,6 +999,7 @@ mod tests {
             kind: Kind::Real,
             direction: Direction::FromPlc,
             maintenance: false,
+            monitor: false,
         };
         let ready = report(
             &ir,
@@ -1058,10 +1080,69 @@ mod tests {
                     kind,
                     direction,
                     maintenance: false,
+                    monitor: false,
                 }],
             },
         )
         .unwrap()
+    }
+
+    fn monitor_signal(
+        address: &str,
+        kind: Kind,
+        direction: Direction,
+        monitor: bool,
+    ) -> Definition {
+        Definition {
+            version: 1,
+            trial: None,
+            signals: vec![Signal {
+                id: "sig".into(),
+                address: address.into(),
+                kind,
+                direction,
+                maintenance: false,
+                monitor,
+            }],
+        }
+    }
+
+    #[test]
+    fn monitor_to_plc_input_is_listed_as_read_only_tag() {
+        let mut ir = sample_ir();
+        push_ld(
+            &mut ir,
+            "MOV",
+            "MOV",
+            "transfer",
+            &[("D10", "A16"), ("D20", "A16")],
+        );
+        let on = report(
+            &ir,
+            &[],
+            monitor_signal("D10", Kind::Int, Direction::ToPlc, true),
+        )
+        .unwrap();
+        assert_eq!(on["findings"][0]["status"], "confirmed");
+        assert_eq!(on["read_only_tags"][0]["address"], "D10");
+        assert_eq!(on["read_only_tags"][0]["writable"], false);
+        let off = one_signal(&ir, "D10", Kind::Int, Direction::ToPlc);
+        assert_eq!(off["findings"][0]["status"], "confirmed");
+        assert_eq!(off["read_only_tags"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn monitor_is_rejected_with_from_plc_or_maintenance() {
+        let ir = sample_ir();
+        let from = report(
+            &ir,
+            &[],
+            monitor_signal("D10", Kind::Int, Direction::FromPlc, true),
+        );
+        assert!(from.unwrap_err().contains("monitor"));
+        let mut both = monitor_signal("D10", Kind::Int, Direction::ToPlc, true);
+        both.signals[0].maintenance = true;
+        assert!(report(&ir, &[], both).unwrap_err().contains("併用"));
     }
 
     fn sample_ir() -> gx3sim_ir::TrialIr {
