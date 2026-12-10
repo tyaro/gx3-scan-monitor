@@ -13,17 +13,20 @@ const COMMAND: u16 = 0xc059;
 const DEVICE: u16 = 0xc056;
 const LENGTH: u16 = 0xc061;
 const CONTENT: u16 = 0xc05c;
-// End codes of label access (041C/141B), measured on an R08ENCPU for 041C with one
-// name per request. 141B is not measured; it answers the same codes.
+// End codes of label access (041C/141B), measured on an R08ENCPU for both commands.
 /// The label does not exist, or lacks "Access from External Device".
 const LABEL: u16 = 0x40c0;
 /// An index is outside the array (`BANTO_ARR[4]` with 0..3).
 const LABEL_INDEX: u16 = 0x40c1;
 /// The name is a whole structure or array, not a leaf.
 const LABEL_WHOLE: u16 = 0x40ce;
-/// Several names in one request and one of them fails the lookup: the whole
-/// request is refused (measured only with a missing name mixed in).
+/// Several names in one request and one of them is missing (or lacks external
+/// access): the whole request is refused. An out-of-range or whole name among
+/// several keeps its own code (`LABEL_INDEX` / `LABEL_WHOLE`).
 const LABEL_REQUEST: u16 = 0x4030;
+/// A 141B data length that does not match the label's type, also when mixed with
+/// correct items. The whole request is refused and nothing is written.
+const LABEL_LENGTH: u16 = 0x40cb;
 const MAX_DATA: usize = u16::MAX as usize - 2;
 
 type Reply = Result<Vec<u8>, u16>;
@@ -237,14 +240,17 @@ fn labels(
     for (name, value) in &items {
         let (index, code) = match io.lookup_label(name).map_err(|_| LABEL)? {
             LabelLookup::Found(index, code) => (index, code),
-            _ if items.len() > 1 => return Err(LABEL_REQUEST),
+            // Precedence between different kinds of failure in one request is
+            // unmeasured: the first failing name in request order decides, and a
+            // lookup failure or a length mismatch on an earlier name comes first.
+            LabelLookup::Missing if items.len() > 1 => return Err(LABEL_REQUEST),
             LabelLookup::Missing => return Err(LABEL),
             LabelLookup::OutOfRange => return Err(LABEL_INDEX),
             LabelLookup::Whole => return Err(LABEL_WHOLE),
         };
         let type_id = label_type_id(code).ok_or(LABEL)?;
         if value.is_some_and(|value| value.len() != label_data_len(code)) {
-            return Err(LENGTH);
+            return Err(LABEL_LENGTH);
         }
         found.push((index, type_id));
     }
@@ -782,9 +788,10 @@ mod tests {
             exchange(0x041c, &read),
             (0, [&[4, 0][..], &[4, 0, 2, 0, 0, 0], &[5, 0, 4, 0, 0, 0, 0, 0], &[1, 0, 2, 0, 0, 0], &[6, 0, 4, 0, 0, 0, 0, 0]].concat())
         );
-        // A missing label refuses the whole request.
+        // A missing label refuses the whole request; out of range and whole keep their codes.
+        assert_eq!(exchange(0x041c, &label_request(&[("RVAL", None), ("STORE[9].ID", None)])).0, LABEL_INDEX);
+        assert_eq!(exchange(0x041c, &label_request(&[("RVAL", None), ("STORE[0]", None)])).0, LABEL_WHOLE);
         assert_eq!(exchange(0x041c, &label_request(&[("RVAL", None), ("NOPE", None)])).0, LABEL_REQUEST);
-        assert_eq!(exchange(0x041c, &label_request(&[("RVAL", None), ("STORE[9].ID", None)])).0, LABEL_REQUEST);
         // One name per request answers the specific code.
         assert_eq!(exchange(0x041c, &label_request(&[("NOPE", None)])).0, LABEL);
         assert_eq!(exchange(0x041c, &label_request(&[("STORE[9].ID", None)])).0, LABEL_INDEX);
@@ -805,12 +812,17 @@ mod tests {
         let write = label_request(&[("STORE[0].ID", Some(&id)), ("store[0].flag", Some(&flag))]);
         // Outside the allowlist, a wrong width or a bad bit: nothing is written.
         assert_eq!(exchange(0x141b, &label_request(&[("STORE[0].ID", Some(&id)), ("UWORD", Some(&[1, 0]))])).0, DEVICE);
-        assert_eq!(exchange(0x141b, &label_request(&[("STORE[0].ID", Some(&[1, 0, 0, 0]))])).0, LENGTH);
+        assert_eq!(exchange(0x141b, &label_request(&[("STORE[0].ID", Some(&[1, 0, 0, 0]))])).0, LABEL_LENGTH);
+        assert_eq!(exchange(0x141b, &label_request(&[("STORE[0].ID", Some(&[]))])).0, LABEL_LENGTH);
+        assert_eq!(exchange(0x141b, &label_request(&[("STORE[0].ID", Some(&[1, 0, 0, 0])), ("STORE[0].ID", Some(&id))])).0, LABEL_LENGTH);
+        assert_eq!(exchange(0x141b, &label_request(&[("STORE[0].ID", Some(&id)), ("STORE[0].ID", Some(&[1, 0, 0, 0]))])).0, LABEL_LENGTH);
         assert_eq!(exchange(0x141b, &label_request(&[("STORE[0].FLAG", Some(&[2, 0]))])).0, CONTENT);
         assert_eq!(exchange(0x141b, &label_request(&[("NOPE", Some(&id))])).0, LABEL);
         assert_eq!(exchange(0x141b, &label_request(&[("STORE[9].ID", Some(&id))])).0, LABEL_INDEX);
         assert_eq!(exchange(0x141b, &label_request(&[("STORE[0]", Some(&id))])).0, LABEL_WHOLE);
         assert_eq!(exchange(0x141b, &label_request(&[("STORE[0].ID", Some(&id)), ("NOPE", Some(&id))])).0, LABEL_REQUEST);
+        assert_eq!(exchange(0x141b, &label_request(&[("STORE[0].ID", Some(&id)), ("STORE[9].ID", Some(&id))])).0, LABEL_INDEX);
+        assert_eq!(exchange(0x141b, &label_request(&[("STORE[0].ID", Some(&id)), ("STORE[0]", Some(&id))])).0, LABEL_WHOLE);
         assert_eq!(runner.scan().unwrap().applied_through, 0);
 
         assert_eq!(exchange(0x141b, &write), (0, vec![]));
