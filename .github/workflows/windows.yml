@@ -4,12 +4,28 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+    # Changes to documents alone do not run CI. The public file list decides what is built.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/**'
+      - 'docs/00_計画/public-release-files.txt'
   pull_request:
     branches: [main]
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/**'
+      - 'docs/00_計画/public-release-files.txt'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# A newer push to the same pull request cancels the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   windows:
@@ -23,6 +39,7 @@ jobs:
     env:
       PUBLIC_SOURCE: ${{ github.workspace }}/.public-build
       CARGO_TERM_COLOR: always
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-archives
 
     steps:
       - uses: actions/checkout@v6
@@ -50,6 +67,27 @@ jobs:
           }
           Write-Host "Staged $($files.Count) public files"
 
+      - name: Decide whether to build the desktop app and the portable ZIP
+        id: desktop
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Pushes to main, tags and manual runs always build it. A pull request builds it
+          # only when it changes the desktop app, its check or this workflow.
+          $build = 'true'
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $PSNativeCommandUseErrorActionPreference = $true
+            git fetch --no-tags --depth=1 origin $env:BASE_SHA
+            $changed = @(git diff --name-only $env:BASE_SHA HEAD)
+            $desktop = @($changed | Where-Object {
+              $_ -match '^(apps/scan-monitor/|tools/check_portable_desktop\.ps1$|\.github/workflows/windows\.yml$)'
+            })
+            $build = if ($desktop.Count) { 'true' } else { 'false' }
+          }
+          "build=$build" >> $env:GITHUB_OUTPUT
+          $note = if ($build -eq 'true') { 'built' } else { 'skipped: this pull request does not change the desktop app' }
+          "Desktop app and portable ZIP: $note" >> $env:GITHUB_STEP_SUMMARY
+
       - name: Check the release tag and desktop version
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: |
@@ -74,6 +112,19 @@ jobs:
           npm.cmd install --global $package.packageManager
           pnpm.cmd --version
 
+      - name: Find the vcpkg version
+        id: vcpkg
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          "commit=$(git -C $env:VCPKG_INSTALLATION_ROOT rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+
+      # vcpkg restores libxml2 and SQLite from its binary archives instead of building them.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-windows-${{ steps.vcpkg.outputs.commit }}-libxml2-sqlite3
+
       - name: Install libxml2 and SQLite
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: |
@@ -93,6 +144,14 @@ jobs:
           Get-Item -LiteralPath $xmlImport, (Join-Path $library 'sqlite3.lib') | Out-Host
           "LIB=$library;$env:LIB" >> $env:GITHUB_ENV
           $binary >> $env:GITHUB_PATH
+
+      # Dependencies built on main are reused. Pull requests read the cache but do not save it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .public-build/rust -> target
+            .public-build/apps/scan-monitor/src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and test the Rust simulator
         working-directory: ${{ env.PUBLIC_SOURCE }}
@@ -158,6 +217,7 @@ jobs:
         run: node tools/check_external_if.mjs rust/target/release/gx3sim.exe
 
       - name: Build the Windows desktop app
+        if: steps.desktop.outputs.build == 'true'
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: |
           $desktop = 'apps/scan-monitor/src-tauri'
@@ -167,6 +227,7 @@ jobs:
           cargo build --locked --release --manifest-path (Join-Path $desktop 'Cargo.toml')
 
       - name: Assemble the portable ZIP
+        if: steps.desktop.outputs.build == 'true'
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: |
           $package = Join-Path $env:RUNNER_TEMP 'SCAN-MONITOR-Windows-x64'
@@ -202,6 +263,7 @@ jobs:
           Set-Content -LiteralPath "$zip.sha256" -Value "$hash  SCAN-MONITOR-Windows-x64.zip" -Encoding ascii
 
       - name: Start the desktop app from the extracted ZIP and verify save and resume
+        if: steps.desktop.outputs.build == 'true'
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'portable-release/SCAN-MONITOR-Windows-x64.zip'
@@ -210,6 +272,7 @@ jobs:
           ./tools/check_portable_desktop.ps1 -AppDirectory (Join-Path $extracted 'SCAN-MONITOR-Windows-x64')
 
       - uses: actions/upload-artifact@v6
+        if: steps.desktop.outputs.build == 'true'
         with:
           name: scan-monitor-windows-x64
           path: ${{ runner.temp }}/portable-release/
