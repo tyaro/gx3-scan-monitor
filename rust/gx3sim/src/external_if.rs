@@ -168,7 +168,9 @@ fn operand_access(instruction: &Instruction) -> Option<&'static [Access]> {
         {
             Some(&[Write])
         }
-        ("transfer", "MOV", 2) | ("convert", "INT2INT", 2) => Some(&[Read, Write]),
+        ("transfer", "MOV", 2) | ("convert" | "cpu_conversion", "INT2INT", 2) => {
+            Some(&[Read, Write])
+        }
         ("arithmetic", "AddOpe" | "SubOpe" | "MulOpe", 3) => Some(&[Read, Read, Write]),
         _ => None,
     }
@@ -1093,6 +1095,24 @@ mod tests {
             "INT2INT",
             "DINT2INT",
             "convert",
+            &[("D10", "A32s"), ("D20", "A16s")],
+        );
+        let out = one_signal(&ir, "D20", Kind::Int, Direction::FromPlc);
+        assert_eq!(out["findings"][0]["status"], "confirmed");
+        assert_eq!(out["read_only_tags"][0]["address"], "D20");
+        let input = one_signal(&ir, "D10", Kind::Dint, Direction::ToPlc);
+        assert_eq!(input["findings"][0]["status"], "confirmed");
+    }
+
+    #[test]
+    fn registry_bound_pulse_conversion_writes_destination() {
+        // DINT2INTP and the unsigned conversions are bound to cpu_conversion.
+        let mut ir = sample_ir();
+        push_ld(
+            &mut ir,
+            "INT2INT",
+            "DINT2INTP",
+            "cpu_conversion",
             &[("D10", "A32s"), ("D20", "A16s")],
         );
         let out = one_signal(&ir, "D20", Kind::Int, Direction::FromPlc);
