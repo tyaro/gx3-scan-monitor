@@ -22,15 +22,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 const [, , executable, sample = 'samples/structure-array-members.gx3'] = process.argv;
 assert.ok(executable, 'Usage: node tools/check_slmp_labels.mjs <gx3sim> [sample.gx3]');
 const runPath = '/api/v1/runs/1';
-// End codes measured on an R08ENCPU for 041C (one name per request). 141B is not measured.
+// End codes measured on an R08ENCPU for 041C and 141B.
 // A missing label, or one without "Access from External Device".
 const LABEL = 0x40c0;
 // An index outside the array.
 const LABEL_INDEX = 0x40c1;
 // A whole structure or array instead of a leaf.
 const LABEL_WHOLE = 0x40ce;
-// Several names in one request, one of them failing: the whole request is refused.
+// Several names in one request, one of them missing: the whole request is refused.
+// An out-of-range or whole name among several keeps its own code.
 const LABEL_REQUEST = 0x4030;
+// A 141B data length that does not match the label's type.
+const LABEL_LENGTH = 0x40cb;
 
 function timeout(message) {
   return delay(60_000, undefined, { ref: false }).then(() => {
@@ -234,6 +237,8 @@ await withMonitor(sample, 'STORE[0]', async ({ client, step, readOne }) => {
   // A failing name takes the whole request down with it.
   const [mixed] = await client.readLabels(['STORE[1].ID', 'NOPE']);
   assert.equal(mixed, LABEL_REQUEST, `mixed request: end code 0x${mixed.toString(16)}`);
+  const [mixedIndex] = await client.readLabels(['STORE[1].ID', 'STORE[3].ID']);
+  assert.equal(mixedIndex, LABEL_INDEX, `mixed out of range: end code 0x${mixedIndex.toString(16)}`);
   // Index spelling is lenient: spaces and leading zeros read the same element.
   const id123 = await readOne('STORE[1].ID');
   assert.equal(await readOne('STORE[ 1 ].ID'), id123, 'STORE[ 1 ].ID reads STORE[1].ID');
@@ -251,7 +256,7 @@ await withMonitor(sample, 'STORE[0]', async ({ client, step, readOne }) => {
   assert.notEqual(outside, 0, 'A write outside the allowlist is refused');
   // Wrong data length for an INT.
   const [length] = await client.writeLabels([['STORE[0].ID', int32(1)]]);
-  assert.notEqual(length, 0, 'A write with the wrong data length is refused');
+  assert.equal(length, LABEL_LENGTH, `A write with the wrong data length: end code 0x${length.toString(16)}`);
   await step();
   assert.equal(await readOne('STORE[1].COUNT'), hex(Buffer.concat([u16(1), item(5, int32(0))])));
   assert.equal(await readOne('STORE[0].ID'), id777, 'Refused requests write nothing');
