@@ -2176,12 +2176,46 @@ impl Memory {
         }))
     }
 
+    /// The device of a DWORD/DINT label assigned to a word device, if `arg` names one.
+    fn double_word_alias(&self, arg: &Arg) -> Option<Device> {
+        let Place::Label(raw) = &arg.place else {
+            return None;
+        };
+        let (device, storage) = match raw.binding.as_deref() {
+            Some(LabelBinding::Alias { device, storage }) => (device.clone(), *storage),
+            Some(LabelBinding::Scalar { .. }) => return None,
+            None => {
+                let key = raw
+                    .strip_prefix("l{id=")
+                    .and_then(|key| key.strip_suffix('}'))
+                    .unwrap_or(raw);
+                let device = assigned_device(&self.label_device_aliases, key)?.clone();
+                let leaf = structure_member(key).unwrap_or(key);
+                (device, self.scalar_storage.get(leaf).copied())
+            }
+        };
+        (matches!(storage, Some(Code::Double | Code::Signed32))
+            && matches!(device.0.as_str(), "D" | "W" | "R" | "ZR" | "SW"))
+        .then_some(device)
+    }
+
+    /// The storage of a bit selector and the bit within it. A bit of a DWORD/DINT label
+    /// assigned to a device lies in its low word (0-15) or high word (16-31).
     fn word_bit_key(
         &self,
         word: &Arg,
         bit: u8,
         access: Option<AddressAccess>,
-    ) -> Result<Option<StorageKey>> {
+    ) -> Result<(Option<StorageKey>, u8)> {
+        if let Some((area, start)) = self.double_word_alias(word) {
+            if bit >= 32 {
+                return Err(format!("word_bit_out_of_range: {bit}"));
+            }
+            let address = start
+                .checked_add(u32::from(bit / 16))
+                .ok_or_else(|| format!("word_bit_out_of_range: {bit}"))?;
+            return Ok((Some(StorageKey::Word((area, address))), bit % 16));
+        }
         let key = match access {
             Some(access) if matches!(word.place, Place::Indexed { word: true, .. } | Place::Indirect(..)) => {
                 self.storage_key(&self.resolve_device_access(word, access, Some(bit))?)?
@@ -2192,7 +2226,7 @@ impl Memory {
         if bit >= 16 && matches!(key, Some(StorageKey::Word(_))) {
             return Err(format!("word_bit_out_of_range: {bit}"));
         }
-        Ok(key)
+        Ok((key, bit))
     }
 
     fn storage_key(&self, arg: &Arg) -> Result<Option<StorageKey>> {
@@ -2712,12 +2746,12 @@ impl Memory {
                 self.first_run_scan,
             )?),
             Place::WordBit(word, bit) => match self.word_bit_key(word, *bit, Some(AddressAccess::Read))? {
-                Some(StorageKey::Word(key)) => {
+                (Some(StorageKey::Word(key)), bit) => {
                     let empty = WordCell::default();
                     let cell = self.words.get(&key.0, key.1).unwrap_or(&empty);
-                    Scalar::Bool(cell.read_bit(*bit, &key.0, key.1)?)
+                    Scalar::Bool(cell.read_bit(bit, &key.0, key.1)?)
                 }
-                Some(StorageKey::Label(key)) => {
+                (Some(StorageKey::Label(key)), _) => {
                     self.functions.read(&key, 1 << bit)?;
                     if let Some((LabelValue::Unknown(value), _)) = self.labels.get(&key) {
                         if value.mask & (1 << bit) != 0 {
@@ -2730,7 +2764,7 @@ impl Memory {
                         .map_or(Ok(Scalar::Int(0)), |cell| cell.0.scalar())?;
                     Scalar::Bool((value.integer()? >> bit) & 1 != 0)
                 }
-                None => Scalar::Bool((self.read(word)?.integer()? >> bit) & 1 != 0),
+                (None, _) => Scalar::Bool((self.read(word)?.integer()? >> bit) & 1 != 0),
             },
             Place::Digits((area, address), width) => {
                 let mut value = 0;
@@ -2884,7 +2918,7 @@ impl Memory {
             _ => {}
         }
         if let Place::WordBit(base, bit) = &arg.place {
-            if let Some(StorageKey::Label(key)) = self.word_bit_key(base, *bit, None)? {
+            if let (Some(StorageKey::Label(key)), _) = self.word_bit_key(base, *bit, None)? {
                 let flag = 1 << bit;
                 if self.functions.unwritten(&key, flag).is_some() {
                     let source = format!("M{{b=l{{id={key}}}:m=c{{s=Dots:v={bit}}}}}");
@@ -3103,18 +3137,18 @@ impl Memory {
             Place::WordBit(word, bit) => {
                 let on = normalized.bit()?;
                 match self.word_bit_key(word, *bit, Some(AddressAccess::Write))? {
-                    Some(StorageKey::Word(key)) => self
+                    (Some(StorageKey::Word(key)), bit) => self
                         .words
                         .get_or_insert(&key.0, key.1, WordCell::default)
-                        .write_bit(*bit, on),
-                    Some(StorageKey::Label(key)) => {
+                        .write_bit(bit, on),
+                    (Some(StorageKey::Label(key)), _) => {
                         let value = self.labels.word_value_mut(&key);
                         *value = LabelValue::Scalar(Scalar::Int(
                             (value.scalar()?.integer()? & !(1 << bit)) | (i64::from(on) << bit),
                         ));
                         self.functions.write(&key, 1 << bit);
                     }
-                    None => {
+                    (None, _) => {
                         let before = self.read(word)?.integer()?;
                         self.write(
                             word,
@@ -4233,6 +4267,32 @@ mod tests {
         );
         assert!(memory.read(&Arg::parse(id, "A16", false).unwrap()).is_err());
         assert!(memory.labels.is_empty());
+    }
+
+    #[test]
+    fn bit_selectors_on_an_assigned_dint_reach_its_low_and_high_words() {
+        // GX Works3 global label DINT -> D300, read and written as DINTLABEL.n.
+        let mut memory = Memory::default();
+        let dint = "_lid/9/2";
+        memory.label_device_aliases = BTreeMap::from([(dint.into(), ("D".into(), 300))]);
+        memory.load_member_layout(&gx3sim_ir::LabelShapes {
+            declarations: BTreeMap::from([(dint.into(), (Some(5), vec![]))]),
+            fb_tables: vec![],
+            member_locations: vec![],
+            member_at: vec![],
+        });
+        let arg = |raw: &str, code: &str| Arg::parse(raw, code, true).unwrap();
+        let bit = |n: u8| arg(&format!("M{{b=l{{id={dint}}}:m=c{{s=Dots:v={n}}}}}"), "Abl");
+        for n in [0, 15, 16, 31] {
+            memory.write(&bit(n), Scalar::Bool(true)).unwrap();
+        }
+        assert_eq!(memory.device_snapshot().word(&("D".into(), 300)), Ok(0x8001));
+        assert_eq!(memory.device_snapshot().word(&("D".into(), 301)), Ok(0x8001));
+        assert_eq!(memory.read(&arg(dint, "A32u")), Ok(Scalar::Int(0x8001_8001)));
+        memory.write(&arg("D301", "A16u"), Scalar::Int(4)).unwrap();
+        assert_eq!(memory.read(&bit(18)), Ok(Scalar::Bool(true)));
+        assert_eq!(memory.read(&bit(16)), Ok(Scalar::Bool(false)));
+        assert_eq!(memory.read(&bit(0)), Ok(Scalar::Bool(true)));
     }
 
     #[test]
