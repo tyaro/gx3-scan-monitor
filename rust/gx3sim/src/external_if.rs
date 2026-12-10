@@ -620,7 +620,10 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
     if !uses.indirect.is_empty() {
         incomplete.insert("effective_address_unresolved");
     }
-    let observed = definition.trial.as_ref().map(|settings| runtime::observe(ir, settings));
+    let observed = definition
+        .trial
+        .as_ref()
+        .map(|settings| runtime::observe(ir, settings));
     let mut ids = BTreeSet::new();
     let mut findings = Vec::new();
     let mut tags = Vec::new();
@@ -1035,7 +1038,12 @@ mod tests {
         });
     }
 
-    fn one_signal(ir: &gx3sim_ir::TrialIr, address: &str, kind: Kind, direction: Direction) -> Value {
+    fn one_signal(
+        ir: &gx3sim_ir::TrialIr,
+        address: &str,
+        kind: Kind,
+        direction: Direction,
+    ) -> Value {
         report(
             ir,
             &[],
@@ -1056,13 +1064,21 @@ mod tests {
 
     fn sample_ir() -> gx3sim_ir::TrialIr {
         let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");
-        gx3sim_reader::convert(&sample, &Options::default()).unwrap().1
+        gx3sim_reader::convert(&sample, &Options::default())
+            .unwrap()
+            .1
     }
 
     #[test]
     fn untyped_a16_mov_source_confirms_an_int_to_plc_signal() {
         let mut ir = sample_ir();
-        push_ld(&mut ir, "MOV", "MOV", "transfer", &[("D10", "A16"), ("D20", "A16")]);
+        push_ld(
+            &mut ir,
+            "MOV",
+            "MOV",
+            "transfer",
+            &[("D10", "A16"), ("D20", "A16")],
+        );
         let ok = one_signal(&ir, "D10", Kind::Int, Direction::ToPlc);
         assert_eq!(ok["findings"][0]["status"], "confirmed");
         let other = one_signal(&ir, "D10", Kind::Dint, Direction::ToPlc);
@@ -1089,7 +1105,13 @@ mod tests {
     #[test]
     fn untyped_a32_matches_dint_or_real_but_not_int() {
         let mut ir = sample_ir();
-        push_ld(&mut ir, "MOV", "DMOV", "transfer", &[("D10", "A32"), ("D20", "A32")]);
+        push_ld(
+            &mut ir,
+            "MOV",
+            "DMOV",
+            "transfer",
+            &[("D10", "A32"), ("D20", "A32")],
+        );
         let real = one_signal(&ir, "D10", Kind::Real, Direction::ToPlc);
         assert_eq!(real["findings"][0]["status"], "confirmed");
         let dint = one_signal(&ir, "D10", Kind::Dint, Direction::ToPlc);
