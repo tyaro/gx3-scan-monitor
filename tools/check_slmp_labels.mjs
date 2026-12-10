@@ -22,8 +22,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 const [, , executable, sample = 'samples/structure-array-members.gx3'] = process.argv;
 assert.ok(executable, 'Usage: node tools/check_slmp_labels.mjs <gx3sim> [sample.gx3]');
 const runPath = '/api/v1/runs/1';
-// End code for a missing label or one without "Access from External Device" (the hub's mock).
+// End codes measured on an R08ENCPU for 041C (one name per request). 141B is not measured.
+// A missing label, or one without "Access from External Device".
 const LABEL = 0x40c0;
+// An index outside the array.
+const LABEL_INDEX = 0x40c1;
+// A whole structure or array instead of a leaf.
+const LABEL_WHOLE = 0x40ce;
+// Several names in one request, one of them failing: the whole request is refused.
+const LABEL_REQUEST = 0x4030;
 
 function timeout(message) {
   return delay(60_000, undefined, { ref: false }).then(() => {
@@ -219,11 +226,18 @@ await withMonitor(sample, 'STORE[0]', async ({ client, step, readOne }) => {
     item(4, int16(11)),
   ])), 'Label read reply');
 
-  // A label without external access, a missing label and an index out of range.
-  for (const missing of ['HIDDEN', 'NOPE', 'STORE[3].ID']) {
-    const [code] = await client.readLabels([missing]);
-    assert.equal(code, LABEL, `${missing}: end code 0x${code.toString(16)}`);
+  // A label without external access and a missing label; an index out of range; a whole.
+  for (const [name, expected] of [['HIDDEN', LABEL], ['NOPE', LABEL], ['STORE[3].ID', LABEL_INDEX], ['STORE', LABEL_WHOLE], ['STORE[0]', LABEL_WHOLE]]) {
+    const [code] = await client.readLabels([name]);
+    assert.equal(code, expected, `${name}: end code 0x${code.toString(16)}`);
   }
+  // A failing name takes the whole request down with it.
+  const [mixed] = await client.readLabels(['STORE[1].ID', 'NOPE']);
+  assert.equal(mixed, LABEL_REQUEST, `mixed request: end code 0x${mixed.toString(16)}`);
+  // Index spelling is lenient: spaces and leading zeros read the same element.
+  const id123 = await readOne('STORE[1].ID');
+  assert.equal(await readOne('STORE[ 1 ].ID'), id123, 'STORE[ 1 ].ID reads STORE[1].ID');
+  assert.equal(await readOne('STORE[01].ID'), id123, 'STORE[01].ID reads STORE[1].ID');
 
   const [written] = await client.writeLabels([['STORE[0].ID', int16(777)]]);
   assert.equal(written, 0, `Label write end code 0x${written.toString(16)}`);
@@ -266,10 +280,10 @@ await withMonitor('samples/struct-member-arrays.gx3', 'STORE[0]', async ({ clien
   ])), 'Member array read reply');
   assert.deepEqual(await client.readD(110, 1), [41], 'D110 = STORE[1].ARR[2]');
 
-  // Indexes out of either declared range are answered as missing labels.
-  for (const missing of ['STORE[0].ARR[4]', 'STORE[0].ARR[-1]', 'STORE[3].ARR[0]', 'STORE[0].ARR']) {
-    const [code] = await client.readLabels([missing]);
-    assert.equal(code, LABEL, `${missing}: end code 0x${code.toString(16)}`);
+  // Indexes out of either declared range, a non-index, and the array as a whole.
+  for (const [name, expected] of [['STORE[0].ARR[4]', LABEL_INDEX], ['STORE[0].ARR[-1]', LABEL], ['STORE[3].ARR[0]', LABEL_INDEX], ['STORE[0].ARR', LABEL_WHOLE]]) {
+    const [code] = await client.readLabels([name]);
+    assert.equal(code, expected, `${name}: end code 0x${code.toString(16)}`);
   }
 
   // --slmp-label-write STORE[0] covers its member array elements, and only those.

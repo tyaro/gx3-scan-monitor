@@ -111,6 +111,59 @@ struct LabelTable {
     held: Vec<Option<(String, u32, u32)>>,
 }
 
+/// Why [`ScanIo::lookup_label`] found or did not find a label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelLookup {
+    /// Index into the label table, and the type code.
+    Found(usize, &'static str),
+    /// Unknown, or not accessible from external devices.
+    Missing,
+    /// The shape matches a known label but an index is outside its range.
+    OutOfRange,
+    /// A structure or array, not a leaf.
+    Whole,
+}
+
+/// Rewrite every `[...]` holding a decimal number as its plain value: spaces
+/// trimmed, leading zeros dropped (`[ 01 ]` -> `[1]`, `[0]` stays). Anything else
+/// inside brackets (`[-1]`, `[N]`) is left unchanged.
+pub fn normalize_label_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(open) = rest.find('[') {
+        let Some(close) = rest[open..].find(']').map(|at| open + at) else { break };
+        out.push_str(&rest[..=open]);
+        let inner = &rest[open + 1..close];
+        let digits = inner.trim_matches(' ');
+        if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            let trimmed = digits.trim_start_matches('0');
+            out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
+        } else {
+            out.push_str(inner);
+        }
+        out.push(']');
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A normalised name with every decimal index replaced by `#`.
+fn label_shape(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(open) = rest.find('[') {
+        let Some(close) = rest[open..].find(']').map(|at| open + at) else { break };
+        out.push_str(&rest[..=open]);
+        let inner = &rest[open + 1..close];
+        out.push_str(if !inner.is_empty() && inner.bytes().all(|byte| byte.is_ascii_digit()) { "#" } else { inner });
+        out.push(']');
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Bytes of one label value on the wire: BOOL as a word 0/1, integers in their
 /// width, REAL and LREAL as IEEE patterns, all little-endian.
 fn label_width(code: &str) -> Option<usize> {
@@ -248,6 +301,40 @@ impl ScanIo {
             .names
             .get(&name.to_ascii_uppercase())
             .map(|&index| (index, state.labels.cells[index].1)))
+    }
+
+    /// Like [`ScanIo::find_label`], but says why a name is not found, after
+    /// [`normalize_label_name`] (so `STORE[ 01 ].ID` is `STORE[1].ID`).
+    pub fn lookup_label(&self, name: &str) -> Result<LabelLookup> {
+        let state = self.lock()?;
+        let name = normalize_label_name(&name.to_ascii_uppercase());
+        if let Some(&index) = state.labels.names.get(&name) {
+            return Ok(LabelLookup::Found(index, state.labels.cells[index].1));
+        }
+        let known = || state.labels.names.keys();
+        // A structure or array above known leaves. Checked first: `STORE[0]` is a
+        // whole even though its shape `STORE[#]` is also a prefix of every leaf.
+        let whole = |known: &String| {
+            known
+                .strip_prefix(&name)
+                .is_some_and(|rest| rest.starts_with(['.', '[']))
+        };
+        if known().any(whole) {
+            return Ok(LabelLookup::Whole);
+        }
+        // Same shape as a known leaf (or as a structure above one) with another
+        // index: the index is out of range. So `STORE[5]` with STORE 0..2 is an
+        // index error (OutOfRange), not a whole, because no real `STORE[5]` exists;
+        // so is `STORE[5].ARR`. A name with no index at all cannot be out of range.
+        let shape = label_shape(&name);
+        let out_of_range = known().any(|known| {
+            let known = label_shape(known);
+            known == shape
+                || known
+                    .strip_prefix(&shape)
+                    .is_some_and(|rest| shape.contains('[') && rest.starts_with(['.', '[']))
+        });
+        Ok(if out_of_range { LabelLookup::OutOfRange } else { LabelLookup::Missing })
     }
 
     /// Read labels from the last published END with waiting label writes overlaid,
@@ -975,6 +1062,55 @@ mod tests {
         io.accept(&[write]).unwrap();
         cpu.scan().unwrap();
         assert_eq!(io.read_labels(&[0]).unwrap(), [5i16.to_le_bytes().to_vec()]);
+    }
+
+    fn named_labels(names: &[&str]) -> ScanIo {
+        let mut cpu = runner("relay.json");
+        let labels = names.iter().map(|name| ((*name).to_owned(), "D110".to_owned(), "A16s")).collect();
+        cpu.set_labels(labels).unwrap();
+        cpu.io()
+    }
+
+    #[test]
+    fn label_lookup_says_why_a_name_is_not_found() {
+        let io = named_labels(&[
+            "STORE[0].ID", "STORE[1].ID", "STORE[2].ID", "STORE[0].ARR[0]", "STORE[0].ARR[1]", "WVAL",
+        ]);
+        let look = |name: &str| io.lookup_label(name).unwrap();
+        assert_eq!(look("STORE[1].ID"), LabelLookup::Found(1, "A16s"));
+        // Case and index spelling are lenient.
+        assert_eq!(look("store[ 1 ].id"), LabelLookup::Found(1, "A16s"));
+        assert_eq!(look("STORE[01].ID"), LabelLookup::Found(1, "A16s"));
+        assert_eq!(look("STORE[ 000 ].ID"), LabelLookup::Found(0, "A16s"));
+        assert_eq!(look("STORE[0].ARR[01]"), LabelLookup::Found(4, "A16s"));
+        assert_eq!(look("wval"), LabelLookup::Found(5, "A16s"));
+        // An index beyond the range, outer or inner.
+        assert_eq!(look("STORE[3].ID"), LabelLookup::OutOfRange);
+        assert_eq!(look("STORE[0].ARR[4]"), LabelLookup::OutOfRange);
+        assert_eq!(look("STORE[ 007 ].ID"), LabelLookup::OutOfRange);
+        // A structure or array, not a leaf.
+        assert_eq!(look("STORE"), LabelLookup::Whole);
+        assert_eq!(look("store[0]"), LabelLookup::Whole);
+        assert_eq!(look("STORE[0].ARR"), LabelLookup::Whole);
+        // Out of range wins on a whole that does not exist.
+        assert_eq!(look("STORE[5]"), LabelLookup::OutOfRange);
+        // A bad outer index before a whole member array is still an index error.
+        assert_eq!(look("STORE[5].ARR"), LabelLookup::OutOfRange);
+        // Unknown names; other bracket contents are not normalised.
+        assert_eq!(look("NOPE"), LabelLookup::Missing);
+        assert_eq!(look("WVAL.X"), LabelLookup::Missing);
+        assert_eq!(look("STORE[-1].ID"), LabelLookup::Missing);
+        assert_eq!(look("STORE[A].ID"), LabelLookup::Missing);
+        assert_eq!(look("STORE[].ID"), LabelLookup::Missing);
+        assert_eq!(look("STORE[1"), LabelLookup::Missing);
+    }
+
+    #[test]
+    fn label_names_are_normalised_inside_brackets_only() {
+        assert_eq!(normalize_label_name("A[ 01 ].B[0][007]"), "A[1].B[0][7]");
+        assert_eq!(normalize_label_name("A[-1]"), "A[-1]");
+        assert_eq!(normalize_label_name("A[1 2]"), "A[1 2]");
+        assert_eq!(normalize_label_name("A01"), "A01");
     }
 
     #[test]
