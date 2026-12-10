@@ -162,6 +162,7 @@ fn command(
     sub: u16,
     payload: &[u8],
     allowed: Option<&[DeviceRange]>,
+    reply_after_end: bool,
 ) -> Reply {
     let mut data = Data(payload);
     match (opcode, sub) {
@@ -274,7 +275,11 @@ fn command(
             return Err(DEVICE);
         }
         if !writes.is_empty() {
-            io.accept(&writes).map_err(|_| DEVICE)?;
+            let sequence = io.accept(&writes).map_err(|_| DEVICE)?;
+            // A CPU answers a write after the END that applied it.
+            if reply_after_end {
+                io.wait_applied(sequence).map_err(|_| DEVICE)?;
+            }
         }
         return Ok(Vec::new());
     }
@@ -303,7 +308,7 @@ fn header_len(prefix: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 fn handle(io: &ScanIo, request: &[u8]) -> Option<Vec<u8>> {
-    handle_with_policy(Some(io), request, None, None)
+    handle_with_policy(Some(io), request, None, None, false)
 }
 
 fn handle_with_policy(
@@ -311,6 +316,7 @@ fn handle_with_policy(
     request: &[u8],
     allowed: Option<&[DeviceRange]>,
     control: Option<&dyn Fn(RemoteControl) -> Result<(), u16>>,
+    reply_after_end: bool,
 ) -> Option<Vec<u8>> {
     let head = header_len(request)?;
     let body = request.get(head + 7..)?;
@@ -333,7 +339,7 @@ fn handle_with_policy(
             _ => Err(COMMAND),
         }
     } else {
-        command(io?, opcode, sub, &body[6..], allowed)
+        command(io?, opcode, sub, &body[6..], allowed, reply_after_end)
     };
     let (end, data) = match result {
         Ok(data) if data.len() <= MAX_DATA => (0, data),
@@ -381,7 +387,7 @@ fn respond(mut stream: TcpStream, handle: impl Fn(&[u8]) -> Option<Vec<u8>>) -> 
 
 pub(crate) fn serve(listener: TcpListener, io: ScanIo) -> io::Result<()> {
     serve_requests(listener, move |request| {
-        handle_with_policy(Some(&io), request, None, None)
+        handle_with_policy(Some(&io), request, None, None, false)
     })
 }
 
@@ -390,6 +396,7 @@ pub(crate) fn serve_monitor(
     current: tokio::sync::watch::Receiver<Option<ScanIo>>,
     allowed: Vec<DeviceRange>,
     control: Option<impl Fn(RemoteControl) -> Result<(), u16> + Send + Sync + 'static>,
+    reply_after_end: bool,
 ) -> io::Result<()> {
     serve_requests(listener, move |request| {
         // The owner may replace the published I/O while the remote call is waiting.
@@ -401,6 +408,7 @@ pub(crate) fn serve_monitor(
             control
                 .as_ref()
                 .map(|control| control as &dyn Fn(RemoteControl) -> Result<(), u16>),
+            reply_after_end,
         )
     })
 }
@@ -522,7 +530,7 @@ mod tests {
         };
         let dispatch = |opcode, sub, payload: &[u8]| {
             let frame = request(&[0x50, 0], opcode, sub, payload);
-            handle_with_policy(Some(&io), &frame, Some(&[]), Some(&execute))
+            handle_with_policy(Some(&io), &frame, Some(&[]), Some(&execute), false)
         };
         assert_eq!(word(&dispatch(0x1001, 0, &[3, 0, 1, 0]).unwrap()[9..]), 0);
         assert_eq!(word(&dispatch(0x1002, 0, &[1, 0]).unwrap()[9..]), 0);
@@ -607,7 +615,7 @@ mod tests {
         }];
         let exchange = |opcode, sub, data: &[u8]| {
             let request = request(&[0x50, 0], opcode, sub, data);
-            handle_with_policy(Some(&io), &request, Some(&allowed), None).unwrap()
+            handle_with_policy(Some(&io), &request, Some(&allowed), None, false).unwrap()
         };
         let write_two = [0, 0, 0, 0x9c, 2, 0, 0x11];
         let write_output = [0, 0, 0, 0x9d, 1, 0, 0x10];
