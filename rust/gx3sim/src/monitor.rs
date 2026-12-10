@@ -9,6 +9,7 @@ mod multi_host;
 mod multi_circuits;
 mod multi_session;
 mod original;
+mod scenario;
 mod session;
 mod valve;
 pub(crate) mod upload;
@@ -570,6 +571,7 @@ enum Message {
     DeviceMonitor(u64, u64, device_monitor::Range, oneshot::Sender<Result<Value, String>>),
     Watch(u64, u64, Vec<WatchItem>, oneshot::Sender<Result<Value, String>>),
     History(history::Request, oneshot::Sender<Result<Value, String>>),
+    Scenario(scenario::Operation, oneshot::Sender<Result<Value, String>>),
     SaveCheckpoint(
         checkpoint::SaveRequest,
         Option<(Arc<PathBuf>, watch::Sender<bool>)>,
@@ -797,7 +799,7 @@ fn run_owner(
             Some(Message::SlmpControl(_, reply)) => {
                 let _ = reply.send(Err(crate::slmp::REMOTE_STATE));
             }
-            Some(Message::Observe(_, _, _, reply)) | Some(Message::History(_, reply))
+            Some(Message::Observe(_, _, _, reply)) | Some(Message::History(_, reply)) | Some(Message::Scenario(_, reply))
             | Some(Message::DeviceMonitor(_, _, _, reply)) | Some(Message::Watch(_, _, _, reply)) => {
                 let _ = reply.send(Err("原本の試走が可能になっていません".into()));
             }
@@ -1209,6 +1211,43 @@ async fn command(State(host): State<Host>, Json(command): Json<Command>) -> Resp
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScenarioGeneration {
+    generation: u64,
+}
+
+async fn get_scenario(State(host): State<Host>) -> Response {
+    scenario_request(host, scenario::Operation::Get).await
+}
+
+async fn load_scenario(State(host): State<Host>, Json(request): Json<scenario::Request>) -> Response {
+    scenario_request(host, scenario::Operation::Load(request)).await
+}
+
+async fn clear_scenario(State(host): State<Host>, Json(request): Json<ScenarioGeneration>) -> Response {
+    scenario_request(host, scenario::Operation::Clear(request.generation)).await
+}
+
+async fn scenario_request(host: Host, operation: scenario::Operation) -> Response {
+    if !host.updates.borrow().is_available() || *host.shutdown.borrow() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "現在は試走操作を受け付けていません");
+    }
+    let (send, receive) = oneshot::channel();
+    if let Err(error_value) = host.commands.try_send(Message::Scenario(operation, send)) {
+        let message = match error_value {
+            TrySendError::Full(_) => "操作が混み合っています",
+            TrySendError::Disconnected(_) => "試走を開始できません",
+        };
+        return error(StatusCode::SERVICE_UNAVAILABLE, message);
+    }
+    match receive.await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(message)) => error(StatusCode::CONFLICT, &message),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "試走を開始できません"),
+    }
+}
+
 async fn events(State(host): State<Host>) -> impl IntoResponse {
     let stop = WatchStream::new(host.shutdown.subscribe());
     let values = WatchStream::new(host.updates);
@@ -1451,6 +1490,7 @@ async fn serve(config: Config, attached: bool) -> Result<(), String> {
         .route("/api/v1/runs/1/history", get(history::index))
         .route("/api/v1/runs/1/history/{cursor}", get(history::detail))
         .route("/api/v1/runs/1/commands", post(command))
+        .route("/api/v1/runs/1/scenario", get(get_scenario).put(load_scenario).delete(clear_scenario))
         .route("/api/v1/runs/1/events", get(events))
         .route(
             "/api/v1/runs/1/checkpoint",

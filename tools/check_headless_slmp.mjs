@@ -202,3 +202,77 @@ if (!external) {
     await hostExited;
   }
 }
+
+// A REST scenario: schedule inputs by END, run continuously, and stop after the last step.
+{
+  const host = spawn(resolve(executable), [
+    '--monitor', sample, '--watch', 'M0', '--watch', 'M1', '--manual-input', 'M0', '--scan-ms', '20',
+  ], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
+  const hostExited = once(host, 'close');
+  const output = createInterface({ input: host.stdout });
+  try {
+    const origin = await Promise.race([(async () => {
+      for await (const line of output) {
+        const match = /^SCAN-monitor (http:\/\/127\.0\.0\.1:\d+)$/.exec(line);
+        if (match) return match[1];
+      }
+      throw new Error('gx3sim exited before startup');
+    })(), timeout('gx3sim scenario startup timed out')]);
+    const call = async (path, method = 'GET', data) => {
+      const response = await fetch(new URL(path, origin), {
+        method,
+        signal: AbortSignal.timeout(5_000),
+        ...(data && { headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(data) }),
+        ...(method !== 'GET' && !data && { headers: { Origin: origin } }),
+      });
+      return [response.status, await response.json()];
+    };
+    let run;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      [, run] = await call(runPath);
+      if (run.state === 'paused' || run.diagnostic) break;
+      await delay(100);
+    }
+    assert.equal(run.state, 'paused', run.diagnostic ?? 'GX3 did not load');
+    const scenarioPath = `${runPath}/scenario`;
+    const [rejected] = await call(scenarioPath, 'PUT', {
+      generation: run.generation, steps: [{ end: 3, inputs: [{ name: 'M1', value: true }] }],
+    });
+    assert.equal(rejected, 409, 'Only --manual-input devices can be scheduled');
+    const [loaded, plan] = await call(scenarioPath, 'PUT', {
+      generation: run.generation,
+      pause_after_last: true,
+      steps: [
+        { end: 3, inputs: [{ name: 'M0', value: true }] },
+        { time_ns: 150_000_000, inputs: [{ name: 'M0', value: false }] },
+      ],
+    });
+    assert.equal(loaded, 200, JSON.stringify(plan));
+    assert.deepEqual(plan.steps.map((step) => step.end), [3, 8]);
+    const [started, running] = await call(`${runPath}/commands`, 'POST', {
+      generation: run.generation, expected_cursor: run.cursor, op_id: randomUUID(), action: 'run', inputs: [],
+    });
+    assert.equal(started, 200, JSON.stringify(running));
+    let report;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      [, report] = await call(scenarioPath);
+      if (report.done) break;
+      await delay(50);
+    }
+    assert.equal(report.done, true, 'The scenario did not finish');
+    assert.deepEqual(report.steps.map((step) => [step.applied_end, step.applied_time_ns]),
+      [[3, 60_000_000], [8, 160_000_000]]);
+    [, run] = await call(runPath);
+    assert.equal(run.state, 'paused', 'pause_after_last stops the run');
+    assert.equal(run.cursor, 8);
+    assert.deepEqual(run.frame.points.map((point) => point.value), [false, false]);
+    assert.equal((await call('/api/v1/shutdown', 'POST'))[0], 204);
+    const [code, signal] = await Promise.race([hostExited, timeout('gx3sim scenario shutdown timed out')]);
+    assert.equal(code, 0, signal ?? 'gx3sim scenario host did not exit cleanly');
+    console.log('Scenario passed: steps applied at END 3 and 8, then the run paused.');
+  } finally {
+    output.close();
+    if (host.exitCode === null && host.signalCode === null) host.kill();
+    await hostExited;
+  }
+}
