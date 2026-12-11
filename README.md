@@ -175,6 +175,54 @@ GX3の保存STにある `D100Z2` のような直接デバイスのインデッ�
 
 JSONは `{"version":1, "incomplete":[…], "hidden_writes":[…], "resolved_comparisons":[…], "outputs":[…]}` です。各出力には `device`、`mode`（`out`・`self_hold`・`set_reset`・`timer`・`input`・`other`）、`writers`（プログラム・ブロック・ブロック内の回路の順番・命令・展開前の条件）、`start`・`hold`・`common`・`reset`、`expanded`、`latches`、`timers`、`inputs`、`unconfirmed_inputs`、`unconfirmed_reasons`、`previous_scan`、`blocking`、`unresolved` が入ります。式は `{"text": "X1 & !X2", "tree": {"and": [{"var": "X1"}, {"not": {"var": "X2"}}]}}` の形です。
 
+### 試験台本の下書きを作る
+
+人が承認した入力の分類に、決まった試験の型を当てはめて、試験台本の下書き（段階・操作・期待値・その根拠）を作ります。期待値は、型の意図と、上の「出力ごとの原因」の事実（`--cause-table` と同じ解析）から機械的に決めます。アプリは意味を推し量りません。意味は分類のファイルからだけ取り、型の意図と回路の事実が食い違うところは期待値にせず、問いにします。
+
+```powershell
+.\gx3sim.exe --scenario-draft 標準.gx3 --tree-from 圧縮.gx3 --classification classification.json --json scenario.json
+```
+
+標準出力に段階・問い・触れない入力の短い一覧を、`--json` を付けると全体を機械用のJSONに書きます。
+
+分類（`classification.json`、version 2）は次の形です。知らない項目・分類・役はエラーにします。
+
+```json
+{ "version": 2,
+  "inputs": {
+    "X10": {"category": "control_box", "role": "start", "circuit": "fanA", "normal": false},
+    "X11": {"category": "control_box", "role": "stop", "circuit": "fanA", "normal": true},
+    "X12": {"category": "control_box", "role": "central_select", "circuit": "fanA", "normal": false},
+    "B100": {"category": "remote", "role": "start", "circuit": "fanA", "normal": false},
+    "B101": {"category": "remote", "role": "stop", "circuit": "fanA", "normal": true},
+    "X1F": {"category": "control_box", "role": "reset", "normal": false},
+    "X20": {"category": "alarm_contact", "normal": false, "comment": "過熱"},
+    "X30": {"category": "breaker", "normal": true},
+    "X15": {"category": "answer", "circuit": "fanA"} },
+  "circuits": { "fanA": {"command": "Y20", "answer": "X15", "status": ["B200"]} },
+  "observe": ["B201", "B210"] }
+```
+
+- `inputs` は試験から書く入力です。`category` は `answer`（アンサー）・`control_box`（現場の操作箱）・`remote`（遠隔、リンクで受ける信号）・`alarm_contact`（警報接点）・`breaker`（遮断器）・`unit_status`（ユニットの状態）・`other` のどれかです。`role`（`control_box`・`remote`・`other` だけ）は `start`・`stop`・`central_select`・`reset`・`bypass`・`lamp_test`・`other` のどれかです。`normal` はふだんの値（NC・正常でON なら `true`）で、アンサー以外は必須です。アンサーは `circuit` が必須で、試験中は回路の指令に従います（故障の段階を除く）。`comment` は表示用です。
+- `circuits` は回路ごとの指令（`command`）・アンサー（`answer`）・状態のビット（`status`）です。`observe` は SCADA が見る出力（警報・状態のビット）です。
+- 番地は読めること、`inputs` は回路が書かないこと、指令・状態・監視出力は回路が書くことを確かめ、合わなければエラーにします。解析できない部分が書くかもしれない入力（`--cause-table` の未確認の入力）は、試験から書かず、段階も作らずに問いにします。
+
+型は次の 4 つで、この順に段階を並べます。
+
+1. 初期状態: 全入力をふだんの値にし、指令は OFF、監視出力は原因の式をふだんの値で評価した値を期待します。起動直後の保持はすべて OFF とします（シミュレータの初期値）。値が決まらないもの（比較・未確認の入力など）は期待せず、根拠に書きます。
+2. 運転回路（回路ごと）: 現場起動・現場停止。中央選択があれば、選択を入れる → 現場起動が無視される（事実で無視されるときだけ。入るなら問い）→ 遠隔起動・遠隔停止 → 選択を戻す。停止の入力が、`normal` から見て逆の向きで条件に現れれば問いにします。
+3. 警報接点（`alarm_contact`・`breaker`・`unit_status` ごと）: その入力が原因に入る監視出力を探し、なければ問い「どの監視出力にも効かない」にして触れない入力に入れます。運転許可に入る接点なら先に回路を起動し、異常にする → 警報が入り指令が切れる → 接点を戻す → 保持すれば残る（保持しなければ情報の問い）→ 保持中は起動できない → 保持の解除の条件にある `reset` 役の入力で復帰 → 消える → 再び起動・停止。解除の条件に `reset` 役の入力がなければ問いにし、その接点の段階は最後に回します（解除できない保持が後の段階を狂わせないため）。
+4. アンサー故障（アンサーのある回路ごと）: 起動時にアンサーOFF固着 → 復帰 → 停止時にアンサーON固着 → 復帰。
+
+台本（`scenario.json`）は `{"version":1, "stages":[…], "questions":[…], "uncovered":[…]}` です。
+
+- 段階は `id`（`s01`…）、`label`、`template`（`initial`・`run_circuit`・`alarm_contact`・`answer_fault`）、`actions`、`settle_ms`、`expect`（番地 → 期待値）、`basis`（使った事実）です。操作は `{"set": {"X20": true}}`（その値にして置く）、`{"pulse": {"X10": true}}`（ふだんでない値にし、次のスキャンで戻す）、`{"fault": {"action": "fan_stuck_off", "feedback": "X15"}}`（`fan_stuck_off`・`fan_stuck_on`・`fan_recover`）です。
+- `expect` には、型が意図する回路の指令・アンサー・状態のうち事実と合うものと、操作で変わる・操作した入力を読む監視出力の事実の値を入れます。`settle_ms` は期待する出力の原因の道にあるタイマの設定値の和の最大（タイマの単位はプロジェクトの設定、なければ 100 ms）に、余裕 100 ms（数スキャン分）を足したものです。
+- 問いは `kind`・`devices`・`text`・`facts` です。`kind` は `intent_mismatch`（型の意図と事実が違う）・`stop_polarity`・`stop_not_found`・`local_not_blocked`・`missing_role`・`no_effect`・`not_latched`（情報）・`no_reset`・`unconfirmed_input`・`unclassified_input`（分類にない入力は OFF のままとする）・`unsettled_output`（原因が決まらない出力は期待しない）・`timer_preset_unknown` です。
+- `uncovered` は、どの段階も触れない確認済みの入力と、その理由です。
+
+この下書きは提案です。期待値は型の意図と回路の事実から作るので、回路が間違っていても事実どおりの期待値になります。「そう動くべきか」は人と AI が確かめ、問いに答えてから台本を承認してください。
+
 ## Linuxで画面なしで動かす
 
 CIやコンテナで、外部アプリとの結合試験の相手として使う場合の手順です。画面とWebViewは使わず、REST APIとSLMPだけで操作します。Ubuntu 24.04 x64で確認しています。

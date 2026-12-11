@@ -257,6 +257,8 @@ rust/gx3sim/src/monitor/valve.rs
 rust/gx3sim/src/multi.rs
 rust/gx3sim/src/multi/auto.rs
 rust/gx3sim/src/project_input.rs
+rust/gx3sim/src/scenario_draft.rs
+rust/gx3sim/src/scenario_draft/tests.rs
 rust/gx3sim/src/slmp.rs
 rust/gx3sim/src/st_fb_transfer.rs
 rust/gx3sim/src/st_fb_transfer/api.rs
