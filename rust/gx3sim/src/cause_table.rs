@@ -26,7 +26,13 @@ const MAX_COMPARISON_NODES: usize = 200;
 pub(crate) enum Expr {
     Const(bool),
     Var(String),
-    Atom { text: String, reason: &'static str },
+    /// A device read before its only `OUT` in the same scan: the value is
+    /// the one written in the previous scan, so it is not expanded.
+    Prev(String),
+    Atom {
+        text: String,
+        reason: &'static str,
+    },
     Not(Box<Expr>),
     And(Vec<Expr>),
     Or(Vec<Expr>),
@@ -165,6 +171,7 @@ impl Expr {
             Expr::Const(true) => (3, "ON".to_owned()),
             Expr::Const(false) => (3, "OFF".to_owned()),
             Expr::Var(name) => (3, name.clone()),
+            Expr::Prev(name) => (3, format!("{name}[前回]")),
             Expr::Atom { text, .. } => (3, format!("[{text}]")),
             Expr::Not(inner) => (3, format!("!{}", inner.render_in(3))),
             Expr::And(items) => (
@@ -195,6 +202,7 @@ impl Expr {
         match self {
             Expr::Const(value) => json!({ "const": value }),
             Expr::Var(name) => json!({ "var": name }),
+            Expr::Prev(name) => json!({ "var": name, "previous_scan": true }),
             Expr::Atom { text, reason } => json!({ "atom": text, "reason": reason }),
             Expr::Not(inner) => json!({ "not": inner.tree() }),
             Expr::And(items) => json!({ "and": items.iter().map(Expr::tree).collect::<Vec<_>>() }),
@@ -284,8 +292,82 @@ fn device_name(ir: &TrialIr, operand: &str) -> Option<String> {
         }
         return area_name(area, start);
     }
-    let (area, start) = ir.label_device_aliases.get(operand)?;
+    let (area, start) = ir.label_device_aliases.get(label_id(operand))?;
     area_name(area, *start)
+}
+
+/// The bare label id of an `l{id=...}` operand, as the device aliases are
+/// keyed (the engine strips the same wrapper in `Arg::bind_label`).
+fn label_id(operand: &str) -> &str {
+    operand
+        .strip_prefix("l{id=")
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or(operand)
+}
+
+/// The device area an operand that is not a single device may write:
+/// `None` when it cannot be device memory (a constant or a label without a
+/// device assignment), `Some(None)` when any area is possible (indirect),
+/// otherwise the area of its base device (indexed or digit-specified).
+fn write_area(ir: &TrialIr, operand: &str) -> Option<Option<String>> {
+    let operand = operand.trim();
+    if let Some(name) = device_name(ir, operand) {
+        return Some(leaf_area(&name));
+    }
+    if operand.starts_with("c{") || operand.starts_with("tl{") {
+        return None;
+    }
+    if operand.starts_with('@') || operand.contains("s=FD") {
+        return Some(None);
+    }
+    if operand.starts_with("l{") || operand.starts_with("I{") {
+        // A label is label memory unless it is assigned to a device.
+        let id = label_id(operand);
+        let assigned = ir
+            .label_device_aliases
+            .keys()
+            .any(|key| key == id || key.starts_with(id) || id.contains(key.as_str()));
+        return assigned.then_some(None);
+    }
+    let known = |area: &str| -> Option<String> {
+        if area.is_empty() || matches!(area, "Z" | "LZ") {
+            return None;
+        }
+        let probe = format!("{area}0");
+        let device = device::parse(&probe).is_some_and(|found| found.area == area);
+        (device || timer_or_counter(&probe).is_some()).then(|| area.to_owned())
+    };
+    if operand.contains('{') {
+        for (at, _) in operand.match_indices("s=") {
+            let area: String = operand[at + 2..]
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .collect();
+            if let Some(area) = known(&area) {
+                return Some(Some(area));
+            }
+        }
+        return Some(None);
+    }
+    // Mnemonic forms: `K4M0`, `M0Z1`.
+    let upper = operand.to_ascii_uppercase();
+    let body = match upper.strip_prefix('K') {
+        Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => {
+            rest.trim_start_matches(|c: char| c.is_ascii_digit())
+        }
+        _ => upper.as_str(),
+    };
+    let area: String = body.chars().take_while(char::is_ascii_alphabetic).collect();
+    Some(known(&area))
+}
+
+/// The device area of a canonical device name (`D10.3` is in `D`).
+fn leaf_area(name: &str) -> Option<String> {
+    if let Some((area, _)) = timer_or_counter(name) {
+        return Some(area.to_owned());
+    }
+    let word = name.split_once('.').map_or(name, |(word, _)| word);
+    device::parse(word).map(|found| found.area.to_owned())
 }
 
 fn operand_text(ir: &TrialIr, operand: &str) -> String {
@@ -361,7 +443,7 @@ struct Writer {
     cell: String,
     /// Scan-order position of the instruction.
     seq: usize,
-    /// Source value of a plain `MOV` of a constant.
+    /// Value a plain `MOV` of a constant leaves in the destination word.
     constant: Option<i64>,
 }
 
@@ -388,10 +470,28 @@ impl Writer {
     }
 }
 
+/// Parts of the program whose writes are not indexed. A body that is not
+/// analysed at all may write any area.
+const HIDES_ANY_AREA: [&str; 6] = [
+    "st_sheets_not_analysed",
+    "fbd_not_analysed",
+    "sfc_not_analysed",
+    "plcopen_not_analysed",
+    "programs_not_run",
+    "stopped_rows",
+];
+
 #[derive(Default)]
 struct Index {
     writers: BTreeMap<String, Vec<Writer>>,
     incomplete: BTreeSet<&'static str>,
+    /// Flow instructions (jumps, subroutine calls and boundaries, loops)
+    /// that the straight-line analysis does not follow, in scan order:
+    /// `(kind, place, count)` (several in one rung are counted).
+    flow: Vec<(&'static str, String, usize)>,
+    /// Writes whose target is not a single device:
+    /// `(area or None for any, reason) -> (count, first place)`.
+    hidden: BTreeMap<(Option<String>, &'static str), (usize, String)>,
     timer_units: BTreeMap<&'static str, String>,
     seq: usize,
     /// Constant `MOV`s seen so far in this pass, in scan order.
@@ -404,6 +504,40 @@ struct Place {
     program: Option<String>,
     block: Option<String>,
     row: usize,
+}
+
+impl Place {
+    fn text(&self, instruction: &str) -> String {
+        format!(
+            "{}/{} 回路{} {instruction}",
+            self.program.as_deref().unwrap_or("?"),
+            self.block.as_deref().unwrap_or("?"),
+            self.row,
+        )
+    }
+}
+
+fn flow_kind(operation: &str) -> Option<&'static str> {
+    Some(match operation {
+        "CJ" | "SCJ" | "JMP" | "GOEND" => "jump",
+        "CALL" | "ECALL" | "XCALL" | "FCALL" | "EFCALL" => "subroutine_call",
+        "RET" | "SRET" | "IRET" | "FEND" => "subroutine_boundary",
+        "FOR" | "NEXT" | "BREAK" => "loop",
+        _ => return None,
+    })
+}
+
+/// The stored value of a constant written through an operand of this type,
+/// read back as `read` (the engine's `Code::normalize`). `None` for types
+/// whose comparison is not modelled here (bit, real, string).
+fn typed(code: &str, value: i64) -> Option<(u8, i64)> {
+    Some(match code {
+        "A16" | "A16u" => (16, value as u16 as i64),
+        "A16s" => (16, value as i16 as i64),
+        "A32" | "A32u" => (32, value as u32 as i64),
+        "A32s" => (32, value as i32 as i64),
+        _ => return None,
+    })
 }
 
 #[derive(Default)]
@@ -529,6 +663,41 @@ impl Index {
         self.writers.entry(name).or_default().push(writer);
     }
 
+    /// Record a write whose target is not one device.
+    fn hide(&mut self, ir: &TrialIr, step: &Instruction, operand: &str, place: &Place) {
+        if let Some(area) = write_area(ir, operand) {
+            let reason = match device_name(ir, operand) {
+                Some(_) => "write_target_unknown",
+                None => unresolved_reason(operand),
+            };
+            self.hide_area(area, reason, place.text(&instruction_name(step)));
+        }
+    }
+
+    fn hide_area(&mut self, area: Option<String>, reason: &'static str, place: String) {
+        self.hidden.entry((area, reason)).or_insert((0, place)).0 += 1;
+    }
+
+    /// Why a device with no indexed writer may still be written somewhere
+    /// the analysis does not see. Empty when it is a confirmed input.
+    fn unseen_writers(&self, name: &str) -> Vec<String> {
+        let mut reasons: Vec<String> = HIDES_ANY_AREA
+            .iter()
+            .filter(|kind| self.incomplete.contains(*kind))
+            .map(|kind| (*kind).to_owned())
+            .collect();
+        let area = leaf_area(name);
+        for (hidden_area, reason) in self.hidden.keys() {
+            if hidden_area.is_none() || *hidden_area == area {
+                reasons.push(format!(
+                    "{reason}:{}",
+                    hidden_area.as_deref().unwrap_or("*")
+                ));
+            }
+        }
+        reasons
+    }
+
     fn row(
         &mut self,
         ir: &TrialIr,
@@ -562,7 +731,12 @@ impl Index {
             match (step.ld_category.as_str(), step.operation.as_str()) {
                 _ if step.kind == "branch" => rail.branch(&step.operation),
                 ("ct", "A" | "B") if operands.len() == 1 => {
-                    let base = operand_expr(ir, &operands[0].operand);
+                    let base = match operand_expr(ir, &operands[0].operand) {
+                        Expr::Var(name) if prior.is_some_and(|p| previous_scan(p, &name, seq)) => {
+                            Expr::Prev(name)
+                        }
+                        other => other,
+                    };
                     let value = match step.condition.as_str() {
                         "p" | "f" => atom(
                             format!(
@@ -630,6 +804,8 @@ impl Index {
                     if let Some(name) = device_name(ir, &operands[0].operand) {
                         let condition = gated(rail.get(), master);
                         self.add(name, writer(WriteKind::Out, condition, None));
+                    } else {
+                        self.hide(ir, step, &operands[0].operand, place);
                     }
                 }
                 ("cl", "OUT" | "OUTH") if step.condition == "a" && operands.len() == 2 => {
@@ -637,6 +813,8 @@ impl Index {
                         let condition = gated(rail.get(), master);
                         let preset = operand_text(ir, &operands[1].operand);
                         self.add(name, writer(WriteKind::Coil, condition, Some(preset)));
+                    } else {
+                        self.hide(ir, step, &operands[0].operand, place);
                     }
                 }
                 ("cl", "SET" | "RST") if operands.len() == 1 => {
@@ -648,18 +826,47 @@ impl Index {
                         };
                         let condition = gated(rail.get(), master);
                         self.add(name, writer(kind, condition, None));
+                    } else {
+                        self.hide(ir, step, &operands[0].operand, place);
                     }
                 }
-                ("cl", "MC") => master.push(rail.get()),
+                ("cl", "MC") => {
+                    // The engine writes the rail state at MC to its bit.
+                    let condition = gated(rail.get(), master);
+                    if let Some(bit) = operands.get(1) {
+                        match device_name(ir, &bit.operand) {
+                            Some(name) => {
+                                self.add(name, writer(WriteKind::Out, condition.clone(), None))
+                            }
+                            None => self.hide(ir, step, &bit.operand, place),
+                        }
+                    }
+                    master.push(condition);
+                }
                 ("cl", "MCR") => master.clear(),
-                ("cl", "CALL" | "ECALL" | "XCALL" | "FCALL" | "RET" | "FEND" | "END" | "CJ") => {}
+                ("cl", "END") => {}
+                ("cl", operation) if flow_kind(operation).is_some() => {
+                    let kind = flow_kind(operation).unwrap_or("flow");
+                    let text = place.text(&instruction_name(step));
+                    match self.flow.last_mut() {
+                        Some((last, at, count)) if *last == kind && *at == text => *count += 1,
+                        _ => self.flow.push((kind, text, 1)),
+                    }
+                }
                 ("cl", _) => {
                     // Without a full operand-access table, the last operand of
                     // other output instructions is taken as the one written.
-                    if let Some(name) = operands
+                    let target = operands
                         .last()
-                        .and_then(|operand| device_name(ir, &operand.operand))
-                    {
+                        .and_then(|operand| device_name(ir, &operand.operand));
+                    if target.is_none() {
+                        // An instruction writes only within its operands (a
+                        // block transfer from its destination onwards).
+                        for operand in operands {
+                            self.hide(ir, step, &operand.operand, place);
+                        }
+                    }
+                    if let Some(name) = target {
                         let reason = if step.operation == "OUT" {
                             "pulse_output"
                         } else {
@@ -670,7 +877,10 @@ impl Index {
                             && step.condition == "a"
                             && operands.len() == 2)
                             .then(|| constant(&operands[0].operand))
-                            .flatten();
+                            .flatten()
+                            .and_then(|value| typed(&operands[1].type_code, value))
+                            .filter(|(width, _)| *width == 16)
+                            .map(|(_, value)| value);
                         if let Some(value) = constant {
                             self.words
                                 .entry(name.clone())
@@ -707,6 +917,12 @@ impl Index {
                     }
                 }
                 for operand in written {
+                    if device_name(ir, operand).is_none() {
+                        if let Some(area) = write_area(ir, operand) {
+                            let text = format!("{} {}", call.type_name, segment.formal);
+                            self.hide_area(area, unresolved_reason(operand), place.text(&text));
+                        }
+                    }
                     if let Some(name) = device_name(ir, operand) {
                         self.add(
                             name,
@@ -741,12 +957,22 @@ impl Index {
         step: &Instruction,
         seq: usize,
     ) -> Option<Expr> {
-        let (left, right) = (&step.operands[0].operand, &step.operands[1].operand);
-        let (word, limit, word_left) = match (constant(left), constant(right)) {
-            (None, Some(limit)) => (device_name(ir, left)?, limit, true),
-            (Some(limit), None) => (device_name(ir, right)?, limit, false),
-            _ => return None,
-        };
+        let (left, right) = (&step.operands[0], &step.operands[1]);
+        let (word, read_as, limit, word_left) =
+            match (constant(&left.operand), constant(&right.operand)) {
+                (None, Some(limit)) => (&left.operand, &left.type_code, (right, limit), true),
+                (Some(limit), None) => (&right.operand, &right.type_code, (left, limit), false),
+                _ => return None,
+            };
+        let word = device_name(ir, word)?;
+        // Compare as the engine does: both sides normalised to the operand
+        // types of the comparison. Only 16-bit integer views of the 16-bit
+        // `MOV` destination are modelled.
+        let (width, _) = typed(read_as, 0)?;
+        let (_, limit) = typed(&limit.0.type_code, limit.1)?;
+        if width != 16 {
+            return None;
+        }
         let writers = prior.get(&word)?;
         if writers.len() > MAX_WORD_WRITERS
             || writers
@@ -760,6 +986,7 @@ impl Index {
             return None;
         }
         let holds = |value: i64| {
+            let value = typed(read_as, value).map_or(value, |(_, value)| value);
             let (a, b) = if word_left {
                 (value, limit)
             } else {
@@ -790,6 +1017,18 @@ impl Index {
         }
         Some(or(terms)).filter(|expr| expr.size() <= MAX_COMPARISON_NODES)
     }
+}
+
+/// A contact of a device whose only writer is an `OUT` that executes later
+/// in the scan reads the value of the previous scan. Self-holds and latches
+/// are left alone: their own contact is a previous value by design.
+fn previous_scan(prior: &BTreeMap<String, Vec<Writer>>, name: &str, seq: usize) -> bool {
+    matches!(
+        prior.get(name).map(Vec::as_slice),
+        Some([writer]) if writer.kind == WriteKind::Out
+            && writer.seq > seq
+            && !writer.condition.mentions(name)
+    )
 }
 
 fn constant(operand: &str) -> Option<i64> {
@@ -869,6 +1108,12 @@ impl<'a> Analyzer<'a> {
         }
         let writers = self.writers(name);
         if writers.is_empty() {
+            // A bit of a word (`D10.3`) is also written by writes to the word.
+            if let Some((word, _)) = name.split_once('.') {
+                if !self.writers(word).is_empty() {
+                    return Role::Stop("word_written");
+                }
+            }
             return Role::Input;
         }
         if writers
@@ -1037,6 +1282,8 @@ impl<'a> Analyzer<'a> {
         latches: &mut Vec<String>,
     ) -> Value {
         let mut inputs = BTreeSet::new();
+        let mut unconfirmed = BTreeSet::new();
+        let mut previous: Vec<Value> = Vec::new();
         let mut blocking = BTreeSet::new();
         let mut unresolved: Vec<Value> = Vec::new();
         fn push_unresolved(text: String, reason: &str, list: &mut Vec<Value>) {
@@ -1058,9 +1305,22 @@ impl<'a> Analyzer<'a> {
                     });
                 }
                 match leaf {
+                    Expr::Prev(name) => {
+                        let item = json!({
+                            "device": name,
+                            "reason": "written_later_in_scan",
+                            "writers": self.writers(name).iter().map(Writer::location).collect::<Vec<_>>(),
+                        });
+                        if !previous.contains(&item) {
+                            previous.push(item);
+                        }
+                    }
                     Expr::Var(name) => match self.role(name) {
-                        Role::Input => {
+                        Role::Input if self.index.unseen_writers(name).is_empty() => {
                             inputs.insert(name.clone());
+                        }
+                        Role::Input => {
+                            unconfirmed.insert(name.clone());
                         }
                         Role::Timer => {
                             if !timers.contains(name) {
@@ -1116,6 +1376,8 @@ impl<'a> Analyzer<'a> {
             "double_coil": entry.double_coil,
             "expanded": expanded,
             "inputs": inputs,
+            "unconfirmed_inputs": unconfirmed,
+            "previous_scan": previous,
             "blocking": blocking,
             "unresolved": unresolved,
         })
@@ -1247,6 +1509,24 @@ pub(crate) fn report(ir: &TrialIr, outputs: &[String]) -> Result<Value, String> 
         }
         values.push(value);
     }
+    let mut incomplete: Vec<Value> = index
+        .incomplete
+        .iter()
+        .map(|kind| json!({ "kind": kind }))
+        .collect();
+    incomplete.extend(
+        index
+            .flow
+            .iter()
+            .map(|(kind, place, count)| json!({ "kind": kind, "place": place, "count": count })),
+    );
+    let hidden = index
+        .hidden
+        .iter()
+        .map(|((area, reason), (count, first))| {
+            json!({ "area": area, "reason": reason, "count": count, "first": first })
+        })
+        .collect::<Vec<_>>();
     let resolved = index
         .resolved
         .iter()
@@ -1254,7 +1534,8 @@ pub(crate) fn report(ir: &TrialIr, outputs: &[String]) -> Result<Value, String> 
         .collect::<Vec<_>>();
     Ok(json!({
         "version": 1,
-        "incomplete": index.incomplete,
+        "incomplete": incomplete,
+        "hidden_writes": hidden,
         "resolved_comparisons": resolved,
         "outputs": values,
     }))
@@ -1344,7 +1625,14 @@ fn print_entry(entry: &Value, indent: &str, out: &mut String) {
             }
         }
     }
-    for (label, key) in [("止める", "blocking"), ("入力", "inputs")] {
+    for (label, key) in [
+        ("止める", "blocking"),
+        ("入力", "inputs"),
+        (
+            "入力（未確認: 解析していない部分が書くかもしれない）",
+            "unconfirmed_inputs",
+        ),
+    ] {
         let list = names(&entry[key]);
         if !list.is_empty() {
             let _ = writeln!(out, "{indent}  {label}: {list}");
@@ -1356,6 +1644,28 @@ fn print_entry(entry: &Value, indent: &str, out: &mut String) {
             "{indent}  展開: {} = {}",
             item["device"].as_str().unwrap_or("?"),
             text_of(&item["condition"]).unwrap_or("?")
+        );
+    }
+    for item in entry["previous_scan"].as_array().into_iter().flatten() {
+        let places = item["writers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|writer| {
+                format!(
+                    "{}/{} 回路{} {}",
+                    writer["program"].as_str().unwrap_or("?"),
+                    writer["block"].as_str().unwrap_or("?"),
+                    writer["row"],
+                    writer["instruction"].as_str().unwrap_or("?"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "{indent}  前回スキャンの値: {}（読んだ後で書く: {places}）",
+            item["device"].as_str().unwrap_or("?"),
         );
     }
     for item in entry["unresolved"].as_array().into_iter().flatten() {
@@ -1382,9 +1692,32 @@ pub(crate) fn render_table(report: &Value) -> String {
         }
         out.push('\n');
     }
-    let incomplete = names(&report["incomplete"]);
+    let incomplete = report["incomplete"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            let kind = item["kind"].as_str().unwrap_or("?");
+            match item["place"].as_str() {
+                Some(place) if item["count"].as_u64().unwrap_or(1) > 1 => {
+                    format!("{kind}({place} ×{})", item["count"])
+                }
+                Some(place) => format!("{kind}({place})"),
+                None => kind.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>();
     if !incomplete.is_empty() {
-        out.push_str(&format!("解析していない部分: {incomplete}\n"));
+        out.push_str(&format!("解析していない部分: {}\n", incomplete.join(", ")));
+    }
+    for item in report["hidden_writes"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "書く先を 1 つに決められない書込み: {} の範囲 {} 件 ({}) 最初: {}\n",
+            item["area"].as_str().unwrap_or("全域"),
+            item["count"],
+            item["reason"].as_str().unwrap_or("?"),
+            item["first"].as_str().unwrap_or("?"),
+        ));
     }
     out
 }

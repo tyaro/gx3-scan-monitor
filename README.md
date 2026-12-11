@@ -163,15 +163,15 @@ GX3の保存STにある `D100Z2` のような直接デバイスのインデッ�
 
 - `OUT` の条件に自分の接点が入る自己保持は、`(入る | 自分 & 保持) & 共通の直列` の形に分けて `start`・`hold`・`common` に出し、解除の条件 `reset` は保持の条件の否定です。分けられない形なら元の式を `start` に出し、`self_hold_factored` を `false` にします。
 - `SET`/`RST` で書く出力は、`SET` の条件を `start`、`RST` の条件を `reset` に出します。
-- 中間のビットデバイス（`M`・`L`・内部の `B`・接点として読む `Y` など）は、書く回路が `OUT` 1 つで保持がなければ展開し、展開前の条件を `expanded` に残します。
+- 中間のビットデバイス（`M`・`L`・内部の `B`・接点として読む `Y` など）は、書く回路が `OUT` 1 つで保持がなければ展開し、展開前の条件を `expanded` に残します。ただし展開するのは、その `OUT` が読む回路より前（同じスキャンで先）に実行されるときだけです。読んだ後で書く場合は前回スキャンの値なので、`M0[前回]`（木では `{"var": "M0", "previous_scan": true}`）として葉に残し、`previous_scan` に書く回路と一緒に出します。`MC` の接点（`MC N0 M100` の `M100`）も、`MC` の時点の条件で書く `OUT` として扱います。
 - 自己保持や `SET`/`RST` で保持する中間デバイスは展開せず、「保持する中間信号」（`latches`）として、それ自身の入る・保持・解除の条件を別の項目に出します。
 - タイマ・カウンタの接点は葉として残し、コイルの条件と設定値（`K`、単位 ms）を `timers` に出します。
-- 誰も書かないデバイス（`X`、リンクで受信する `B`/`W` など）は `inputs` に、入る・保持の条件に否定で現れる信号は `blocking` に出します。
+- 書く回路が見つからないデバイス（`X`、リンクで受信する `B`/`W` など）は入力として出します。解析していない部分が書いていないと言える場合だけ `inputs`（確定）に、そうでなければ `unconfirmed_inputs`（未確認）に出します。ST・FBD・SFC・PLCopen の本体、止めた回路、実行しないプログラムが 1 つでもあれば、どの領域も書かれうるので、書く回路のないデバイスはすべて未確認です。書く先を 1 つに決められない書込み（間接指定・インデックス修飾・桁指定・ブロック転送など）は、その命令のオペランドの領域（`K4M0Z1` なら `M`、間接指定なら全域）だけを未確認にし、`hidden_writes` に件数と最初の場所を出します。ワードを書く命令があれば、そのワードのビット（`D10.3`）は入力にしません（`word_written`）。入る・保持の条件に否定で現れる信号は `blocking` に出します。
 - 比較命令は 1 つの原子 `[D10 > K0]` として残します。ただし、毎スキャン無条件の `MOV` の後に条件付きの定数 `MOV` が続くだけの選択用ワード（書く `MOV` が 4 つまで）は、比較をその `MOV` の条件に置き換え、`resolved_comparisons` に記録します。
 - 遡れないものは `unresolved` に理由付きで出します。理由は、立上り・立下り（`edge`）、比較（`comparison`）、間接指定・インデックス修飾（`indirect`・`indexed`）、FB の内部（`fb_internal`）、FB・関数の出力（`fb_output`）、`MOV` などの命令が書く（`written_by_instruction`）、パルス出力（`pulse_output`）、同じデバイスへの複数の `OUT`（`multiple_out`）、循環（`cycle`）などです。
-- ST・FBD・SFC で書くデバイスと、`CJ`・サブルーチン呼出しの条件は解析しません。解析しなかった部分は `incomplete` に出します。
+- ST・FBD・SFC で書くデバイスと、`CJ`・サブルーチン呼出しの条件は解析しません。解析しなかった部分は `incomplete` に出します。ジャンプ（`CJ`・`SCJ`・`JMP`・`GOEND`）、サブルーチンの呼出し（`CALL` など）と境界（`FEND`・`RET` など）、繰返し（`FOR`・`NEXT`・`BREAK`）は、1 つずつ種類と場所（`{"kind": "jump", "place": "MAIN/BLOCK 回路3 CJ"}`）を出します。これらは書く回路を隠さないので、入力の確定・未確認には影響しません。
 
-JSONは `{"version":1, "incomplete":[…], "resolved_comparisons":[…], "outputs":[…]}` です。各出力には `device`、`mode`（`out`・`self_hold`・`set_reset`・`timer`・`input`・`other`）、`writers`（プログラム・ブロック・ブロック内の回路の順番・命令・展開前の条件）、`start`・`hold`・`common`・`reset`、`expanded`、`latches`、`timers`、`inputs`、`blocking`、`unresolved` が入ります。式は `{"text": "X1 & !X2", "tree": {"and": [{"var": "X1"}, {"not": {"var": "X2"}}]}}` の形です。
+JSONは `{"version":1, "incomplete":[…], "hidden_writes":[…], "resolved_comparisons":[…], "outputs":[…]}` です。各出力には `device`、`mode`（`out`・`self_hold`・`set_reset`・`timer`・`input`・`other`）、`writers`（プログラム・ブロック・ブロック内の回路の順番・命令・展開前の条件）、`start`・`hold`・`common`・`reset`、`expanded`、`latches`、`timers`、`inputs`、`unconfirmed_inputs`、`previous_scan`、`blocking`、`unresolved` が入ります。式は `{"text": "X1 & !X2", "tree": {"and": [{"var": "X1"}, {"not": {"var": "X2"}}]}}` の形です。
 
 ## Linuxで画面なしで動かす
 

@@ -2,10 +2,14 @@ use super::*;
 use gx3sim_ir::{ModelBinding, Operand, Sheet};
 
 fn operand(text: &str) -> Operand {
-    let (operand, type_code) = match text.strip_prefix('K') {
-        Some(value) if value.bytes().all(|b| b.is_ascii_digit()) => {
+    let hex = text
+        .strip_prefix('H')
+        .and_then(|digits| i64::from_str_radix(digits, 16).ok());
+    let (operand, type_code) = match (text.strip_prefix('K'), hex) {
+        (Some(value), _) if value.bytes().all(|b| b.is_ascii_digit()) => {
             (format!("c{{s=K_1:v={value}:si=s}}"), "A16s")
         }
+        (_, Some(value)) => (format!("c{{s=H_1:v={value}:si=u}}"), "A16"),
         _ => (text.to_owned(), "Abl"),
     };
     Operand {
@@ -80,8 +84,18 @@ fn mnemonic(line: &str) -> Instruction {
         "MEP" => step("data", "ct", "ME", "ME", "", "p", &[]),
         "OUT" if args.len() == 2 => step("data", "cl", "OUT__16", "OUT", "", "a", &args),
         "OUT" => step("data", "cl", "c", "OUT", "", "a", &args),
-        "SET" | "RST" | "MOV" => step("data", "cl", name, name, "", "a", &args),
-        "MOVP" => step("data", "cl", name, "MOV", "", "p", &args),
+        "SET" | "RST" => step("data", "cl", name, name, "", "a", &args),
+        "MOV" | "MOVP" => {
+            let condition = if name == "MOVP" { "p" } else { "a" };
+            let mut item = step("data", "cl", name, "MOV", "", condition, &args);
+            for operand in &mut item.operands {
+                operand.type_code = "A16".into();
+            }
+            item
+        }
+        "MC" | "MCR" | "CJ" | "CALL" | "FEND" | "RET" => {
+            step("data", "cl", name, name, "", "a", &args)
+        }
         _ => panic!("unknown mnemonic {name}"),
     }
 }
@@ -173,8 +187,8 @@ fn cause_self_hold_splits_start_hold_and_stop() {
 
     // Two start paths sharing a series of hold conditions.
     let result = analyse(
-        "LDI X1, AND X2, AND M3, LD X4, AND M2, ORB, OR M0, AND X5, LD X6, ORI M2, ANB, AND M4, OUT M0;\
-         LD X10, OUT M3; LD X11, OUT M2; LD X12, OUT M4",
+        "LD X10, OUT M3; LD X11, OUT M2; LD X12, OUT M4;\
+         LDI X1, AND X2, AND M3, LD X4, AND M2, ORB, OR M0, AND X5, LD X6, ORI M2, ANB, AND M4, OUT M0",
         &["M0"],
     );
     let m0 = &result["outputs"][0];
@@ -265,7 +279,7 @@ fn cause_comparison_and_edge_stay_atoms() {
 #[test]
 fn cause_or_of_several_contacts() {
     let result = analyse(
-        "LD M10, OR X18, OR X19, OR X1E, OR X14, OUT Y2F; LD X1, OUT M10",
+        "LD X1, OUT M10; LD M10, OR X18, OR X19, OR X1E, OR X14, OUT Y2F",
         &["Y2F"],
     );
     let y = &result["outputs"][0];
@@ -315,4 +329,144 @@ fn cause_comparison_of_constant_moves_becomes_their_conditions() {
     assert_eq!(result["resolved_comparisons"][0]["comparison"], "K1 = D10");
     // A pulsed MOV keeps its value between scans: the comparison stays an atom.
     assert_eq!(text(&result["outputs"][1], "start"), "[D11 > K0]");
+}
+
+fn analyse_ir(ir: &TrialIr, outputs: &[&str]) -> Value {
+    let outputs: Vec<String> = outputs.iter().map(|name| (*name).to_owned()).collect();
+    report(ir, &outputs).unwrap()
+}
+
+#[test]
+fn cause_expands_only_when_the_writer_runs_before_the_reader() {
+    // Writer before reader: the same scan's value.
+    let result = analyse("LD X0, OUT M0; LD M0, OUT Y0", &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(text(y0, "start"), "X0");
+    assert_eq!(y0["expanded"][0]["device"], "M0");
+    assert!(y0["previous_scan"].as_array().unwrap().is_empty());
+
+    // Writer after reader: the previous scan's value stays a leaf.
+    let result = analyse("LD M0, OUT Y0; LD X0, OUT M0", &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(text(y0, "start"), "M0[前回]");
+    assert_eq!(
+        y0["start"]["tree"],
+        json!({ "var": "M0", "previous_scan": true })
+    );
+    assert!(y0["expanded"].as_array().unwrap().is_empty());
+    assert_eq!(y0["previous_scan"][0]["device"], "M0");
+    assert_eq!(y0["previous_scan"][0]["reason"], "written_later_in_scan");
+    assert_eq!(y0["previous_scan"][0]["writers"][0]["row"], 2);
+    assert!(y0["inputs"].as_array().unwrap().is_empty());
+    let table = render_table(&result);
+    assert!(table.contains("前回スキャンの値: M0"), "{table}");
+
+    // A self-hold keeps its own contact as before.
+    let result = analyse("LD X0, OR M0, ANI X1, OUT M0", &["M0"]);
+    assert_eq!(text(&result["outputs"][0], "start"), "X0");
+}
+
+#[test]
+fn cause_label_operand_resolves_through_its_device_alias() {
+    let mut ir = program("LD l{id=_lid/9/1}, OUT l{id=_lid/9/2}");
+    ir.label_device_aliases
+        .insert("_lid/9/1".into(), ("X".into(), 0x20));
+    ir.label_device_aliases
+        .insert("_lid/9/2".into(), ("Y".into(), 0x30));
+    let result = analyse_ir(&ir, &["Y30"]);
+    let y = &result["outputs"][0];
+    assert_eq!(y["mode"], "out");
+    assert_eq!(text(y, "start"), "X20");
+    assert_eq!(label_id("l{id=_lid/9/1}"), "_lid/9/1");
+    assert_eq!(label_id("_lid/9/1"), "_lid/9/1");
+}
+
+#[test]
+fn cause_constant_comparison_uses_the_operand_types() {
+    // HFFFF in a 16-bit word read as signed is -1, so `D10 < 0` holds.
+    let result = analyse(
+        "LD SM400, MOV K0 D10, AND X1, MOV HFFFF D10; LD< D10 K0, OUT Y0",
+        &["Y0"],
+    );
+    assert_eq!(text(&result["outputs"][0], "start"), "X1");
+}
+
+#[test]
+fn cause_master_control_writes_its_bit() {
+    let result = analyse(
+        "LD X0, MC N0 M100; LD X1, OUT Y0; MCR N0; LD M100, OUT Y1",
+        &["Y0", "Y1"],
+    );
+    assert_eq!(text(&result["outputs"][0], "start"), "X0 & X1");
+    let y1 = &result["outputs"][1];
+    assert_eq!(text(y1, "start"), "X0");
+    assert_eq!(y1["expanded"][0]["device"], "M100");
+    assert_eq!(y1["expanded"][0]["writer"]["instruction"], "MC");
+}
+
+#[test]
+fn cause_flow_instructions_are_reported_incomplete() {
+    let result = analyse(
+        "LD X0, CJ P10; LD X1, OUT Y0; LD X2, CALL P20, CALL P21; FEND; LD X3, OUT Y1; RET",
+        &["Y0"],
+    );
+    let incomplete = result["incomplete"].as_array().unwrap();
+    let kinds: Vec<_> = incomplete
+        .iter()
+        .map(|item| {
+            (
+                item["kind"].as_str().unwrap(),
+                item["place"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("jump", "MAIN/BLOCK 回路1 CJ"),
+            ("subroutine_call", "MAIN/BLOCK 回路3 CALL"),
+            ("subroutine_boundary", "MAIN/BLOCK 回路4 FEND"),
+            ("subroutine_boundary", "MAIN/BLOCK 回路6 RET"),
+        ]
+    );
+    let table = render_table(&result);
+    assert!(table.contains("jump(MAIN/BLOCK 回路1 CJ)"), "{table}");
+    assert!(
+        table.contains("subroutine_call(MAIN/BLOCK 回路3 CALL ×2)"),
+        "{table}"
+    );
+    assert_eq!(incomplete[1]["count"], 2);
+    // Flow alone hides no writer: the contacts stay confirmed inputs.
+    assert_eq!(result["outputs"][0]["inputs"], json!(["X1"]));
+}
+
+#[test]
+fn cause_inputs_are_unconfirmed_when_a_write_is_not_seen() {
+    // An indexed write to the M area may reach M5; X0 cannot be written there.
+    let result = analyse("LD X1, MOV K1 K4M0Z1; LD M5, AND X0, OUT Y0", &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(y0["inputs"], json!(["X0"]));
+    assert_eq!(y0["unconfirmed_inputs"], json!(["M5"]));
+    assert_eq!(result["hidden_writes"][0]["area"], "M");
+    let table = render_table(&result);
+    assert!(table.contains("入力（未確認"), "{table}");
+
+    // A body that is not analysed may write anything.
+    let mut ir = program("LD M5, AND X0, OUT Y0");
+    ir.rows[0].stop = None;
+    ir.rows.push(Row {
+        stop: Some("unsupported".into()),
+        ..program("LD X9, OUT M5").rows.remove(0)
+    });
+    let result = analyse_ir(&ir, &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert!(y0["inputs"].as_array().unwrap().is_empty());
+    assert_eq!(y0["unconfirmed_inputs"], json!(["M5", "X0"]));
+
+    // A bit of a word that is written is not an input.
+    let result = analyse("LD X1, MOV K1 D10; LD D10.3, OUT Y0", &["Y0"]);
+    assert_eq!(
+        result["outputs"][0]["unresolved"][0],
+        json!({ "text": "D10.3", "reason": "word_written" })
+    );
 }
