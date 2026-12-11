@@ -557,8 +557,140 @@ fn scenario_system_devices_are_listed_not_questioned() {
     assert_eq!(
         s["system_devices"],
         json!([
-            { "device": "SB66", "note": "シミュレータの値のまま" },
-            { "device": "SM51", "note": "シミュレータの値のまま" }
+            { "device": "SB66", "note": "シミュレータの値のまま。期待値の計算では値を決めない" },
+            { "device": "SM51", "note": "シミュレータの値のまま。期待値の計算では値を決めない" }
         ])
+    );
+}
+
+fn fan_c(extra_inputs: Value, observe: &[&str]) -> Value {
+    let mut inputs = json!({
+        "X10": {"category": "control_box", "role": "start", "circuit": "c", "normal": false},
+        "X11": {"category": "control_box", "role": "stop", "circuit": "c", "normal": true}
+    });
+    inputs
+        .as_object_mut()
+        .unwrap()
+        .extend(extra_inputs.as_object().unwrap().clone());
+    json!({
+        "version": 2,
+        "inputs": inputs,
+        "circuits": {"c": {"command": "Y20"}},
+        "observe": observe
+    })
+}
+
+fn expects_anywhere(s: &Value, device: &str) -> Vec<String> {
+    s["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|st| st["expect"].get(device).is_some())
+        .map(|st| st["label"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn scenario_unclassified_input_is_unknown_not_off() {
+    let s = small(
+        "LD X10, OR Y20, AND X11, OUT Y20; LDI X49, OUT B260",
+        fan_c(json!({}), &["B260"]),
+    );
+    assert!(
+        expects_anywhere(&s, "B260").is_empty(),
+        "{:#?}",
+        s["stages"]
+    );
+    let q = s["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["kind"] == "unclassified_input")
+        .unwrap_or_else(|| panic!("{:#?}", s["questions"]));
+    assert_eq!(q["devices"], json!(["X49"]));
+    assert!(
+        q["text"]
+            .as_str()
+            .unwrap()
+            .contains("値は決まらないものとして扱う"),
+        "{q}"
+    );
+}
+
+#[test]
+fn scenario_system_device_is_unknown_but_folded_constant_is_definite() {
+    let s = small(
+        "LD X10, OR Y20, AND X11, OUT Y20; LD SM403, OUT B260; LD SM400, OUT B261",
+        fan_c(json!({}), &["B260", "B261"]),
+    );
+    assert!(
+        expects_anywhere(&s, "B260").is_empty(),
+        "{:#?}",
+        s["stages"]
+    );
+    assert_eq!(s["stages"][0]["expect"]["B261"], true, "{}", s["stages"][0]);
+    assert_eq!(
+        s["system_devices"],
+        json!([{ "device": "SM403", "note": "シミュレータの値のまま。期待値の計算では値を決めない" }])
+    );
+}
+
+#[test]
+fn scenario_timer_with_register_preset_is_unknown_while_energized() {
+    let s = small(
+        "LD X10, OR Y20, AND X11, OUT Y20; LD SM400, MOV K300 D0; LD X20, OUT T1 D0; LD T1, OUT B210",
+        fan_c(
+            json!({ "X20": {"category": "alarm_contact", "normal": false} }),
+            &["B210"],
+        ),
+    );
+    assert_eq!(
+        s["stages"][0]["expect"]["B210"], false,
+        "{}",
+        s["stages"][0]
+    );
+    let on = stage(&s, "X20 を異常にする");
+    assert!(on["expect"].get("B210").is_none(), "{on}");
+    assert!(
+        kinds(&s).contains(&("timer_preset_unknown".into(), "T1".into())),
+        "{:?}",
+        kinds(&s)
+    );
+}
+
+#[test]
+fn scenario_directly_latched_alarm_gets_a_reset_stage() {
+    let program_text = "LD X10, OR Y20, AND X11, OUT Y20; LD X20, SET B210; LD X1F, RST B210";
+    let s = small(
+        program_text,
+        fan_c(
+            json!({
+                "X20": {"category": "alarm_contact", "normal": false},
+                "X1F": {"category": "control_box", "role": "reset", "normal": false}
+            }),
+            &["B210"],
+        ),
+    );
+    assert_eq!(stage(&s, "X20 を異常にする")["expect"]["B210"], true);
+    let back = stage(&s, "X20 を戻す");
+    assert_eq!(back["expect"]["B210"], true, "{back}");
+    let reset = stage(&s, "X20 の警報を復帰する（X1F）");
+    assert_eq!(reset["actions"], json!([{ "pulse": { "X1F": true } }]));
+    assert_eq!(reset["expect"]["B210"], false, "{reset}");
+
+    let missing = small(
+        program_text,
+        fan_c(
+            json!({
+                "X20": {"category": "alarm_contact", "normal": false},
+                "X1F": {"category": "control_box", "normal": false}
+            }),
+            &["B210"],
+        ),
+    );
+    assert!(
+        kinds(&missing).contains(&("no_reset".into(), "B210".into())),
+        "{:?}",
+        kinds(&missing)
     );
 }

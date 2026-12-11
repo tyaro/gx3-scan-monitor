@@ -23,7 +23,7 @@ const DEFAULT_UNIT_MS: f64 = 100.0;
 const MAX_WAIT_MS: u64 = 60_000;
 const MAX_ROUNDS: usize = 4;
 const MAX_ITERATIONS: usize = 64;
-const SYSTEM_NOTE: &str = "シミュレータの値のまま";
+const SYSTEM_NOTE: &str = "シミュレータの値のまま。期待値の計算では値を決めない";
 
 // ---------------------------------------------------------------- 分類
 
@@ -694,7 +694,9 @@ impl<'a> Draft<'a> {
             self.question(
                 "unclassified_input",
                 &[&name],
-                format!("{name} は分類にない入力なので、試験では OFF のままとする"),
+                format!(
+                    "{name} は分類にない入力なので、試験では動かさず、値は決まらないものとして扱う"
+                ),
                 vec![],
             );
         }
@@ -764,9 +766,9 @@ impl<'a> Draft<'a> {
                 None
             };
         }
-        if self.facts.inputs.contains(name) {
-            return Some(false);
-        }
+        // Unclassified inputs and system devices (other than the constants
+        // the cause table folds): the test does not fix them, so no
+        // expectation may depend on them.
         None
     }
 
@@ -830,7 +832,14 @@ impl<'a> Draft<'a> {
             "timer" if !timers_run => me,
             "timer" => {
                 let coil = k_and([slot(&entry.start, false), k_not(slot(&entry.reset, false))]);
-                if self.hold_timers || self.is_long(&entry.device) {
+                if matches!(self.timer_ms.get(&entry.device), Some(None)) {
+                    // Preset not a constant: while energized, finished or
+                    // not is unknown.
+                    match coil {
+                        Some(false) => Some(false),
+                        _ => None,
+                    }
+                } else if self.hold_timers || self.is_long(&entry.device) {
                     // Still running: done or not depends on the time spent.
                     match coil {
                         Some(false) => Some(false),
@@ -1647,7 +1656,12 @@ impl<'a> Draft<'a> {
         }
         let holding: Vec<String> = owners
             .iter()
-            .flat_map(|o| self.reach(o))
+            .flat_map(|o| {
+                // The owner itself may be the latch (LD X20, SET B210).
+                let mut found = self.reach(o);
+                found.insert(o.clone());
+                found
+            })
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter(|l| self.facts.entries.get(l).is_some_and(Entry::is_latch))
