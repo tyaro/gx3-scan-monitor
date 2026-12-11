@@ -1501,6 +1501,9 @@ struct Entry {
     double_coil: bool,
     expanded: Vec<String>,
     extra_unresolved: Vec<(String, &'static str)>,
+    /// Writes to overlapping devices whose order against this output's own
+    /// writers is not resolved.
+    overlaps: Vec<(String, String)>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -1520,21 +1523,34 @@ impl<'a> Analyzer<'a> {
             .unwrap_or_default()
     }
 
-    /// Whether a write to a different device also reaches `name`: a word write
-    /// onto a bit, a bit write inside a word, or a range write over it.
-    fn overlapping_writes(&self, name: &str) -> bool {
+    /// Writes to a different device that also reach `name`: a word write onto
+    /// a bit, a bit write inside a word, or a range write over it, as
+    /// `(device or area, place)`.
+    fn overlap_places(&self, name: &str) -> Vec<(String, String)> {
+        let mut found = Vec::new();
         if let Some((word, _)) = name.split_once('.') {
-            if !self.writers(word).is_empty() {
-                return true;
+            for writer in self.writers(word) {
+                found.push((word.to_owned(), writer.place()));
             }
         } else {
             let prefix = format!("{name}.");
-            let bits = self.index.writers.range(prefix.clone()..).next();
-            if bits.is_some_and(|(key, _)| key.starts_with(&prefix)) {
-                return true;
+            for (key, writers) in self.index.writers.range(prefix.clone()..) {
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                for writer in writers {
+                    found.push((key.clone(), writer.place()));
+                }
             }
         }
-        self.index.covering(name).is_some()
+        if let Some(extent) = self.index.covering(name) {
+            found.push((name.to_owned(), extent.place.clone()));
+        }
+        found
+    }
+
+    fn overlapping_writes(&self, name: &str) -> bool {
+        !self.overlap_places(name).is_empty()
     }
 
     fn role(&self, name: &str) -> Role<'a> {
@@ -1671,6 +1687,11 @@ impl<'a> Analyzer<'a> {
             double_coil: outs.len() > 1,
             expanded: Vec::new(),
             extra_unresolved,
+            overlaps: if is_timer(name) || is_counter(name) {
+                Vec::new()
+            } else {
+                self.overlap_places(name)
+            },
             writers: writers.clone(),
         };
         let any = |list: &[&Writer]| or(list.iter().map(|w| w.condition.clone()).collect());
@@ -1843,6 +1864,12 @@ impl<'a> Analyzer<'a> {
             "previous_scan": previous,
             "blocking": blocking,
             "unresolved": unresolved,
+            "settled": entry.overlaps.is_empty(),
+            "overlapping_writes": entry
+                .overlaps
+                .iter()
+                .map(|(device, place)| json!({ "device": device, "writer": place }))
+                .collect::<Vec<_>>(),
         })
     }
 
@@ -2148,6 +2175,14 @@ fn print_entry(entry: &Value, indent: &str, out: &mut String) {
             out,
             "{indent}  前回スキャンの値: {}（読んだ後で書く: {places}）",
             item["device"].as_str().unwrap_or("?"),
+        );
+    }
+    for item in entry["overlapping_writes"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "{indent}  重なる書込み: {}（{}）があるため、この条件だけでは決まらない",
+            item["device"].as_str().unwrap_or("?"),
+            item["writer"].as_str().unwrap_or("?"),
         );
     }
     for item in entry["unresolved"].as_array().into_iter().flatten() {

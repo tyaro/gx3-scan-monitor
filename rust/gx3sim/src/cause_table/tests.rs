@@ -657,3 +657,34 @@ fn cause_direct_out_and_overlapping_word_write_are_not_expanded() {
     let y0 = &analyse(source, &["Y0"])["outputs"][0];
     assert_eq!(y0["inputs"], json!([]));
 }
+
+#[test]
+fn cause_queried_output_with_overlapping_write_is_not_settled() {
+    // Control: only the bit write, so D10.3 is settled with start X1.
+    let result = analyse("LD X1, OUT D10.3; LD D10.3, OUT Y0", &["D10.3"]);
+    let bit = &result["outputs"][0];
+    assert_eq!(bit["settled"], true);
+    assert_eq!(bit["overlapping_writes"], json!([]));
+    assert_eq!(bit["start"]["text"].as_str().unwrap_or("X1"), "X1");
+
+    // A later word write may overwrite the bit: the exact-address writer
+    // stays visible but the entry is not settled.
+    let source = "LD X1, OUT D10.3; LD X2, MOV K0 D10; LD D10.3, OUT Y0";
+    let result = analyse(source, &["Y0", "D10.3", "D10"]);
+    assert_eq!(result["outputs"][0]["settled"], true);
+    let bit = &result["outputs"][1];
+    assert_eq!(bit["settled"], false);
+    assert_ne!(bit["start"], serde_json::Value::Null);
+    assert_eq!(bit["overlapping_writes"][0]["device"], "D10");
+    assert!(bit["overlapping_writes"][0]["writer"]
+        .as_str()
+        .unwrap()
+        .contains("MOV"));
+    let word = &result["outputs"][2];
+    assert_eq!(word["settled"], false);
+    assert_eq!(word["overlapping_writes"][0]["device"], "D10.3");
+
+    let table = render_table(&result);
+    assert!(table.contains("重なる書込み: D10（"));
+    assert!(table.contains("この条件だけでは決まらない"));
+}
