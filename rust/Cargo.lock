@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "gx3sim"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "flate2",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "gx3sim-ir"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "serde",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "gx3sim-reader"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "flate2",
