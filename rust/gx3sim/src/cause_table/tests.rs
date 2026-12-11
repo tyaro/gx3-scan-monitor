@@ -671,7 +671,11 @@ fn cause_queried_output_with_overlapping_write_is_not_settled() {
     // stays visible but the entry is not settled.
     let source = "LD X1, OUT D10.3; LD X2, MOV K0 D10; LD D10.3, OUT Y0";
     let result = analyse(source, &["Y0", "D10.3", "D10"]);
-    assert_eq!(result["outputs"][0]["settled"], true);
+    // Y0 reads D10.3, whose value the analysis cannot state.
+    let y0 = &result["outputs"][0];
+    assert_eq!(y0["settled"], false);
+    assert_eq!(y0["unsettled_reasons"], json!(["overlapping_writes"]));
+    assert_eq!(y0["unresolved"][0]["reason"], "overlapping_writes");
     let bit = &result["outputs"][1];
     assert_eq!(bit["settled"], false);
     assert_ne!(bit["start"], serde_json::Value::Null);
@@ -687,4 +691,21 @@ fn cause_queried_output_with_overlapping_write_is_not_settled() {
     let table = render_table(&result);
     assert!(table.contains("重なる書込み: D10（"));
     assert!(table.contains("この条件だけでは決まらない"));
+    assert!(table.contains("決まらない理由: overlapping_writes"));
+}
+
+#[test]
+fn cause_edge_and_comparison_only_output_is_settled() {
+    let result = analyse(
+        "LDP X1, AND= D0 K1, OUT Y0; LD X2, MEP, OUT Y1",
+        &["Y0", "Y1"],
+    );
+    for output in result["outputs"].as_array().unwrap() {
+        assert_eq!(output["settled"], true);
+        assert_eq!(output["unsettled_reasons"], json!([]));
+    }
+    assert!(!render_table(&result).contains("決まらない理由"));
+    // A written-by-instruction leaf is not settled.
+    let result = analyse("LD X1, MOV K0 D5; LD D5.0, OUT Y0", &["Y0"]);
+    assert_eq!(result["outputs"][0]["settled"], false);
 }

@@ -622,6 +622,22 @@ fn unresolved_reason(operand: &str) -> &'static str {
     }
 }
 
+/// Whether an `unresolved` leaf with this reason leaves the expression
+/// undetermined. Only atoms the expression states faithfully keep an entry
+/// settled: comparisons and edges. Everything else means the analysis cannot
+/// express the leaf's value, so a consumer must not treat it as known:
+/// `overlapping_writes`, `written_by_instruction`, `fb_output`,
+/// `multiple_out`, `word_written`, `bit_written`, `range_written`,
+/// `write_target_unknown`, `indexed`, `indirect`, `unresolved_operand`,
+/// `fb_internal`, `contact_instruction`, `no_condition`, `branch_underflow`,
+/// and the `cycle` / `depth` / `too_large` / `not_expanded` cut-offs.
+/// Unknown reasons block too, so a new reason is never settled by accident.
+/// Inputs (confirmed or not), edges of previous-scan leaves, timers and
+/// counters never reach `unresolved`, so they do not block.
+fn reason_blocks_settled(reason: &str) -> bool {
+    !matches!(reason, "comparison" | "edge")
+}
+
 fn operand_expr(ir: &TrialIr, operand: &str) -> Expr {
     match device_name(ir, operand) {
         Some(name) => var(name),
@@ -1846,6 +1862,17 @@ impl<'a> Analyzer<'a> {
                 }))
             })
             .collect::<Vec<_>>();
+        let mut unsettled_reasons: Vec<String> = Vec::new();
+        if !entry.overlaps.is_empty() {
+            unsettled_reasons.push("overlapping_writes".to_owned());
+        }
+        for item in &unresolved {
+            if let Some(reason) = item["reason"].as_str() {
+                if reason_blocks_settled(reason) && !unsettled_reasons.iter().any(|r| r == reason) {
+                    unsettled_reasons.push(reason.to_owned());
+                }
+            }
+        }
         json!({
             "device": entry.device,
             "mode": entry.mode,
@@ -1864,7 +1891,8 @@ impl<'a> Analyzer<'a> {
             "previous_scan": previous,
             "blocking": blocking,
             "unresolved": unresolved,
-            "settled": entry.overlaps.is_empty(),
+            "settled": unsettled_reasons.is_empty(),
+            "unsettled_reasons": unsettled_reasons,
             "overlapping_writes": entry
                 .overlaps
                 .iter()
@@ -2184,6 +2212,15 @@ fn print_entry(entry: &Value, indent: &str, out: &mut String) {
             item["device"].as_str().unwrap_or("?"),
             item["writer"].as_str().unwrap_or("?"),
         );
+    }
+    let unsettled = entry["unsettled_reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    if !unsettled.is_empty() {
+        let _ = writeln!(out, "{indent}  決まらない理由: {}", unsettled.join(", "));
     }
     for item in entry["unresolved"].as_array().into_iter().flatten() {
         let _ = writeln!(
