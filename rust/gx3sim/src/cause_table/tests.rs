@@ -1,0 +1,318 @@
+use super::*;
+use gx3sim_ir::{ModelBinding, Operand, Sheet};
+
+fn operand(text: &str) -> Operand {
+    let (operand, type_code) = match text.strip_prefix('K') {
+        Some(value) if value.bytes().all(|b| b.is_ascii_digit()) => {
+            (format!("c{{s=K_1:v={value}:si=s}}"), "A16s")
+        }
+        _ => (text.to_owned(), "Abl"),
+    };
+    Operand {
+        operand,
+        type_code: type_code.into(),
+    }
+}
+
+fn step(
+    kind: &str,
+    category: &str,
+    ld: &str,
+    operation: &str,
+    logic: &str,
+    condition: &str,
+    operands: &[&str],
+) -> Instruction {
+    Instruction {
+        kind: kind.into(),
+        operation: operation.into(),
+        cell: "0,0".into(),
+        ld_category: category.into(),
+        ld_operation: ld.into(),
+        logic_type: logic.into(),
+        condition: condition.into(),
+        operands: operands.iter().map(|text| operand(text)).collect(),
+        model: ModelBinding::Stop {
+            stop: "test".into(),
+        },
+    }
+}
+
+/// One mnemonic (`LD X0`, `ANI X1`, `OUT T1 K10`, `LD>= D0 K5`) as IR.
+fn mnemonic(line: &str) -> Instruction {
+    let mut words = line.split_whitespace();
+    let name = words.next().unwrap();
+    let args: Vec<&str> = words.collect();
+    let contact = |logic, ld, operation, condition| {
+        step("data", "ct", ld, operation, logic, condition, &args)
+    };
+    for (prefix, logic) in [("LD", "l"), ("AND", "a"), ("OR", "o")] {
+        if let Some(symbol) = name.strip_prefix(prefix) {
+            let compare = match symbol {
+                "=" => Some("EQ"),
+                "<>" => Some("NE"),
+                ">" => Some("GT"),
+                "<" => Some("LT"),
+                ">=" => Some("GE"),
+                "<=" => Some("LE"),
+                _ => None,
+            };
+            if let Some(operation) = compare {
+                let mut item = contact(logic, symbol, operation, "a");
+                for operand in &mut item.operands {
+                    operand.type_code = "A16s".into();
+                }
+                return item;
+            }
+            match symbol {
+                "" => return contact(logic, "a", "A", "a"),
+                "I" | "N" | "NI" => return contact(logic, "b", "B", "a"),
+                "P" => return contact(logic, "a", "A", "p"),
+                "F" => return contact(logic, "a", "A", "f"),
+                _ => {}
+            }
+        }
+    }
+    match name {
+        "ANI" => contact("a", "b", "B", "a"),
+        "ANB" | "ORB" | "MPS" | "MRD" | "MPP" => step("branch", "", "", name, "", "", &[]),
+        "INV" => step("data", "ct", "INV", "INV", "", "a", &[]),
+        "MEP" => step("data", "ct", "ME", "ME", "", "p", &[]),
+        "OUT" if args.len() == 2 => step("data", "cl", "OUT__16", "OUT", "", "a", &args),
+        "OUT" => step("data", "cl", "c", "OUT", "", "a", &args),
+        "SET" | "RST" | "MOV" => step("data", "cl", name, name, "", "a", &args),
+        "MOVP" => step("data", "cl", name, "MOV", "", "p", &args),
+        _ => panic!("unknown mnemonic {name}"),
+    }
+}
+
+/// Rungs separated by `;`, mnemonics by `,`.
+fn program(source: &str) -> TrialIr {
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");
+    let (_, mut ir) = gx3sim_reader::convert(&sample, &Options::default()).unwrap();
+    let template = ir.rows.remove(0);
+    let db = template.key.0.clone();
+    ir.rows = source
+        .split(';')
+        .enumerate()
+        .map(|(index, rung)| Row {
+            key: (db.clone(), format!("_guid/{index}")),
+            stop: None,
+            position: Some(index as f64),
+            mil_member: template.mil_member.clone(),
+            pointers: vec![],
+            instructions: rung
+                .split(',')
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(mnemonic)
+                .collect(),
+            call: None,
+        })
+        .collect();
+    ir.plan.sheets = vec![Sheet {
+        program_position: 1,
+        program_name: Some("MAIN".into()),
+        block_position: 0,
+        block_name: Some("BLOCK".into()),
+        key: ir.rows[0].key.clone(),
+        language: "LD".into(),
+    }];
+    ir
+}
+
+fn analyse(source: &str, outputs: &[&str]) -> Value {
+    let ir = program(source);
+    let outputs: Vec<String> = outputs.iter().map(|name| (*name).to_owned()).collect();
+    report(&ir, &outputs).unwrap()
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key]["text"].as_str().unwrap_or("-")
+}
+
+#[test]
+fn cause_series_and_parallel_blocks() {
+    let result = analyse(
+        "LD X0, AND X1, LD X2, AND X3, ORB, LD X4, OR X5, ANB, OUT Y0",
+        &["Y0"],
+    );
+    let y0 = &result["outputs"][0];
+    assert_eq!(y0["mode"], "out");
+    assert_eq!(text(y0, "start"), "(X0 & X1 | X2 & X3) & (X4 | X5)");
+    assert_eq!(y0["writers"][0]["program"], "MAIN");
+    assert_eq!(y0["writers"][0]["block"], "BLOCK");
+    assert_eq!(y0["writers"][0]["row"], 1);
+    assert_eq!(y0["writers"][0]["instruction"], "OUT");
+    assert_eq!(y0["inputs"], json!(["X0", "X1", "X2", "X3", "X4", "X5"]));
+}
+
+#[test]
+fn cause_branch_stack_reuses_the_saved_condition() {
+    let result = analyse(
+        "LD X0, MPS, AND X1, OUT Y0, MRD, AND X2, OUT Y1, MPP, ANI X3, OUT Y2",
+        &["Y0", "Y1", "Y2"],
+    );
+    assert_eq!(text(&result["outputs"][0], "start"), "X0 & X1");
+    assert_eq!(text(&result["outputs"][1], "start"), "X0 & X2");
+    assert_eq!(text(&result["outputs"][2], "start"), "X0 & !X3");
+    assert_eq!(result["outputs"][2]["blocking"], json!(["X3"]));
+}
+
+#[test]
+fn cause_self_hold_splits_start_hold_and_stop() {
+    let result = analyse("LD X0, OR M0, ANI X1, OUT M0", &["M0"]);
+    let m0 = &result["outputs"][0];
+    assert_eq!(m0["mode"], "self_hold");
+    assert_eq!(m0["self_hold"], true);
+    assert_eq!(m0["self_hold_factored"], true);
+    assert_eq!(text(m0, "start"), "X0");
+    assert_eq!(text(m0, "hold"), "!X1");
+    assert_eq!(text(m0, "reset"), "X1");
+    assert_eq!(m0["blocking"], json!(["X1"]));
+
+    // Two start paths sharing a series of hold conditions.
+    let result = analyse(
+        "LDI X1, AND X2, AND M3, LD X4, AND M2, ORB, OR M0, AND X5, LD X6, ORI M2, ANB, AND M4, OUT M0;\
+         LD X10, OUT M3; LD X11, OUT M2; LD X12, OUT M4",
+        &["M0"],
+    );
+    let m0 = &result["outputs"][0];
+    assert_eq!(text(m0, "start"), "!X1 & X2 & X10 | X4 & X11");
+    assert_eq!(text(m0, "common"), "X5 & (X6 | !X11) & X12");
+    assert_eq!(text(m0, "hold"), "X5 & (X6 | !X11) & X12");
+    assert_eq!(text(m0, "reset"), "!X5 | !X6 & X11 | !X12");
+}
+
+#[test]
+fn cause_set_reset_latch() {
+    let result = analyse("LD X0, SET M1; LD X1, RST M1", &["M1"]);
+    let m1 = &result["outputs"][0];
+    assert_eq!(m1["mode"], "set_reset");
+    assert_eq!(text(m1, "start"), "X0");
+    assert_eq!(text(m1, "reset"), "X1");
+    assert_eq!(m1["writers"].as_array().unwrap().len(), 2);
+    assert_eq!(m1["writers"][1]["instruction"], "RST");
+}
+
+#[test]
+fn cause_alarm_latch_is_listed_not_expanded() {
+    let result = analyse(
+        "LD X21, SET L1; LD X2D, OUT M90; LD M90, RST L1; LD L1, OUT B1B",
+        &["B1B"],
+    );
+    let b1b = &result["outputs"][0];
+    assert_eq!(text(b1b, "start"), "L1");
+    assert!(b1b["inputs"].as_array().unwrap().is_empty());
+    let latch = &b1b["latches"][0];
+    assert_eq!(latch["device"], "L1");
+    assert_eq!(text(latch, "start"), "X21");
+    assert_eq!(text(latch, "reset"), "X2D");
+    assert_eq!(latch["expanded"][0]["device"], "M90");
+}
+
+#[test]
+fn cause_self_hold_intermediate_is_a_latch() {
+    let result = analyse("LD X0, OR M0, ANI X1, OUT M0; LD M0, OUT Y0", &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(text(y0, "start"), "M0");
+    assert_eq!(y0["latches"][0]["device"], "M0");
+    assert_eq!(text(&y0["latches"][0], "hold"), "!X1");
+}
+
+#[test]
+fn cause_expands_single_intermediate() {
+    let result = analyse("LD X0, ANI X1, OUT M5; LD M5, AND SM400, OUT Y0", &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(text(y0, "start"), "X0 & !X1");
+    assert_eq!(y0["expanded"][0]["device"], "M5");
+    assert_eq!(y0["expanded"][0]["condition"]["text"], "X0 & !X1");
+    assert_eq!(y0["writers"][0]["condition"]["text"], "M5");
+    assert_eq!(y0["blocking"], json!(["X1"]));
+}
+
+#[test]
+fn cause_timer_contact_reports_coil_and_preset() {
+    let result = analyse("LD X0, ANI X1, OUT T41 K10; LD T41, OUT Y0", &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(text(y0, "start"), "T41");
+    let timer = &y0["timers"][0];
+    assert_eq!(timer["device"], "T41");
+    assert_eq!(timer["preset"], "K10");
+    assert_eq!(timer["kind"], "timer");
+    assert_eq!(text(timer, "start"), "X0 & !X1");
+}
+
+#[test]
+fn cause_comparison_and_edge_stay_atoms() {
+    let result = analyse(
+        "LD= D0 K1, AND X0, OUT Y0; LDP X1, OUT Y1; LD X2, MEP, OUT Y2; LD X3, INV, OUT Y3",
+        &["Y0", "Y1", "Y2", "Y3"],
+    );
+    let y0 = &result["outputs"][0];
+    assert_eq!(text(y0, "start"), "[D0 = K1] & X0");
+    assert_eq!(
+        y0["unresolved"],
+        json!([{ "text": "D0 = K1", "reason": "comparison" }])
+    );
+    let y1 = &result["outputs"][1];
+    assert_eq!(text(y1, "start"), "[↑X1]");
+    assert_eq!(y1["unresolved"][0]["reason"], "edge");
+    assert_eq!(text(&result["outputs"][2], "start"), "[MEP(X2)]");
+    assert_eq!(text(&result["outputs"][3], "start"), "!X3");
+}
+
+#[test]
+fn cause_or_of_several_contacts() {
+    let result = analyse(
+        "LD M10, OR X18, OR X19, OR X1E, OR X14, OUT Y2F; LD X1, OUT M10",
+        &["Y2F"],
+    );
+    let y = &result["outputs"][0];
+    assert_eq!(text(y, "start"), "X1 | X18 | X19 | X1E | X14");
+    assert_eq!(
+        y["writers"][0]["condition"]["text"],
+        "M10 | X18 | X19 | X1E | X14"
+    );
+}
+
+#[test]
+fn cause_word_writer_and_double_coil_are_unresolved() {
+    let result = analyse(
+        "LD X0, OUT M1; LD X1, OUT M1; LD M1, OUT Y0; LD X2, MOV K1 M2; LD M2, OUT Y1",
+        &["Y0", "Y1"],
+    );
+    assert_eq!(
+        result["outputs"][0]["unresolved"][0],
+        json!({ "text": "M1", "reason": "multiple_out" })
+    );
+    assert_eq!(
+        result["outputs"][1]["unresolved"][0],
+        json!({ "text": "M2", "reason": "written_by_instruction" })
+    );
+}
+
+#[test]
+fn cause_table_renders_for_people() {
+    let result = analyse("LD X0, OR M0, ANI X1, OUT M0", &["M0"]);
+    let table = render_table(&result);
+    assert!(table.contains("M0  自己保持"), "{table}");
+    assert!(table.contains("入る: X0"), "{table}");
+    assert!(table.contains("止める: X1"), "{table}");
+}
+
+#[test]
+fn cause_comparison_of_constant_moves_becomes_their_conditions() {
+    // The selection word is cleared every scan and set to 1 under a condition.
+    let result = analyse(
+        "LD SM400, MOV K0 D10, MPS, AND X1, ANI X2, MOV K1 D10, MPP, LD= K1 D10, OUT M20;\
+         LD M20, OUT Y0; LD> D11 K0, OUT Y1; LD X3, MOVP K1 D11",
+        &["Y0", "Y1"],
+    );
+    let y0 = &result["outputs"][0];
+    assert_eq!(text(y0, "start"), "X1 & !X2");
+    assert_eq!(y0["expanded"][0]["device"], "M20");
+    assert_eq!(result["resolved_comparisons"][0]["comparison"], "K1 = D10");
+    // A pulsed MOV keeps its value between scans: the comparison stays an atom.
+    assert_eq!(text(&result["outputs"][1], "start"), "[D11 > K0]");
+}

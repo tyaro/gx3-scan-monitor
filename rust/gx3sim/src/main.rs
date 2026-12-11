@@ -1,3 +1,4 @@
+mod cause_table;
 mod external_if;
 mod monitor;
 mod multi;
@@ -26,6 +27,7 @@ CC-Link IE Control自動復元: gx3sim --multi 局1.gx3 [局1の試走設定] �
 ライブラリ: gx3sim --library-instruction <MlibDB.db|SlibDB.db> <命令名>
 計装タグ割付照合: gx3sim --check-tag-fadb <標準GX3> <展開したTAGMAP.csv> [--scada-read]
 設備IF照合: gx3sim --check-external-if <標準GX3> <定義.json> [<圧縮GX3>]
+出力の原因の表: gx3sim --cause-table <標準GX3> [--tree-from <圧縮GX3>] [--json <出力.json>] <出力>...
 PLCopen XML予約名検査: gx3sim --check-plcopen-names <PLCopen XML>
 ST図面試作: gx3sim --generate-st-diagrams <ST本文> <試走XML> <LD出力オフセット> <FBD出力オフセット>
 PLCopen XML本文生成: gx3sim --write-plcopen-bodies <PLCopen XML> <標準GX3> <圧縮GX3> <出力GX3>
@@ -60,6 +62,10 @@ fn run() -> Result<(), String> {
     if args.peek().is_some_and(|arg| arg == "--check-external-if") {
         args.next();
         return external_if::run(&args.map(PathBuf::from).collect::<Vec<_>>());
+    }
+    if args.peek().is_some_and(|arg| arg == "--cause-table") {
+        args.next();
+        return cause_table::run(args);
     }
     if args.peek().is_some_and(|arg| arg == "--compare-plcopen") {
         args.next();

@@ -1,0 +1,1430 @@
+//! 出力ごとの原因の表。
+//!
+//! 指定したビット出力を書く回路を探し、実行器と同じ LD 命令列（接点・
+//! `MPS`/`MRD`/`MPP`・`ANB`/`ORB`・`INV`・出力）を値ではなく論理式で評価する。
+//! 中間のビットデバイスは書く回路が 1 つで保持がなければ展開し、自己保持や
+//! `SET`/`RST` で保持するもの（ラッチ）は展開せずに別の項目として出す。
+use gx3sim_ir::{Instruction, Row, TrialIr};
+use gx3sim_reader::{device, Options};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+const USAGE: &str =
+    "gx3sim --cause-table <標準GX3> [--tree-from <圧縮GX3>] [--json <出力.json>] <出力>...";
+const MAX_DEPTH: usize = 32;
+const MAX_NODES: usize = 4000;
+const MAX_LATCHES: usize = 64;
+/// A comparison is replaced only for a small selection word; lookup tables
+/// with many `MOV`s stay a single atom.
+const MAX_WORD_WRITERS: usize = 4;
+const MAX_COMPARISON_NODES: usize = 200;
+
+// ---------------------------------------------------------------- 論理式
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Expr {
+    Const(bool),
+    Var(String),
+    Atom { text: String, reason: &'static str },
+    Not(Box<Expr>),
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+}
+
+fn var(name: String) -> Expr {
+    match name.as_str() {
+        "SM400" => Expr::Const(true),
+        "SM401" => Expr::Const(false),
+        _ => Expr::Var(name),
+    }
+}
+
+fn atom(text: impl Into<String>, reason: &'static str) -> Expr {
+    Expr::Atom {
+        text: text.into(),
+        reason,
+    }
+}
+
+fn not(expr: Expr) -> Expr {
+    match expr {
+        Expr::Const(value) => Expr::Const(!value),
+        Expr::Not(inner) => *inner,
+        other => Expr::Not(Box::new(other)),
+    }
+}
+
+fn and(items: Vec<Expr>) -> Expr {
+    junction(true, items)
+}
+
+fn or(items: Vec<Expr>) -> Expr {
+    junction(false, items)
+}
+
+/// Flatten, drop identities, remove duplicates, detect `x & !x` / `x | !x`
+/// and apply absorption. This is deliberately not a full minimiser.
+fn junction(is_and: bool, items: Vec<Expr>) -> Expr {
+    let unit = is_and;
+    let mut out: Vec<Expr> = Vec::new();
+    for item in items {
+        let parts = match item {
+            Expr::And(parts) if is_and => parts,
+            Expr::Or(parts) if !is_and => parts,
+            other => vec![other],
+        };
+        for part in parts {
+            match part {
+                Expr::Const(value) if value == unit => {}
+                Expr::Const(_) => return Expr::Const(!unit),
+                part if !out.contains(&part) => out.push(part),
+                _ => {}
+            }
+        }
+    }
+    if out
+        .iter()
+        .any(|part| matches!(part, Expr::Not(inner) if out.contains(inner)))
+    {
+        return Expr::Const(!unit);
+    }
+    // `y & (y | z)` = `y`, `y | (y & z)` = `y`.
+    let absorbed = |x: &Expr, y: &Expr| -> bool {
+        let members = match (x, is_and) {
+            (Expr::Or(members), true) | (Expr::And(members), false) => members,
+            _ => return false,
+        };
+        match (y, is_and) {
+            (Expr::Or(inner), true) | (Expr::And(inner), false) => {
+                inner.iter().all(|part| members.contains(part))
+            }
+            _ => members.contains(y),
+        }
+    };
+    let mut keep = Vec::with_capacity(out.len());
+    for (i, x) in out.iter().enumerate() {
+        let dropped = out
+            .iter()
+            .enumerate()
+            .any(|(j, y)| j != i && absorbed(x, y) && !(absorbed(y, x) && j > i));
+        if !dropped {
+            keep.push(x.clone());
+        }
+    }
+    match keep.len() {
+        0 => Expr::Const(unit),
+        1 => keep.pop().unwrap(),
+        _ if is_and => Expr::And(keep),
+        _ => Expr::Or(keep),
+    }
+}
+
+impl Expr {
+    fn size(&self) -> usize {
+        match self {
+            Expr::Not(inner) => 1 + inner.size(),
+            Expr::And(items) | Expr::Or(items) => 1 + items.iter().map(Expr::size).sum::<usize>(),
+            _ => 1,
+        }
+    }
+
+    fn mentions(&self, name: &str) -> bool {
+        match self {
+            Expr::Var(var) => var == name,
+            Expr::Not(inner) => inner.mentions(name),
+            Expr::And(items) | Expr::Or(items) => items.iter().any(|item| item.mentions(name)),
+            _ => false,
+        }
+    }
+
+    /// Push negations down to the leaves (De Morgan).
+    fn nnf(&self, negate: bool) -> Expr {
+        match self {
+            Expr::Not(inner) => inner.nnf(!negate),
+            Expr::And(items) | Expr::Or(items) => {
+                let parts = items.iter().map(|item| item.nnf(negate)).collect();
+                if matches!(self, Expr::And(_)) != negate {
+                    and(parts)
+                } else {
+                    or(parts)
+                }
+            }
+            Expr::Const(value) => Expr::Const(*value != negate),
+            leaf if negate => not(leaf.clone()),
+            leaf => leaf.clone(),
+        }
+    }
+
+    fn render(&self) -> String {
+        self.render_in(0)
+    }
+
+    fn render_in(&self, parent: u8) -> String {
+        let (own, text) = match self {
+            Expr::Const(true) => (3, "ON".to_owned()),
+            Expr::Const(false) => (3, "OFF".to_owned()),
+            Expr::Var(name) => (3, name.clone()),
+            Expr::Atom { text, .. } => (3, format!("[{text}]")),
+            Expr::Not(inner) => (3, format!("!{}", inner.render_in(3))),
+            Expr::And(items) => (
+                2,
+                items
+                    .iter()
+                    .map(|item| item.render_in(2))
+                    .collect::<Vec<_>>()
+                    .join(" & "),
+            ),
+            Expr::Or(items) => (
+                1,
+                items
+                    .iter()
+                    .map(|item| item.render_in(1))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            ),
+        };
+        if own < parent {
+            format!("({text})")
+        } else {
+            text
+        }
+    }
+
+    fn tree(&self) -> Value {
+        match self {
+            Expr::Const(value) => json!({ "const": value }),
+            Expr::Var(name) => json!({ "var": name }),
+            Expr::Atom { text, reason } => json!({ "atom": text, "reason": reason }),
+            Expr::Not(inner) => json!({ "not": inner.tree() }),
+            Expr::And(items) => json!({ "and": items.iter().map(Expr::tree).collect::<Vec<_>>() }),
+            Expr::Or(items) => json!({ "or": items.iter().map(Expr::tree).collect::<Vec<_>>() }),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({ "text": self.render(), "tree": self.tree() })
+    }
+
+    /// Leaves with whether they appear negated (after `nnf`).
+    fn leaves<'a>(&'a self, negated: bool, out: &mut Vec<(&'a Expr, bool)>) {
+        match self {
+            Expr::Not(inner) => inner.leaves(!negated, out),
+            Expr::And(items) | Expr::Or(items) => {
+                items.iter().for_each(|item| item.leaves(negated, out))
+            }
+            Expr::Const(_) => {}
+            leaf => out.push((leaf, negated)),
+        }
+    }
+}
+
+fn opt_json(expr: &Option<Expr>) -> Value {
+    expr.as_ref().map_or(Value::Null, Expr::to_json)
+}
+
+// ---------------------------------------------------------------- 番地
+
+fn timer_or_counter(raw: &str) -> Option<(&'static str, u32)> {
+    for area in ["LST", "LT", "ST", "LC", "T", "C"] {
+        if let Some(digits) = raw.strip_prefix(area) {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Some((area, digits.parse().ok()?));
+            }
+        }
+    }
+    None
+}
+
+fn is_timer(name: &str) -> bool {
+    matches!(timer_or_counter(name), Some((area, _)) if area.ends_with('T'))
+}
+
+fn is_counter(name: &str) -> bool {
+    matches!(timer_or_counter(name), Some((area, _)) if area.ends_with('C'))
+}
+
+fn area_name(area: &str, start: u32) -> Option<String> {
+    if matches!(area, "LST" | "LT" | "ST" | "LC" | "T" | "C") {
+        return Some(format!("{area}{start}"));
+    }
+    let probe = format!("{area}0");
+    let parsed = device::parse(&probe)?;
+    (parsed.area == area).then(|| parsed.name_at(start))
+}
+
+/// Canonical device name of a direct operand, or `None` when the operand is
+/// indexed, indirect, a constant or an unresolved label.
+fn device_name(ir: &TrialIr, operand: &str) -> Option<String> {
+    let operand = operand.trim();
+    let upper = operand.to_ascii_uppercase();
+    if let Some(found) = device::parse(&upper) {
+        return Some(found.name());
+    }
+    if let Some((area, number)) = timer_or_counter(&upper) {
+        return Some(format!("{area}{number}"));
+    }
+    if let Some((word, bit)) = upper.split_once('.') {
+        let found = device::parse(word)?;
+        if !found.bit && bit.len() == 1 && bit.as_bytes()[0].is_ascii_hexdigit() {
+            return Some(format!("{}.{bit}", found.name()));
+        }
+        return None;
+    }
+    if let Some(body) = operand
+        .strip_prefix("d{s=")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        let mut fields = body.split(':');
+        let area = fields.next()?;
+        let start = fields.next()?.strip_prefix("a=")?.parse().ok()?;
+        let view = fields.next()?;
+        if fields.next().is_some() || !view.starts_with("vt=") {
+            return None;
+        }
+        return area_name(area, start);
+    }
+    let (area, start) = ir.label_device_aliases.get(operand)?;
+    area_name(area, *start)
+}
+
+fn operand_text(ir: &TrialIr, operand: &str) -> String {
+    if let Some(name) = device_name(ir, operand) {
+        return name;
+    }
+    if let Some(body) = operand
+        .strip_prefix("c{s=")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        let mut fields = body.split(':');
+        let kind = fields.next().unwrap_or_default();
+        let value = fields.find_map(|field| field.strip_prefix("v="));
+        if let Some(value) = value {
+            if kind.starts_with('K') {
+                return format!("K{value}");
+            }
+            if kind.starts_with('H') {
+                return value
+                    .parse::<i64>()
+                    .map(|number| format!("H{number:X}"))
+                    .unwrap_or_else(|_| format!("H{value}"));
+            }
+            if kind.starts_with('E') {
+                return format!("E{value}");
+            }
+        }
+    }
+    operand.to_owned()
+}
+
+fn unresolved_reason(operand: &str) -> &'static str {
+    if operand.starts_with("tl{") {
+        "fb_internal"
+    } else if operand.contains(":m=") || operand.contains("Z") && !operand.contains('{') {
+        "indexed"
+    } else if operand.starts_with('@') || operand.contains("s=FD") {
+        "indirect"
+    } else {
+        "unresolved_operand"
+    }
+}
+
+fn operand_expr(ir: &TrialIr, operand: &str) -> Expr {
+    match device_name(ir, operand) {
+        Some(name) => var(name),
+        None => atom(operand_text(ir, operand), unresolved_reason(operand)),
+    }
+}
+
+// ---------------------------------------------------------------- 書く回路の索引
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WriteKind {
+    Out,
+    Set,
+    Rst,
+    /// Timer or counter coil with a preset.
+    Coil,
+    /// Any other instruction (function output, transfer, pulse, FB output).
+    Other(&'static str),
+}
+
+#[derive(Clone, Debug)]
+struct Writer {
+    kind: WriteKind,
+    instruction: String,
+    condition: Expr,
+    preset: Option<String>,
+    program: Option<String>,
+    block: Option<String>,
+    row: usize,
+    cell: String,
+    /// Scan-order position of the instruction.
+    seq: usize,
+    /// Source value of a plain `MOV` of a constant.
+    constant: Option<i64>,
+}
+
+impl Writer {
+    fn location(&self) -> Value {
+        json!({
+            "program": self.program,
+            "block": self.block,
+            "row": self.row,
+            "cell": self.cell,
+            "instruction": self.instruction,
+            "condition": self.condition.to_json(),
+        })
+    }
+
+    fn place(&self) -> String {
+        format!(
+            "{}/{} 回路{} {}",
+            self.program.as_deref().unwrap_or("?"),
+            self.block.as_deref().unwrap_or("?"),
+            self.row,
+            self.instruction
+        )
+    }
+}
+
+#[derive(Default)]
+struct Index {
+    writers: BTreeMap<String, Vec<Writer>>,
+    incomplete: BTreeSet<&'static str>,
+    timer_units: BTreeMap<&'static str, String>,
+    seq: usize,
+    /// Constant `MOV`s seen so far in this pass, in scan order.
+    words: BTreeMap<String, Vec<(Expr, i64)>>,
+    /// Comparisons replaced by the conditions of the constant `MOV`s.
+    resolved: Vec<(String, Expr)>,
+}
+
+struct Place {
+    program: Option<String>,
+    block: Option<String>,
+    row: usize,
+}
+
+#[derive(Default)]
+struct Rail {
+    power: Option<Expr>,
+    blocks: Vec<Expr>,
+    memory: Vec<Expr>,
+}
+
+impl Rail {
+    fn get(&self) -> Expr {
+        self.power
+            .clone()
+            .unwrap_or_else(|| atom("条件なし", "no_condition"))
+    }
+
+    fn combine(&mut self, logic: &str, value: Expr) {
+        self.power = Some(match logic {
+            "a" => and(vec![self.get(), value]),
+            "o" => or(vec![self.get(), value]),
+            _ => {
+                if let Some(previous) = self.power.take() {
+                    self.blocks.push(previous);
+                }
+                value
+            }
+        });
+    }
+
+    fn branch(&mut self, operation: &str) {
+        match operation {
+            "MPS" => self.memory.push(self.get()),
+            "MRD" => self.power = Some(self.memory.last().cloned().unwrap_or_else(|| self.get())),
+            "MPP" => self.power = Some(self.memory.pop().unwrap_or_else(|| self.get())),
+            "ANB" | "ORB" => {
+                let block = self
+                    .blocks
+                    .pop()
+                    .unwrap_or_else(|| atom("分岐の不足", "branch_underflow"));
+                let current = self.get();
+                self.power = Some(if operation == "ANB" {
+                    and(vec![block, current])
+                } else {
+                    or(vec![block, current])
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Index {
+    /// Two passes: the first finds every writer, the second may then replace
+    /// a comparison of a word that only constant `MOV`s write.
+    fn build(ir: &TrialIr) -> Self {
+        let first = Self::scan(ir, None);
+        Self::scan(ir, Some(&first.writers))
+    }
+
+    fn scan(ir: &TrialIr, prior: Option<&BTreeMap<String, Vec<Writer>>>) -> Self {
+        let mut index = Self::default();
+        if let Some(limits) = &ir.timer_limits {
+            index
+                .timer_units
+                .insert("low_speed", limits.low_speed_ms.clone());
+            index
+                .timer_units
+                .insert("high_speed", limits.high_speed_ms.clone());
+            index.timer_units.insert("long", limits.long_ms.clone());
+        }
+        if ir.st.as_ref().is_some_and(|sheets| !sheets.is_empty()) {
+            index.incomplete.insert("st_sheets_not_analysed");
+        }
+        if ir.fbd.is_some() {
+            index.incomplete.insert("fbd_not_analysed");
+        }
+        if ir.sfc.is_some() {
+            index.incomplete.insert("sfc_not_analysed");
+        }
+        if ir.plcopen.as_ref().is_some_and(|sheets| !sheets.is_empty()) {
+            index.incomplete.insert("plcopen_not_analysed");
+        }
+        if !ir.plan.not_run.is_empty() || !ir.plan.skipped_programs.is_empty() {
+            index.incomplete.insert("programs_not_run");
+        }
+        let sheets = ir
+            .plan
+            .sheets
+            .iter()
+            .map(|sheet| (&sheet.key, sheet))
+            .collect::<BTreeMap<_, _>>();
+        let mut owners: BTreeMap<&str, (Option<String>, Option<String>)> = BTreeMap::new();
+        let mut ordinals: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut master: Vec<Expr> = Vec::new();
+        let mut current_db: Option<&str> = None;
+        for row in &ir.rows {
+            let db = row.key.0.as_str();
+            if current_db != Some(db) {
+                master.clear();
+                current_db = Some(db);
+            }
+            if let Some(sheet) = sheets.get(&row.key) {
+                owners.insert(db, (sheet.program_name.clone(), sheet.block_name.clone()));
+            }
+            let ordinal = ordinals.entry(db).or_default();
+            *ordinal += 1;
+            let (program, block) = owners.get(db).cloned().unwrap_or_default();
+            let place = Place {
+                program,
+                block,
+                row: *ordinal,
+            };
+            if row.stop.is_some() {
+                index.incomplete.insert("stopped_rows");
+                continue;
+            }
+            index.row(ir, row, &place, &mut master, prior);
+        }
+        index
+    }
+
+    fn add(&mut self, name: String, writer: Writer) {
+        self.writers.entry(name).or_default().push(writer);
+    }
+
+    fn row(
+        &mut self,
+        ir: &TrialIr,
+        row: &Row,
+        place: &Place,
+        master: &mut Vec<Expr>,
+        prior: Option<&BTreeMap<String, Vec<Writer>>>,
+    ) {
+        let mut rail = Rail::default();
+        let gated = |condition: Expr, master: &Vec<Expr>| {
+            let mut parts = master.clone();
+            parts.push(condition);
+            and(parts)
+        };
+        for step in &row.instructions {
+            self.seq += 1;
+            let seq = self.seq;
+            let operands = &step.operands;
+            let writer = |kind, condition, preset| Writer {
+                seq,
+                constant: None,
+                kind,
+                instruction: instruction_name(step),
+                condition,
+                preset,
+                program: place.program.clone(),
+                block: place.block.clone(),
+                row: place.row,
+                cell: step.cell.clone(),
+            };
+            match (step.ld_category.as_str(), step.operation.as_str()) {
+                _ if step.kind == "branch" => rail.branch(&step.operation),
+                ("ct", "A" | "B") if operands.len() == 1 => {
+                    let base = operand_expr(ir, &operands[0].operand);
+                    let value = match step.condition.as_str() {
+                        "p" | "f" => atom(
+                            format!(
+                                "{}{}",
+                                if step.condition == "p" { "↑" } else { "↓" },
+                                base.render()
+                            ),
+                            "edge",
+                        ),
+                        _ => base,
+                    };
+                    let value = if step.operation == "B" {
+                        not(value)
+                    } else {
+                        value
+                    };
+                    rail.combine(&step.logic_type, value);
+                }
+                ("ct", "INV") => rail.power = Some(not(rail.get())),
+                ("ct", "ME" | "EG") => {
+                    let name = match (step.operation.as_str(), step.condition.as_str()) {
+                        ("ME", "p") => "MEP",
+                        ("ME", _) => "MEF",
+                        (_, "p") => "EGP",
+                        _ => "EGF",
+                    };
+                    rail.power = Some(atom(format!("{name}({})", rail.get().render()), "edge"));
+                }
+                ("ct", operation) if !step.logic_type.is_empty() => {
+                    let texts: Vec<_> = operands
+                        .iter()
+                        .map(|operand| operand_text(ir, &operand.operand))
+                        .collect();
+                    let comparison = matches!(operation, "EQ" | "NE" | "GT" | "LT" | "GE" | "LE");
+                    let text = if comparison && texts.len() >= 2 {
+                        format!(
+                            "{} {} {}",
+                            texts[0],
+                            step.ld_operation,
+                            texts[1..].join(" ")
+                        )
+                    } else {
+                        format!("{} {}", step.ld_operation, texts.join(" "))
+                    };
+                    let reason = if comparison {
+                        "comparison"
+                    } else {
+                        "contact_instruction"
+                    };
+                    let value = prior
+                        .filter(|_| comparison && operands.len() == 2)
+                        .and_then(|prior| self.compare(ir, prior, step, seq))
+                        .map(|resolved| {
+                            if !self.resolved.iter().any(|(seen, _)| *seen == text) {
+                                self.resolved.push((text.clone(), resolved.clone()));
+                            }
+                            resolved
+                        })
+                        .unwrap_or_else(|| atom(text, reason));
+                    rail.combine(&step.logic_type, value);
+                }
+                ("cl", "OUT")
+                    if step.condition == "a" && operands.len() == 1 && step.ld_operation == "c" =>
+                {
+                    if let Some(name) = device_name(ir, &operands[0].operand) {
+                        let condition = gated(rail.get(), master);
+                        self.add(name, writer(WriteKind::Out, condition, None));
+                    }
+                }
+                ("cl", "OUT" | "OUTH") if step.condition == "a" && operands.len() == 2 => {
+                    if let Some(name) = device_name(ir, &operands[0].operand) {
+                        let condition = gated(rail.get(), master);
+                        let preset = operand_text(ir, &operands[1].operand);
+                        self.add(name, writer(WriteKind::Coil, condition, Some(preset)));
+                    }
+                }
+                ("cl", "SET" | "RST") if operands.len() == 1 => {
+                    if let Some(name) = device_name(ir, &operands[0].operand) {
+                        let kind = if step.operation == "SET" {
+                            WriteKind::Set
+                        } else {
+                            WriteKind::Rst
+                        };
+                        let condition = gated(rail.get(), master);
+                        self.add(name, writer(kind, condition, None));
+                    }
+                }
+                ("cl", "MC") => master.push(rail.get()),
+                ("cl", "MCR") => master.clear(),
+                ("cl", "CALL" | "ECALL" | "XCALL" | "FCALL" | "RET" | "FEND" | "END" | "CJ") => {}
+                ("cl", _) => {
+                    // Without a full operand-access table, the last operand of
+                    // other output instructions is taken as the one written.
+                    if let Some(name) = operands
+                        .last()
+                        .and_then(|operand| device_name(ir, &operand.operand))
+                    {
+                        let reason = if step.operation == "OUT" {
+                            "pulse_output"
+                        } else {
+                            "written_by_instruction"
+                        };
+                        let condition = gated(rail.get(), master);
+                        let constant = (step.operation == "MOV"
+                            && step.condition == "a"
+                            && operands.len() == 2)
+                            .then(|| constant(&operands[0].operand))
+                            .flatten();
+                        if let Some(value) = constant {
+                            self.words
+                                .entry(name.clone())
+                                .or_default()
+                                .push((condition.clone(), value));
+                        }
+                        let mut written = writer(WriteKind::Other(reason), condition, None);
+                        written.constant = constant;
+                        self.add(name, written);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(call) = &row.call {
+            let condition = gated(rail.get(), master);
+            for segment in &call.segments {
+                let mut written = Vec::new();
+                if segment.kind == "output_value" {
+                    written.push(segment.actual.as_str());
+                }
+                if segment.kind == "output_grid" {
+                    for step in segment.grid.iter().flatten() {
+                        if matches!(step.operation.as_str(), "OUT" | "SET" | "RST") {
+                            written.extend(step.operands.first().map(|o| o.operand.as_str()));
+                        }
+                    }
+                    for entry in &segment.instructions {
+                        if let gx3sim_ir::fbd::MilEntry::Instruction(step) = entry {
+                            if matches!(step.operation.as_str(), "OUT" | "SET" | "RST") {
+                                written.extend(step.operands.first().map(String::as_str));
+                            }
+                        }
+                    }
+                }
+                for operand in written {
+                    if let Some(name) = device_name(ir, operand) {
+                        self.add(
+                            name,
+                            Writer {
+                                kind: WriteKind::Other("fb_output"),
+                                instruction: format!("{} {}", call.type_name, segment.formal),
+                                condition: condition.clone(),
+                                preset: None,
+                                program: place.program.clone(),
+                                block: place.block.clone(),
+                                row: place.row,
+                                cell: String::new(),
+                                seq: self.seq,
+                                constant: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Index {
+    /// `D == K` where every writer of `D` is an earlier constant `MOV` and the
+    /// first of them is unconditional: the comparison holds exactly when the
+    /// last `MOV` that fires wrote a matching value.
+    fn compare(
+        &self,
+        ir: &TrialIr,
+        prior: &BTreeMap<String, Vec<Writer>>,
+        step: &Instruction,
+        seq: usize,
+    ) -> Option<Expr> {
+        let (left, right) = (&step.operands[0].operand, &step.operands[1].operand);
+        let (word, limit, word_left) = match (constant(left), constant(right)) {
+            (None, Some(limit)) => (device_name(ir, left)?, limit, true),
+            (Some(limit), None) => (device_name(ir, right)?, limit, false),
+            _ => return None,
+        };
+        let writers = prior.get(&word)?;
+        if writers.len() > MAX_WORD_WRITERS
+            || writers
+                .iter()
+                .any(|writer| writer.constant.is_none() || writer.seq >= seq)
+        {
+            return None;
+        }
+        let history = self.words.get(&word)?;
+        if history.len() != writers.len() || history.first()?.0 != Expr::Const(true) {
+            return None;
+        }
+        let holds = |value: i64| {
+            let (a, b) = if word_left {
+                (value, limit)
+            } else {
+                (limit, value)
+            };
+            match step.operation.as_str() {
+                "EQ" => a == b,
+                "NE" => a != b,
+                "GT" => a > b,
+                "LT" => a < b,
+                "GE" => a >= b,
+                "LE" => a <= b,
+                _ => false,
+            }
+        };
+        let mut terms = Vec::new();
+        for (index, (condition, value)) in history.iter().enumerate() {
+            if !holds(*value) {
+                continue;
+            }
+            let mut parts = vec![condition.clone()];
+            parts.extend(
+                history[index + 1..]
+                    .iter()
+                    .map(|(later, _)| not(later.clone())),
+            );
+            terms.push(and(parts));
+        }
+        Some(or(terms)).filter(|expr| expr.size() <= MAX_COMPARISON_NODES)
+    }
+}
+
+fn constant(operand: &str) -> Option<i64> {
+    let body = operand.strip_prefix("c{s=")?.strip_suffix('}')?;
+    let mut fields = body.split(':');
+    let kind = fields.next()?;
+    if !(kind.starts_with('K') || kind.starts_with('H')) {
+        return None;
+    }
+    fields
+        .find_map(|field| field.strip_prefix("v="))?
+        .parse()
+        .ok()
+}
+
+fn instruction_name(step: &Instruction) -> String {
+    match (step.operation.as_str(), step.ld_operation.as_str()) {
+        ("OUT", "c") => "OUT".into(),
+        (_, "") => step.operation.clone(),
+        (_, ld) if ld.contains("__") => step.operation.clone(),
+        (_, ld) => ld.into(),
+    }
+}
+
+// ---------------------------------------------------------------- 遡り
+
+enum Role<'a> {
+    Input,
+    Expand(&'a Writer),
+    Latch,
+    Timer,
+    Stop(&'static str),
+}
+
+struct Analyzer<'a> {
+    index: &'a Index,
+    cache: BTreeMap<String, (Expr, Vec<String>)>,
+    stopped: BTreeMap<String, &'static str>,
+}
+
+/// One output (or latch) as seen through its writers.
+struct Entry {
+    device: String,
+    mode: &'static str,
+    writers: Vec<Writer>,
+    start: Option<Expr>,
+    hold: Option<Expr>,
+    common: Option<Expr>,
+    reset: Option<Expr>,
+    self_hold: bool,
+    factored: bool,
+    double_coil: bool,
+    expanded: Vec<String>,
+    extra_unresolved: Vec<(String, &'static str)>,
+}
+
+impl<'a> Analyzer<'a> {
+    fn new(index: &'a Index) -> Self {
+        Self {
+            index,
+            cache: BTreeMap::new(),
+            stopped: BTreeMap::new(),
+        }
+    }
+
+    fn writers(&self, name: &str) -> &'a [Writer] {
+        self.index
+            .writers
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn role(&self, name: &str) -> Role<'a> {
+        if is_timer(name) || is_counter(name) {
+            return Role::Timer;
+        }
+        let writers = self.writers(name);
+        if writers.is_empty() {
+            return Role::Input;
+        }
+        if writers
+            .iter()
+            .any(|writer| matches!(writer.kind, WriteKind::Other(_) | WriteKind::Coil))
+        {
+            let reason = writers
+                .iter()
+                .find_map(|writer| match writer.kind {
+                    WriteKind::Other(reason) => Some(reason),
+                    _ => None,
+                })
+                .unwrap_or("written_by_instruction");
+            return Role::Stop(reason);
+        }
+        if writers
+            .iter()
+            .any(|writer| matches!(writer.kind, WriteKind::Set | WriteKind::Rst))
+        {
+            return Role::Latch;
+        }
+        match writers {
+            [single] if single.condition.mentions(name) => Role::Latch,
+            [single] => Role::Expand(single),
+            _ => Role::Stop("multiple_out"),
+        }
+    }
+
+    fn expand(&mut self, expr: &Expr, stack: &mut Vec<String>, used: &mut Vec<String>) -> Expr {
+        match expr {
+            Expr::Var(name) => {
+                let Role::Expand(writer) = self.role(name) else {
+                    return expr.clone();
+                };
+                if let Some((cached, nested)) = self.cache.get(name) {
+                    for item in nested.iter().chain([name]) {
+                        if !used.contains(item) {
+                            used.push(item.clone());
+                        }
+                    }
+                    return cached.clone();
+                }
+                if stack.contains(name) {
+                    self.stopped.insert(name.clone(), "cycle");
+                    return expr.clone();
+                }
+                if stack.len() >= MAX_DEPTH {
+                    self.stopped.insert(name.clone(), "depth");
+                    return expr.clone();
+                }
+                stack.push(name.clone());
+                let mut nested = Vec::new();
+                let result = self.expand(&writer.condition, stack, &mut nested);
+                stack.pop();
+                if result.size() > MAX_NODES {
+                    self.stopped.insert(name.clone(), "too_large");
+                    return expr.clone();
+                }
+                for item in nested.iter().chain([name]) {
+                    if !used.contains(item) {
+                        used.push(item.clone());
+                    }
+                }
+                self.cache.insert(name.clone(), (result.clone(), nested));
+                result
+            }
+            Expr::Not(inner) => not(self.expand(inner, stack, used)),
+            Expr::And(items) => and(items
+                .iter()
+                .map(|item| self.expand(item, stack, used))
+                .collect()),
+            Expr::Or(items) => or(items
+                .iter()
+                .map(|item| self.expand(item, stack, used))
+                .collect()),
+            other => other.clone(),
+        }
+    }
+
+    fn entry(&mut self, name: &str) -> Entry {
+        let writers = self.writers(name).to_vec();
+        let by = |kind: fn(&WriteKind) -> bool| -> Vec<&Writer> {
+            writers.iter().filter(|writer| kind(&writer.kind)).collect()
+        };
+        let outs = by(|kind| *kind == WriteKind::Out);
+        let sets = by(|kind| *kind == WriteKind::Set);
+        let rsts = by(|kind| *kind == WriteKind::Rst);
+        let coils = by(|kind| *kind == WriteKind::Coil);
+        let extra_unresolved = writers
+            .iter()
+            .filter_map(|writer| match writer.kind {
+                WriteKind::Other(reason) => Some((writer.place(), reason)),
+                _ => None,
+            })
+            .collect();
+        let mut entry = Entry {
+            device: name.to_owned(),
+            mode: "input",
+            start: None,
+            hold: None,
+            common: None,
+            reset: None,
+            self_hold: false,
+            factored: false,
+            double_coil: outs.len() > 1,
+            expanded: Vec::new(),
+            extra_unresolved,
+            writers: writers.clone(),
+        };
+        let any = |list: &[&Writer]| or(list.iter().map(|w| w.condition.clone()).collect());
+        if !coils.is_empty() {
+            entry.mode = "timer";
+            entry.start = Some(any(&coils));
+            entry.reset = (!rsts.is_empty()).then(|| any(&rsts));
+        } else if !sets.is_empty() || !rsts.is_empty() {
+            entry.mode = "set_reset";
+            let mut start = sets.iter().map(|w| w.condition.clone()).collect::<Vec<_>>();
+            // An OUT on a SET/RST device also turns it on; keep it visible.
+            start.extend(outs.iter().map(|w| w.condition.clone()));
+            entry.start = Some(or(start));
+            entry.reset = (!rsts.is_empty()).then(|| any(&rsts));
+        } else if let Some(last) = outs.last() {
+            // With a double coil the last OUT in scan order wins.
+            let condition = last.condition.clone();
+            if condition.mentions(name) {
+                entry.mode = "self_hold";
+                entry.self_hold = true;
+                match factor(&condition, name) {
+                    Some((start, hold, common)) => {
+                        entry.factored = true;
+                        let hold_all = and(vec![hold, common.clone()]);
+                        entry.reset = Some(not(hold_all.clone()));
+                        entry.start = Some(start);
+                        entry.hold = Some(hold_all);
+                        entry.common = (common != Expr::Const(true)).then_some(common);
+                    }
+                    None => entry.start = Some(condition),
+                }
+            } else {
+                entry.mode = "out";
+                entry.start = Some(condition);
+            }
+        } else if !writers.is_empty() {
+            entry.mode = "other";
+        }
+        let mut stack = vec![name.to_owned()];
+        let mut used = Vec::new();
+        for slot in [
+            &mut entry.start,
+            &mut entry.hold,
+            &mut entry.common,
+            &mut entry.reset,
+        ] {
+            if let Some(expr) = slot.take() {
+                *slot = Some(self.expand(&expr, &mut stack, &mut used).nnf(false));
+            }
+        }
+        entry.expanded = used;
+        entry
+    }
+
+    fn entry_json(
+        &self,
+        entry: &Entry,
+        timers: &mut Vec<String>,
+        latches: &mut Vec<String>,
+    ) -> Value {
+        let mut inputs = BTreeSet::new();
+        let mut blocking = BTreeSet::new();
+        let mut unresolved: Vec<Value> = Vec::new();
+        fn push_unresolved(text: String, reason: &str, list: &mut Vec<Value>) {
+            let item = json!({ "text": text, "reason": reason });
+            if !list.contains(&item) {
+                list.push(item);
+            }
+        }
+        let slots = [&entry.start, &entry.hold, &entry.common, &entry.reset];
+        for (slot_index, slot) in slots.iter().enumerate() {
+            let Some(expr) = slot else { continue };
+            let mut leaves = Vec::new();
+            expr.leaves(false, &mut leaves);
+            for (leaf, negated) in leaves {
+                if negated && slot_index < 3 {
+                    blocking.insert(match leaf {
+                        Expr::Var(name) => name.clone(),
+                        other => other.render(),
+                    });
+                }
+                match leaf {
+                    Expr::Var(name) => match self.role(name) {
+                        Role::Input => {
+                            inputs.insert(name.clone());
+                        }
+                        Role::Timer => {
+                            if !timers.contains(name) {
+                                timers.push(name.clone());
+                            }
+                        }
+                        Role::Latch => {
+                            if name != &entry.device && !latches.contains(name) {
+                                latches.push(name.clone());
+                            }
+                        }
+                        Role::Expand(_) => push_unresolved(
+                            name.clone(),
+                            self.stopped.get(name).copied().unwrap_or("not_expanded"),
+                            &mut unresolved,
+                        ),
+                        Role::Stop(reason) => {
+                            push_unresolved(name.clone(), reason, &mut unresolved)
+                        }
+                    },
+                    Expr::Atom { text, reason } => {
+                        push_unresolved(text.clone(), reason, &mut unresolved)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (place, reason) in &entry.extra_unresolved {
+            push_unresolved(place.clone(), reason, &mut unresolved);
+        }
+        let expanded = entry
+            .expanded
+            .iter()
+            .filter_map(|name| {
+                let writer = self.writers(name).first()?;
+                Some(json!({
+                    "device": name,
+                    "condition": writer.condition.to_json(),
+                    "writer": writer.location(),
+                }))
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "device": entry.device,
+            "mode": entry.mode,
+            "writers": entry.writers.iter().map(Writer::location).collect::<Vec<_>>(),
+            "start": opt_json(&entry.start),
+            "hold": opt_json(&entry.hold),
+            "common": opt_json(&entry.common),
+            "reset": opt_json(&entry.reset),
+            "self_hold": entry.self_hold,
+            "self_hold_factored": entry.factored,
+            "double_coil": entry.double_coil,
+            "expanded": expanded,
+            "inputs": inputs,
+            "blocking": blocking,
+            "unresolved": unresolved,
+        })
+    }
+
+    fn timer_json(
+        &mut self,
+        name: &str,
+        timers: &mut Vec<String>,
+        latches: &mut Vec<String>,
+    ) -> Value {
+        let entry = self.entry(name);
+        let preset = entry
+            .writers
+            .iter()
+            .find_map(|writer| writer.preset.clone());
+        let instruction = entry
+            .writers
+            .iter()
+            .find(|writer| writer.kind == WriteKind::Coil)
+            .map(|writer| writer.instruction.clone());
+        let unit = match (
+            timer_or_counter(name).map(|(area, _)| area),
+            instruction.as_deref(),
+        ) {
+            (Some("LT" | "LST"), _) => self.index.timer_units.get("long"),
+            (Some("T" | "ST"), Some("OUTH")) => self.index.timer_units.get("high_speed"),
+            (Some("T" | "ST"), _) => self.index.timer_units.get("low_speed"),
+            _ => None,
+        };
+        let mut value = self.entry_json(&entry, timers, latches);
+        value["preset"] = json!(preset);
+        value["unit_ms"] = json!(unit);
+        value["kind"] = json!(if is_counter(name) { "counter" } else { "timer" });
+        value
+    }
+
+    fn output_json(&mut self, name: &str) -> Value {
+        let entry = self.entry(name);
+        let mut timers = Vec::new();
+        let mut latches = Vec::new();
+        let mut value = self.entry_json(&entry, &mut timers, &mut latches);
+        let mut latch_values = Vec::new();
+        let mut timer_values = Vec::new();
+        let mut queue: VecDeque<_> = latches.clone().into();
+        let mut done_latches = 0;
+        let mut done_timers = 0;
+        loop {
+            if let Some(latch) = queue.pop_front() {
+                if done_latches >= MAX_LATCHES {
+                    value["latches_truncated"] = json!(true);
+                    break;
+                }
+                done_latches += 1;
+                let before = latches.len();
+                let latch_entry = self.entry(&latch);
+                latch_values.push(self.entry_json(&latch_entry, &mut timers, &mut latches));
+                queue.extend(latches[before..].iter().cloned());
+                continue;
+            }
+            if done_timers < timers.len() {
+                let timer = timers[done_timers].clone();
+                done_timers += 1;
+                let before = latches.len();
+                timer_values.push(self.timer_json(&timer, &mut timers, &mut latches));
+                queue.extend(latches[before..].iter().cloned());
+                continue;
+            }
+            break;
+        }
+        value["latches"] = json!(latch_values);
+        value["timers"] = json!(timer_values);
+        value
+    }
+}
+
+/// Split a self-hold condition into `(start, hold, common)` such that
+/// `condition = (start | self & hold) & common`.
+fn factor(condition: &Expr, name: &str) -> Option<(Expr, Expr, Expr)> {
+    let factors = match condition {
+        Expr::And(items) => items.clone(),
+        other => vec![other.clone()],
+    };
+    let (with_self, common): (Vec<_>, Vec<_>) =
+        factors.into_iter().partition(|item| item.mentions(name));
+    let [held] = with_self.as_slice() else {
+        return None;
+    };
+    let me = Expr::Var(name.to_owned());
+    let terms = match held {
+        Expr::Or(items) => items.clone(),
+        other => vec![other.clone()],
+    };
+    let mut start = Vec::new();
+    let mut hold = Vec::new();
+    for term in terms {
+        if !term.mentions(name) {
+            start.push(term);
+        } else if term == me {
+            hold.push(Expr::Const(true));
+        } else if let Expr::And(items) = &term {
+            if !items.contains(&me) {
+                return None;
+            }
+            let rest: Vec<_> = items.iter().filter(|item| **item != me).cloned().collect();
+            if rest.iter().any(|item| item.mentions(name)) {
+                return None;
+            }
+            hold.push(and(rest));
+        } else {
+            return None;
+        }
+    }
+    Some((or(start), or(hold), and(common)))
+}
+
+// ---------------------------------------------------------------- 入口
+
+pub(crate) fn report(ir: &TrialIr, outputs: &[String]) -> Result<Value, String> {
+    let index = Index::build(ir);
+    let mut analyzer = Analyzer::new(&index);
+    let mut values = Vec::new();
+    for output in outputs {
+        let name =
+            device_name(ir, output).ok_or_else(|| format!("出力の番地を読めません: {output}"))?;
+        let mut value = analyzer.output_json(&name);
+        if &name != output {
+            value["requested"] = json!(output);
+        }
+        values.push(value);
+    }
+    let resolved = index
+        .resolved
+        .iter()
+        .map(|(text, expr)| json!({ "comparison": text, "condition": expr.to_json() }))
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "version": 1,
+        "incomplete": index.incomplete,
+        "resolved_comparisons": resolved,
+        "outputs": values,
+    }))
+}
+
+fn text_of(value: &Value) -> Option<&str> {
+    value.get("text").and_then(Value::as_str)
+}
+
+fn names(value: &Value) -> String {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+fn print_entry(entry: &Value, indent: &str, out: &mut String) {
+    use std::fmt::Write;
+    let mode = match entry["mode"].as_str().unwrap_or_default() {
+        "out" => "OUT",
+        "self_hold" => "自己保持",
+        "set_reset" => "SET/RST",
+        "timer" => "タイマ・カウンタ",
+        "input" => "書く回路なし（入力）",
+        _ => "その他の命令",
+    };
+    let _ = writeln!(
+        out,
+        "{indent}{}  {mode}",
+        entry["device"].as_str().unwrap_or("?")
+    );
+    for writer in entry["writers"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "{indent}  書く場所: {}/{} 回路{} {}",
+            writer["program"].as_str().unwrap_or("?"),
+            writer["block"].as_str().unwrap_or("?"),
+            writer["row"],
+            writer["instruction"].as_str().unwrap_or("?"),
+        );
+    }
+    let (start_label, reset_label) = if entry["mode"] == "set_reset" {
+        ("SET", "RST")
+    } else {
+        ("入る", "解除")
+    };
+    // `hold` already contains `common`; show `common` on its own only when
+    // the self-hold branch adds more.
+    let shared = !entry["common"].is_null();
+    let hold_label = if shared && entry["common"] == entry["hold"] {
+        "保持（入るときも要る直列）"
+    } else {
+        "保持"
+    };
+    for (label, key) in [
+        (start_label, "start"),
+        (hold_label, "hold"),
+        ("共通の直列（入るときも要る）", "common"),
+        (reset_label, "reset"),
+    ] {
+        if key == "common" && entry["common"] == entry["hold"] {
+            continue;
+        }
+        if let Some(text) = text_of(&entry[key]) {
+            let _ = writeln!(out, "{indent}  {label}: {text}");
+        }
+    }
+    if entry["self_hold"] == true && entry["self_hold_factored"] == false {
+        let _ = writeln!(
+            out,
+            "{indent}  （自分の接点が入る・保持に分けられない形で現れる）"
+        );
+    }
+    if let Some(preset) = entry["preset"].as_str() {
+        match entry["unit_ms"].as_str() {
+            Some(unit) => {
+                let _ = writeln!(out, "{indent}  設定値: {preset}（1 = {unit} ms）");
+            }
+            None => {
+                let _ = writeln!(out, "{indent}  設定値: {preset}");
+            }
+        }
+    }
+    for (label, key) in [("止める", "blocking"), ("入力", "inputs")] {
+        let list = names(&entry[key]);
+        if !list.is_empty() {
+            let _ = writeln!(out, "{indent}  {label}: {list}");
+        }
+    }
+    for item in entry["expanded"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "{indent}  展開: {} = {}",
+            item["device"].as_str().unwrap_or("?"),
+            text_of(&item["condition"]).unwrap_or("?")
+        );
+    }
+    for item in entry["unresolved"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "{indent}  遡れない: {} ({})",
+            item["text"].as_str().unwrap_or("?"),
+            item["reason"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+pub(crate) fn render_table(report: &Value) -> String {
+    let mut out = String::new();
+    for output in report["outputs"].as_array().into_iter().flatten() {
+        print_entry(output, "", &mut out);
+        for latch in output["latches"].as_array().into_iter().flatten() {
+            out.push_str("  保持する中間信号:\n");
+            print_entry(latch, "    ", &mut out);
+        }
+        for timer in output["timers"].as_array().into_iter().flatten() {
+            out.push_str("  タイマ:\n");
+            print_entry(timer, "    ", &mut out);
+        }
+        out.push('\n');
+    }
+    let incomplete = names(&report["incomplete"]);
+    if !incomplete.is_empty() {
+        out.push_str(&format!("解析していない部分: {incomplete}\n"));
+    }
+    out
+}
+
+pub(crate) fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
+    let mut project = None;
+    let mut tree = None;
+    let mut json_path = None;
+    let mut outputs = Vec::new();
+    let mut args = args.map(|arg| arg.to_string_lossy().into_owned());
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--tree-from" => tree = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--json" => json_path = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            _ if project.is_none() => project = Some(PathBuf::from(arg)),
+            _ => outputs.push(arg),
+        }
+    }
+    let project = project.ok_or(USAGE)?;
+    if outputs.is_empty() {
+        return Err(USAGE.into());
+    }
+    let options = Options {
+        tree_from: tree,
+        ..Options::default()
+    };
+    let report = analyse(&project, &options, &outputs)?;
+    print!("{}", render_table(&report));
+    if let Some(path) = json_path {
+        let text = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
+        std::fs::write(&path, text)
+            .map_err(|error| format!("{} に書けません: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn analyse(project: &Path, options: &Options, outputs: &[String]) -> Result<Value, String> {
+    let (_, ir) = gx3sim_reader::convert(project, options)?;
+    report(&ir, outputs)
+}
+
+#[cfg(test)]
+mod tests;

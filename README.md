@@ -150,6 +150,29 @@ GX3の保存STにある `D100Z2` のような直接デバイスのインデッ�
 
 `from_plc` として確認できた信号は `read_only_tags` に出力します。PLCの入力をSCADAが監視するだけの信号は、`to_plc` に `monitor: true` を指定すると、確認できたときに `read_only_tags` に出力します。`from_plc` や `maintenance` との併用はエラーです。予備や保守用途は `maintenance: true` を指定します。未対応命令、配列の物理番地、間接番地などに使用箇所があり得る信号は判定保留になります。この照合は静的な回路調査です。実際のスキャンでの通過、CPU・ユニット容量、Hubへの登録は別途確認してください。
 
+### 出力ごとの原因を論理式で出す
+
+指定したビット出力ごとに、それを書く回路と、ON になる条件・保持の条件・解除の条件を、入力だけの論理式で出します。試験台本で「どの入力を入れればこの出力が入るか」を回路を読まずに確かめるためのものです。
+
+```powershell
+.\gx3sim.exe --cause-table .\samples\contact-coil.gx3 M1
+.\gx3sim.exe --cause-table 標準.gx3 --tree-from 圧縮.gx3 --json cause.json Y20 M100 B10
+```
+
+標準出力に人が読む短い表を、`--json` を付けると同じ内容を機械用のJSONに書きます。LDの命令列（接点・`MPS`/`MRD`/`MPP`・`ANB`/`ORB`・`INV`・`MC`/`MCR`・出力）を、実行器と同じ順に値ではなく式で評価します。式は `!X1 & X2 & M3 | X4` のように表します（`!` は否定、`&` が `|` より強い）。
+
+- `OUT` の条件に自分の接点が入る自己保持は、`(入る | 自分 & 保持) & 共通の直列` の形に分けて `start`・`hold`・`common` に出し、解除の条件 `reset` は保持の条件の否定です。分けられない形なら元の式を `start` に出し、`self_hold_factored` を `false` にします。
+- `SET`/`RST` で書く出力は、`SET` の条件を `start`、`RST` の条件を `reset` に出します。
+- 中間のビットデバイス（`M`・`L`・内部の `B`・接点として読む `Y` など）は、書く回路が `OUT` 1 つで保持がなければ展開し、展開前の条件を `expanded` に残します。
+- 自己保持や `SET`/`RST` で保持する中間デバイスは展開せず、「保持する中間信号」（`latches`）として、それ自身の入る・保持・解除の条件を別の項目に出します。
+- タイマ・カウンタの接点は葉として残し、コイルの条件と設定値（`K`、単位 ms）を `timers` に出します。
+- 誰も書かないデバイス（`X`、リンクで受信する `B`/`W` など）は `inputs` に、入る・保持の条件に否定で現れる信号は `blocking` に出します。
+- 比較命令は 1 つの原子 `[D10 > K0]` として残します。ただし、毎スキャン無条件の `MOV` の後に条件付きの定数 `MOV` が続くだけの選択用ワード（書く `MOV` が 4 つまで）は、比較をその `MOV` の条件に置き換え、`resolved_comparisons` に記録します。
+- 遡れないものは `unresolved` に理由付きで出します。理由は、立上り・立下り（`edge`）、比較（`comparison`）、間接指定・インデックス修飾（`indirect`・`indexed`）、FB の内部（`fb_internal`）、FB・関数の出力（`fb_output`）、`MOV` などの命令が書く（`written_by_instruction`）、パルス出力（`pulse_output`）、同じデバイスへの複数の `OUT`（`multiple_out`）、循環（`cycle`）などです。
+- ST・FBD・SFC で書くデバイスと、`CJ`・サブルーチン呼出しの条件は解析しません。解析しなかった部分は `incomplete` に出します。
+
+JSONは `{"version":1, "incomplete":[…], "resolved_comparisons":[…], "outputs":[…]}` です。各出力には `device`、`mode`（`out`・`self_hold`・`set_reset`・`timer`・`input`・`other`）、`writers`（プログラム・ブロック・ブロック内の回路の順番・命令・展開前の条件）、`start`・`hold`・`common`・`reset`、`expanded`、`latches`、`timers`、`inputs`、`blocking`、`unresolved` が入ります。式は `{"text": "X1 & !X2", "tree": {"and": [{"var": "X1"}, {"not": {"var": "X2"}}]}}` の形です。
+
 ## Linuxで画面なしで動かす
 
 CIやコンテナで、外部アプリとの結合試験の相手として使う場合の手順です。画面とWebViewは使わず、REST APIとSLMPだけで操作します。Ubuntu 24.04 x64で確認しています。
