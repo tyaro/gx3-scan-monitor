@@ -204,22 +204,24 @@ JSONは `{"version":1, "incomplete":[…], "hidden_writes":[…], "resolved_comp
 ```
 
 - `inputs` は試験から書く入力です。`category` は `answer`（アンサー）・`control_box`（現場の操作箱）・`remote`（遠隔、リンクで受ける信号）・`alarm_contact`（警報接点）・`breaker`（遮断器）・`unit_status`（ユニットの状態）・`other` のどれかです。`role`（`control_box`・`remote`・`other` だけ）は `start`・`stop`・`central_select`・`reset`・`bypass`・`lamp_test`・`other` のどれかです。`normal` はふだんの値（NC・正常でON なら `true`）で、アンサー以外は必須です。アンサーは `circuit` が必須で、試験中は回路の指令に従います（故障の段階を除く）。`comment` は表示用です。
-- `circuits` は回路ごとの指令（`command`）・アンサー（`answer`）・状態のビット（`status`）です。`observe` は SCADA が見る出力（警報・状態のビット）です。
+- `circuits` は回路ごとの指令（`command`）・アンサー（`answer`）・状態のビット（`status`）です。`observe` は SCADA が見る出力（警報・状態のビット）です。番地の配列ならすべて警報（`alarm`）として扱い、`{"B201": "status", "B210": "alarm"}` のように番地から役（`alarm`・`status`）への対応でも書けます。型の意図（「接点が異常なら入る」など）を当てるのは `alarm` だけで、`status`（中央選択中の表示など）は事実の値だけを期待し、`not_latched`・`intent_mismatch` の問いにしません。
 - 番地は読めること、`inputs` は回路が書かないこと、指令・状態・監視出力は回路が書くことを確かめ、合わなければエラーにします。解析できない部分が書くかもしれない入力（`--cause-table` の未確認の入力）は、試験から書かず、段階も作らずに問いにします。
 
-型は次の 4 つで、この順に段階を並べます。
+型は次の 5 つで、この順に段階を並べます。
 
-1. 初期状態: 全入力をふだんの値にし、指令は OFF、監視出力は原因の式をふだんの値で評価した値を期待します。起動直後の保持はすべて OFF とします（シミュレータの初期値）。値が決まらないもの（比較・未確認の入力など）は期待せず、根拠に書きます。
-2. 運転回路（回路ごと）: 現場起動・現場停止。中央選択があれば、選択を入れる → 現場起動が無視される（事実で無視されるときだけ。入るなら問い）→ 遠隔起動・遠隔停止 → 選択を戻す。停止の入力が、`normal` から見て逆の向きで条件に現れれば問いにします。
+1. 初期状態: 全入力をふだんの値にし、指令は OFF、監視出力は原因の式をふだんの値で評価した値を期待します。起動直後の保持はすべて OFF とします（シミュレータの初期値）。タイマは待たず、タイマの途中の値に従う出力は期待しません。値が決まらないもの（比較・未確認の入力など）は期待せず、根拠に書きます。
+2. 運転回路（回路ごと）: 現場起動・現場停止。中央選択があれば、選択を入れる → 現場起動が無視される（事実で無視されるときだけ。入るなら問い）→ 遠隔起動・遠隔停止 → 選択を戻す。停止の向きは事実で確かめます。現場起動（遠隔停止なら中央選択にして遠隔起動）で入れたあと停止をふだんでない値にして指令が切れれば正しく、切れない、またはふだんの値では入らず逆にすると入るときだけ問い（`stop_polarity`）にします。停止が指令の条件に現れなければ問い（`stop_not_found`）です。
 3. 警報接点（`alarm_contact`・`breaker`・`unit_status` ごと）: その入力が原因に入る監視出力を探し、なければ問い「どの監視出力にも効かない」にして触れない入力に入れます。運転許可に入る接点なら先に回路を起動し、異常にする → 警報が入り指令が切れる → 接点を戻す → 保持すれば残る（保持しなければ情報の問い）→ 保持中は起動できない → 保持の解除の条件にある `reset` 役の入力で復帰 → 消える → 再び起動・停止。解除の条件に `reset` 役の入力がなければ問いにし、その接点の段階は最後に回します（解除できない保持が後の段階を狂わせないため）。
-4. アンサー故障（アンサーのある回路ごと）: 起動時にアンサーOFF固着 → 復帰 → 停止時にアンサーON固着 → 復帰。
+4. バイパス（`role` が `bypass` の入力ごと）: その入力の回路（`circuit`、または指令の原因に入る回路）を起動し、バイパスにする → 戻す → 停止。バイパスにしたとき、バイパスを読み警報接点を読まない `alarm` の監視出力は初期状態から変わることを意図し、指令（アンサー・状態も）と、ほかの監視出力は事実の値を期待します（事実で運転が続くなら指令 ON）。
+5. アンサー故障（アンサーのある回路ごと）: 起動時にアンサーOFF固着 → 復帰 → 停止時にアンサーON固着 → 復帰。
 
-台本（`scenario.json`）は `{"version":1, "stages":[…], "questions":[…], "uncovered":[…]}` です。
+台本（`scenario.json`）は `{"version":1, "stages":[…], "questions":[…], "uncovered":[…], "system_devices":[…]}` です。
 
-- 段階は `id`（`s01`…）、`label`、`template`（`initial`・`run_circuit`・`alarm_contact`・`answer_fault`）、`actions`、`settle_ms`、`expect`（番地 → 期待値）、`basis`（使った事実）です。操作は `{"set": {"X20": true}}`（その値にして置く）、`{"pulse": {"X10": true}}`（ふだんでない値にし、次のスキャンで戻す）、`{"fault": {"action": "fan_stuck_off", "feedback": "X15"}}`（`fan_stuck_off`・`fan_stuck_on`・`fan_recover`）です。
-- `expect` には、型が意図する回路の指令・アンサー・状態のうち事実と合うものと、操作で変わる・操作した入力を読む監視出力の事実の値を入れます。`settle_ms` は期待する出力の原因の道にあるタイマの設定値の和の最大（タイマの単位はプロジェクトの設定、なければ 100 ms）に、余裕 100 ms（数スキャン分）を足したものです。
-- 問いは `kind`・`devices`・`text`・`facts` です。`kind` は `intent_mismatch`（型の意図と事実が違う）・`stop_polarity`・`stop_not_found`・`local_not_blocked`・`missing_role`・`no_effect`・`not_latched`（情報）・`no_reset`・`unconfirmed_input`・`unclassified_input`（分類にない入力は OFF のままとする）・`unsettled_output`（原因が決まらない出力は期待しない）・`timer_preset_unknown` です。
+- 段階は `id`（`s01`…）、`label`、`template`（`initial`・`run_circuit`・`alarm_contact`・`bypass`・`answer_fault`）、`actions`、`settle_ms`、`expect`（番地 → 期待値）、`basis`（使った事実）です。操作は `{"set": {"X20": true}}`（その値にして置く）、`{"pulse": {"X10": true}}`（ふだんでない値にし、次のスキャンで戻す）、`{"fault": {"action": "fan_stuck_off", "feedback": "X15"}}`（`fan_stuck_off`・`fan_stuck_on`・`fan_recover`）です。
+- `expect` には、型が意図する回路の指令・アンサー・状態のうち事実と合うものと、操作で変わる・操作した入力を読む監視出力の事実の値を入れます。`settle_ms` は、その段階で値が変わる期待の出力について、原因の道にあり、その段階で入る（コイルの条件が成り立って時間が来る）タイマの設定値の和の最大（タイマの単位はプロジェクトの設定、なければ 100 ms）に、余裕 100 ms（数スキャン分）を足したものです。待つのは 60 秒（60000 ms）までのタイマだけで、それより長いタイマは下書きの中では終わらないものとし、動いている間は値が決まらないので、それに従う出力はその段階で期待せず、情報の問い `long_timer`（タイマ・設定値・従う出力、タイマごとに 1 回）にします。
+- 問いは `kind`・`devices`・`text`・`facts` です。`kind` は `intent_mismatch`（型の意図と事実が違う）・`stop_polarity`・`stop_not_found`・`local_not_blocked`・`missing_role`・`no_effect`・`not_latched`（情報）・`no_reset`・`unconfirmed_input`・`unclassified_input`（分類にない入力は OFF のままとする。システムの番地は除く）・`unsettled_output`（原因が決まらない出力は期待しない）・`timer_preset_unknown`・`long_timer`（情報）です。
 - `uncovered` は、どの段階も触れない確認済みの入力と、その理由です。
+- `system_devices` は、原因が読むシステムの番地（SM・SD・SB・SW）の一覧（`device`、`note` は「シミュレータの値のまま」）です。試験から書かず、問いにもしません。
 
 この下書きは提案です。期待値は型の意図と回路の事実から作るので、回路が間違っていても事実どおりの期待値になります。「そう動くべきか」は人と AI が確かめ、問いに答えてから台本を承認してください。
 

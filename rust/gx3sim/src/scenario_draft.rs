@@ -17,8 +17,13 @@ const USAGE: &str = "gx3sim --scenario-draft <標準GX3> [--tree-from <圧縮GX3
 const MARGIN_MS: u64 = 100;
 /// Timer unit when the project does not state one.
 const DEFAULT_UNIT_MS: f64 = 100.0;
+/// Longest timer a stage waits for. A timer with a longer preset does not
+/// finish within the draft: while it runs its value is unknown, so the
+/// devices that depend on it are not expected (question `long_timer`).
+const MAX_WAIT_MS: u64 = 60_000;
 const MAX_ROUNDS: usize = 4;
 const MAX_ITERATIONS: usize = 64;
+const SYSTEM_NOTE: &str = "シミュレータの値のまま";
 
 // ---------------------------------------------------------------- 分類
 
@@ -29,8 +34,10 @@ struct RawClassification {
     inputs: BTreeMap<String, InputClass>,
     #[serde(default)]
     circuits: BTreeMap<String, RawCircuit>,
+    /// A list of outputs (all alarms) or an object `{"B200": "status",
+    /// "B210": "alarm"}`.
     #[serde(default)]
-    observe: Vec<String>,
+    observe: Value,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -106,7 +113,35 @@ struct Classification {
     inputs: BTreeMap<String, InputClass>,
     circuits: Vec<Circuit>,
     observe: Vec<String>,
+    /// Observed outputs that are a status (not an alarm): fact-based
+    /// expectations only, never an alarm intent.
+    observe_status: BTreeSet<String>,
     status: BTreeMap<String, InputStatus>,
+}
+
+/// The observed outputs with whether each is a status (`false`: alarm).
+fn observe_roles(value: &Value) -> Result<Vec<(String, bool)>, String> {
+    match value {
+        Value::Null => Ok(vec![]),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item.as_str() {
+                Some(text) => Ok((text.to_owned(), false)),
+                None => Err(format!("observe の項目は番地の文字列です: {item}")),
+            })
+            .collect(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, role)| match role.as_str() {
+                Some("alarm") => Ok((key.clone(), false)),
+                Some("status") => Ok((key.clone(), true)),
+                _ => Err(format!(
+                    "observe の {key} の役は alarm か status です: {role}"
+                )),
+            })
+            .collect(),
+        _ => Err("observe は番地の配列か、番地から役（alarm・status）への対応です".into()),
+    }
 }
 
 fn canonical(ir: &TrialIr, text: &str, what: &str) -> Result<String, String> {
@@ -196,11 +231,15 @@ fn parse_classification(ir: &TrialIr, text: &str) -> Result<Classification, Stri
             ));
         }
     }
-    let observe = raw
-        .observe
-        .iter()
-        .map(|text| canonical(ir, text, "監視出力"))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut observe = Vec::new();
+    let mut observe_status = BTreeSet::new();
+    for (text, is_status) in observe_roles(&raw.observe)? {
+        let name = canonical(ir, &text, "監視出力")?;
+        if is_status {
+            observe_status.insert(name.clone());
+        }
+        observe.push(name);
+    }
     let mut names: Vec<String> = inputs.keys().cloned().collect();
     let mut outputs: Vec<String> = observe.clone();
     for circuit in &circuits {
@@ -225,6 +264,7 @@ fn parse_classification(ir: &TrialIr, text: &str) -> Result<Classification, Stri
         inputs,
         circuits,
         observe,
+        observe_status,
         status,
     })
 }
@@ -547,13 +587,27 @@ struct Draft<'a> {
     touched: BTreeSet<String>,
     reasons: BTreeMap<String, String>,
     timer_ms: BTreeMap<String, Option<u64>>,
+    /// Every timer stays unfinished (the initial stage waits for none).
+    hold_timers: bool,
+    /// Long timers already asked about.
+    long_asked: BTreeSet<String>,
+    /// System devices (SM/SD/SB/SW) read by the causes.
+    system: BTreeSet<String>,
 }
 
+/// SM, SD, SB and SW: the simulator gives them, the test does not.
+fn is_system(name: &str) -> bool {
+    gx3sim_reader::device::parse(name)
+        .is_some_and(|device| matches!(device.area, "SM" | "SD" | "SB" | "SW"))
+}
+
+#[derive(Clone)]
 struct Mark {
     stages: usize,
     questions: usize,
     state: State,
     touched: BTreeSet<String>,
+    long_asked: BTreeSet<String>,
 }
 
 impl<'a> Draft<'a> {
@@ -583,6 +637,9 @@ impl<'a> Draft<'a> {
             touched: BTreeSet::new(),
             reasons: BTreeMap::new(),
             timer_ms: BTreeMap::new(),
+            hold_timers: false,
+            long_asked: BTreeSet::new(),
+            system: BTreeSet::new(),
         };
         draft.check_facts();
         draft
@@ -630,6 +687,9 @@ impl<'a> Draft<'a> {
             .filter(|name| !self.cls.inputs.contains_key(*name))
             .cloned()
             .collect();
+        let (system, unclassified): (Vec<String>, Vec<String>) =
+            unclassified.into_iter().partition(|name| is_system(name));
+        self.system.extend(system);
         for name in unclassified {
             self.question(
                 "unclassified_input",
@@ -768,9 +828,33 @@ impl<'a> Draft<'a> {
             }
             "timer" if entry.counter => None,
             "timer" if !timers_run => me,
-            "timer" => k_and([slot(&entry.start, false), k_not(slot(&entry.reset, false))]),
+            "timer" => {
+                let coil = k_and([slot(&entry.start, false), k_not(slot(&entry.reset, false))]);
+                if self.hold_timers || self.is_long(&entry.device) {
+                    // Still running: done or not depends on the time spent.
+                    match coil {
+                        Some(false) => Some(false),
+                        Some(true) if me == Some(true) => Some(true),
+                        _ => None,
+                    }
+                } else {
+                    coil
+                }
+            }
             _ => None,
         }
+    }
+
+    fn is_long(&self, name: &str) -> bool {
+        matches!(self.timer_ms.get(name), Some(Some(ms)) if *ms > MAX_WAIT_MS)
+    }
+
+    fn coil(&self, entry: &Entry, state: &State) -> Option<bool> {
+        let slot = |slot: &Option<Slot>| match slot {
+            Some(slot) => self.eval(&slot.term, state, state, false),
+            None => Some(false),
+        };
+        k_and([slot(&entry.start), k_not(slot(&entry.reset))])
     }
 
     /// Evaluate until nothing changes. `moving` makes edges of the inputs
@@ -884,8 +968,14 @@ impl<'a> Draft<'a> {
         self.reach_without(name, &BTreeSet::new())
     }
 
-    /// Longest timer chain on a device's cause, in ms, with its timers.
-    fn delay(&self, name: &str, visiting: &mut Vec<String>) -> (u64, Vec<String>) {
+    /// Longest chain of the timers in `rose` on a device's cause, in ms,
+    /// with its timers.
+    fn delay(
+        &self,
+        name: &str,
+        rose: &BTreeSet<String>,
+        visiting: &mut Vec<String>,
+    ) -> (u64, Vec<String>) {
         if visiting.iter().any(|v| v == name) {
             return (0, vec![]);
         }
@@ -895,12 +985,15 @@ impl<'a> Draft<'a> {
         visiting.push(name.to_owned());
         let mut best = (0, vec![]);
         for child in &entry.refs {
-            let found = self.delay(child, visiting);
+            let found = self.delay(child, rose, visiting);
             if found.0 > best.0 {
                 best = found;
             }
         }
         visiting.pop();
+        if !rose.contains(name) {
+            return best;
+        }
         if let Some(Some(ms)) = self.timer_ms.get(name) {
             best.0 += ms;
             best.1.insert(0, format!("{name}={ms}ms"));
@@ -943,6 +1036,7 @@ impl<'a> Draft<'a> {
             questions: self.questions.len(),
             state: self.state.clone(),
             touched: self.touched.clone(),
+            long_asked: self.long_asked.clone(),
         }
     }
 
@@ -951,6 +1045,7 @@ impl<'a> Draft<'a> {
         self.questions.truncate(mark.questions);
         self.state = mark.state;
         self.touched = mark.touched;
+        self.long_asked = mark.long_asked;
     }
 
     /// Apply the actions, then expect what the facts give: `intent` devices
@@ -1045,12 +1140,77 @@ impl<'a> Draft<'a> {
         }
         unknown.sort();
         unknown.dedup();
+        // Timers still running after the wait (long ones; all of them in
+        // the initial stage) leave what depends on them unknown.
+        let running: Vec<String> = self
+            .facts
+            .entries
+            .values()
+            .filter(|e| e.mode == "timer" && !e.counter && e.settled)
+            .filter(|e| self.hold_timers || self.is_long(&e.device))
+            .filter(|e| {
+                self.state
+                    .values
+                    .get(&e.device)
+                    .copied()
+                    .flatten()
+                    .is_none()
+                    && self.coil(e, &self.state) == Some(true)
+            })
+            .map(|e| e.device.clone())
+            .collect();
         for name in unknown {
-            basis.push(format!("{name} は事実から値が決まらないので期待値にしない"));
+            let timer = running
+                .iter()
+                .find(|t| **t == name || self.reach(&name).contains(*t))
+                .cloned();
+            let Some(timer) = timer else {
+                basis.push(format!("{name} は事実から値が決まらないので期待値にしない"));
+                continue;
+            };
+            if !self.is_long(&timer) {
+                basis.push(format!(
+                    "{name} はタイマ {timer} の途中なので、この段階では期待値にしない（タイマを待たない）"
+                ));
+                continue;
+            }
+            let entry = &self.facts.entries[&timer];
+            let ms = self.timer_ms[&timer].unwrap_or_default();
+            let preset = entry.preset.clone().unwrap_or_else(|| "?".into());
+            let cause = entry.cause();
+            basis.push(format!(
+                "{name} は {timer}（{ms} ms）の途中で変わるので期待値にしない（待ちの上限 {MAX_WAIT_MS} ms を超える）"
+            ));
+            if self.long_asked.insert(timer.clone()) {
+                self.question(
+                    "long_timer",
+                    &[&timer, &name],
+                    format!(
+                        "{timer}（設定 {preset}、{ms} ms）は待ちの上限 {MAX_WAIT_MS} ms より長いので待たない。{name} などそれを待つ出力は、その段階では期待値にしない"
+                    ),
+                    vec![format!("{timer} = {cause}")],
+                );
+            }
         }
+        // Wait only for the timers that finished in this stage, on the
+        // cause of an expected device that changed.
+        let rose: BTreeSet<String> = self
+            .facts
+            .entries
+            .values()
+            .filter(|e| e.mode == "timer" && !e.counter)
+            .filter(|e| {
+                self.lookup(&before, &e.device) != Some(true)
+                    && self.lookup(&self.state, &e.device) == Some(true)
+            })
+            .map(|e| e.device.clone())
+            .collect();
         let mut longest = (0, vec![]);
-        for name in expect.keys() {
-            let found = self.delay(name, &mut vec![]);
+        for (name, value) in &expect {
+            if self.lookup(&before, name) == Some(*value) {
+                continue;
+            }
+            let found = self.delay(name, &rose, &mut vec![]);
             if found.0 > longest.0 {
                 longest = found;
             }
@@ -1138,6 +1298,7 @@ impl<'a> Draft<'a> {
             .iter()
             .map(|c| (c.command.clone(), false))
             .collect();
+        self.hold_timers = true;
         self.stage(
             "initial",
             "初期状態（すべての入力をふだんの値にする）".into(),
@@ -1145,9 +1306,14 @@ impl<'a> Draft<'a> {
             intent,
             true,
         );
+        self.hold_timers = false;
         if let Some(stage) = self.stages.last_mut() {
-            stage["basis"].as_array_mut().unwrap().push(json!(
+            let basis = stage["basis"].as_array_mut().unwrap();
+            basis.push(json!(
                 "起動直後の保持はすべて OFF とする（シミュレータの初期値）"
+            ));
+            basis.push(json!(
+                "初期状態ではタイマを待たない（タイマの途中の値に従う出力は期待値にしない）"
             ));
         }
         // Inputs set here are not "touched" by a template.
@@ -1155,62 +1321,76 @@ impl<'a> Draft<'a> {
         self.rest = self.state.clone();
     }
 
-    /// Stop must break the run when it leaves its resting value.
-    fn check_stop(&mut self, circuit: &Circuit, stop: &str) {
-        let normal = self.cls.inputs[stop].normal.unwrap_or(false);
-        let mut found = Vec::new();
-        let mut wrong = Vec::new();
-        let mut owners: Vec<String> = vec![circuit.command.clone()];
-        owners.extend(self.reach(&circuit.command));
-        for owner in owners {
-            let Some(entry) = self.facts.entries.get(&owner) else {
-                continue;
-            };
-            for (slot, is_reset) in [
-                (&entry.start, false),
-                (&entry.hold, false),
-                (&entry.common, false),
-                (&entry.reset, true),
-            ] {
-                let Some(slot) = slot else { continue };
-                let mut leaves = Vec::new();
-                slot.term.leaves(false, &mut leaves);
-                for (name, negated) in leaves {
-                    if name != stop {
-                        continue;
-                    }
-                    // In a run condition a stop that rests ON (NC) appears as
-                    // itself; in a reset condition the other way round.
-                    let breaks = negated == !normal;
-                    let ok = if is_reset { !breaks } else { breaks };
-                    let line = format!("{owner}: {}", entry.cause());
-                    if ok {
-                        found.push(line);
-                    } else {
-                        wrong.push(line);
-                    }
-                }
-            }
-        }
-        let rest = if normal { "ON（NC）" } else { "OFF（NO）" };
-        if !wrong.is_empty() {
-            self.question(
-                "stop_polarity",
-                &[stop, &circuit.command],
-                format!(
-                    "停止 {stop} はふだん {rest} と分類したが、{} の条件では向きが逆に現れる",
-                    circuit.command
-                ),
-                wrong,
-            );
-        } else if found.is_empty() {
+    /// Stop must break the run when it leaves its resting value. Checked
+    /// on the facts: start the circuit (in central select for a remote
+    /// stop), then set the stop off its resting value.
+    fn check_stop(
+        &mut self,
+        circuit: &Circuit,
+        stop: &str,
+        start: Option<&str>,
+        select: Option<&str>,
+    ) {
+        let command = circuit.command.clone();
+        if !self.reach(&command).contains(stop) {
             self.question(
                 "stop_not_found",
-                &[stop, &circuit.command],
-                format!("停止 {stop} が {} の条件に現れない", circuit.command),
+                &[stop, &command],
+                format!("停止 {stop} が {command} の条件に現れない"),
                 vec![],
             );
+            return;
         }
+        let Some(start) = start else {
+            return;
+        };
+        let normal = self.cls.inputs[stop].normal.unwrap_or(false);
+        let prepare: Vec<Action> = select
+            .map(|select| Action::Set(vec![(select.to_owned(), self.active(select))]))
+            .into_iter()
+            .collect();
+        let pressed = Action::Set(vec![(stop.to_owned(), !normal)]);
+        let mark = self.mark();
+        self.apply(&prepare);
+        self.apply(&self.pulse(start));
+        let wrong = if self.lookup(&self.state, &command) == Some(true) {
+            self.apply(std::slice::from_ref(&pressed));
+            (self.lookup(&self.state, &command) == Some(true)).then(|| {
+                format!(
+                    "{start} で入れたあと {stop} を {} にしても切れない",
+                    on_off(!normal)
+                )
+            })
+        } else {
+            // Not running with the stop at rest: does it run the other way?
+            self.restore(mark.clone());
+            self.apply(&prepare);
+            self.apply(std::slice::from_ref(&pressed));
+            self.apply(&self.pulse(start));
+            (self.lookup(&self.state, &command) == Some(true)).then(|| {
+                format!(
+                    "{stop} がふだんの値では {start} で入らず、{} にすると入る",
+                    on_off(!normal)
+                )
+            })
+        };
+        self.restore(mark);
+        let Some(wrong) = wrong else {
+            return;
+        };
+        let cause = self
+            .facts
+            .entries
+            .get(&command)
+            .map(Entry::cause)
+            .unwrap_or_default();
+        let rest = if normal { "ON（NC）" } else { "OFF（NO）" };
+        self.question(
+            "stop_polarity",
+            &[stop, &command],
+            format!("停止 {stop} はふだん {rest} と分類したが、回路の事実では {wrong}"),
+            vec![format!("{command} = {cause}")],
+        );
     }
 
     fn run_circuit(&mut self, index: usize) {
@@ -1220,8 +1400,11 @@ impl<'a> Draft<'a> {
         let select = self.find(&name, None, InputRole::CentralSelect);
         let remote_start = self.find(&name, Some(Category::Remote), InputRole::Start);
         let remote_stop = self.find(&name, Some(Category::Remote), InputRole::Stop);
-        for stop in [&stop, &remote_stop].into_iter().flatten() {
-            self.check_stop(circuit, stop);
+        if let Some(stop) = &stop {
+            self.check_stop(circuit, stop, start.as_deref(), None);
+        }
+        if let Some(stop) = &remote_stop {
+            self.check_stop(circuit, stop, remote_start.as_deref(), select.as_deref());
         }
         let on = self.circuit_intent(circuit, true, true);
         let off = self.circuit_intent(circuit, false, false);
@@ -1349,7 +1532,7 @@ impl<'a> Draft<'a> {
         );
     }
 
-    fn start_stop(&mut self, circuit: usize, label: &str, run: bool) {
+    fn start_stop(&mut self, circuit: usize, template: &str, label: &str, run: bool) {
         let c = &self.cls.circuits[circuit];
         let (start, stop) = self.local(c);
         let Some(input) = (if run { start } else { stop }) else {
@@ -1359,7 +1542,7 @@ impl<'a> Draft<'a> {
         let intent = self.circuit_intent(c, run, run);
         let what = if run { "起動" } else { "停止" };
         self.stage(
-            "alarm_contact",
+            template,
             format!("{label}{name} を{what}（{input}）"),
             self.pulse(&input),
             intent,
@@ -1407,7 +1590,7 @@ impl<'a> Draft<'a> {
         }
         let alarms: Vec<String> = affected
             .iter()
-            .filter(|o| !statuses.contains(*o))
+            .filter(|o| !statuses.contains(*o) && !self.cls.observe_status.contains(*o))
             .filter(|o| self.reach_without(o, &commands).contains(contact))
             .cloned()
             .collect();
@@ -1420,7 +1603,7 @@ impl<'a> Draft<'a> {
         };
         // (a) run the circuits the contact stops.
         for &i in &blocked {
-            self.start_stop(i, &format!("{title} の前に "), true);
+            self.start_stop(i, "alarm_contact", &format!("{title} の前に "), true);
         }
         // (b) contact off normal.
         let mut intent = Vec::new();
@@ -1552,12 +1735,12 @@ impl<'a> Draft<'a> {
         }
         // (f) runs again, then stop.
         for &i in &blocked {
-            self.start_stop(i, &format!("{title} の復帰後に "), true);
-            self.start_stop(i, &format!("{title} の試験の後に "), false);
+            self.start_stop(i, "alarm_contact", &format!("{title} の復帰後に "), true);
+            self.start_stop(i, "alarm_contact", &format!("{title} の試験の後に "), false);
         }
         for i in 0..self.cls.circuits.len() {
             if self.command_on(i) {
-                self.start_stop(i, &format!("{title} の試験の後に "), false);
+                self.start_stop(i, "alarm_contact", &format!("{title} の試験の後に "), false);
             }
         }
         true
@@ -1587,6 +1770,117 @@ impl<'a> Draft<'a> {
         // A latch nobody can reset would spoil the stages after it.
         for contact in deferred {
             self.alarm(&contact);
+        }
+    }
+
+    fn bypasses(&mut self) {
+        let inputs: Vec<String> = self
+            .cls
+            .inputs
+            .iter()
+            .filter(|(name, class)| class.role == Some(InputRole::Bypass) && self.confirmed(name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for input in inputs {
+            self.bypass(&input);
+        }
+    }
+
+    /// The command of each circuit (with its answer and status) at its fact
+    /// value after the actions.
+    fn fact_intent(&mut self, circuits: &[usize], actions: &[Action]) -> Vec<(String, bool)> {
+        let mark = self.mark();
+        self.apply(actions);
+        let values: Vec<Option<bool>> = circuits
+            .iter()
+            .map(|&i| self.lookup(&self.state, &self.cls.circuits[i].command))
+            .collect();
+        self.restore(mark);
+        circuits
+            .iter()
+            .zip(values)
+            .filter_map(|(&i, value)| {
+                value.map(|v| self.circuit_intent(&self.cls.circuits[i], v, v))
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// With the circuit running, set the bypass off its resting value and
+    /// back: alarms that read it (and no alarm contact) change from the
+    /// initial state; the command and the other outputs follow the facts.
+    fn bypass(&mut self, input: &str) {
+        let class = self.cls.inputs[input].clone();
+        let normal = class.normal.unwrap_or(false);
+        let circuits: Vec<usize> = (0..self.cls.circuits.len())
+            .filter(|&i| {
+                let circuit = &self.cls.circuits[i];
+                class.circuit.as_deref() == Some(circuit.name.as_str())
+                    || self.reach(&circuit.command).contains(input)
+            })
+            .collect();
+        let statuses: BTreeSet<String> = self
+            .cls
+            .circuits
+            .iter()
+            .flat_map(|c| c.status.iter().cloned())
+            .collect();
+        let alarms: Vec<String> = self
+            .cls
+            .observe
+            .iter()
+            .filter(|o| !statuses.contains(*o) && !self.cls.observe_status.contains(*o))
+            .filter(|o| {
+                // An alarm the bypass only masks follows its contact (at
+                // rest here), so it gets its fact value, not the intent.
+                let reach = self.reach(o);
+                reach.contains(input)
+                    && !reach.iter().any(|d| {
+                        self.cls.inputs.get(d).is_some_and(|c| {
+                            matches!(
+                                c.category,
+                                Category::AlarmContact | Category::Breaker | Category::UnitStatus
+                            )
+                        })
+                    })
+            })
+            .cloned()
+            .collect();
+        let title = match &class.comment {
+            Some(comment) => format!("{input}（{comment}）"),
+            None => input.to_owned(),
+        };
+        for &i in &circuits {
+            self.start_stop(i, "bypass", &format!("{title} のバイパスの前に "), true);
+        }
+        let on = vec![Action::Set(vec![(input.to_owned(), !normal)])];
+        let mut intent = Vec::new();
+        for o in &alarms {
+            if let Some(rest) = self.lookup(&self.rest, o) {
+                intent.push((o.clone(), !rest));
+            }
+        }
+        intent.extend(self.fact_intent(&circuits, &on));
+        self.stage(
+            "bypass",
+            format!("{title} をバイパスにする"),
+            on,
+            intent,
+            false,
+        );
+        let off = vec![Action::Set(vec![(input.to_owned(), normal)])];
+        let intent = self.fact_intent(&circuits, &off);
+        self.stage(
+            "bypass",
+            format!("{title} のバイパスを戻す"),
+            off,
+            intent,
+            false,
+        );
+        for i in 0..self.cls.circuits.len() {
+            if self.command_on(i) {
+                self.start_stop(i, "bypass", &format!("{title} の試験の後に "), false);
+            }
         }
     }
 
@@ -1649,10 +1943,7 @@ impl<'a> Draft<'a> {
                     match (class.category, class.role) {
                         (Category::Other, _) => "型のない分類（other）".to_owned(),
                         (_, Some(role))
-                            if matches!(
-                                role,
-                                InputRole::Bypass | InputRole::LampTest | InputRole::Other
-                            ) =>
+                            if matches!(role, InputRole::LampTest | InputRole::Other) =>
                         {
                             format!("型のない役（{}）", role.key())
                         }
@@ -1689,15 +1980,22 @@ fn draft(ir: &TrialIr, classification: &str) -> Result<Value, String> {
         draft.run_circuit(index);
     }
     draft.alarms();
+    draft.bypasses();
     for index in 0..cls.circuits.len() {
         draft.answer_faults(index);
     }
     let uncovered = draft.uncovered();
+    let system: Vec<Value> = draft
+        .system
+        .iter()
+        .map(|name| json!({ "device": name, "note": SYSTEM_NOTE }))
+        .collect();
     Ok(json!({
         "version": 1,
         "stages": draft.stages,
         "questions": draft.questions,
         "uncovered": uncovered,
+        "system_devices": system,
     }))
 }
 
@@ -1729,6 +2027,14 @@ fn summary(scenario: &Value) -> String {
                 q["text"].as_str().unwrap_or("?")
             ));
         }
+    }
+    let system = list("system_devices");
+    if !system.is_empty() {
+        let names: Vec<&str> = system.iter().filter_map(|d| d["device"].as_str()).collect();
+        out.push_str(&format!(
+            "システムの番地（{SYSTEM_NOTE}）: {}\n",
+            names.join("、")
+        ));
     }
     if !uncovered.is_empty() {
         out.push_str("触れない入力:\n");

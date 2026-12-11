@@ -367,3 +367,198 @@ fn scenario_classification_is_validated() {
     assert!(bad(r#"{"version": 2, "inputs": {}, "observe": ["B999"]}"#)
         .contains("書く回路がありません"));
 }
+
+fn small(program_text: &str, cls: Value) -> Value {
+    draft(&program(program_text), &cls.to_string()).unwrap()
+}
+
+/// A fan-ran memory M30 held by a long off-delay timer T5 (1800 s) after
+/// the fan stops, and a short run timer T6 (3 s).
+#[test]
+fn scenario_long_timer_is_not_waited_for() {
+    let s = small(
+        "LD X10, OR Y20, AND X11, OUT Y20; LDI Y20, OUT T5 K18000; LD Y20, OR M30, ANI T5, OUT M30; LD M30, OUT B230; LD Y20, OUT T6 K30; LD T6, OUT B231",
+        json!({
+            "version": 2,
+            "inputs": {
+                "X10": {"category": "control_box", "role": "start", "circuit": "c", "normal": false},
+                "X11": {"category": "control_box", "role": "stop", "circuit": "c", "normal": true}
+            },
+            "circuits": {"c": {"command": "Y20"}},
+            "observe": ["B230", "B231"]
+        }),
+    );
+    let initial = &s["stages"][0];
+    assert_eq!(initial["settle_ms"], MARGIN_MS, "{initial}");
+    let start = stage(&s, "c 現場起動（X10）");
+    assert_eq!(
+        start["expect"],
+        json!({ "Y20": true, "B230": true, "B231": true })
+    );
+    assert_eq!(start["settle_ms"], 3000 + MARGIN_MS, "{start}");
+    assert!(start["basis"].to_string().contains("T6=3000ms"), "{start}");
+    let stop = stage(&s, "c 現場停止（X11）");
+    assert_eq!(stop["settle_ms"], MARGIN_MS, "{stop}");
+    assert!(stop["expect"].get("B230").is_none(), "{stop}");
+    assert_eq!(stop["expect"]["B231"], false, "{stop}");
+    assert!(stop["basis"].to_string().contains("T5"), "{stop}");
+    let long: Vec<&Value> = s["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|q| q["kind"] == "long_timer")
+        .collect();
+    assert_eq!(long.len(), 1, "{:#?}", s["questions"]);
+    assert_eq!(long[0]["devices"], json!(["T5", "B230"]));
+    assert!(
+        long[0]["text"].as_str().unwrap().contains("K18000"),
+        "{}",
+        long[0]
+    );
+}
+
+/// The central-select memory M70 reads the NC stop X11, so the expanded
+/// hold of Y20 also holds `!X11` (from `!M70`); the stop still works.
+#[test]
+fn scenario_nc_stop_inside_an_expanded_intermediate_is_not_reversed() {
+    let s = small(
+        "LD X12, AND X11, OUT M70; LD X10, OR Y20, AND X11, ANI M70, OUT Y20",
+        json!({
+            "version": 2,
+            "inputs": {
+                "X10": {"category": "control_box", "role": "start", "circuit": "c", "normal": false},
+                "X11": {"category": "control_box", "role": "stop", "circuit": "c", "normal": true},
+                "X12": {"category": "control_box", "role": "central_select", "circuit": "c", "normal": false}
+            },
+            "circuits": {"c": {"command": "Y20"}}
+        }),
+    );
+    let kinds = kinds(&s);
+    assert!(
+        !kinds.iter().any(|(k, _)| k.starts_with("stop_")),
+        "{kinds:?}"
+    );
+    assert_eq!(stage(&s, "c 現場停止（X11）")["expect"]["Y20"], false);
+}
+
+/// B250 (central select active) drops when the control power X30 fails;
+/// it is a status, B251 is the alarm.
+#[test]
+fn scenario_status_output_gets_no_alarm_intent() {
+    let s = small(
+        "LD X10, OR Y20, AND X11, OUT Y20; LD X12, AND X30, OUT B250; LDI X30, OUT B251",
+        json!({
+            "version": 2,
+            "inputs": {
+                "X10": {"category": "control_box", "role": "start", "circuit": "c", "normal": false},
+                "X11": {"category": "control_box", "role": "stop", "circuit": "c", "normal": true},
+                "X12": {"category": "other", "normal": true},
+                "X30": {"category": "breaker", "normal": true}
+            },
+            "circuits": {"c": {"command": "Y20"}},
+            "observe": {"B250": "status", "B251": "alarm"}
+        }),
+    );
+    let kinds = kinds(&s);
+    assert!(
+        !kinds.iter().any(|(k, _)| k == "intent_mismatch"),
+        "{kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&("not_latched".into(), "B250".into())),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&("not_latched".into(), "B251".into())),
+        "{kinds:?}"
+    );
+    let on = stage(&s, "X30 を異常にする");
+    assert_eq!(on["expect"], json!({ "B250": false, "B251": true }));
+    let bad = draft(
+        &program("LD X12, OUT B250"),
+        r#"{"version": 2, "inputs": {}, "observe": {"B250": "lamp"}}"#,
+    )
+    .unwrap_err();
+    assert!(bad.contains("observe"), "{bad}");
+}
+
+/// X25 bypasses the trip X22: the fan keeps running.
+#[test]
+fn scenario_bypass_template() {
+    let s = small(
+        "LD X10, OR Y20, AND X11, LDI X22, OR X25, ANB, OUT Y20; LD X25, OUT B215; LD X22, ANI X25, OUT B216",
+        json!({
+            "version": 2,
+            "inputs": {
+                "X10": {"category": "control_box", "role": "start", "circuit": "c", "normal": false},
+                "X11": {"category": "control_box", "role": "stop", "circuit": "c", "normal": true},
+                "X22": {"category": "alarm_contact", "normal": false},
+                "X25": {"category": "control_box", "role": "bypass", "circuit": "c", "normal": false, "comment": "bypass"}
+            },
+            "circuits": {"c": {"command": "Y20"}},
+            "observe": ["B215", "B216"]
+        }),
+    );
+    let labels = labels(&s);
+    let from = labels
+        .iter()
+        .position(|l| l == "X25（bypass） のバイパスの前に c を起動（X10）")
+        .unwrap_or_else(|| panic!("{labels:?}"));
+    assert_eq!(
+        labels[from..from + 4],
+        [
+            "X25（bypass） のバイパスの前に c を起動（X10）",
+            "X25（bypass） をバイパスにする",
+            "X25（bypass） のバイパスを戻す",
+            "X25（bypass） の試験の後に c を停止（X11）",
+        ]
+    );
+    let on = stage(&s, "X25（bypass） をバイパスにする");
+    assert_eq!(on["template"], "bypass");
+    assert_eq!(on["actions"], json!([{ "set": { "X25": true } }]));
+    assert_eq!(
+        on["expect"],
+        json!({ "Y20": true, "B215": true, "B216": false })
+    );
+    let back = stage(&s, "X25（bypass） のバイパスを戻す");
+    assert_eq!(back["expect"]["B215"], false);
+    assert_eq!(back["expect"]["Y20"], true);
+    assert!(!kinds(&s).iter().any(|(k, _)| k == "intent_mismatch"));
+    assert!(
+        !s["uncovered"].to_string().contains("X25"),
+        "{}",
+        s["uncovered"]
+    );
+}
+
+#[test]
+fn scenario_system_devices_are_listed_not_questioned() {
+    let s = small(
+        "LD X10, OR Y20, AND X11, ANI SM51, ANI X49, OUT Y20; LD SB66, OUT B260",
+        json!({
+            "version": 2,
+            "inputs": {
+                "X10": {"category": "control_box", "role": "start", "circuit": "c", "normal": false},
+                "X11": {"category": "control_box", "role": "stop", "circuit": "c", "normal": true}
+            },
+            "circuits": {"c": {"command": "Y20"}},
+            "observe": ["B260"]
+        }),
+    );
+    let kinds = kinds(&s);
+    assert!(
+        kinds.contains(&("unclassified_input".into(), "X49".into())),
+        "{kinds:?}"
+    );
+    assert!(
+        !kinds.iter().any(|(_, d)| d == "SM51" || d == "SB66"),
+        "{kinds:?}"
+    );
+    assert_eq!(
+        s["system_devices"],
+        json!([
+            { "device": "SB66", "note": "シミュレータの値のまま" },
+            { "device": "SM51", "note": "シミュレータの値のまま" }
+        ])
+    );
+}
