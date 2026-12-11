@@ -2059,6 +2059,48 @@ pub(crate) fn report(ir: &TrialIr, outputs: &[String]) -> Result<Value, String> 
     }))
 }
 
+/// How the analysis sees a device that a test would drive.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum InputStatus {
+    /// Nothing writes it, and no unanalysed part could.
+    Confirmed,
+    /// Nothing seen writes it, but an unanalysed part could (the reasons).
+    Unconfirmed(Vec<String>),
+    /// The program writes it (or a covering write reaches it).
+    Written(String),
+}
+
+/// Canonical device name (`x10` -> `X10`), or `None` when it is not a
+/// direct device.
+pub(crate) fn canonical_device(ir: &TrialIr, text: &str) -> Option<String> {
+    device_name(ir, text)
+}
+
+/// Whether each canonical device is an input a test may write.
+pub(crate) fn input_status(ir: &TrialIr, names: &[String]) -> BTreeMap<String, InputStatus> {
+    let index = Index::build(ir);
+    let analyzer = Analyzer::new(&index);
+    names
+        .iter()
+        .map(|name| {
+            let status = match analyzer.role(name) {
+                Role::Input => {
+                    let reasons = index.unseen_writers(name);
+                    if reasons.is_empty() {
+                        InputStatus::Confirmed
+                    } else {
+                        InputStatus::Unconfirmed(reasons)
+                    }
+                }
+                Role::Stop(reason) => InputStatus::Written(reason.to_owned()),
+                Role::Timer => InputStatus::Written("timer_or_counter".to_owned()),
+                Role::Expand(_) | Role::Latch => InputStatus::Written("written".to_owned()),
+            };
+            (name.clone(), status)
+        })
+        .collect()
+}
+
 fn text_of(value: &Value) -> Option<&str> {
     value.get("text").and_then(Value::as_str)
 }
@@ -2314,4 +2356,4 @@ fn analyse(project: &Path, options: &Options, outputs: &[String]) -> Result<Valu
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

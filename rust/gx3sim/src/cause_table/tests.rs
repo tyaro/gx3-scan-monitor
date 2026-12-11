@@ -118,7 +118,7 @@ fn mnemonic(line: &str) -> Instruction {
 }
 
 /// Rungs separated by `;`, mnemonics by `,`.
-fn program(source: &str) -> TrialIr {
+pub(crate) fn program(source: &str) -> TrialIr {
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");
     let (_, mut ir) = gx3sim_reader::convert(&sample, &Options::default()).unwrap();
     let template = ir.rows.remove(0);
