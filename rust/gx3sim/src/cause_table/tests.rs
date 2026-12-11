@@ -93,6 +93,23 @@ fn mnemonic(line: &str) -> Instruction {
             }
             item
         }
+        "DMOV" | "BMOV" | "TO" | "FROM" => {
+            let operation = if name == "DMOV" { "MOV" } else { name };
+            let mut item = step("data", "cl", name, operation, "", "a", &args);
+            let code = if name == "DMOV" { "A32" } else { "A16" };
+            for operand in &mut item.operands {
+                operand.type_code = code.into();
+            }
+            item
+        }
+        "PSCAN" => {
+            let mut item = step("data", "cl", name, name, "", "a", &args);
+            item.operands[0] = Operand {
+                operand: format!("c{{s=String:v={0}:t=\"{0}\"}}", args[0]),
+                type_code: "Asd".into(),
+            };
+            item
+        }
         "MC" | "MCR" | "CJ" | "CALL" | "FEND" | "RET" => {
             step("data", "cl", name, name, "", "a", &args)
         }
@@ -468,5 +485,153 @@ fn cause_inputs_are_unconfirmed_when_a_write_is_not_seen() {
     assert_eq!(
         result["outputs"][0]["unresolved"][0],
         json!({ "text": "D10.3", "reason": "word_written" })
+    );
+}
+
+#[test]
+fn cause_multi_word_writes_cover_every_word() {
+    // DMOV D10 also writes D11, so a bit of D11 is not an input.
+    let result = analyse("LD X1, DMOV K0 D10; LD D11.0, AND X0, OUT Y0", &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(y0["inputs"], json!(["X0"]));
+    assert_eq!(y0["unconfirmed_inputs"], json!([]));
+    assert_eq!(y0["unresolved"][0]["text"], "D11.0");
+    assert_eq!(y0["unresolved"][0]["reason"], "range_written");
+    assert_eq!(result["hidden_writes"], json!([]));
+
+    // K4M0 is the 16 bits M0..M15.
+    let result = analyse("LD X1, MOV K1 K4M0; LD M15, AND M16, OUT Y0", &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(y0["inputs"], json!(["M16"]));
+    assert_eq!(y0["unresolved"][0]["text"], "M15");
+    assert_eq!(result["hidden_writes"], json!([]));
+
+    // A block transfer of a constant count covers exactly that many words.
+    let source = "LD X1, BMOV D0 D100 K3; LD D102.0, AND D103.0, OUT Y0";
+    let y0 = &analyse(source, &["Y0"])["outputs"][0];
+    assert_eq!(y0["inputs"], json!(["D103.0"]));
+    assert_eq!(y0["unresolved"][0]["text"], "D102.0");
+
+    // A count that is not a constant leaves the destination's area open.
+    let result = analyse("LD X1, BMOV D0 D100 D5; LD D300.0, AND M0, OUT Y0", &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(y0["inputs"], json!(["M0"]));
+    assert_eq!(y0["unconfirmed_inputs"], json!(["D300.0"]));
+    assert_eq!(
+        y0["unconfirmed_reasons"],
+        json!({ "D300.0": ["width_unknown:D"] })
+    );
+}
+
+#[test]
+fn cause_module_access_writes_only_the_cpu_side() {
+    // TO writes the module's buffer, not its source; FROM writes K2 words
+    // from D60.
+    let source = "LD X1, TO D2000 H10 D50 K1; LD X2, FROM D2000 H20 D60 K2; \
+                  LD D50.0, AND D61.0, AND D62.0, OUT Y0";
+    let result = analyse(source, &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(y0["inputs"], json!(["D50.0", "D62.0"]));
+    assert_eq!(y0["unresolved"][0]["text"], "D61.0");
+    assert_eq!(result["hidden_writes"], json!([]));
+}
+
+#[test]
+fn cause_function_devices_write_the_callers_arguments() {
+    // FY0 and FD1 are the first and second arguments of the call; the third
+    // is never written.
+    let source = "LD X1, CALL P0 M10 D20 M30; LD X0, OUT FY0; LD X0, MOV K1 FD1; \
+                  LD M10, AND D20.0, AND M30, AND D21.0, OUT Y0";
+    let result = analyse(source, &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(y0["inputs"], json!(["D21.0", "M30"]));
+    assert_eq!(y0["unconfirmed_inputs"], json!([]));
+    let stopped: Vec<_> = y0["unresolved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["text"].as_str().unwrap(),
+                item["reason"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        stopped.contains(&("M10", "subroutine_argument")),
+        "{stopped:?}"
+    );
+    assert!(
+        stopped.contains(&("D20.0", "subroutine_argument")),
+        "{stopped:?}"
+    );
+    assert_eq!(result["hidden_writes"], json!([]));
+
+    // A write through an address held in a word may still land anywhere.
+    let result = analyse("LD X1, MOV K1 @D0; LD M5, OUT Y0", &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(y0["unconfirmed_inputs"], json!(["M5"]));
+    assert_eq!(y0["unconfirmed_reasons"], json!({ "M5": ["indirect:*"] }));
+}
+
+#[test]
+fn cause_programs_not_run_hide_writes_only_when_they_can_run() {
+    let standby = |source: &str, reason: &str| {
+        let mut ir = program(source);
+        ir.plan.skipped_programs = vec![(2, Some("SUB".into()), reason.into())];
+        ir
+    };
+    // Nothing starts or calls the standby program: informational only.
+    let result = analyse_ir(&standby("LD M5, OUT Y0", "standby"), &["Y0"]);
+    assert_eq!(result["outputs"][0]["inputs"], json!(["M5"]));
+    assert!(result["incomplete"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({ "kind": "programs_not_run" })));
+
+    // PSCAN may start it, and its body is not in the IR.
+    let ir = standby("LD X1, PSCAN SUB; LD M5, OUT Y0", "standby");
+    let result = analyse_ir(&ir, &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(y0["unconfirmed_inputs"], json!(["M5"]));
+    assert_eq!(
+        y0["unconfirmed_reasons"],
+        json!({ "M5": ["standby_program_not_analysed"] })
+    );
+    let table = render_table(&result);
+    assert!(
+        table.contains("理由 standby_program_not_analysed: M5"),
+        "{table}"
+    );
+
+    // PSCAN of another program does not reach it.
+    let ir = standby("LD X1, PSCAN OTHER; LD M5, OUT Y0", "standby");
+    assert_eq!(
+        analyse_ir(&ir, &["Y0"])["outputs"][0]["inputs"],
+        json!(["M5"])
+    );
+
+    // A called standby program whose rows are in the IR is analysed.
+    let mut ir = standby("LD X1, PSCAN SUB; LD M5, OUT Y0", "standby");
+    ir.subroutines = Some(gx3sim_ir::Subroutines {
+        depth: 16,
+        limit: 1000,
+        targets: vec![gx3sim_ir::SubroutineTarget {
+            program: Some("SUB".into()),
+            pointer: "P0".into(),
+            stop: None,
+            row: Some(ir.rows[0].key.clone()),
+        }],
+    });
+    assert_eq!(
+        analyse_ir(&ir, &["Y0"])["outputs"][0]["inputs"],
+        json!(["M5"])
+    );
+
+    // A fixed-scan program runs without being started.
+    let result = analyse_ir(&standby("LD M5, OUT Y0", "fixed_scan"), &["Y0"]);
+    assert_eq!(
+        result["outputs"][0]["unconfirmed_reasons"],
+        json!({ "M5": ["programs_not_analysed"] })
     );
 }

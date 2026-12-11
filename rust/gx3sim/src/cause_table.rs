@@ -279,6 +279,10 @@ fn device_name(ir: &TrialIr, operand: &str) -> Option<String> {
         }
         return None;
     }
+    if let Some((word, bit)) = word_bit(operand) {
+        let word = device::parse(&word)?;
+        return (!word.bit).then(|| format!("{}.{bit:X}", word.name()));
+    }
     if let Some(body) = operand
         .strip_prefix("d{s=")
         .and_then(|rest| rest.strip_suffix('}'))
@@ -305,6 +309,205 @@ fn label_id(operand: &str) -> &str {
         .unwrap_or(operand)
 }
 
+/// A plain device (`D10`) or a direct IR device (`d{s=D:a=10:vt=nn}`).
+fn direct(operand: &str) -> Option<String> {
+    if let Some(found) = device::parse(&operand.to_ascii_uppercase()) {
+        return Some(found.name());
+    }
+    let body = operand.strip_prefix("d{s=")?.strip_suffix('}')?;
+    let mut fields = body.split(':');
+    let area = fields.next()?;
+    let start = fields.next()?.strip_prefix("a=")?.parse().ok()?;
+    let view = fields.next()?;
+    if fields.next().is_some() || !view.starts_with("vt=") {
+        return None;
+    }
+    area_name(area, start)
+}
+
+/// `M{b=BASE:m=MODIFIER}` split into its base and modifier.
+fn modified(operand: &str) -> Option<(&str, &str)> {
+    let body = operand.strip_prefix("M{b=")?.strip_suffix('}')?;
+    let at = body.rfind(":m=")?;
+    Some((&body[..at], &body[at + 3..]))
+}
+
+/// A bit of a direct word in IR form (`M{b=d{s=D:a=10:vt=nn}:m=c{s=Dots:v=3}}`).
+fn word_bit(operand: &str) -> Option<(String, u32)> {
+    let (base, modifier) = modified(operand)?;
+    let bit = modifier
+        .strip_prefix("c{s=Dots:v=")?
+        .strip_suffix('}')?
+        .parse::<u32>()
+        .ok()?;
+    (bit < 16).then_some((direct(base)?, bit))
+}
+
+/// A digit-specified bit operand (`K4M0`, or `Ks` in IR form): its first bit
+/// device and the number of bits it spans (4 per digit).
+fn digits(operand: &str) -> Option<(String, u32)> {
+    let (base, count) = match modified(operand) {
+        Some((base, modifier)) => {
+            let count = modifier
+                .strip_prefix("c{s=Ks:v=")?
+                .strip_suffix('}')?
+                .parse::<u32>()
+                .ok()?;
+            (direct(base)?, count)
+        }
+        None => {
+            let upper = operand.to_ascii_uppercase();
+            let rest = upper.strip_prefix('K')?;
+            let length = rest.find(|c: char| !c.is_ascii_digit())?;
+            (direct(&rest[length..])?, rest[..length].parse().ok()?)
+        }
+    };
+    let bit = device::parse(&base).is_some_and(|found| found.bit);
+    (bit && (1..=8).contains(&count)).then_some((base, count * 4))
+}
+
+/// A function device of a subroutine with arguments (`FX`, `FY`, `FD`): it
+/// stands for the caller's argument with this (0-based) number.
+fn function_device(operand: &str) -> Option<u32> {
+    let (area, number) = match operand
+        .strip_prefix("d{s=")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        Some(body) => {
+            let mut fields = body.split(':');
+            let area = fields.next()?.to_owned();
+            (area, fields.next()?.strip_prefix("a=")?.parse().ok()?)
+        }
+        None => {
+            let upper = operand.to_ascii_uppercase();
+            (upper.get(..2)?.to_owned(), upper.get(2..)?.parse().ok()?)
+        }
+    };
+    matches!(area.as_str(), "FX" | "FY" | "FD").then_some(number)
+}
+
+/// `@D0` (or `Ats` in IR form): the word holds the address, so it may be
+/// anywhere.
+fn is_indirect(operand: &str) -> bool {
+    operand.starts_with('@') || operand.contains("s=Ats")
+}
+
+/// Words (or bits for `Abl`) one operand of this type spans; `None` for
+/// strings, arrays, structures and any type not listed.
+fn type_units(code: &str) -> Option<u32> {
+    match code {
+        "Abl" | "A16" | "A16s" | "A16u" => Some(1),
+        "A32" | "A32s" | "A32u" | "Ar32" => Some(2),
+        "Ar64" => Some(4),
+        _ => None,
+    }
+}
+
+/// The devices one write covers: from `start` in `area`, `units` bits of a
+/// bit device or words of a word device (`None` when the width is unknown).
+#[derive(Debug)]
+struct Span {
+    name: String,
+    area: String,
+    start: u32,
+    units: Option<u32>,
+}
+
+/// What a write through `operand` covers when it writes `items` items of
+/// its type (`None` when that count is not a constant). `None` when the
+/// operand is not one named device (indexed, indirect, a constant).
+fn span(ir: &TrialIr, operand: &str, code: &str, items: Option<u32>) -> Option<Span> {
+    if let Some((base, bits)) = digits(operand) {
+        let found = device::parse(&base)?;
+        return Some(Span {
+            area: found.area.to_owned(),
+            start: found.address,
+            units: items.map(|items| bits * items),
+            name: base,
+        });
+    }
+    let name = device_name(ir, operand)?;
+    if let Some((area, number)) = timer_or_counter(&name) {
+        return Some(Span {
+            area: area.to_owned(),
+            start: number,
+            units: Some(1),
+            name,
+        });
+    }
+    let word = name.split_once('.').map_or(name.as_str(), |(word, _)| word);
+    let found = device::parse(word)?;
+    let units = if name.contains('.') {
+        // One bit inside one word: the bit's own writer covers it.
+        Some(1)
+    } else {
+        let per_item = match (found.bit, code) {
+            (true, "Abl") => Some(1),
+            (true, _) => type_units(code).map(|words| words * 16),
+            (false, _) => type_units(code),
+        };
+        per_item
+            .zip(items)
+            .map(|(per_item, items)| per_item * items)
+    };
+    Some(Span {
+        area: found.area.to_owned(),
+        start: found.address,
+        units,
+        name,
+    })
+}
+
+/// How many items an instruction writes through one operand.
+#[derive(Clone, Copy)]
+enum Count {
+    /// One item of the operand's type.
+    One,
+    /// As many items as the constant in this operand says.
+    Operand(usize),
+    /// This many words, whatever the operand's type says.
+    Words(u32),
+}
+
+/// The operands an instruction writes, for instructions whose operand roles
+/// are known. `None` for the others (the last operand is then taken).
+fn written_operands(step: &Instruction) -> Option<Vec<(usize, Count)>> {
+    let length = step.operands.len();
+    Some(match (step.operation.as_str(), length) {
+        // Module access: TO writes the module's buffer memory (not a CPU
+        // device); FROM reads it into n3 items from D.
+        ("TO" | "DTO", _) => vec![],
+        ("FROM" | "DFROM", 4) => vec![(2, Count::Operand(3))],
+        ("BMOV" | "FMOV" | "WTOB" | "BTOW", 3) => vec![(1, Count::Operand(2))],
+        ("XCH" | "DXCH", 2) => vec![(0, Count::One), (1, Count::One)],
+        // The clock: DATEWR reads 7 words into the CPU clock, DATERD writes
+        // them out.
+        ("DATEWR", 1) => vec![],
+        ("DATERD", 1) => vec![(0, Count::Words(7))],
+        // A wide product, or a quotient with its remainder: two items of the
+        // element type.
+        ("MulOpe" | "DivOpe", 3) => {
+            let code = &step.operands[2].type_code;
+            match code.strip_suffix('a').and_then(type_units) {
+                Some(units) => vec![(2, Count::Words(units * 2))],
+                None => return None,
+            }
+        }
+        ("BXCH", 3) => vec![(0, Count::Operand(2)), (1, Count::Operand(2))],
+        _ => return None,
+    })
+}
+
+/// Program names a `PSCAN` may start: `Some(name)` for a constant string,
+/// `None` when the operand is not a constant (any program).
+fn program_name(operand: &str) -> Option<String> {
+    let body = operand.strip_prefix("c{s=String:")?.strip_suffix('}')?;
+    if let Some(at) = body.find("t=\"") {
+        return body[at + 3..].strip_suffix('"').map(str::to_owned);
+    }
+    body.strip_prefix("v=").map(str::to_owned)
+}
+
 /// The device area an operand that is not a single device may write:
 /// `None` when it cannot be device memory (a constant or a label without a
 /// device assignment), `Some(None)` when any area is possible (indirect),
@@ -317,8 +520,11 @@ fn write_area(ir: &TrialIr, operand: &str) -> Option<Option<String>> {
     if operand.starts_with("c{") || operand.starts_with("tl{") {
         return None;
     }
-    if operand.starts_with('@') || operand.contains("s=FD") {
+    if is_indirect(operand) {
         return Some(None);
+    }
+    if let Some((base, _)) = digits(operand) {
+        return Some(leaf_area(&base));
     }
     if operand.starts_with("l{") || operand.starts_with("I{") {
         // A label is label memory unless it is assigned to a device.
@@ -359,6 +565,11 @@ fn write_area(ir: &TrialIr, operand: &str) -> Option<Option<String>> {
     };
     let area: String = body.chars().take_while(char::is_ascii_alphabetic).collect();
     Some(known(&area))
+}
+
+/// A bit: a bit device or one bit of a word.
+fn leaf_bit(name: &str) -> bool {
+    name.contains('.') || device::parse(name).is_some_and(|found| found.bit)
 }
 
 /// The device area of a canonical device name (`D10.3` is in `D`).
@@ -404,7 +615,7 @@ fn unresolved_reason(operand: &str) -> &'static str {
         "fb_internal"
     } else if operand.contains(":m=") || operand.contains("Z") && !operand.contains('{') {
         "indexed"
-    } else if operand.starts_with('@') || operand.contains("s=FD") {
+    } else if is_indirect(operand) || operand.contains("s=FD") {
         "indirect"
     } else {
         "unresolved_operand"
@@ -471,15 +682,27 @@ impl Writer {
 }
 
 /// Parts of the program whose writes are not indexed. A body that is not
-/// analysed at all may write any area.
-const HIDES_ANY_AREA: [&str; 6] = [
+/// analysed at all may write any area. (`programs_not_run` alone is not
+/// here: a standby program nothing starts or calls cannot write.)
+const HIDES_ANY_AREA: [&str; 7] = [
     "st_sheets_not_analysed",
     "fbd_not_analysed",
     "sfc_not_analysed",
     "plcopen_not_analysed",
-    "programs_not_run",
+    "programs_not_analysed",
+    "standby_program_not_analysed",
     "stopped_rows",
 ];
+
+/// Devices a write covers beyond the device its writer is indexed under.
+#[derive(Clone, Debug)]
+struct Extent {
+    start: u32,
+    /// One past the last unit.
+    end: u32,
+    reason: &'static str,
+    place: String,
+}
 
 #[derive(Default)]
 struct Index {
@@ -492,6 +715,16 @@ struct Index {
     /// Writes whose target is not a single device:
     /// `(area or None for any, reason) -> (count, first place)`.
     hidden: BTreeMap<(Option<String>, &'static str), (usize, String)>,
+    /// Device ranges written as a whole (multi-word, digit-specified,
+    /// block and subroutine-argument writes), by area.
+    extents: BTreeMap<String, Vec<Extent>>,
+    /// Function devices (`FY`, `FD`) written in subroutines: argument number
+    /// -> (units written or `None` when unknown, first place).
+    function_writes: BTreeMap<u32, (Option<u32>, String)>,
+    /// Subroutine calls: arguments after the pointer, and the place.
+    calls: Vec<(Vec<String>, String)>,
+    /// Programs `PSCAN` may start (`None`: any program).
+    started: BTreeSet<Option<String>>,
     timer_units: BTreeMap<&'static str, String>,
     seq: usize,
     /// Constant `MOV`s seen so far in this pass, in scan order.
@@ -620,9 +853,6 @@ impl Index {
         if ir.plcopen.as_ref().is_some_and(|sheets| !sheets.is_empty()) {
             index.incomplete.insert("plcopen_not_analysed");
         }
-        if !ir.plan.not_run.is_empty() || !ir.plan.skipped_programs.is_empty() {
-            index.incomplete.insert("programs_not_run");
-        }
         let sheets = ir
             .plan
             .sheets
@@ -656,7 +886,111 @@ impl Index {
             }
             index.row(ir, row, &place, &mut master, prior);
         }
+        index.argument_writes(ir);
+        index.programs(ir);
         index
+    }
+
+    /// Programs the plan does not run. A standby program runs only when a
+    /// subroutine call or `PSCAN` reaches it, and its rows are indexed when
+    /// a call target brings them in; fixed-scan and event programs run
+    /// without being started.
+    fn programs(&mut self, ir: &TrialIr) {
+        if !ir.plan.not_run.is_empty() {
+            self.incomplete.insert("programs_not_analysed");
+        }
+        let present: BTreeSet<&str> = ir.rows.iter().map(|row| row.key.0.as_str()).collect();
+        let targets = ir
+            .subroutines
+            .iter()
+            .flat_map(|subroutines| &subroutines.targets)
+            .collect::<Vec<_>>();
+        for (_, name, reason) in &ir.plan.skipped_programs {
+            self.incomplete.insert("programs_not_run");
+            if !reason.starts_with("standby") {
+                self.incomplete.insert("programs_not_analysed");
+                continue;
+            }
+            let called = targets.iter().filter(|target| target.program == *name);
+            let analysed = called.clone().any(|target| {
+                target
+                    .row
+                    .as_ref()
+                    .is_some_and(|row| present.contains(row.0.as_str()))
+            });
+            let reached =
+                called.count() > 0 || self.started.contains(&None) || self.started.contains(name);
+            if reached && !analysed {
+                self.incomplete.insert("standby_program_not_analysed");
+            }
+        }
+    }
+
+    /// Writes to `FY`/`FD` in a subroutine land on the caller's arguments.
+    fn argument_writes(&mut self, ir: &TrialIr) {
+        let calls = std::mem::take(&mut self.calls);
+        let writes = self.function_writes.clone();
+        for (arguments, place) in &calls {
+            for (number, (units, _)) in &writes {
+                let Some(argument) = arguments.get(*number as usize) else {
+                    continue;
+                };
+                let found = span(ir, argument, "A16", Some(1));
+                match found {
+                    Some(found) => {
+                        // A word argument takes the width the subroutine
+                        // writes; a bit or digit argument its own width.
+                        let width = match (digits(argument), units) {
+                            (Some((_, bits)), _) => Some(bits),
+                            (None, _) if leaf_bit(&found.name) => Some(1),
+                            (None, units) => *units,
+                        };
+                        match width {
+                            Some(width) => self.extend(
+                                &found.area,
+                                found.start,
+                                width,
+                                "subroutine_argument",
+                                place.clone(),
+                            ),
+                            None => self.hide_area(
+                                Some(found.area),
+                                "subroutine_argument",
+                                place.clone(),
+                            ),
+                        }
+                    }
+                    None => {
+                        if let Some(area) = write_area(ir, argument) {
+                            self.hide_area(area, "subroutine_argument", place.clone());
+                        }
+                    }
+                }
+            }
+        }
+        self.calls = calls;
+    }
+
+    fn extend(&mut self, area: &str, start: u32, units: u32, reason: &'static str, place: String) {
+        self.extents
+            .entry(area.to_owned())
+            .or_default()
+            .push(Extent {
+                start,
+                end: start.saturating_add(units),
+                reason,
+                place,
+            });
+    }
+
+    /// The range write covering a device that has no writer of its own.
+    fn covering(&self, name: &str) -> Option<&Extent> {
+        let word = name.split_once('.').map_or(name, |(word, _)| word);
+        let found = device::parse(word)?;
+        self.extents
+            .get(found.area)?
+            .iter()
+            .find(|extent| (extent.start..extent.end).contains(&found.address))
     }
 
     fn add(&mut self, name: String, writer: Writer) {
@@ -665,6 +999,10 @@ impl Index {
 
     /// Record a write whose target is not one device.
     fn hide(&mut self, ir: &TrialIr, step: &Instruction, operand: &str, place: &Place) {
+        if let Some(number) = function_device(operand) {
+            self.function_write(number, Some(1), place.text(&instruction_name(step)));
+            return;
+        }
         if let Some(area) = write_area(ir, operand) {
             let reason = match device_name(ir, operand) {
                 Some(_) => "write_target_unknown",
@@ -672,6 +1010,11 @@ impl Index {
             };
             self.hide_area(area, reason, place.text(&instruction_name(step)));
         }
+    }
+
+    fn function_write(&mut self, number: u32, units: Option<u32>, place: String) {
+        let entry = self.function_writes.entry(number).or_insert((units, place));
+        entry.0 = entry.0.zip(units).map(|(seen, units)| seen.max(units));
     }
 
     fn hide_area(&mut self, area: Option<String>, reason: &'static str, place: String) {
@@ -848,25 +1191,99 @@ impl Index {
                 ("cl", operation) if flow_kind(operation).is_some() => {
                     let kind = flow_kind(operation).unwrap_or("flow");
                     let text = place.text(&instruction_name(step));
+                    let pointer = operands.iter().position(|operand| {
+                        operand.type_code == "p"
+                            || operand.operand.strip_prefix('P').is_some_and(|number| {
+                                !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    });
+                    if let (Some(pointer), "subroutine_call") = (pointer, kind) {
+                        let arguments = operands[pointer + 1..]
+                            .iter()
+                            .map(|operand| operand.operand.clone())
+                            .collect();
+                        self.calls.push((arguments, text.clone()));
+                    }
                     match self.flow.last_mut() {
                         Some((last, at, count)) if *last == kind && *at == text => *count += 1,
                         _ => self.flow.push((kind, text, 1)),
                     }
                 }
+                ("cl", "PSCAN") => {
+                    let name = operands
+                        .first()
+                        .and_then(|operand| program_name(&operand.operand));
+                    self.started.insert(name);
+                }
                 ("cl", _) => {
-                    // Without a full operand-access table, the last operand of
-                    // other output instructions is taken as the one written.
-                    let target = operands
-                        .last()
-                        .and_then(|operand| device_name(ir, &operand.operand));
-                    if target.is_none() {
+                    // Instructions with known operand roles write only those
+                    // operands; for the others the last operand is taken as
+                    // the one written.
+                    let roles = written_operands(step);
+                    let known = roles.is_some();
+                    let roles = roles.unwrap_or_else(|| {
+                        operands
+                            .len()
+                            .checked_sub(1)
+                            .map(|last| vec![(last, Count::One)])
+                            .unwrap_or_default()
+                    });
+                    let text = place.text(&instruction_name(step));
+                    let mut targets = Vec::new();
+                    let mut unresolved = false;
+                    for (at, count) in roles {
+                        let operand = &operands[at];
+                        // `Words` counts single words of a 16-bit view.
+                        let code = match count {
+                            Count::Words(_) => "A16",
+                            _ => operand.type_code.as_str(),
+                        };
+                        let items = match count {
+                            Count::One => Some(1),
+                            Count::Words(words) => Some(words),
+                            Count::Operand(at) => operands
+                                .get(at)
+                                .and_then(|operand| constant(&operand.operand))
+                                .and_then(|value| u32::try_from(value).ok()),
+                        };
+                        if let Some(number) = function_device(&operand.operand) {
+                            let units = type_units(code)
+                                .zip(items)
+                                .map(|(units, items)| units * items);
+                            self.function_write(number, units, text.clone());
+                            continue;
+                        }
+                        match span(ir, &operand.operand, code, items) {
+                            Some(found) => {
+                                match found.units {
+                                    Some(units) if units > 1 => self.extend(
+                                        &found.area,
+                                        found.start,
+                                        units,
+                                        "range_written",
+                                        text.clone(),
+                                    ),
+                                    Some(_) => {}
+                                    None => self.hide_area(
+                                        Some(found.area.clone()),
+                                        "width_unknown",
+                                        text.clone(),
+                                    ),
+                                }
+                                targets.push((at, found.name));
+                            }
+                            None if known => self.hide(ir, step, &operand.operand, place),
+                            None => unresolved = true,
+                        }
+                    }
+                    if unresolved {
                         // An instruction writes only within its operands (a
                         // block transfer from its destination onwards).
                         for operand in operands {
                             self.hide(ir, step, &operand.operand, place);
                         }
                     }
-                    if let Some(name) = target {
+                    for (at, name) in targets {
                         let reason = if step.operation == "OUT" {
                             "pulse_output"
                         } else {
@@ -875,7 +1292,8 @@ impl Index {
                         let condition = gated(rail.get(), master);
                         let constant = (step.operation == "MOV"
                             && step.condition == "a"
-                            && operands.len() == 2)
+                            && operands.len() == 2
+                            && at == 1)
                             .then(|| constant(&operands[0].operand))
                             .flatten()
                             .and_then(|value| typed(&operands[1].type_code, value))
@@ -1113,6 +1531,16 @@ impl<'a> Analyzer<'a> {
                 if !self.writers(word).is_empty() {
                     return Role::Stop("word_written");
                 }
+            } else {
+                // A word is also written by writes to its bits.
+                let prefix = format!("{name}.");
+                let bits = self.index.writers.range(prefix.clone()..).next();
+                if bits.is_some_and(|(key, _)| key.starts_with(&prefix)) {
+                    return Role::Stop("bit_written");
+                }
+            }
+            if let Some(extent) = self.index.covering(name) {
+                return Role::Stop(extent.reason);
             }
             return Role::Input;
         }
@@ -1283,6 +1711,7 @@ impl<'a> Analyzer<'a> {
     ) -> Value {
         let mut inputs = BTreeSet::new();
         let mut unconfirmed = BTreeSet::new();
+        let mut reasons = BTreeMap::new();
         let mut previous: Vec<Value> = Vec::new();
         let mut blocking = BTreeSet::new();
         let mut unresolved: Vec<Value> = Vec::new();
@@ -1320,6 +1749,7 @@ impl<'a> Analyzer<'a> {
                             inputs.insert(name.clone());
                         }
                         Role::Input => {
+                            reasons.insert(name.clone(), self.index.unseen_writers(name));
                             unconfirmed.insert(name.clone());
                         }
                         Role::Timer => {
@@ -1337,9 +1767,19 @@ impl<'a> Analyzer<'a> {
                             self.stopped.get(name).copied().unwrap_or("not_expanded"),
                             &mut unresolved,
                         ),
-                        Role::Stop(reason) => {
-                            push_unresolved(name.clone(), reason, &mut unresolved)
-                        }
+                        Role::Stop(reason) => match self.index.covering(name) {
+                            Some(extent) if extent.reason == reason => {
+                                let item = json!({
+                                    "text": name,
+                                    "reason": reason,
+                                    "place": extent.place,
+                                });
+                                if !unresolved.contains(&item) {
+                                    unresolved.push(item);
+                                }
+                            }
+                            _ => push_unresolved(name.clone(), reason, &mut unresolved),
+                        },
                     },
                     Expr::Atom { text, reason } => {
                         push_unresolved(text.clone(), reason, &mut unresolved)
@@ -1377,6 +1817,7 @@ impl<'a> Analyzer<'a> {
             "expanded": expanded,
             "inputs": inputs,
             "unconfirmed_inputs": unconfirmed,
+            "unconfirmed_reasons": reasons,
             "previous_scan": previous,
             "blocking": blocking,
             "unresolved": unresolved,
@@ -1637,6 +2078,25 @@ fn print_entry(entry: &Value, indent: &str, out: &mut String) {
         if !list.is_empty() {
             let _ = writeln!(out, "{indent}  {label}: {list}");
         }
+    }
+    // Inputs that share the same reasons are listed together.
+    let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for (name, reasons) in entry["unconfirmed_reasons"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        let reasons = reasons
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        groups.entry(reasons).or_default().push(name);
+    }
+    for (reasons, devices) in groups {
+        let _ = writeln!(out, "{indent}    理由 {reasons}: {}", devices.join(", "));
     }
     for item in entry["expanded"].as_array().into_iter().flatten() {
         let _ = writeln!(
