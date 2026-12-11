@@ -150,6 +150,31 @@ GX3の保存STにある `D100Z2` のような直接デバイスのインデッ�
 
 `from_plc` として確認できた信号は `read_only_tags` に出力します。PLCの入力をSCADAが監視するだけの信号は、`to_plc` に `monitor: true` を指定すると、確認できたときに `read_only_tags` に出力します。`from_plc` や `maintenance` との併用はエラーです。予備や保守用途は `maintenance: true` を指定します。未対応命令、配列の物理番地、間接番地などに使用箇所があり得る信号は判定保留になります。この照合は静的な回路調査です。実際のスキャンでの通過、CPU・ユニット容量、Hubへの登録は別途確認してください。
 
+### 出力ごとの原因を論理式で出す
+
+指定したビット出力ごとに、それを書く回路と、ON になる条件・保持の条件・解除の条件を、入力だけの論理式で出します。試験台本で「どの入力を入れればこの出力が入るか」を回路を読まずに確かめるためのものです。
+
+```powershell
+.\gx3sim.exe --cause-table .\samples\contact-coil.gx3 M1
+.\gx3sim.exe --cause-table 標準.gx3 --tree-from 圧縮.gx3 --json cause.json Y20 M100 B10
+```
+
+標準出力に人が読む短い表を、`--json` を付けると同じ内容を機械用のJSONに書きます。LDの命令列（接点・`MPS`/`MRD`/`MPP`・`ANB`/`ORB`・`INV`・`MC`/`MCR`・出力）を、実行器と同じ順に値ではなく式で評価します。式は `!X1 & X2 & M3 | X4` のように表します（`!` は否定、`&` が `|` より強い）。
+
+- `OUT` の条件に自分の接点が入る自己保持は、`(入る | 自分 & 保持) & 共通の直列` の形に分けて `start`・`hold`・`common` に出し、解除の条件 `reset` は保持の条件の否定です。分けられない形なら元の式を `start` に出し、`self_hold_factored` を `false` にします。
+- `SET`/`RST` で書く出力は、`SET` の条件を `start`、`RST` の条件を `reset` に出します。
+- 中間のビットデバイス（`M`・`L`・内部の `B`・接点として読む `Y` など）は、書く回路が `OUT` 1 つで保持がなければ展開し、展開前の条件を `expanded` に残します。ただし展開するのは、その `OUT` が読む回路より前（同じスキャンで先）に実行されるときだけです。読んだ後で書く場合は前回スキャンの値なので、`M0[前回]`（木では `{"var": "M0", "previous_scan": true}`）として葉に残し、`previous_scan` に書く回路と一緒に出します。`MC` の接点（`MC N0 M100` の `M100`）も、`MC` の時点の条件で書く `OUT` として扱います。
+- 自己保持や `SET`/`RST` で保持する中間デバイスは展開せず、「保持する中間信号」（`latches`）として、それ自身の入る・保持・解除の条件を別の項目に出します。
+- タイマ・カウンタの接点は葉として残し、コイルの条件と設定値（`K`、単位 ms）を `timers` に出します。
+- 書く回路が見つからないデバイス（`X`、リンクで受信する `B`/`W` など）は入力として出します。解析していない部分が書いていないと言える場合だけ `inputs`（確定）に、そうでなければ `unconfirmed_inputs`（未確認）に出します。ST・FBD・SFC・PLCopen の本体、止めた回路、定周期・イベント実行のプログラムが 1 つでもあれば、どの領域も書かれうるので、書く回路のないデバイスはすべて未確認です。待機プログラムは、サブルーチン呼出しで本体の回路が読み込まれていれば普通に解析し、どこからも呼ばれず `PSCAN` でも起動されないなら書かないものとして `incomplete` に `programs_not_run` と出すだけにします（起動されうるのに本体がなければ `standby_program_not_analysed` で全域が未確認）。書く先を 1 つに決められない書込み（間接指定・インデックス修飾など）は、その命令のオペランドの領域（`K4M0Z1` なら `M`、`@D0` なら全域）だけを未確認にし、`hidden_writes` に件数と最初の場所を出します。書く範囲は型から決めます。32 ビット・実数は 2 ワード、倍精度は 4 ワード、桁指定 `K4M0` は `M0` から 16 ビット、`BMOV`・`FMOV`・`FROM` などは個数が定数ならその分です。範囲の 2 つ目以降のデバイスやそのビット（`DMOV` で書く `D10` に対する `D11.0`）は入力にしません（`range_written`）。幅が分からない書込み（文字列、個数が定数でないブロック転送など）はその領域を未確認にします（`width_unknown`）。オペランドの役割が分かる命令は、書くオペランドだけを見ます。`TO` はユニットのバッファメモリに書くので CPU のデバイスを書きません。サブルーチンの `FY`・`FD` への書込みは、呼出し側の同じ番号の引数に書かれたものとします（`subroutine_argument`）。役割の分からない命令は最後のオペランドを書く先とします。ワードを書く命令があれば、そのワードのビット（`D10.3`）は入力にしません（`word_written`）。未確認の入力ごとの理由は JSON の `unconfirmed_reasons` に出し、表では同じ理由の入力をまとめて 1 行に出します。入る・保持の条件に否定で現れる信号は `blocking` に出します。
+- 比較命令は 1 つの原子 `[D10 > K0]` として残します。ただし、毎スキャン無条件の `MOV` の後に条件付きの定数 `MOV` が続くだけの選択用ワード（書く `MOV` が 4 つまで）は、比較をその `MOV` の条件に置き換え、`resolved_comparisons` に記録します。
+- 遡れないものは `unresolved` に理由付きで出します。理由は、立上り・立下り（`edge`）、比較（`comparison`）、間接指定・インデックス修飾（`indirect`・`indexed`）、FB の内部（`fb_internal`）、FB・関数の出力（`fb_output`）、`MOV` などの命令が書く（`written_by_instruction`）、パルス出力（`pulse_output`）、同じデバイスへの複数の `OUT`（`multiple_out`）、循環（`cycle`）などです。
+- 指定した出力に、ワード書込み・ビット書込み・範囲書込みのどれかが重なるとき（`D10.3` に対する `MOV K0 D10` など）は、`start`・`hold`・`reset` は番地が同じ書込みだけの条件で、決まった条件ではありません。重なる書込みを `overlapping_writes` に出し、`settled` を `false` にして、表に「重なる書込み」の行を付けます。
+- 各出力の `settled` は、式が分かっている信号だけで決まるかどうかです。重なる書込みがあるとき、または式の葉に、値を式で言えないもの（`overlapping_writes`・`written_by_instruction`・`fb_output`・`multiple_out`・`word_written`・`bit_written`・`range_written`・間接やインデックスの指定・打ち切りなど）が残るときは `false` にして、理由を `unsettled_reasons` に並べ、表に「決まらない理由:」の行を付けます。比較・立上り立下り・前回スキャンの値・タイマ・カウンタ・入力は、式の中でそのまま扱えるので `true` のままです。
+- ST・FBD・SFC で書くデバイスと、`CJ`・サブルーチン呼出しの条件は解析しません。解析しなかった部分は `incomplete` に出します。ジャンプ（`CJ`・`SCJ`・`JMP`・`GOEND`）、サブルーチンの呼出し（`CALL` など）と境界（`FEND`・`RET` など）、繰返し（`FOR`・`NEXT`・`BREAK`）は、1 つずつ種類と場所（`{"kind": "jump", "place": "MAIN/BLOCK 回路3 CJ"}`）を出します。これらは書く回路を隠さないので、入力の確定・未確認には影響しません。
+
+JSONは `{"version":1, "incomplete":[…], "hidden_writes":[…], "resolved_comparisons":[…], "outputs":[…]}` です。各出力には `device`、`mode`（`out`・`self_hold`・`set_reset`・`timer`・`input`・`other`）、`writers`（プログラム・ブロック・ブロック内の回路の順番・命令・展開前の条件）、`start`・`hold`・`common`・`reset`、`expanded`、`latches`、`timers`、`inputs`、`unconfirmed_inputs`、`unconfirmed_reasons`、`previous_scan`、`blocking`、`unresolved` が入ります。式は `{"text": "X1 & !X2", "tree": {"and": [{"var": "X1"}, {"not": {"var": "X2"}}]}}` の形です。
+
 ## Linuxで画面なしで動かす
 
 CIやコンテナで、外部アプリとの結合試験の相手として使う場合の手順です。画面とWebViewは使わず、REST APIとSLMPだけで操作します。Ubuntu 24.04 x64で確認しています。
