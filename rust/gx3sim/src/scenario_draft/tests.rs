@@ -368,6 +368,18 @@ fn scenario_classification_is_validated() {
         .contains("書く回路がありません"));
 }
 
+#[test]
+fn scenario_classification_rejects_system_device() {
+    let ir = program(PANEL);
+    let error = draft(
+        &ir,
+        r#"{"version": 2, "inputs": {"SM403": {"category": "other", "normal": true}}}"#,
+    )
+    .unwrap_err();
+    assert!(error.contains("SM403"), "{error}");
+    assert!(error.contains("システムの番地"), "{error}");
+}
+
 fn small(program_text: &str, cls: Value) -> Value {
     draft(&program(program_text), &cls.to_string()).unwrap()
 }

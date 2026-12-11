@@ -158,6 +158,11 @@ fn parse_classification(ir: &TrialIr, text: &str) -> Result<Classification, Stri
     let mut inputs = BTreeMap::new();
     for (key, class) in raw.inputs {
         let name = canonical(ir, &key, "入力")?;
+        if is_system(&name) {
+            return Err(format!(
+                "{name} はシステムの番地なので、試験の入力に分類できません"
+            ));
+        }
         if let Some(circuit) = &class.circuit {
             if !raw.circuits.contains_key(circuit) {
                 return Err(format!("{key} の回路 {circuit} が circuits にありません"));
