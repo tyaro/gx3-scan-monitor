@@ -635,3 +635,25 @@ fn cause_programs_not_run_hide_writes_only_when_they_can_run() {
         json!({ "M5": ["programs_not_analysed"] })
     );
 }
+
+#[test]
+fn cause_direct_out_and_overlapping_word_write_are_not_expanded() {
+    // Control: no word write, so D10.3 expands to X1.
+    let result = analyse("LD X1, OUT D10.3; LD D10.3, OUT Y0", &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(y0["inputs"], json!(["X1"]));
+
+    // The word write may turn the bit OFF: do not expand, not an input.
+    let source = "LD X1, OUT D10.3; LD X2, MOV K0 D10; LD D10.3, OUT Y0";
+    let result = analyse(source, &["Y0"]);
+    let y0 = &result["outputs"][0];
+    assert_eq!(y0["inputs"], json!([]));
+    assert_eq!(y0["unconfirmed_inputs"], json!([]));
+    assert_eq!(y0["unresolved"][0]["text"], "D10.3");
+    assert_eq!(y0["unresolved"][0]["reason"], "overlapping_writes");
+
+    // The other direction: reading the word whose bit is written by OUT.
+    let source = "LD X1, OUT D10.3; LD X2, MOV K0 D10; LD D10, OUT Y0";
+    let y0 = &analyse(source, &["Y0"])["outputs"][0];
+    assert_eq!(y0["inputs"], json!([]));
+}

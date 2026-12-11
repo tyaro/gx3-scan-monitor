@@ -1520,6 +1520,23 @@ impl<'a> Analyzer<'a> {
             .unwrap_or_default()
     }
 
+    /// Whether a write to a different device also reaches `name`: a word write
+    /// onto a bit, a bit write inside a word, or a range write over it.
+    fn overlapping_writes(&self, name: &str) -> bool {
+        if let Some((word, _)) = name.split_once('.') {
+            if !self.writers(word).is_empty() {
+                return true;
+            }
+        } else {
+            let prefix = format!("{name}.");
+            let bits = self.index.writers.range(prefix.clone()..).next();
+            if bits.is_some_and(|(key, _)| key.starts_with(&prefix)) {
+                return true;
+            }
+        }
+        self.index.covering(name).is_some()
+    }
+
     fn role(&self, name: &str) -> Role<'a> {
         if is_timer(name) || is_counter(name) {
             return Role::Timer;
@@ -1562,6 +1579,11 @@ impl<'a> Analyzer<'a> {
             .any(|writer| matches!(writer.kind, WriteKind::Set | WriteKind::Rst))
         {
             return Role::Latch;
+        }
+        if self.overlapping_writes(name) {
+            // A word write and a bit write to the same bits: the order decides
+            // the value, so the single OUT is not the whole story.
+            return Role::Stop("overlapping_writes");
         }
         match writers {
             [single] if single.condition.mentions(name) => Role::Latch,
