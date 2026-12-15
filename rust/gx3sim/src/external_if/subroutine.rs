@@ -33,6 +33,9 @@ pub(super) struct SubroutineRef<'a> {
     operation: &'a str,
     sheet: &'a Key,
     cell: &'a str,
+    /// Whether every argument use of this call was read. A use from a partly
+    /// read call is shown but never confirms a signal by itself.
+    pub complete: bool,
 }
 
 #[derive(Clone, Default)]
@@ -66,7 +69,7 @@ impl<'a> Call<'a> {
         }
     }
 
-    pub fn reference(&self, usage: &ArgumentUse<'a>) -> SubroutineRef<'a> {
+    pub fn reference(&self, usage: &ArgumentUse<'a>, complete: bool) -> SubroutineRef<'a> {
         SubroutineRef {
             program: self.program,
             pointer: self.pointer,
@@ -74,6 +77,7 @@ impl<'a> Call<'a> {
             operation: usage.operation,
             sheet: usage.sheet,
             cell: usage.cell,
+            complete,
         }
     }
 
@@ -153,11 +157,18 @@ impl<'a> Subroutines<'a> {
         self.covered.contains(row)
     }
 
-    /// The argument uses of a call and whether nothing is missing from them.
+    /// The argument uses of a call and whether nothing is missing from them,
+    /// including an argument the callee uses but this call does not pass.
     pub fn uses(&self, call: &Call<'a>) -> (&[ArgumentUse<'a>], bool) {
         self.summaries
             .get(&call.target())
-            .map_or((&[], false), |summary| (&summary.uses, summary.complete))
+            .map_or((&[], false), |summary| {
+                let passed = summary
+                    .uses
+                    .iter()
+                    .all(|usage| usage.argument < call.arguments.len());
+                (&summary.uses, summary.complete && passed)
+            })
     }
 
     fn summarize(&mut self, target: Target<'a>) {
@@ -187,16 +198,12 @@ impl<'a> Subroutines<'a> {
                     complete &= nested_complete;
                     for usage in nested {
                         // A direct device is reported where this call is.
-                        match call.arguments.get(usage.argument) {
-                            Some(actual) => {
-                                summary
-                                    .uses
-                                    .extend(function_device(&actual.operand).map(|argument| {
-                                        ArgumentUse { argument, ..*usage }
-                                    }));
-                            }
-                            None => complete = false,
-                        }
+                        let actual = call.arguments.get(usage.argument);
+                        summary.uses.extend(
+                            actual
+                                .and_then(|actual| function_device(&actual.operand))
+                                .map(|argument| ArgumentUse { argument, ..*usage }),
+                        );
                     }
                     continue;
                 }
@@ -400,6 +407,27 @@ mod tests {
         }
         assert_eq!(report["findings"][0]["uses"][0]["subroutine"]["argument"], 0);
         assert!(!limitations(&report).contains(&"unresolved_ld_operands"));
+    }
+
+    #[test]
+    fn a_partly_read_call_is_evidence_but_does_not_confirm() {
+        // FD0 is written plainly, but the caller passes no FD3.
+        let body = || vec![mov("D900", "FD0"), mov("FD3", "D901"), ret()];
+        let partial = program(vec![ecall("P1", &["W100"])], vec![("P1", body())]);
+        let report = check(&partial, &[("W100", "int", "from_plc")]);
+        assert_eq!(report["findings"][0]["status"], "unresolved", "{report:#}");
+        assert!(report["read_only_tags"].is_null());
+        let usage = &report["findings"][0]["uses"][0];
+        assert_eq!(usage["access"], "write");
+        assert_eq!(usage["subroutine"]["complete"], false);
+
+        // Another write that is read completely still confirms the signal.
+        let direct = program(
+            vec![ecall("P1", &["W100"]), mov("D1", "W100")],
+            vec![("P1", body())],
+        );
+        let report = check(&direct, &[("W100", "int", "from_plc")]);
+        assert_eq!(report["findings"][0]["status"], "confirmed", "{report:#}");
     }
 
     #[test]

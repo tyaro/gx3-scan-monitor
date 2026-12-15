@@ -491,7 +491,6 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
                 }
                 for usage in argument_uses {
                     let Some(actual) = call.arguments.get(usage.argument) else {
-                        incomplete.insert("unresolved_subroutine_calls");
                         continue;
                     };
                     // The caller of this subroutine reports a forwarded one.
@@ -509,7 +508,7 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
                                 ..location
                             },
                             fb_port: None,
-                            subroutine: Some(call.reference(usage)),
+                            subroutine: Some(call.reference(usage, complete)),
                             operation: &instruction.operation,
                             operand: &actual.operand,
                             mil_type: usage.mil_type,
@@ -743,6 +742,11 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
         };
         let matched = evidence.iter().any(|usage| {
             usage.site.access == expected
+                && usage
+                    .site
+                    .subroutine
+                    .as_ref()
+                    .is_none_or(|call| call.complete)
                 && signal.kind.accepts_mil(usage.site.mil_type)
                 && usage.word_bit == word_bit
                 && span.is_some_and(|(_, start, _)| usage.start == start)
