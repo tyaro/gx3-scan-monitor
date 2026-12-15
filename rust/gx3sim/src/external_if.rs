@@ -502,15 +502,7 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
         }
         for instruction in &row.instructions {
             if let Some(call) = subroutine::Call::of(instruction) {
-                let (argument_uses, complete) = subroutines.uses(&call);
-                // Nothing calls this row, so a forwarded argument has no device.
-                let complete = complete
-                    && (subroutines.covers(&row.key)
-                        || !argument_uses.iter().any(|usage| {
-                            call.arguments.get(usage.argument).is_some_and(|actual| {
-                                subroutine::function_device(&actual.operand).is_some()
-                            })
-                        }));
+                let (argument_uses, complete) = subroutines.uses(&row.key, &call);
                 if !complete {
                     incomplete.insert("unresolved_subroutine_calls");
                 }

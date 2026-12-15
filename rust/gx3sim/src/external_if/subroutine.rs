@@ -1,6 +1,10 @@
 //! What a called subroutine does with each argument of CALL/ECALL. The callee
 //! names arguments only as function devices (FX, FY, FD) and supplies the
 //! access and the type; the caller supplies the device.
+//!
+//! A use confirms a signal only when the whole chain is read: the subroutine
+//! up to its return, every argument it uses, and, for an argument that is only
+//! forwarded, at least one outer call that supplies a readable device.
 use super::{operand_access, operand_readable, Access};
 use gx3sim_ir::{Instruction, Key, Operand, Row, TrialIr};
 use serde::Serialize;
@@ -111,12 +115,33 @@ pub(super) fn function_device(operand: &str) -> Option<usize> {
         .flatten()
 }
 
+/// An operand that is not a plain function device but depends on one, such
+/// as `K4FX0`, `FD1Z2`, `@FD0`, or the same in MIL.
+fn modifies_function_device(operand: &str) -> bool {
+    if operand.contains('{') {
+        return ["d{s=FX:", "d{s=FY:", "d{s=FD:"]
+            .iter()
+            .any(|area| operand.contains(area));
+    }
+    let base = operand.strip_prefix('@').unwrap_or(operand);
+    let base = base.strip_prefix('K').map_or(base, |digits| {
+        digits.trim_start_matches(|ch: char| ch.is_ascii_digit())
+    });
+    ["FX", "FY", "FD"].iter().any(|area| {
+        base.strip_prefix(area)
+            .is_some_and(|rest| rest.starts_with(|ch: char| ch.is_ascii_digit()))
+    })
+}
+
 pub(super) struct Subroutines<'a> {
     ir: &'a TrialIr,
     bodies: BTreeMap<&'a str, Vec<&'a Row>>,
     targets: BTreeMap<Target<'a>, &'a Key>,
     summaries: BTreeMap<Target<'a>, Summary<'a>>,
-    covered: BTreeSet<&'a Key>,
+    /// The targets that run each row.
+    covered: BTreeMap<&'a Key, BTreeSet<Target<'a>>>,
+    /// The targets that at least one fully read call runs.
+    verified: BTreeSet<Target<'a>>,
 }
 
 impl<'a> Subroutines<'a> {
@@ -126,7 +151,8 @@ impl<'a> Subroutines<'a> {
             bodies: BTreeMap::new(),
             targets: BTreeMap::new(),
             summaries: BTreeMap::new(),
-            covered: BTreeSet::new(),
+            covered: BTreeMap::new(),
+            verified: BTreeSet::new(),
         };
         for target in ir.subroutines.iter().flat_map(|spec| &spec.targets) {
             if let Some(row) = &target.row {
@@ -146,35 +172,56 @@ impl<'a> Subroutines<'a> {
                     .then_with(|| a.key.1.cmp(&b.key.1))
             });
         }
-        for call in ir
+        let calls: Vec<(&Key, Call)> = ir
             .rows
             .iter()
-            .flat_map(|row| &row.instructions)
-            .filter_map(Call::of)
-        {
+            .flat_map(|row| {
+                let calls = row.instructions.iter().filter_map(Call::of);
+                calls.map(|call| (&row.key, call))
+            })
+            .collect();
+        for (_, call) in &calls {
             result.summarize(call.target());
         }
-        result
+        // A forwarding call is verified only through its own callers, so go on
+        // until no call verifies another target.
+        loop {
+            let found: Vec<Target> = calls
+                .iter()
+                .filter(|(_, call)| !result.verified.contains(&call.target()))
+                .filter(|(row, call)| result.uses(row, call).1)
+                .map(|(_, call)| call.target())
+                .collect();
+            if found.is_empty() {
+                return result;
+            }
+            result.verified.extend(found);
+        }
     }
 
     /// Whether some call runs this row, so that each call site accounts for
     /// the function devices the row uses.
     pub fn covers(&self, row: &Key) -> bool {
-        self.covered.contains(row)
+        self.covered.contains_key(row)
     }
 
-    /// The argument uses of a call and whether nothing is missing from them,
-    /// including an argument the callee uses but this call does not pass or
-    /// passes as a device that cannot be read. The caller of the subroutine
-    /// answers for an argument this call only forwards.
-    pub fn uses(&self, call: &Call<'a>) -> (&[ArgumentUse<'a>], bool) {
+    /// The argument uses of a call in `row` and whether the call is fully
+    /// read. An argument that the callee uses must be passed, and as a device
+    /// that can be read or as an argument of a verified outer call.
+    pub fn uses(&self, row: &Key, call: &Call<'a>) -> (&[ArgumentUse<'a>], bool) {
+        let supplied = self
+            .covered
+            .get(row)
+            .is_some_and(|targets| !targets.is_disjoint(&self.verified));
         self.summaries
             .get(&call.target())
             .map_or((&[], false), |summary| {
                 let readable = summary.uses.iter().all(|usage| {
                     call.arguments.get(usage.argument).is_some_and(|actual| {
-                        function_device(&actual.operand).is_some()
-                            || operand_readable(self.ir, &actual.operand, usage.mil_type)
+                        match function_device(&actual.operand) {
+                            Some(_) => supplied,
+                            None => operand_readable(self.ir, &actual.operand, usage.mil_type),
+                        }
                     })
                 });
                 (&summary.uses, summary.complete && readable)
@@ -199,27 +246,40 @@ impl<'a> Subroutines<'a> {
         let mut complete = true;
         let mut returned = false;
         for row in &body[first..] {
-            self.covered.insert(&row.key);
+            self.covered.entry(&row.key).or_default().insert(target);
+            // A block call can take arguments too, and is read elsewhere.
+            complete &= row.stop.is_none() && row.call.is_none();
             for step in &row.instructions {
                 returned |= matches!(step.operation.as_str(), "RET" | "FEND" | "END");
                 if let Some(call) = Call::of(step) {
                     self.summarize(call.target());
-                    let (nested, nested_complete) = self.uses(&call);
-                    complete &= nested_complete;
-                    for usage in nested {
+                    let nested = &self.summaries[&call.target()];
+                    complete &= nested.complete;
+                    for usage in &nested.uses {
                         // A direct device is reported where this call is.
-                        let actual = call.arguments.get(usage.argument);
-                        summary.uses.extend(
-                            actual
-                                .and_then(|actual| function_device(&actual.operand))
-                                .map(|argument| ArgumentUse { argument, ..*usage }),
-                        );
+                        let Some(actual) = call.arguments.get(usage.argument) else {
+                            complete = false;
+                            continue;
+                        };
+                        match function_device(&actual.operand) {
+                            Some(argument) => {
+                                summary.uses.push(ArgumentUse { argument, ..*usage });
+                            }
+                            None => {
+                                complete &=
+                                    operand_readable(self.ir, &actual.operand, usage.mil_type);
+                            }
+                        }
                     }
                     continue;
                 }
+                // A jump can leave the rows up to the return.
+                complete &= step.operation != "GOEND"
+                    && step.operands.iter().all(|operand| operand.type_code != "p");
                 let accesses = operand_access(step).unwrap_or_default();
                 for (position, operand) in step.operands.iter().enumerate() {
                     let Some(argument) = function_device(&operand.operand) else {
+                        complete &= !modifies_function_device(&operand.operand);
                         continue;
                     };
                     match accesses.get(position) {
@@ -257,6 +317,8 @@ mod tests {
     use serde_json::{json, Value};
 
     const MAIN: &str = "c{s=String:v=SUB:t=\"SUB\"}";
+
+    const INDEXED: &str = "M{b=d{s=D:a=100:vt=nn}:m=d{s=Zs:a=2:vt=nn}}";
 
     fn step(operation: &str, model: &str, operands: &[(&str, &str)]) -> Instruction {
         Instruction {
@@ -442,7 +504,6 @@ mod tests {
 
     #[test]
     fn an_unreadable_actual_makes_the_whole_call_partial() {
-        const INDEXED: &str = "M{b=d{s=D:a=100:vt=nn}:m=d{s=Zs:a=2:vt=nn}}";
         let body = || vec![mov("D900", "FD0"), mov("FD1", "D901"), ret()];
         let partial = |ir: TrialIr| {
             let report = check(&ir, &[("W100", "int", "from_plc")]);
@@ -478,6 +539,69 @@ mod tests {
         );
         let report = check(&unused, &[("W100", "int", "from_plc")]);
         assert_eq!(report["findings"][0]["status"], "confirmed", "{report:#}");
+    }
+
+    /// W100 has one use, shown as a partly read call that confirms nothing.
+    fn assert_partial(ir: &TrialIr, case: &str) {
+        let report = check(ir, &[("W100", "int", "from_plc")]);
+        assert_eq!(report["findings"][0]["status"], "unresolved", "{case}");
+        assert!(report["read_only_tags"].is_null(), "{case}");
+        let usage = &report["findings"][0]["uses"][0];
+        assert_eq!(usage["subroutine"]["complete"], false, "{case}");
+    }
+
+    #[test]
+    fn a_forwarded_argument_needs_an_outer_call_that_reads_it() {
+        let targets = || {
+            vec![
+                ("P1", vec![mov("D900", "FD0"), mov("FD1", "D901"), ret()]),
+                ("P2", vec![ecall("P1", &["W100", "FD0"]), ret()]),
+                ("P3", vec![ecall("P2", &["FD0"]), ret()]),
+            ]
+        };
+        for pointer in ["P2", "P3"] {
+            let unread = program(vec![ecall(pointer, &[INDEXED])], targets());
+            assert_partial(&unread, pointer);
+            // One outer call that is read is enough.
+            let ir = program(
+                vec![ecall(pointer, &[INDEXED]), ecall(pointer, &["D5"])],
+                targets(),
+            );
+            let report = check(&ir, &[("W100", "int", "from_plc")]);
+            assert_eq!(report["findings"][0]["status"], "confirmed", "{pointer}");
+        }
+    }
+
+    #[test]
+    fn a_body_that_is_not_fully_read_makes_the_call_partial() {
+        let called = |middle: Instruction| {
+            program(
+                vec![ecall("P1", &["W100", "D100"])],
+                vec![("P1", vec![mov("D900", "FD0"), middle, ret()])],
+            )
+        };
+        for modified in [
+            "M{b=d{s=FD:a=1:vt=nn}:m=d{s=Zs:a=2:vt=nn}}",
+            "FD1Z2",
+            "K4FX1",
+            "@FD1",
+        ] {
+            assert_partial(&called(mov(modified, "D901")), modified);
+        }
+        assert_partial(&called(step("CJ", "jump", &[("P5", "p")])), "CJ");
+        let mut block = called(mov("D1", "D901"));
+        block.rows[1].call = Some(gx3sim_ir::LdCall {
+            kind: "FB".into(),
+            type_name: "Probe".into(),
+            target: String::new(),
+            target_status: String::new(),
+            segments: vec![],
+        });
+        assert_partial(&block, "FB call");
+        // An unregistered instruction that uses no argument does not matter.
+        let other = called(step("BMOV", "block", &[("D1", "A16"), ("D2", "A16")]));
+        let report = check(&other, &[("W100", "int", "from_plc")]);
+        assert_eq!(report["findings"][0]["status"], "confirmed");
     }
 
     #[test]
