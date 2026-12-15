@@ -45,6 +45,10 @@ pub(super) struct SubroutineRef<'a> {
 #[derive(Clone, Default)]
 struct Summary<'a> {
     uses: Vec<ArgumentUse<'a>>,
+    /// How many arguments a call must pass for the forwarded ones to bind.
+    forwarded: usize,
+    /// Calls in progress at the deepest point, this one included.
+    depth: usize,
     complete: bool,
 }
 
@@ -224,7 +228,15 @@ impl<'a> Subroutines<'a> {
                         }
                     })
                 });
-                (&summary.uses, summary.complete && readable)
+                let bound = summary.forwarded <= call.arguments.len()
+                    && (supplied
+                        || call
+                            .arguments
+                            .iter()
+                            .all(|actual| function_device(&actual.operand).is_none()));
+                let depth = self.ir.subroutines.as_ref().map_or(0, |spec| spec.depth);
+                let complete = summary.complete && summary.depth <= depth;
+                (&summary.uses, complete && readable && bound)
             })
     }
 
@@ -246,16 +258,16 @@ impl<'a> Subroutines<'a> {
         let mut complete = true;
         let mut returned = false;
         let mut ended = false;
-        let mut loops = 0_usize;
         for row in &body[first..] {
             self.covered.entry(&row.key).or_default().insert(target);
             // A block call can take arguments too, and is read elsewhere.
             complete &= row.stop.is_none() && row.call.is_none();
             for step in &row.instructions {
                 match step.operation.as_str() {
+                    // A return under a condition stops the run.
                     "RET" => {
                         returned = true;
-                        complete &= loops == 0;
+                        complete &= row.instructions.len() == 1;
                     }
                     // The run stops at these inside a subroutine.
                     "FEND" | "END" | "IRET" => {
@@ -263,16 +275,21 @@ impl<'a> Subroutines<'a> {
                         complete = false;
                         break;
                     }
-                    "GOEND" => complete = false,
-                    "FOR" => loops += 1,
-                    "NEXT" if loops > 0 => loops -= 1,
-                    "NEXT" => complete = false,
+                    // Whether these reach the return depends on more than the
+                    // rows: a loop must not be nested or conditioned.
+                    "GOEND" | "FOR" | "NEXT" => complete = false,
                     _ => {}
                 }
                 if let Some(call) = Call::of(step) {
                     self.summarize(call.target());
                     let nested = &self.summaries[&call.target()];
-                    complete &= nested.complete;
+                    complete &= nested.complete && nested.forwarded <= call.arguments.len();
+                    summary.depth = summary.depth.max(nested.depth);
+                    let slots = call.arguments.iter();
+                    let slots = slots.filter_map(|actual| function_device(&actual.operand));
+                    summary.forwarded = slots.fold(summary.forwarded, |most, slot| {
+                        most.max(slot.saturating_add(1))
+                    });
                     for usage in &nested.uses {
                         // A direct device is reported where this call is.
                         let Some(actual) = call.arguments.get(usage.argument) else {
@@ -321,6 +338,7 @@ impl<'a> Subroutines<'a> {
                 break;
             }
         }
+        summary.depth += 1;
         summary.complete = complete && returned;
         self.summaries.insert(target, summary);
     }
@@ -375,7 +393,8 @@ mod tests {
         step("ECALL", "subroutine_call", &operands)
     }
 
-    /// The main sheet runs `main`; each target is one row of the body `SUB`.
+    /// The main sheet runs `main`; each target starts at the row named after
+    /// its pointer in the body `SUB`, one row for each instruction.
     fn program(main: Vec<Instruction>, targets: Vec<(&str, Vec<Instruction>)>) -> TrialIr {
         let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../samples/contact-coil.gx3");
@@ -391,15 +410,21 @@ mod tests {
                 stop: None,
                 row: Some(key.clone()),
             });
-            ir.rows.push(Row {
-                key,
-                stop: None,
-                position: Some(index as f64),
-                mil_member: None,
-                pointers: vec![],
-                instructions,
-                call: None,
-            });
+            for (line, instruction) in instructions.into_iter().enumerate() {
+                let mut key = key.clone();
+                if line > 0 {
+                    key.1 += &format!("/{line}");
+                }
+                ir.rows.push(Row {
+                    key,
+                    stop: None,
+                    position: Some((index * 100 + line) as f64),
+                    mil_member: None,
+                    pointers: vec![],
+                    instructions: vec![instruction],
+                    call: None,
+                });
+            }
         }
         ir.subroutines = Some(Spec {
             depth: 16,
@@ -558,6 +583,53 @@ mod tests {
         assert_eq!(report["findings"][0]["status"], "confirmed", "{report:#}");
     }
 
+    /// Binding needs every forwarded argument, used by the callee or not.
+    #[test]
+    fn a_forwarded_argument_that_is_not_passed_makes_the_call_partial() {
+        let targets = |forwarded: &str| {
+            vec![
+                (
+                    "P1",
+                    vec![mov("D900", "FD0"), ecall("P2", &[forwarded]), ret()],
+                ),
+                ("P2", vec![ret()]),
+                ("P3", vec![ecall("P1", &["FD0"]), ret()]),
+            ]
+        };
+        for pointer in ["P1", "P3"] {
+            let ir = program(vec![ecall(pointer, &["W100"])], targets("FD99"));
+            assert_partial(&ir, pointer);
+            let ir = program(vec![ecall(pointer, &["W100"])], targets("FD0"));
+            let report = check(&ir, &[("W100", "int", "from_plc")]);
+            assert_eq!(report["findings"][0]["status"], "confirmed", "{pointer}");
+        }
+        // The main program has no argument to forward.
+        let ir = program(vec![ecall("P1", &["W100", "FD0"])], targets("FD0"));
+        assert_partial(&ir, "main");
+    }
+
+    /// Sixteen nested calls run; the seventeenth stops.
+    #[test]
+    fn a_chain_deeper_than_the_run_allows_is_partial() {
+        let names: Vec<String> = (1..=17).map(|n| format!("P{n}")).collect();
+        let chain = |length: usize| {
+            let targets = (0..length)
+                .map(|i| {
+                    let body = if i + 1 < length {
+                        vec![ecall(&names[i + 1], &["FD0"]), ret()]
+                    } else {
+                        vec![mov("D900", "FD0"), ret()]
+                    };
+                    (names[i].as_str(), body)
+                })
+                .collect();
+            program(vec![ecall("P1", &["W100"])], targets)
+        };
+        assert_partial(&chain(17), "17");
+        let report = check(&chain(16), &[("W100", "int", "from_plc")]);
+        assert_eq!(report["findings"][0]["status"], "confirmed");
+    }
+
     /// W100 has one use, shown as a partly read call that confirms nothing.
     fn assert_partial(ir: &TrialIr, case: &str) {
         let report = check(ir, &[("W100", "int", "from_plc")]);
@@ -610,17 +682,16 @@ mod tests {
         for end in ["FEND", "END", "IRET", "GOEND", "NEXT"] {
             assert_partial(&called(step(end, "program_end", &[])), end);
         }
+        // Nesting and conditions decide whether a loop runs to its end.
         let count = step("FOR", "loop", &[("D1", "A16")]);
-        assert_partial(&called(count.clone()), "FOR without NEXT");
-        let looped = program(
-            vec![ecall("P1", &["W100"])],
-            vec![(
-                "P1",
-                vec![count, mov("D900", "FD0"), step("NEXT", "loop", &[]), ret()],
-            )],
-        );
-        let report = check(&looped, &[("W100", "int", "from_plc")]);
-        assert_eq!(report["findings"][0]["status"], "confirmed");
+        let looped = vec![
+            count,
+            mov("D900", "FD0"),
+            step("NEXT", "loop", &[]),
+            ret(),
+        ];
+        let looped = program(vec![ecall("P1", &["W100"])], vec![("P1", looped)]);
+        assert_partial(&looped, "loop");
         // Rows after the end belong to no call.
         let after = program(
             vec![ecall("P1", &["W100", "W101"])],
@@ -641,6 +712,10 @@ mod tests {
             segments: vec![],
         });
         assert_partial(&block, "FB call");
+        let mut conditioned = called(mov("D1", "D901"));
+        let contact = step("A", "contact", &[("SM400", "Abl")]);
+        conditioned.rows[3].instructions.insert(0, contact);
+        assert_partial(&conditioned, "RET under a contact");
         // An unregistered instruction that uses no argument does not matter.
         let other = called(step("BMOV", "block", &[("D1", "A16"), ("D2", "A16")]));
         let report = check(&other, &[("W100", "int", "from_plc")]);
