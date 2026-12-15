@@ -61,6 +61,12 @@ impl Actual {
     }
 }
 
+/// Whether a run accepts this CALL/ECALL argument where the subroutine reads
+/// or writes it with the given type. Static reports use the same rule.
+pub fn call_argument_fits(ir: &TrialIr, raw: &str, type_code: &str, write: bool) -> bool {
+    Arg::for_ld(raw, type_code, write, &ir.labels).is_ok()
+}
+
 enum Argument {
     Direct(Arc<Actual>),
     Forward(usize),

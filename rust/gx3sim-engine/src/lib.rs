@@ -33,6 +33,7 @@ pub mod scan_boundary;
 mod st;
 mod st_expression;
 mod subroutine;
+pub use subroutine::call_argument_fits;
 mod units;
 
 use gx3sim_ir::{Input, InputValue, TrialIr};

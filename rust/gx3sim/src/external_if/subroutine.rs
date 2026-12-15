@@ -246,7 +246,7 @@ impl<'a> Subroutines<'a> {
                     call.arguments.get(usage.argument).is_some_and(|actual| {
                         match function_device(&actual.operand) {
                             Some(_) => targets.is_some(),
-                            None => operand_readable(self.ir, &actual.operand, usage.mil_type),
+                            None => self.fits(actual, usage),
                         }
                     })
                 });
@@ -263,6 +263,14 @@ impl<'a> Subroutines<'a> {
                     summary.complete && reached && readable && bound,
                 )
             })
+    }
+
+    /// Whether the device is known here and the run accepts it for this use.
+    fn fits(&self, actual: &Operand, usage: &ArgumentUse) -> bool {
+        let (raw, code) = (&actual.operand, usage.mil_type);
+        let write = usage.access == Access::Write;
+        operand_readable(self.ir, raw, code)
+            && gx3sim_engine::call_argument_fits(self.ir, raw, code, write)
     }
 
     fn summarize(&mut self, target: Target<'a>) {
@@ -328,8 +336,7 @@ impl<'a> Subroutines<'a> {
                                 summary.uses.push(ArgumentUse { argument, ..*usage });
                             }
                             None => {
-                                complete &=
-                                    operand_readable(self.ir, &actual.operand, usage.mil_type);
+                                complete &= self.fits(actual, usage);
                             }
                         }
                     }
@@ -608,6 +615,32 @@ mod tests {
         );
         let report = check(&unused, &[("W100", "int", "from_plc")]);
         assert_eq!(report["findings"][0]["status"], "confirmed", "{report:#}");
+    }
+
+    /// The run refuses an argument that does not fit the use in the callee.
+    #[test]
+    fn an_argument_the_run_refuses_makes_the_call_partial() {
+        const K1: &str = "c{s=K_1:v=1:si=s}";
+        let written = || vec![mov("D900", "FD1"), mov("D900", "FD0"), ret()];
+        let read = || vec![mov("FD1", "D900"), mov("D900", "FD0"), ret()];
+        for (actual, body) in [
+            (K1, written()),
+            ("M0", written()),
+            ("M0", read()),
+            ("c{s=K_2:v=70000:si=s}", read()),
+        ] {
+            let called = vec![ecall("P1", &["W100", actual])];
+            assert_partial(&program(called, vec![("P1", body)]), actual);
+        }
+        // The same through a forwarded argument.
+        let nested = vec![
+            ("P1", written()),
+            ("P2", vec![ecall("P1", &["W100", "FD0"]), ret()]),
+        ];
+        assert_partial(&program(vec![ecall("P2", &[K1])], nested), "nested");
+        let ir = program(vec![ecall("P1", &["W100", K1])], vec![("P1", read())]);
+        let report = check(&ir, &[("W100", "int", "from_plc")]);
+        assert_eq!(report["findings"][0]["status"], "confirmed");
     }
 
     /// Binding needs every forwarded argument, used by the callee or not.
