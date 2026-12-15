@@ -1,7 +1,7 @@
 //! What a called subroutine does with each argument of CALL/ECALL. The callee
 //! names arguments only as function devices (FX, FY, FD) and supplies the
 //! access and the type; the caller supplies the device.
-use super::{operand_access, Access};
+use super::{operand_access, operand_readable, Access};
 use gx3sim_ir::{Instruction, Key, Operand, Row, TrialIr};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -111,8 +111,8 @@ pub(super) fn function_device(operand: &str) -> Option<usize> {
         .flatten()
 }
 
-#[derive(Default)]
 pub(super) struct Subroutines<'a> {
+    ir: &'a TrialIr,
     bodies: BTreeMap<&'a str, Vec<&'a Row>>,
     targets: BTreeMap<Target<'a>, &'a Key>,
     summaries: BTreeMap<Target<'a>, Summary<'a>>,
@@ -121,7 +121,13 @@ pub(super) struct Subroutines<'a> {
 
 impl<'a> Subroutines<'a> {
     pub fn new(ir: &'a TrialIr) -> Self {
-        let mut result = Self::default();
+        let mut result = Self {
+            ir,
+            bodies: BTreeMap::new(),
+            targets: BTreeMap::new(),
+            summaries: BTreeMap::new(),
+            covered: BTreeSet::new(),
+        };
         for target in ir.subroutines.iter().flat_map(|spec| &spec.targets) {
             if let Some(row) = &target.row {
                 result
@@ -158,16 +164,20 @@ impl<'a> Subroutines<'a> {
     }
 
     /// The argument uses of a call and whether nothing is missing from them,
-    /// including an argument the callee uses but this call does not pass.
+    /// including an argument the callee uses but this call does not pass or
+    /// passes as a device that cannot be read. The caller of the subroutine
+    /// answers for an argument this call only forwards.
     pub fn uses(&self, call: &Call<'a>) -> (&[ArgumentUse<'a>], bool) {
         self.summaries
             .get(&call.target())
             .map_or((&[], false), |summary| {
-                let passed = summary
-                    .uses
-                    .iter()
-                    .all(|usage| usage.argument < call.arguments.len());
-                (&summary.uses, summary.complete && passed)
+                let readable = summary.uses.iter().all(|usage| {
+                    call.arguments.get(usage.argument).is_some_and(|actual| {
+                        function_device(&actual.operand).is_some()
+                            || operand_readable(self.ir, &actual.operand, usage.mil_type)
+                    })
+                });
+                (&summary.uses, summary.complete && readable)
             })
     }
 
@@ -427,6 +437,46 @@ mod tests {
             vec![("P1", body())],
         );
         let report = check(&direct, &[("W100", "int", "from_plc")]);
+        assert_eq!(report["findings"][0]["status"], "confirmed", "{report:#}");
+    }
+
+    #[test]
+    fn an_unreadable_actual_makes_the_whole_call_partial() {
+        const INDEXED: &str = "M{b=d{s=D:a=100:vt=nn}:m=d{s=Zs:a=2:vt=nn}}";
+        let body = || vec![mov("D900", "FD0"), mov("FD1", "D901"), ret()];
+        let partial = |ir: TrialIr| {
+            let report = check(&ir, &[("W100", "int", "from_plc")]);
+            assert_eq!(report["findings"][0]["status"], "unresolved", "{report:#}");
+            assert!(report["read_only_tags"].is_null());
+            let usage = &report["findings"][0]["uses"][0];
+            assert_eq!(usage["subroutine"]["complete"], false, "{report:#}");
+        };
+        partial(program(
+            vec![ecall("P1", &["W100", INDEXED])],
+            vec![("P1", body())],
+        ));
+        // The unreadable device is written at a nested call.
+        partial(program(
+            vec![ecall("P2", &["W100"])],
+            vec![
+                ("P1", body()),
+                ("P2", vec![ecall("P1", &["FD0", INDEXED]), ret()]),
+            ],
+        ));
+        // The nested call is in a subroutine that nothing calls.
+        partial(program(
+            vec![],
+            vec![
+                ("P1", body()),
+                ("P2", vec![ecall("P1", &["W100", "FD0"]), ret()]),
+            ],
+        ));
+        // An argument the callee does not use does not matter.
+        let unused = program(
+            vec![ecall("P1", &["W100", "D1", INDEXED])],
+            vec![("P1", body())],
+        );
+        let report = check(&unused, &[("W100", "int", "from_plc")]);
         assert_eq!(report["findings"][0]["status"], "confirmed", "{report:#}");
     }
 

@@ -255,11 +255,35 @@ fn operand_target<'a>(ir: &'a TrialIr, operand: &'a str) -> Option<addressing::A
         })
 }
 
+/// The device and the last word of a fixed operand of this type.
+fn fixed_target<'a>(
+    ir: &'a TrialIr,
+    operand: &'a str,
+    mil_type: &str,
+) -> Option<(addressing::Address<'a>, u32)> {
+    let target = operand_target(ir, operand)?;
+    if target.word_bit.is_some() && mil_type != "Abl" {
+        return None;
+    }
+    let end = target.start.checked_add(operand_words(mil_type)? - 1)?;
+    Some((target, end))
+}
+
+/// A constant or a local variable has no device to report.
+fn without_device(operand: &str) -> bool {
+    operand.starts_with("c{") || operand.starts_with("tl{id=_iid/")
+}
+
+/// Whether `record` can account for the operand.
+fn operand_readable(ir: &TrialIr, operand: &str, mil_type: &str) -> bool {
+    without_device(operand) || fixed_target(ir, operand, mil_type).is_some()
+}
+
 fn record<'a>(ir: &TrialIr, uses: &mut UseIndex<'a>, usage: Site<'a>) -> bool {
-    if usage.operand.starts_with("c{") || usage.operand.starts_with("tl{id=_iid/") {
+    if without_device(usage.operand) {
         return true;
     }
-    let Some(target) = operand_target(ir, usage.operand) else {
+    let Some((target, end)) = fixed_target(ir, usage.operand, usage.mil_type) else {
         if let Some(addressing) = addressing::indirect(usage.operand) {
             uses.indirect.push(IndirectUse {
                 site: usage,
@@ -273,13 +297,6 @@ fn record<'a>(ir: &TrialIr, uses: &mut UseIndex<'a>, usage: Site<'a>) -> bool {
         start,
         word_bit,
     } = target;
-    if word_bit.is_some() && usage.mil_type != "Abl" {
-        return false;
-    }
-    let Some(end) = operand_words(usage.mil_type).and_then(|words| start.checked_add(words - 1))
-    else {
-        return false;
-    };
     uses.fixed
         .entry((area.to_owned(), start))
         .or_default()
@@ -486,6 +503,14 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
         for instruction in &row.instructions {
             if let Some(call) = subroutine::Call::of(instruction) {
                 let (argument_uses, complete) = subroutines.uses(&call);
+                // Nothing calls this row, so a forwarded argument has no device.
+                let complete = complete
+                    && (subroutines.covers(&row.key)
+                        || !argument_uses.iter().any(|usage| {
+                            call.arguments.get(usage.argument).is_some_and(|actual| {
+                                subroutine::function_device(&actual.operand).is_some()
+                            })
+                        }));
                 if !complete {
                     incomplete.insert("unresolved_subroutine_calls");
                 }
