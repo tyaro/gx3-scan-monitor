@@ -51,9 +51,22 @@ fn unit(data: Vec<u8>, name: &str) -> Result<Vec<(bool, u32, Value)>> {
         .ok_or("ユニット設定の型式を読み取れません")?;
     let head = device.get("_HeadIO").and_then(|head| head.parse::<u32>().ok())
         .ok_or("ユニット設定の先頭I/Oを読み取れません")?;
-    let ranges = if tables.iter().any(|table| table == "_RangeData") { ranges(&db)? } else { BTreeMap::new() };
-
     let mut rows = Vec::new();
+    // The accepted values only supplement the settings. Report them separately
+    // when they cannot be read, and keep the values and defaults.
+    let ranges = if tables.iter().any(|table| table == "_RangeData") {
+        ranges(&db).unwrap_or_else(|problem| {
+            rows.push((true, head, json!({
+                "model": model, "head_io": format!("{head:04X}"), "source": name,
+                "problem": format!("選べる値を読み取れません: {problem}"),
+            })));
+            Ranges::new()
+        })
+    } else {
+        Ranges::new()
+    };
+    let notices = rows.len();
+
     for table in tables.iter().filter(|table| !matches!(table.as_str(), "DeviceInfo" | "ProfileTableInfo")) {
         let quoted = format!("\"{}\"", table.replace('"', "\"\""));
         let columns = db.query(&format!("PRAGMA table_info({quoted})"))?;
@@ -76,7 +89,7 @@ fn unit(data: Vec<u8>, name: &str) -> Result<Vec<(bool, u32, Value)>> {
             })));
         }
     }
-    if rows.is_empty() {
+    if rows.len() == notices {
         rows.push((false, head, json!({
             "model": model, "head_io": format!("{head:04X}"), "source": name,
             "problem": "既定値のある設定がありません",
@@ -119,7 +132,8 @@ mod tests {
     #[test]
     fn lists_changed_unit_settings_first_and_keeps_unreadable_units() {
         // Synthetic save: an analog output unit with one changed channel, an
-        // input unit without changes, and a numbered member of another form.
+        // input unit without changes, a numbered member of another form, and a
+        // unit whose accepted values are saved in another form.
         let archive = Archive::from_bytes(
             include_bytes!("../tests/fixtures/unit-parameters.zip").to_vec(),
         ).unwrap();
@@ -129,6 +143,8 @@ mod tests {
         }).collect();
         assert_eq!(found, [
             (Some("TESTDA2"), Some("BasePrm4"), Some(2), Some(true)),
+            (Some("TESTAD1"), None, None, None),
+            (Some("TESTAD1"), Some("BasePrm3"), Some(1), Some(true)),
             (None, None, None, None),
             (Some("TESTX32"), Some("BasePrm1"), Some(1), Some(false)),
             (Some("TESTDA2"), Some("BasePrm4"), Some(1), Some(false)),
@@ -138,9 +154,12 @@ mod tests {
             "index": 2, "sub_index": 1, "address": "G700", "value": "0", "default": "1",
             "changed": true, "allowed": "0, 1, 10–15", "source": "1002.db",
         }));
-        assert_eq!(rows[1]["source"], "1003.db");
-        assert!(rows[1]["problem"].as_str().unwrap().contains("DeviceInfo"));
+        assert!(rows[1]["problem"].as_str().unwrap().contains("選べる値"));
+        assert_eq!((&rows[2]["value"], &rows[2]["default"]), (&json!("2"), &json!("0")));
         assert_eq!(rows[2]["allowed"], Value::Null);
+        assert_eq!(rows[3]["source"], "1003.db");
+        assert!(rows[3]["problem"].as_str().unwrap().contains("DeviceInfo"));
+        assert_eq!(rows[4]["allowed"], Value::Null);
     }
 
     #[test]
