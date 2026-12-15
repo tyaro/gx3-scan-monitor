@@ -250,7 +250,12 @@ impl<'a> Subroutines<'a> {
             // A block call can take arguments too, and is read elsewhere.
             complete &= row.stop.is_none() && row.call.is_none();
             for step in &row.instructions {
-                returned |= matches!(step.operation.as_str(), "RET" | "FEND" | "END");
+                match step.operation.as_str() {
+                    "RET" => returned = true,
+                    // The run stops when the program ends inside a subroutine.
+                    "FEND" | "END" => complete = false,
+                    _ => {}
+                }
                 if let Some(call) = Call::of(step) {
                     self.summarize(call.target());
                     let nested = &self.summaries[&call.target()];
@@ -589,6 +594,10 @@ mod tests {
             assert_partial(&called(mov(modified, "D901")), modified);
         }
         assert_partial(&called(step("CJ", "jump", &[("P5", "p")])), "CJ");
+        // The program ends before the return: the run stops there.
+        for end in ["FEND", "END"] {
+            assert_partial(&called(step(end, "program_end", &[])), end);
+        }
         let mut block = called(mov("D1", "D901"));
         block.rows[1].call = Some(gx3sim_ir::LdCall {
             kind: "FB".into(),
