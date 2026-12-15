@@ -245,15 +245,28 @@ impl<'a> Subroutines<'a> {
         let mut summary = Summary::default();
         let mut complete = true;
         let mut returned = false;
+        let mut ended = false;
+        let mut loops = 0_usize;
         for row in &body[first..] {
             self.covered.entry(&row.key).or_default().insert(target);
             // A block call can take arguments too, and is read elsewhere.
             complete &= row.stop.is_none() && row.call.is_none();
             for step in &row.instructions {
                 match step.operation.as_str() {
-                    "RET" => returned = true,
-                    // The run stops when the program ends inside a subroutine.
-                    "FEND" | "END" => complete = false,
+                    "RET" => {
+                        returned = true;
+                        complete &= loops == 0;
+                    }
+                    // The run stops at these inside a subroutine.
+                    "FEND" | "END" | "IRET" => {
+                        ended = true;
+                        complete = false;
+                        break;
+                    }
+                    "GOEND" => complete = false,
+                    "FOR" => loops += 1,
+                    "NEXT" if loops > 0 => loops -= 1,
+                    "NEXT" => complete = false,
                     _ => {}
                 }
                 if let Some(call) = Call::of(step) {
@@ -279,8 +292,7 @@ impl<'a> Subroutines<'a> {
                     continue;
                 }
                 // A jump can leave the rows up to the return.
-                complete &= step.operation != "GOEND"
-                    && step.operands.iter().all(|operand| operand.type_code != "p");
+                complete &= step.operands.iter().all(|operand| operand.type_code != "p");
                 let accesses = operand_access(step).unwrap_or_default();
                 for (position, operand) in step.operands.iter().enumerate() {
                     let Some(argument) = function_device(&operand.operand) else {
@@ -305,7 +317,7 @@ impl<'a> Subroutines<'a> {
                 complete = false;
                 break;
             }
-            if returned {
+            if returned || ended {
                 break;
             }
         }
@@ -594,10 +606,32 @@ mod tests {
             assert_partial(&called(mov(modified, "D901")), modified);
         }
         assert_partial(&called(step("CJ", "jump", &[("P5", "p")])), "CJ");
-        // The program ends before the return: the run stops there.
-        for end in ["FEND", "END"] {
+        // The run stops at these, or does not go on to the return.
+        for end in ["FEND", "END", "IRET", "GOEND", "NEXT"] {
             assert_partial(&called(step(end, "program_end", &[])), end);
         }
+        let count = step("FOR", "loop", &[("D1", "A16")]);
+        assert_partial(&called(count.clone()), "FOR without NEXT");
+        let looped = program(
+            vec![ecall("P1", &["W100"])],
+            vec![(
+                "P1",
+                vec![count, mov("D900", "FD0"), step("NEXT", "loop", &[]), ret()],
+            )],
+        );
+        let report = check(&looped, &[("W100", "int", "from_plc")]);
+        assert_eq!(report["findings"][0]["status"], "confirmed");
+        // Rows after the end belong to no call.
+        let after = program(
+            vec![ecall("P1", &["W100", "W101"])],
+            vec![
+                ("P1", vec![mov("D900", "FD0"), step("FEND", "program_end", &[])]),
+                ("P2", vec![mov("D901", "FD1"), ret()]),
+            ],
+        );
+        assert_partial(&after, "row after FEND");
+        let report = check(&after, &[("W101", "int", "from_plc")]);
+        assert_eq!(report["findings"][0]["uses"], json!([]));
         let mut block = called(mov("D1", "D901"));
         block.rows[1].call = Some(gx3sim_ir::LdCall {
             kind: "FB".into(),
