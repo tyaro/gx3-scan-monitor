@@ -159,7 +159,7 @@ impl<'a> Subroutines<'a> {
             targets: BTreeMap::new(),
             summaries: BTreeMap::new(),
             covered: BTreeMap::new(),
-            scheduled: ir.plan.sheets.iter().map(|sheet| &sheet.key).collect(),
+            scheduled: BTreeSet::new(),
             reached: BTreeMap::new(),
         };
         for target in ir.subroutines.iter().flat_map(|spec| &spec.targets) {
@@ -179,6 +179,18 @@ impl<'a> Subroutines<'a> {
                     .total_cmp(&position(b))
                     .then_with(|| a.key.1.cmp(&b.key.1))
             });
+        }
+        // A scan runs the rows of a body up to its first end or return.
+        let sheets: BTreeSet<&Key> = ir.plan.sheets.iter().map(|sheet| &sheet.key).collect();
+        for body in result.bodies.values() {
+            for row in body.iter().filter(|row| sheets.contains(&row.key)) {
+                result.scheduled.insert(&row.key);
+                let ends =
+                    |step: &Instruction| matches!(step.operation.as_str(), "RET" | "FEND" | "END");
+                if row.instructions.iter().any(ends) {
+                    break;
+                }
+            }
         }
         let calls: Vec<(&Key, Call)> = ir
             .rows
@@ -288,9 +300,11 @@ impl<'a> Subroutines<'a> {
                         complete = false;
                         break;
                     }
-                    // Whether these reach the return depends on more than the
-                    // rows: a loop must not be nested or conditioned.
-                    "GOEND" | "FOR" | "NEXT" => complete = false,
+                    // A loop must not be nested or conditioned to reach the
+                    // return. Any other output without an operand controls
+                    // the run (GOEND, STOP) and is not analysed here.
+                    "FOR" => complete = false,
+                    _ if step.ld_category == "cl" && step.operands.is_empty() => complete = false,
                     _ => {}
                 }
                 if let Some(call) = Call::of(step) {
@@ -662,6 +676,29 @@ mod tests {
             ]
         };
         assert_partial(&program(vec![], targets()), "not called");
+        // The same body as the main program, after its end.
+        let mut after = program(vec![step("FEND", "program_end", &[])], targets());
+        let body = after.rows[0].key.0.clone();
+        after.rows[0].position = Some(0.0);
+        for row in after.rows.iter_mut().skip(1) {
+            row.key.0.clone_from(&body);
+            row.position = row.position.map(|position| position + 10.0);
+            after.plan.sheets.push(gx3sim_ir::Sheet {
+                program_position: 1,
+                block_position: 1,
+                program_name: None,
+                block_name: None,
+                key: row.key.clone(),
+                language: "LD".into(),
+            });
+        }
+        for target in &mut after.subroutines.as_mut().unwrap().targets {
+            target.row.as_mut().unwrap().0.clone_from(&body);
+        }
+        assert_partial(&after, "after FEND");
+        after.rows[0].instructions = vec![ecall("P2", &[])];
+        let report = check(&after, &[("W100", "int", "from_plc")]);
+        assert_eq!(report["findings"][0]["status"], "confirmed");
         // The only call of P2 stops before it returns.
         let mut stopped = targets();
         stopped[1].1.insert(1, step("IRET", "interrupt_return", &[]));
@@ -720,7 +757,7 @@ mod tests {
         }
         assert_partial(&called(step("CJ", "jump", &[("P5", "p")])), "CJ");
         // The run stops at these, or does not go on to the return.
-        for end in ["FEND", "END", "IRET", "GOEND", "NEXT"] {
+        for end in ["FEND", "END", "IRET", "GOEND", "NEXT", "STOP", "WDT"] {
             assert_partial(&called(step(end, "program_end", &[])), end);
         }
         // Nesting and conditions decide whether a loop runs to its end.
