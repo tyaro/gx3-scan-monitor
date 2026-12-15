@@ -24,6 +24,8 @@ const MAX_WAIT_MS: u64 = 60_000;
 const MAX_ROUNDS: usize = 4;
 const MAX_ITERATIONS: usize = 64;
 const SYSTEM_NOTE: &str = "シミュレータの値のまま。期待値の計算では値を決めない";
+const HEARTBEAT_NOTE: &str =
+    "生存信号。段階の期待値にしない。試験全体で ON と OFF を繰り返すことを別に確かめる";
 
 // ---------------------------------------------------------------- 分類
 
@@ -35,7 +37,7 @@ struct RawClassification {
     #[serde(default)]
     circuits: BTreeMap<String, RawCircuit>,
     /// A list of outputs (all alarms) or an object `{"B200": "status",
-    /// "B210": "alarm"}`.
+    /// "B210": "alarm", "B220": "heartbeat"}`.
     #[serde(default)]
     observe: Value,
 }
@@ -116,31 +118,44 @@ struct Classification {
     /// Observed outputs that are a status (not an alarm): fact-based
     /// expectations only, never an alarm intent.
     observe_status: BTreeSet<String>,
+    /// Observed outputs that keep toggling by themselves. They never enter
+    /// `observe`: a single value of a stage says nothing about them.
+    heartbeats: BTreeSet<String>,
     status: BTreeMap<String, InputStatus>,
 }
 
-/// The observed outputs with whether each is a status (`false`: alarm).
-fn observe_roles(value: &Value) -> Result<Vec<(String, bool)>, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObserveRole {
+    Alarm,
+    Status,
+    Heartbeat,
+}
+
+/// The observed outputs with the role of each.
+fn observe_roles(value: &Value) -> Result<Vec<(String, ObserveRole)>, String> {
     match value {
         Value::Null => Ok(vec![]),
         Value::Array(items) => items
             .iter()
             .map(|item| match item.as_str() {
-                Some(text) => Ok((text.to_owned(), false)),
+                Some(text) => Ok((text.to_owned(), ObserveRole::Alarm)),
                 None => Err(format!("observe の項目は番地の文字列です: {item}")),
             })
             .collect(),
         Value::Object(map) => map
             .iter()
             .map(|(key, role)| match role.as_str() {
-                Some("alarm") => Ok((key.clone(), false)),
-                Some("status") => Ok((key.clone(), true)),
+                Some("alarm") => Ok((key.clone(), ObserveRole::Alarm)),
+                Some("status") => Ok((key.clone(), ObserveRole::Status)),
+                Some("heartbeat") => Ok((key.clone(), ObserveRole::Heartbeat)),
                 _ => Err(format!(
-                    "observe の {key} の役は alarm か status です: {role}"
+                    "observe の {key} の役は alarm・status・heartbeat のどれかです: {role}"
                 )),
             })
             .collect(),
-        _ => Err("observe は番地の配列か、番地から役（alarm・status）への対応です".into()),
+        _ => Err(
+            "observe は番地の配列か、番地から役（alarm・status・heartbeat）への対応です".into(),
+        ),
     }
 }
 
@@ -238,10 +253,18 @@ fn parse_classification(ir: &TrialIr, text: &str) -> Result<Classification, Stri
     }
     let mut observe = Vec::new();
     let mut observe_status = BTreeSet::new();
-    for (text, is_status) in observe_roles(&raw.observe)? {
+    let mut heartbeats = BTreeSet::new();
+    for (text, role) in observe_roles(&raw.observe)? {
         let name = canonical(ir, &text, "監視出力")?;
-        if is_status {
-            observe_status.insert(name.clone());
+        match role {
+            ObserveRole::Heartbeat => {
+                heartbeats.insert(name);
+                continue;
+            }
+            ObserveRole::Status => {
+                observe_status.insert(name.clone());
+            }
+            ObserveRole::Alarm => {}
         }
         observe.push(name);
     }
@@ -251,6 +274,12 @@ fn parse_classification(ir: &TrialIr, text: &str) -> Result<Classification, Stri
         outputs.push(circuit.command.clone());
         outputs.extend(circuit.status.iter().cloned());
     }
+    if let Some(name) = outputs.iter().find(|name| heartbeats.contains(*name)) {
+        return Err(format!(
+            "{name} は生存信号（heartbeat）なので、回路の指令・状態やほかの役の監視出力にはできません"
+        ));
+    }
+    outputs.extend(heartbeats.iter().cloned());
     names.extend(outputs.iter().cloned());
     let status = cause_table::input_status(ir, &names);
     for name in inputs.keys() {
@@ -270,6 +299,7 @@ fn parse_classification(ir: &TrialIr, text: &str) -> Result<Classification, Stri
         circuits,
         observe,
         observe_status,
+        heartbeats,
         status,
     })
 }
@@ -2009,12 +2039,18 @@ fn draft(ir: &TrialIr, classification: &str) -> Result<Value, String> {
         .iter()
         .map(|name| json!({ "device": name, "note": SYSTEM_NOTE }))
         .collect();
+    let heartbeats: Vec<Value> = cls
+        .heartbeats
+        .iter()
+        .map(|name| json!({ "device": name, "note": HEARTBEAT_NOTE }))
+        .collect();
     Ok(json!({
         "version": 1,
         "stages": draft.stages,
         "questions": draft.questions,
         "uncovered": uncovered,
         "system_devices": system,
+        "heartbeats": heartbeats,
     }))
 }
 
@@ -2054,6 +2090,14 @@ fn summary(scenario: &Value) -> String {
             "システムの番地（{SYSTEM_NOTE}）: {}\n",
             names.join("、")
         ));
+    }
+    let heartbeats = list("heartbeats");
+    if !heartbeats.is_empty() {
+        let names: Vec<&str> = heartbeats
+            .iter()
+            .filter_map(|d| d["device"].as_str())
+            .collect();
+        out.push_str(&format!("{HEARTBEAT_NOTE}: {}\n", names.join("、")));
     }
     if !uncovered.is_empty() {
         out.push_str("触れない入力:\n");

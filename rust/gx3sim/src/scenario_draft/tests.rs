@@ -494,6 +494,39 @@ fn scenario_status_output_gets_no_alarm_intent() {
     assert!(bad.contains("observe"), "{bad}");
 }
 
+/// B220 toggles by itself on T10 and T11: no stage may expect one value of
+/// it, and the stages are the same as without it.
+#[test]
+fn scenario_heartbeat_is_listed_and_never_expected() {
+    let ladder = "LDI X30, OUT B251; LDI T11, OUT T10 K30; LD T10, OUT T11 K30; LD T10, OUT B220";
+    let classes = |observe: Value| {
+        json!({
+            "version": 2,
+            "inputs": {"X30": {"category": "breaker", "normal": true}},
+            "observe": observe
+        })
+    };
+    let s = small(
+        ladder,
+        classes(json!({"B251": "alarm", "B220": "heartbeat"})),
+    );
+    let without = small(ladder, classes(json!({"B251": "alarm"})));
+    assert_eq!(s["stages"], without["stages"]);
+    assert_eq!(s["questions"], without["questions"]);
+    assert_eq!(s["heartbeats"][0]["device"], "B220");
+    assert_eq!(without["heartbeats"], json!([]));
+    assert!(summary(&s).contains("生存信号"));
+    assert!(summary(&s).contains("B220"));
+
+    let bad = |classes: Value| draft(&program(ladder), &classes.to_string()).unwrap_err();
+    let mut command = classes(json!({"B220": "heartbeat"}));
+    command["circuits"] = json!({"c": {"command": "B220"}});
+    assert!(bad(command).contains("生存信号"));
+    // Nothing writes B221, so it cannot be a sign of life.
+    let unwritten = bad(classes(json!({"B221": "heartbeat"})));
+    assert!(unwritten.contains("書く回路がありません"), "{unwritten}");
+}
+
 /// X25 bypasses the trip X22: the fan keeps running.
 #[test]
 fn scenario_bypass_template() {
