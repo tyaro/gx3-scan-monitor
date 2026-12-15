@@ -3,8 +3,8 @@
 //! access and the type; the caller supplies the device.
 //!
 //! A use confirms a signal only when the whole chain is read: the subroutine
-//! up to its return, every argument it uses, and, for an argument that is only
-//! forwarded, at least one outer call that supplies a readable device.
+//! up to its return, every argument it uses, and a chain of such calls from a
+//! row of the main program that is not deeper than the run allows.
 use super::{operand_access, operand_readable, Access};
 use gx3sim_ir::{Instruction, Key, Operand, Row, TrialIr};
 use serde::Serialize;
@@ -144,8 +144,11 @@ pub(super) struct Subroutines<'a> {
     summaries: BTreeMap<Target<'a>, Summary<'a>>,
     /// The targets that run each row.
     covered: BTreeMap<&'a Key, BTreeSet<Target<'a>>>,
-    /// The targets that at least one fully read call runs.
-    verified: BTreeSet<Target<'a>>,
+    /// The rows that run without a call.
+    scheduled: BTreeSet<&'a Key>,
+    /// The fewest calls in progress when a chain of fully read calls runs the
+    /// target. A target without such a chain is absent.
+    reached: BTreeMap<Target<'a>, usize>,
 }
 
 impl<'a> Subroutines<'a> {
@@ -156,7 +159,8 @@ impl<'a> Subroutines<'a> {
             targets: BTreeMap::new(),
             summaries: BTreeMap::new(),
             covered: BTreeMap::new(),
-            verified: BTreeSet::new(),
+            scheduled: ir.plan.sheets.iter().map(|sheet| &sheet.key).collect(),
+            reached: BTreeMap::new(),
         };
         for target in ir.subroutines.iter().flat_map(|spec| &spec.targets) {
             if let Some(row) = &target.row {
@@ -187,20 +191,22 @@ impl<'a> Subroutines<'a> {
         for (_, call) in &calls {
             result.summarize(call.target());
         }
-        // A forwarding call is verified only through its own callers, so go on
-        // until no call verifies another target.
-        loop {
+        // Each round reaches the targets one call deeper than the round before,
+        // so the first depth found for a target is its smallest.
+        for depth in 1.. {
             let found: Vec<Target> = calls
                 .iter()
-                .filter(|(_, call)| !result.verified.contains(&call.target()))
+                .filter(|(_, call)| !result.reached.contains_key(&call.target()))
                 .filter(|(row, call)| result.uses(row, call).1)
                 .map(|(_, call)| call.target())
                 .collect();
             if found.is_empty() {
-                return result;
+                break;
             }
-            result.verified.extend(found);
+            let found = found.into_iter().map(|target| (target, depth));
+            result.reached.extend(found);
         }
+        result
     }
 
     /// Whether some call runs this row, so that each call site accounts for
@@ -211,32 +217,39 @@ impl<'a> Subroutines<'a> {
 
     /// The argument uses of a call in `row` and whether the call is fully
     /// read. An argument that the callee uses must be passed, and as a device
-    /// that can be read or as an argument of a verified outer call.
+    /// that can be read or as an argument of the subroutine the row is in.
     pub fn uses(&self, row: &Key, call: &Call<'a>) -> (&[ArgumentUse<'a>], bool) {
-        let supplied = self
-            .covered
-            .get(row)
-            .is_some_and(|targets| !targets.is_disjoint(&self.verified));
+        let targets = self.covered.get(row);
+        let outer_calls = match targets {
+            Some(targets) => targets
+                .iter()
+                .filter_map(|target| self.reached.get(target).copied())
+                .min(),
+            None => self.scheduled.contains(row).then_some(0),
+        };
         self.summaries
             .get(&call.target())
             .map_or((&[], false), |summary| {
                 let readable = summary.uses.iter().all(|usage| {
                     call.arguments.get(usage.argument).is_some_and(|actual| {
                         match function_device(&actual.operand) {
-                            Some(_) => supplied,
+                            Some(_) => targets.is_some(),
                             None => operand_readable(self.ir, &actual.operand, usage.mil_type),
                         }
                     })
                 });
                 let bound = summary.forwarded <= call.arguments.len()
-                    && (supplied
+                    && (targets.is_some()
                         || call
                             .arguments
                             .iter()
                             .all(|actual| function_device(&actual.operand).is_none()));
                 let depth = self.ir.subroutines.as_ref().map_or(0, |spec| spec.depth);
-                let complete = summary.complete && summary.depth <= depth;
-                (&summary.uses, complete && readable && bound)
+                let reached = outer_calls.is_some_and(|outer| outer + summary.depth <= depth);
+                (
+                    &summary.uses,
+                    summary.complete && reached && readable && bound,
+                )
             })
     }
 
@@ -612,21 +625,49 @@ mod tests {
     #[test]
     fn a_chain_deeper_than_the_run_allows_is_partial() {
         let names: Vec<String> = (1..=17).map(|n| format!("P{n}")).collect();
-        let chain = |length: usize| {
+        // The last call passes either the forwarded argument or the device.
+        let chain = |length: usize, forwards: bool| {
+            let (given, passed) = if forwards {
+                ("W100", "FD0")
+            } else {
+                ("D5", "W100")
+            };
             let targets = (0..length)
                 .map(|i| {
                     let body = if i + 1 < length {
-                        vec![ecall(&names[i + 1], &["FD0"]), ret()]
+                        let last = i + 2 == length;
+                        let actual = if last { passed } else { "FD0" };
+                        vec![ecall(&names[i + 1], &[actual]), ret()]
                     } else {
                         vec![mov("D900", "FD0"), ret()]
                     };
                     (names[i].as_str(), body)
                 })
                 .collect();
-            program(vec![ecall("P1", &["W100"])], targets)
+            program(vec![ecall("P1", &[given])], targets)
         };
-        assert_partial(&chain(17), "17");
-        let report = check(&chain(16), &[("W100", "int", "from_plc")]);
+        for forwards in [true, false] {
+            assert_partial(&chain(17, forwards), "17");
+            let report = check(&chain(16, forwards), &[("W100", "int", "from_plc")]);
+            assert_eq!(report["findings"][0]["status"], "confirmed");
+        }
+    }
+
+    #[test]
+    fn a_call_in_a_row_that_never_runs_is_partial() {
+        let targets = || {
+            vec![
+                ("P1", vec![mov("D900", "FD0"), ret()]),
+                ("P2", vec![ecall("P1", &["W100"]), ret()]),
+            ]
+        };
+        assert_partial(&program(vec![], targets()), "not called");
+        // The only call of P2 stops before it returns.
+        let mut stopped = targets();
+        stopped[1].1.insert(1, step("IRET", "interrupt_return", &[]));
+        assert_partial(&program(vec![ecall("P2", &[])], stopped), "stops");
+        let ir = program(vec![ecall("P2", &[])], targets());
+        let report = check(&ir, &[("W100", "int", "from_plc")]);
         assert_eq!(report["findings"][0]["status"], "confirmed");
     }
 
