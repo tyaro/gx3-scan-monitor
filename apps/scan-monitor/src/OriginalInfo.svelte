@@ -4,6 +4,7 @@
   const categories = {
     summary: ['概要', { archive_type:'原本の形式コード', unit:'ユニット', unit_id:'ユニットID', sha256:'原本 SHA-256', tree_sha256:'補助ツリー SHA-256', member_count:'収録件数' }],
     hardware: ['ユニット構成', { model:'型式', head_io:'先頭I/O（16進）', control_system:'プロセスCPU' }],
+    unit_parameters: ['ユニット設定', { model:'型式', head_io:'先頭I/O（16進）', group:'設定の表', name:'設定番号', index:'チャンネル等', sub_index:'副番号', address:'保存された番地', value:'設定値', default:'既定値', changed:'既定から変更', allowed:'選べる値', problem:'読取りの問題', source:'内部ファイル' }],
     timers: ['タイマ時限', { low_speed_ms:'低速（ms）', high_speed_ms:'高速（ms）', long_ms:'長時間（ms）', offset:'CPU.PRM オフセット' }],
     latch: ['ラッチ範囲', { area:'デバイス', start:'先頭（10進）', points:'点数' }],
     device_limits: ['デバイス割付点数', { area:'デバイス', points:'点数' }],
@@ -87,6 +88,7 @@
   {:else if !visible.length}<p>{filter ? '一致する項目がありません。' : 'この原本から取得できる項目はありません。'}</p>
   {:else}
     {#if category === 'members'}<p>標準GX3に収録された項目を表示します。未解析のファイルも一覧に含まれます。</p>{/if}
+    {#if category === 'unit_parameters'}<p>既定値が保存されている設定を、既定から変えたものを先にして表示します。設定番号の意味は、保存された番地（G500 はバッファメモリの500番地）からユニットのマニュアルで確かめてください。通信ユニットの設定は含みません。</p>{/if}
     {#if category === 'summary'}
       <table aria-label="原本の概要"><tbody>
         {#each columns as [key, label]}<tr><th scope="row">{label}</th><td>{text(visible[0][key])}</td></tr>{/each}

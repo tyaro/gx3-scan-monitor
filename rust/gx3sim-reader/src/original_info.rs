@@ -1,7 +1,7 @@
 //! Read-only inventory of settings and named data in the saved project.
 use crate::{
     archive::Archive, database::Database, initial, network, project, settings, symbols::Symbols,
-    tree::Tree,
+    tree::Tree, unit_parameters,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ fn section(rows: Result<Vec<Value>, String>) -> Value {
 }
 
 pub const SECTIONS: &[&str] = &[
-    "summary", "hardware", "timers", "latch", "execution", "network", "pous", "labels", "tree", "members",
+    "summary", "hardware", "unit_parameters", "timers", "latch", "execution", "network", "pous", "labels", "tree", "members",
 ];
 
 pub fn read_section(archive: &Archive, companion: Result<Option<&Tree>, &str>, name: &str) -> Value {
@@ -33,6 +33,7 @@ pub fn read_section(archive: &Archive, companion: Result<Option<&Tree>, &str>, n
             ));
             rows
         }),
+        "unit_parameters" => Ok(unit_parameters::rows(archive)),
         "timers" => archive.read("CPU.PRM").and_then(|data| {
             let limits = settings::timer_limits(&data)?;
             Ok(if limits.is_null() {

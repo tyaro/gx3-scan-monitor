@@ -27,6 +27,7 @@ pub use st_layout::StLayoutReader;
 mod symbols;
 pub mod tag_fbs;
 pub mod tree;
+mod unit_parameters;
 mod xml;
 
 use archive::Archive;
