@@ -2,6 +2,7 @@
 mod addressing;
 mod fb_ports;
 mod runtime;
+mod subroutine;
 
 use gx3sim_ir::{Instruction, ModelBinding, TrialIr};
 use gx3sim_reader::{device, project::Language, MilEntry, Options, SheetMil};
@@ -115,6 +116,9 @@ struct Site<'a> {
     location: Location<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fb_port: Option<PortRef<'a>>,
+    /// The instruction in the subroutine that uses this call argument.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subroutine: Option<subroutine::SubroutineRef<'a>>,
     operation: &'a str,
     operand: &'a str,
     mil_type: &'a str,
@@ -174,6 +178,7 @@ fn operand_access(instruction: &Instruction) -> Option<&'static [Access]> {
             Some(&[Read, Write])
         }
         ("arithmetic", "AddOpe" | "SubOpe" | "MulOpe", 3) => Some(&[Read, Read, Write]),
+        ("subroutine_return", "RET", 0) => Some(&[]),
         _ => None,
     }
 }
@@ -250,11 +255,35 @@ fn operand_target<'a>(ir: &'a TrialIr, operand: &'a str) -> Option<addressing::A
         })
 }
 
+/// The device and the last word of a fixed operand of this type.
+fn fixed_target<'a>(
+    ir: &'a TrialIr,
+    operand: &'a str,
+    mil_type: &str,
+) -> Option<(addressing::Address<'a>, u32)> {
+    let target = operand_target(ir, operand)?;
+    if target.word_bit.is_some() && mil_type != "Abl" {
+        return None;
+    }
+    let end = target.start.checked_add(operand_words(mil_type)? - 1)?;
+    Some((target, end))
+}
+
+/// A constant or a local variable has no device to report.
+fn without_device(operand: &str) -> bool {
+    operand.starts_with("c{") || operand.starts_with("tl{id=_iid/")
+}
+
+/// Whether `record` can account for the operand.
+fn operand_readable(ir: &TrialIr, operand: &str, mil_type: &str) -> bool {
+    without_device(operand) || fixed_target(ir, operand, mil_type).is_some()
+}
+
 fn record<'a>(ir: &TrialIr, uses: &mut UseIndex<'a>, usage: Site<'a>) -> bool {
-    if usage.operand.starts_with("c{") || usage.operand.starts_with("tl{id=_iid/") {
+    if without_device(usage.operand) {
         return true;
     }
-    let Some(target) = operand_target(ir, usage.operand) else {
+    let Some((target, end)) = fixed_target(ir, usage.operand, usage.mil_type) else {
         if let Some(addressing) = addressing::indirect(usage.operand) {
             uses.indirect.push(IndirectUse {
                 site: usage,
@@ -268,13 +297,6 @@ fn record<'a>(ir: &TrialIr, uses: &mut UseIndex<'a>, usage: Site<'a>) -> bool {
         start,
         word_bit,
     } = target;
-    if word_bit.is_some() && usage.mil_type != "Abl" {
-        return false;
-    }
-    let Some(end) = operand_words(usage.mil_type).and_then(|words| start.checked_add(words - 1))
-    else {
-        return false;
-    };
     uses.fixed
         .entry((area.to_owned(), start))
         .or_default()
@@ -315,6 +337,7 @@ fn record_ports<'a>(
                     formal: port.formal,
                     role: None,
                 }),
+                subroutine: None,
                 operation: "MOV",
                 operand: port.actual,
                 mil_type: port.mil_type,
@@ -350,6 +373,7 @@ fn record_networks<'a>(
                             formal: network.formal,
                             role: Some(network.role),
                         }),
+                        subroutine: None,
                         operation: step.operation,
                         operand,
                         mil_type: "Abl",
@@ -420,6 +444,7 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
     {
         incomplete.insert("unanalysed_programs");
     }
+    let subroutines = subroutine::Subroutines::new(ir);
     for row in &ir.rows {
         let sheet = sheets.get(&row.key);
         let owner = sheet_owners.get(&row.key);
@@ -476,6 +501,42 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
             }
         }
         for instruction in &row.instructions {
+            if let Some(call) = subroutine::Call::of(instruction) {
+                let (argument_uses, complete) = subroutines.uses(&row.key, &call);
+                if !complete {
+                    incomplete.insert("unresolved_subroutine_calls");
+                }
+                for usage in argument_uses {
+                    let Some(actual) = call.arguments.get(usage.argument) else {
+                        continue;
+                    };
+                    // The caller of this subroutine reports a forwarded one.
+                    if subroutine::function_device(&actual.operand).is_some()
+                        && subroutines.covers(&row.key)
+                    {
+                        continue;
+                    }
+                    if !record(
+                        ir,
+                        &mut uses,
+                        Site {
+                            location: Location {
+                                cell: Some(&instruction.cell),
+                                ..location
+                            },
+                            fb_port: None,
+                            subroutine: Some(call.reference(usage, complete)),
+                            operation: &instruction.operation,
+                            operand: &actual.operand,
+                            mil_type: usage.mil_type,
+                            access: usage.access,
+                        },
+                    ) {
+                        incomplete.insert("unresolved_ld_operands");
+                    }
+                }
+                continue;
+            }
             let Some(accesses) = operand_access(instruction) else {
                 if !instruction.operands.is_empty()
                     || !matches!(instruction.kind.as_str(), "branch" | "wire")
@@ -485,6 +546,12 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
                 continue;
             };
             for (operand, &access) in instruction.operands.iter().zip(accesses) {
+                // Each call site reports the device behind an argument.
+                if subroutine::function_device(&operand.operand).is_some()
+                    && subroutines.covers(&row.key)
+                {
+                    continue;
+                }
                 if !record(
                     ir,
                     &mut uses,
@@ -494,6 +561,7 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
                             ..location
                         },
                         fb_port: None,
+                        subroutine: None,
                         operation: &instruction.operation,
                         operand: &operand.operand,
                         mil_type: &operand.type_code,
@@ -623,6 +691,7 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
                             ..location
                         },
                         fb_port: None,
+                        subroutine: None,
                         operation,
                         operand,
                         mil_type,
@@ -690,6 +759,11 @@ fn report(ir: &TrialIr, compiled: &[SheetMil], definition: Definition) -> Result
         };
         let matched = evidence.iter().any(|usage| {
             usage.site.access == expected
+                && usage
+                    .site
+                    .subroutine
+                    .as_ref()
+                    .is_none_or(|call| call.complete)
                 && signal.kind.accepts_mil(usage.site.mil_type)
                 && usage.word_bit == word_bit
                 && span.is_some_and(|(_, start, _)| usage.start == start)
