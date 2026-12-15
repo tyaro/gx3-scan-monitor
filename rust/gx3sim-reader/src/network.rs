@@ -264,7 +264,10 @@ fn refresh_row(fields: Fields<'_>) -> Result<Refresh> {
         code => return Err(format!("リンク側デバイス {code:#x} が未対応")),
     };
     let start = dword(address, 2);
-    let points = dword(field(&fields, 4, 4)?, 0);
+    // The count is in words for both widths: 16 points each for LB and SB.
+    let points = dword(field(&fields, 4, 4)?, 0)
+        .checked_mul(if bit { 16 } else { 1 })
+        .ok_or("リフレッシュ範囲が不正")?;
     if dword(address, 6) != 0 || bit != cpu.bit {
         return Err("リンク側の形式またはCPU側とのデバイス幅が不正".into());
     }
@@ -331,7 +334,7 @@ mod tests {
             column(0, 1, &[0; 2]),
             column(0, 2, &name),
             column(0, 3, &addr),
-            column(0, 4, &16u32.to_le_bytes()),
+            column(0, 4, &2u32.to_le_bytes()),
         ]
         .concat();
         let header = [scalars, record(5100, 1, &column(0, 256, &allocation))].concat();
@@ -354,11 +357,28 @@ mod tests {
             [Refresh {
                 link: "LB".into(),
                 start: 0x80,
-                points: 16,
+                points: 32,
                 cpu_area: "B".into(),
                 cpu_start: 0xfe
             }]
         );
+        // A word device counts single words.
+        let name: Vec<_> = "W20\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut word_addr = addr.clone();
+        word_addr[..2].copy_from_slice(&0x30u16.to_le_bytes());
+        let row = |name: &[u8], addr: &[u8], points: u32| {
+            [
+                column(0, 1, &[0; 2]),
+                column(0, 2, name),
+                column(0, 3, addr),
+                column(0, 4, &points.to_le_bytes()),
+            ]
+            .concat()
+        };
+        let words = parse(&row(&name, &word_addr, 2), 1).unwrap();
+        assert_eq!(words.refresh[0].points, 2);
+        let name: Vec<_> = "B0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(parse(&row(&name, &addr, 1 << 28), 1).is_err());
         assert!(parse(&table, 2).is_err());
         assert!(parse(&table[..table.len() - 1], 1).is_err());
         assert!(parse(&[table, column(0, 4, &8u32.to_le_bytes())].concat(), 1).is_err());
