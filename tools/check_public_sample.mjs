@@ -110,6 +110,9 @@ try {
     assert.equal(members.length, Math.min(100, memberCount));
     assert.ok(members.some(member => member.name === 'CPU.PRM' && member.size > 0));
     assert.ok(execution.some(program => program.name === 'MAIN' && program.mode === 'scan'));
+    // The synthetic sample has no unit with saved settings.
+    const units = await original('unit_parameters');
+    assert.deepEqual([units.total, units.diagnostic], [0, null]);
     const searchPath = infoPath + '/original/members';
     const match = await (await post(searchPath, { filter:'cpu.prm', offset:0 })).json();
     assert.ok(match.rows.some(member => member.name === 'CPU.PRM'));

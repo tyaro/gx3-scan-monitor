@@ -328,3 +328,5 @@ samples/label-device-alias.gx3
 samples/struct-member-arrays.gx3
 tools/check_structure_array_members.mjs
 tools/check_slmp_labels.mjs
+rust/gx3sim-reader/src/unit_parameters.rs
+rust/gx3sim-reader/tests/fixtures/unit-parameters.zip
