@@ -4,6 +4,9 @@ use gx3sim_reader::SymbolName;
 /// `MOV X0, M1` with devices, labels (`EQ1.PUMP.RUN`) or `#5`; `@IN1` is local.
 fn step(line: &str) -> Step {
     let (operation, rest) = line.split_once(' ').unwrap_or((line, ""));
+    // `A@o/p` is an OR contact on the rising edge.
+    let (operation, form) = operation.split_once('@').unwrap_or((operation, "a/a"));
+    let (logic, condition) = form.split_once('/').unwrap();
     let operands = rest
         .split(", ")
         .filter(|text| !text.is_empty())
@@ -23,6 +26,11 @@ fn step(line: &str) -> Step {
         .collect();
     Step {
         operation: operation.into(),
+        form: Form {
+            logic: logic.into(),
+            condition: condition.into(),
+            types: Vec::new(),
+        },
         operands,
         place: "0".into(),
     }
@@ -254,6 +262,82 @@ fn answers_in_the_settings_remove_findings() {
         ..Settings::default()
     };
     assert!(compare(&blocks, &wrong).is_err());
+}
+
+#[test]
+fn an_accepted_finding_returns_when_its_circuit_changes() {
+    let wrong = changed(TWO, 5, "AND B102");
+    let accept = |one: &[&str], two: &[&str]| {
+        let report = check(&units(one, two), &Settings::default());
+        let ids = report["findings"].as_array().unwrap().iter();
+        Settings {
+            accepted: ids
+                .map(|item| item["id"].as_str().unwrap().to_owned())
+                .collect(),
+            ..Settings::default()
+        }
+    };
+    let settings = accept(ONE, &wrong);
+    // An unrelated step does not matter, but one more place does.
+    let other = ["SET EQ1.LAMP.CMD.ON"];
+    let other_two = ["SET EQ2.LAMP.CMD.ON"];
+    let blocks = units(&[&other, ONE].concat(), &[&other_two[..], &wrong].concat());
+    assert_eq!(found(&check(&blocks, &settings)), []);
+    let more = ["SET B102"];
+    let blocks = units(&[ONE, &more].concat(), &[&wrong[..], &more].concat());
+    let report = check(&blocks, &settings);
+    assert_eq!(found(&report).len(), 1);
+    assert_eq!(
+        report["findings"][0]["one"]["steps"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    // Another instruction for the same signals is another finding.
+    let blocks = units(&changed(ONE, 5, "ANI B102"), &changed(TWO, 5, "ANI B102"));
+    assert_eq!(found(&check(&blocks, &settings)).len(), 1);
+
+    // The same missing step at a second place is not hidden by the first.
+    let mut two = TWO.to_vec();
+    two.remove(1);
+    let settings = accept(ONE, &two);
+    assert_eq!(found(&check(&units(ONE, &two), &settings)), []);
+    let again = [ONE, &["AND EQ1.FAN.ST.RUN"]].concat();
+    assert_eq!(found(&check(&units(&again, &two), &settings)).len(), 1);
+}
+
+#[test]
+fn contacts_that_join_or_trigger_differently_are_reported() {
+    for line in ["LD@o/a B182", "AND@o/a B182", "AND@a/p B182", "ANI B182"] {
+        let all = found(&check(
+            &units(ONE, &changed(TWO, 5, line)),
+            &Settings::default(),
+        ));
+        assert_eq!(all.len(), 1, "{line}: {all:?}");
+        assert_eq!(all[0].1, "different_instruction", "{line}");
+    }
+    let all = found(&check(
+        &units(
+            &[ONE, &["LD M500"]].concat(),
+            &[TWO, &["LDI M500"]].concat(),
+        ),
+        &Settings::default(),
+    ));
+    assert_eq!(all.len(), 1, "{all:?}");
+}
+
+#[test]
+fn logic_condition_and_types_are_read_from_the_project() {
+    let sample =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");
+    let (_, ir) = gx3sim_reader::convert(&sample, &Options::default()).unwrap();
+    let steps = &blocks(&ir, &operand::Names::new())[0].steps;
+    let source = &ir.rows[0].instructions[0];
+    assert_eq!(steps[0].operation, source.operation);
+    assert_eq!(steps[0].form.logic, source.logic_type);
+    assert_eq!(steps[0].form.condition, source.condition);
+    assert_eq!(steps[0].form.types.len(), source.operands.len());
 }
 
 #[test]

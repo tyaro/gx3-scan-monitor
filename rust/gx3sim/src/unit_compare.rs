@@ -61,9 +61,21 @@ impl std::fmt::Display for BlockName {
 #[derive(Clone, Debug)]
 struct Step {
     operation: String,
+    form: Form,
     operands: Vec<Operand>,
     /// LD cell or FBD step number, to find the place in the circuit.
     place: String,
+}
+
+/// What else decides how an instruction behaves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Form {
+    /// How a contact joins the circuit: `l` (start), `a` (AND), `o` (OR).
+    logic: String,
+    /// `a` while ON, `p` on the rising edge, and so on.
+    condition: String,
+    /// Data types of the operands, such as 16 or 32 bits.
+    types: Vec<String>,
 }
 
 impl Step {
@@ -103,10 +115,11 @@ fn blocks(ir: &TrialIr, names: &operand::Names) -> Vec<Block> {
         let steps = bodies.entry(&row.key).or_default();
         steps.extend(row.instructions.iter().map(|step| {
             Step {
-                operation: if step.logic_type.is_empty() {
-                    step.operation.clone()
-                } else {
-                    format!("{}/{}", step.operation, step.logic_type)
+                operation: step.operation.clone(),
+                form: Form {
+                    logic: step.logic_type.clone(),
+                    condition: step.condition.clone(),
+                    types: step.operands.iter().map(|o| o.type_code.clone()).collect(),
                 },
                 operands: step
                     .operands
@@ -125,6 +138,11 @@ fn blocks(ir: &TrialIr, names: &operand::Names) -> Vec<Block> {
             };
             Some(Step {
                 operation: step.operation.clone(),
+                form: Form {
+                    logic: step.logic_type.clone(),
+                    condition: step.condition.clone(),
+                    types: step.operand_types.clone(),
+                },
                 operands: step
                     .operands
                     .iter()
@@ -389,10 +407,11 @@ fn match_steps(pair: &mut Pair, rules: &Rules) -> bool {
             })
             .sum::<u32>();
         // Steps that share nothing are different steps, not one changed step.
+        let same_form = u32::from(one.form == two.form);
         match (one.operands.is_empty(), points) {
-            (true, _) => 1,
+            (true, _) => 1 + same_form,
             (false, 0) => 0,
-            (false, points) => points + 1,
+            (false, points) => points + 1 + same_form,
         }
     };
     match align::align(&plain(&expected), &plain(&pair.two.steps), score) {

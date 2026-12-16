@@ -37,8 +37,11 @@ struct Side {
 
 #[derive(Serialize)]
 pub(super) struct Finding {
-    /// Stays the same while the circuit text does, so an answer can be kept.
+    /// Stays the same while every step of the finding does, so an answer can
+    /// be kept. Any change, or one more place, gives another id.
     id: String,
+    #[serde(skip)]
+    detail: String,
     category: &'static str,
     reason: &'static str,
     message: String,
@@ -349,6 +352,30 @@ impl Judge<'_> {
     }
 }
 
+/// Instructions with corresponding signals that still behave differently.
+fn instruction(one: &Step, two: &Step) -> Option<Verdict> {
+    let (a, b) = (&one.form, &two.form);
+    let what = if one.operation != two.operation {
+        format!("命令が違います: {} と {}", one.operation, two.operation)
+    } else if a.logic != b.logic {
+        format!("接点のつなぎ方が違います: {} と {}", a.logic, b.logic)
+    } else if a.condition != b.condition {
+        format!("実行の条件が違います: {} と {}", a.condition, b.condition)
+    } else if a.types != b.types {
+        let (a, b) = (a.types.join(", "), b.types.join(", "));
+        format!("データの型が違います: {a} と {b}")
+    } else {
+        return None;
+    };
+    let legend = "（l: 開始、a: 直列または ON の間、o: 並列、p: 立上り、f: 立下り）";
+    let legend = if what.starts_with("接点") || what.starts_with("実行") {
+        legend
+    } else {
+        ""
+    };
+    verdict("review", "different_instruction", what + legend)
+}
+
 fn place(step: &Step) -> Place {
     Place {
         place: step.place.clone(),
@@ -356,18 +383,37 @@ fn place(step: &Step) -> Place {
     }
 }
 
-fn finding(pair: &Pair, found: Verdict, one: &[&Step], two: &[&Step], detail: &str) -> Finding {
-    let mut hash = Sha256::new();
-    for name in [&pair.one.name, &pair.two.name] {
-        hash.update(format!("{}\n{}\n", name.program, name.block));
+/// Everything about the steps that decides what they do, but not their place.
+fn content(one: &[&Step], two: &[&Step]) -> String {
+    let list = |steps: &[&Step]| -> Vec<String> {
+        steps
+            .iter()
+            .map(|step| format!("{} {:?}", step.text(), step.form))
+            .collect()
+    };
+    format!("{:?}\n{:?}\n", list(one), list(two))
+}
+
+/// Gives the findings of one pair their ids, when all places are known.
+fn identify(pair: &Pair, findings: &mut [Finding]) {
+    let mut repeated = BTreeMap::<String, usize>::new();
+    for finding in findings {
+        let text = format!(
+            "{:?}\n{:?}\n{}\n{}",
+            pair.one.name, pair.two.name, finding.reason, finding.detail
+        );
+        // The same missing steps at two places are two findings.
+        let number = repeated.entry(text.clone()).or_default();
+        let hash = Sha256::digest(format!("{text}\n{number}"));
+        *number += 1;
+        finding.id = hash[..6].iter().map(|byte| format!("{byte:02x}")).collect();
     }
-    hash.update(format!("{}\n{detail}", found.reason));
-    let id = hash.finalize()[..6]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+}
+
+fn finding(pair: &Pair, found: Verdict, one: &[&Step], two: &[&Step], detail: &str) -> Finding {
     Finding {
-        id,
+        id: String::new(),
+        detail: format!("{detail}\n{}", content(one, two)),
         category: found.category,
         reason: found.reason,
         message: found.message,
@@ -426,23 +472,31 @@ pub(super) fn judge(
             left[i] = false;
             right[j] = false;
         }
-        // A step that only moved within the circuit is not missing.
-        for i in 0..one.len() {
-            if !left[i] || one[i].operands.is_empty() {
-                continue;
-            }
-            let expected: Vec<Atom> = step_atoms(&one[i])
-                .map(|atom| rules.counterpart(atom, false))
-                .collect();
-            let moved = (0..two.len()).find(|&j| {
-                right[j]
-                    && one[i].operation == two[j].operation
-                    && expected.iter().eq(step_atoms(&two[j]))
-            });
-            if let Some(j) = moved {
-                left[i] = false;
-                right[j] = false;
-                matched.push((i, j));
+        // A step that only moved within the circuit is not missing. A step with
+        // the same signals but another instruction is a changed step.
+        for same_operation in [true, false] {
+            for i in 0..one.len() {
+                let named = step_atoms(&one[i])
+                    .any(|atom| matches!(atom, Atom::Label(_) | Atom::Device(..)));
+                if !left[i] || one[i].operands.is_empty() || !(same_operation || named) {
+                    continue;
+                }
+                let expected: Vec<Atom> = step_atoms(&one[i])
+                    .map(|atom| rules.counterpart(atom, false))
+                    .collect();
+                let moved = |same_form: bool| {
+                    (0..two.len()).find(|&j| {
+                        right[j]
+                            && (!same_operation || one[i].operation == two[j].operation)
+                            && (!same_form || one[i].form == two[j].form)
+                            && expected.iter().eq(step_atoms(&two[j]))
+                    })
+                };
+                if let Some(j) = moved(true).or_else(|| moved(false)) {
+                    left[i] = false;
+                    right[j] = false;
+                    matched.push((i, j));
+                }
             }
         }
         let mutual: BTreeSet<&Atom> = matched
@@ -461,11 +515,15 @@ pub(super) fn judge(
                     let known: &mut Finding = &mut findings[at];
                     known.one.steps.push(place(a));
                     known.two.steps.push(place(b));
+                    known.detail += &content(&[a], &[b]);
                     return;
                 }
                 seen.insert(key, findings.len());
                 findings.push(finding(pair, found, &[a], &[b], &detail));
             };
+            if let Some(found) = instruction(a, b) {
+                note(found, content(&[a], &[b]));
+            }
             for (x, y) in a.operands.iter().zip(&b.operands) {
                 if x.atoms.len() != y.atoms.len() {
                     let found = verdict(
@@ -507,6 +565,7 @@ pub(super) fn judge(
                 }
             }
         }
+        identify(pair, &mut findings[start..]);
         let fresh = findings
             .split_off(start)
             .into_iter()
