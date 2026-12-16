@@ -1,3 +1,4 @@
+mod block_sheet;
 mod cause_table;
 mod comment_check;
 mod external_if;
@@ -80,6 +81,10 @@ fn run() -> Result<(), String> {
     if args.peek().is_some_and(|arg| arg == "--check-comments") {
         args.next();
         return comment_check::run(args);
+    }
+    if args.peek().is_some_and(|arg| arg == "--block-sheets") {
+        args.next();
+        return block_sheet::run(args);
     }
     if args.peek().is_some_and(|arg| arg == "--scenario-draft") {
         args.next();

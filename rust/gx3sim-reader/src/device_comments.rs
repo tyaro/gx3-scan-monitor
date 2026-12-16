@@ -21,7 +21,7 @@ const AREAS: [(i64, &str); 14] = [
     (70, "C"),
 ];
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DeviceComments {
     /// Area and number, to the comment as written.
     pub devices: BTreeMap<(String, u32), String>,

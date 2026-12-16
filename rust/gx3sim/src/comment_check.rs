@@ -5,7 +5,7 @@
 //! unit is written; a device described as spare that is used; a comment that
 //! names another unit than the circuit; and devices that correspond between
 //! units 1 and 2 but are described differently.
-mod uses;
+pub(crate) mod uses;
 
 use crate::unit_compare;
 use gx3sim_ir::TrialIr;
@@ -62,7 +62,7 @@ struct Finding {
 }
 
 /// Filled by an input unit, a network or the CPU itself.
-fn outside(area: &str) -> bool {
+pub(crate) fn outside(area: &str) -> bool {
     matches!(area, "X" | "B" | "W")
 }
 
@@ -70,7 +70,7 @@ fn system(area: &str) -> bool {
     matches!(area, "SM" | "SD" | "SB" | "SW")
 }
 
-fn name(area: &str, number: u32) -> String {
+pub(crate) fn name(area: &str, number: u32) -> String {
     device::parse(&format!("{area}0"))
         .map_or_else(|| format!("{area}{number}"), |found| found.name_at(number))
 }
@@ -140,10 +140,16 @@ const SAME_END: usize = 3;
 /// Pairs that must differ by the same fronts before it is a writing habit.
 const HABIT: usize = 3;
 
-struct Comments(DeviceComments);
+/// The heading of a category, for other reports.
+pub(crate) fn title(category: &str) -> &'static str {
+    let found = CATEGORIES.iter().find(|(name, _)| *name == category);
+    found.map_or("候補", |(_, title)| title)
+}
+
+pub(crate) struct Comments(pub DeviceComments);
 
 impl Comments {
-    fn of(&self, area: &str, number: u32, bit: Option<u8>) -> Option<&str> {
+    pub fn of(&self, area: &str, number: u32, bit: Option<u8>) -> Option<&str> {
         let key = (area.to_owned(), number);
         let bit = bit.and_then(|bit| self.0.bits.get(&(key.0.clone(), key.1, bit)));
         bit.or_else(|| self.0.devices.get(&key)).map(String::as_str)
@@ -169,7 +175,12 @@ fn place(index: &Index, usage: &Use) -> Value {
 /// `names` of the devices and the places, for uses of one device each.
 type Found = BTreeMap<(String, u32, Option<u8>), Vec<Value>>;
 
-fn check(ir: &TrialIr, raw: &Value, comments: Comments, names: &unit_compare::Labels) -> Value {
+pub(crate) fn check(
+    ir: &TrialIr,
+    raw: &Value,
+    comments: Comments,
+    names: &unit_compare::Labels,
+) -> Value {
     let index = Index::build(ir, raw, names);
     let spelled = |(area, number, bit): &(String, u32, Option<u8>)| {
         let base = name(area, *number);
