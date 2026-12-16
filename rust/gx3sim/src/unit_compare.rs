@@ -17,6 +17,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+/// Steps of one side in the printed list. The JSON has them all.
+const SHOWN: usize = 12;
+
 const USAGE: &str = "gx3sim --compare-units <標準GX3> [--tree-from <圧縮GX3>] [--settings <設定.json>] [--json <出力.json>]";
 
 /// Blocks whose names pair up but whose circuits match less than this are
@@ -526,12 +529,20 @@ fn render(report: &Value) -> String {
             );
             for side in ["one", "two"] {
                 let unit = if side == "one" { "1号" } else { "2号" };
-                for step in finding[side]["steps"].as_array().into_iter().flatten() {
+                let steps = finding[side]["steps"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                for step in steps.iter().take(SHOWN) {
                     out += &format!(
                         "    {unit} {}: {}\n",
                         text(&step["place"]),
                         text(&step["text"])
                     );
+                }
+                if steps.len() > SHOWN {
+                    let rest = steps.len() - SHOWN;
+                    out += &format!("    {unit} ほか {rest} 命令（JSON に全部）\n");
                 }
             }
             out += &format!("    {}\n", text(&finding["message"]));

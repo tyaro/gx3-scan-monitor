@@ -505,24 +505,38 @@ pub(super) fn judge(
                 }
             }
         }
-        // A long reordered circuit is one point to check, not many.
-        moves.sort_unstable();
-        moves.retain(|&(i, _)| {
+        // A long reordered circuit is one point to check, not many. It holds
+        // the moved steps and every step they changed places with.
+        let named = |i: usize| {
             step_atoms(&one[i]).any(|atom| match atom {
                 Atom::Label(_) | Atom::Local(_) => true,
                 Atom::Device(area, ..) => !special(area),
                 _ => false,
             })
-        });
-        if !moves.is_empty() {
-            let a: Vec<&Step> = moves.iter().map(|&(i, _)| &one[i]).collect();
-            let b: Vec<&Step> = moves.iter().map(|&(_, j)| &two[j]).collect();
+        };
+        moves.retain(|&(i, _)| named(i));
+        let moves: BTreeSet<(usize, usize)> = moves.into_iter().collect();
+        let mut turned = BTreeSet::new();
+        for &(p, q) in &moves {
+            for &(i, j) in matched.iter().filter(|&&(i, _)| named(i)) {
+                if (p < i && q > j) || (p > i && q < j) {
+                    turned.extend([(p, q), (i, j)]);
+                }
+            }
+        }
+        if !turned.is_empty() {
+            let mut first: Vec<usize> = turned.iter().map(|&(i, _)| i).collect();
+            let mut second: Vec<usize> = turned.iter().map(|&(_, j)| j).collect();
+            first.sort_unstable();
+            second.sort_unstable();
+            let a: Vec<&Step> = first.iter().map(|&i| &one[i]).collect();
+            let b: Vec<&Step> = second.iter().map(|&j| &two[j]).collect();
             let found = Verdict {
                 category: "sequence",
                 reason: "different_order",
                 message: format!(
-                    "同じ命令がありますが、回路の中の順番が違います（{} 命令）。順番で結果が変わらないかを確かめてください",
-                    moves.len()
+                    "次の {} 命令は両方にありますが、互いの順番が違います。順番で結果が変わらないかを確かめてください",
+                    turned.len()
                 ),
             };
             findings.push(finding(pair, found, &a, &b, ""));

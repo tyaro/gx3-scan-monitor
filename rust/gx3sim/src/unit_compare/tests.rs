@@ -337,6 +337,30 @@ fn writes_in_another_order_are_reported() {
         (all[0].0.as_str(), all[0].1.as_str()),
         ("sequence", "different_order")
     );
+
+    // Both steps that changed places are part of the finding, so a change of
+    // either one needs a new answer.
+    let swapped = |a: &'static str, b: &'static str| {
+        check(
+            &units(&[ONE, &[a, b]].concat(), &[TWO, &[b, a]].concat()),
+            &Settings::default(),
+        )
+    };
+    let report = swapped("SET M500", "SET M600");
+    let finding = &report["findings"][0];
+    assert_eq!(finding["one"]["steps"][0]["text"], "SET M500");
+    assert_eq!(finding["one"]["steps"][1]["text"], "SET M600");
+    assert_eq!(finding["two"]["steps"][0]["text"], "SET M600");
+    assert_eq!(finding["two"]["steps"][1]["text"], "SET M500");
+    for (a, b) in [
+        ("SET M500", "SET M700"),
+        ("SET M700", "SET M600"),
+        ("SET M600", "SET M500"),
+    ] {
+        let other = swapped(a, b);
+        assert_eq!(found(&other).len(), 1, "{a}, {b}");
+        assert_ne!(other["findings"][0]["id"], finding["id"], "{a}, {b}");
+    }
 }
 
 #[test]
