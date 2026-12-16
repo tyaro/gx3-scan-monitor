@@ -183,6 +183,7 @@ rust/gx3sim-reader/src/archive.rs
 rust/gx3sim-reader/src/callees.rs
 rust/gx3sim-reader/src/database.rs
 rust/gx3sim-reader/src/device.rs
+rust/gx3sim-reader/src/device_comments.rs
 rust/gx3sim-reader/src/fbd.rs
 rust/gx3sim-reader/src/fbd/calls.rs
 rust/gx3sim-reader/src/fbd/contacts.rs
@@ -236,6 +237,9 @@ rust/gx3sim/Cargo.toml
 rust/gx3sim/src/main.rs
 rust/gx3sim/src/cause_table.rs
 rust/gx3sim/src/cause_table/tests.rs
+rust/gx3sim/src/comment_check.rs
+rust/gx3sim/src/comment_check/tests.rs
+rust/gx3sim/src/comment_check/uses.rs
 rust/gx3sim/src/unit_compare.rs
 rust/gx3sim/src/unit_compare/align.rs
 rust/gx3sim/src/unit_compare/judge.rs

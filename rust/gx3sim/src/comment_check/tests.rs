@@ -215,3 +215,37 @@ fn comments_neighbours_share_a_printed_line() {
     );
     assert!(text.contains("- D20\n"), "{text}");
 }
+
+#[test]
+fn comments_another_bit_of_the_word_does_not_hide_a_bit() {
+    let rungs = "LD D100.0, OUT Y0; LD D100.1, OUT Y1";
+    let write = |rung: &str| format!("{rungs}; LD SM400, {rung}");
+    let of = |rungs: &str, list: &[(&str, &str)]| {
+        found(&report(&[("MAIN", "B", rungs)], list), "no_source")
+    };
+    assert_eq!(of(rungs, &[]), ["D100.0", "D100.1"]);
+    assert_eq!(of(&write("OUT D100.0"), &[]), ["D100.1"]);
+    assert_eq!(of(rungs, &[("D100.0", "運転")]), ["D100.1"]);
+    // A writer or a comment of the whole word covers every bit.
+    assert!(of(&write("MOV K0 D100"), &[]).is_empty());
+    assert!(of(rungs, &[("D100", "状態")]).is_empty());
+    // One written bit is enough for reading the whole word.
+    assert!(of("LD SM400, OUT D7.3, MOV D7 D8", &[]).is_empty());
+}
+
+#[test]
+fn comments_product_covers_what_its_saved_type_says() {
+    let of = |operation: &str, code: &str| {
+        let reads = "LD SM400, MOV D100 D0, MOV D101 D1, MOV D102 D2, MOV D103 D3, MOV D104 D4";
+        let mut ir = circuits(&[("MAIN", "B", &format!("LD SM400, TO K1 K2 D100; {reads}"))]);
+        let step = &mut ir.rows[0].instructions[1];
+        step.operation = operation.into();
+        step.operands[2].type_code = code.into();
+        let names = unit_compare::Labels::new();
+        found(&check(&ir, &json!({}), comments(&[]), &names), "no_source")
+    };
+    assert_eq!(of("MulOpe", "A32s"), ["D102", "D103", "D104"]);
+    assert_eq!(of("MulOpe", "A32sa"), ["D104"]);
+    assert_eq!(of("DivOpe", "A16sa"), ["D102", "D103", "D104"]);
+    assert_eq!(of("DivOpe", "Ar32"), ["D102", "D103", "D104"]);
+}

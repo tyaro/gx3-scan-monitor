@@ -44,6 +44,8 @@ pub(super) struct Index {
     pub uses: Vec<Use>,
     pub pointer_writes: usize,
     written: BTreeSet<(String, u32)>,
+    /// Words of which only one bit is written, such as `D5.3`.
+    written_bits: BTreeSet<(String, u32, u8)>,
     /// Bases of writes through an index register.
     indexed: BTreeSet<(String, u32)>,
     /// Starts of writes whose length is not known.
@@ -81,10 +83,25 @@ fn items(operation: &str, at: usize, operands: &[&str]) -> Option<u32> {
             constant(operands.get(2)?).and_then(|count| u32::try_from(count).ok())
         }
         ("DATERD" | "DATEWR", 0) => Some(7),
-        // A wide product, or a quotient with its remainder.
-        ("MulOpe" | "DivOpe", 2) => Some(2),
         _ => Some(1),
     }
+}
+
+/// The type and the number of items one operand covers. A wide product, or a
+/// quotient with its remainder, is saved as an array type of two items.
+fn size<'a>(step: &Step<'a>, at: usize) -> (&'a str, Option<u32>) {
+    let code = step.types.get(at).copied().unwrap_or_default();
+    if matches!(step.operation, "MulOpe" | "DivOpe") && at == 2 {
+        if let Some(element) = code.strip_suffix('a') {
+            return (element, Some(2));
+        }
+    }
+    (code, items(step.operation, at, &step.operands))
+}
+
+fn bit_of(name: &str) -> Option<u8> {
+    let (_, bit) = name.split_once('.')?;
+    u8::from_str_radix(bit, 16).ok()
 }
 
 /// The first label id in an operand, such as `_lid/12/3`.
@@ -201,6 +218,10 @@ impl Index {
     /// Notes a write through `operand`, as far as it can be placed.
     fn touch(&mut self, ir: &TrialIr, operand: &str, code: &str, items: Option<u32>) {
         if let Some(found) = span(ir, operand, code, items) {
+            if let Some(bit) = bit_of(&found.name) {
+                self.written_bits.insert((found.area, found.start, bit));
+                return;
+            }
             match found.units {
                 Some(units) => {
                     let end = found.start.saturating_add(units);
@@ -234,8 +255,7 @@ impl Index {
             {
                 continue;
             }
-            let code = step.types.get(at).copied().unwrap_or_default();
-            let items = items(step.operation, at, &step.operands);
+            let (code, items) = size(step, at);
             if role == Access::Write && is_indirect(operand) {
                 self.pointer_writes += 1;
             }
@@ -245,10 +265,7 @@ impl Index {
             let Some(found) = span(ir, operand, code, items) else {
                 continue;
             };
-            let bit = found
-                .name
-                .split_once('.')
-                .and_then(|(_, bit)| u8::from_str_radix(bit, 16).ok());
+            let bit = bit_of(&found.name);
             let operands: Vec<_> = step
                 .operands
                 .iter()
@@ -270,8 +287,13 @@ impl Index {
         }
     }
 
-    pub fn written(&self, area: &str, number: u32) -> bool {
+    /// Whether anything writes the device. One bit needs a writer of that bit
+    /// or of the whole word; for a whole word, a writer of any bit will do.
+    pub fn written(&self, area: &str, number: u32, bit: Option<u8>) -> bool {
+        let (low, high) = bit.map_or((0, 15), |bit| (bit, bit));
+        let bits = (area.to_owned(), number, low)..=(area.to_owned(), number, high);
         self.written.contains(&(area.to_owned(), number))
+            || self.written_bits.range(bits).next().is_some()
     }
 
     /// Why the device may be written after all.

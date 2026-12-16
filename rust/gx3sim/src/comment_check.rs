@@ -149,10 +149,12 @@ impl Comments {
         bit.or_else(|| self.0.devices.get(&key)).map(String::as_str)
     }
 
-    /// Whether anybody described the device, or one of its bits.
-    fn any(&self, area: &str, number: u32) -> bool {
+    /// Whether anybody described what is used: the bit or its word, or for a
+    /// whole word also one of its bits.
+    fn any(&self, area: &str, number: u32, bit: Option<u8>) -> bool {
         let bits = (area.to_owned(), number, 0)..=(area.to_owned(), number, 15);
-        self.of(area, number, None).is_some() || self.0.bits.range(bits).next().is_some()
+        self.of(area, number, bit).is_some()
+            || bit.is_none() && self.0.bits.range(bits).next().is_some()
     }
 }
 
@@ -169,6 +171,10 @@ type Found = BTreeMap<(String, u32, Option<u8>), Vec<Value>>;
 
 fn check(ir: &TrialIr, raw: &Value, comments: Comments, names: &unit_compare::Labels) -> Value {
     let index = Index::build(ir, raw, names);
+    let spelled = |(area, number, bit): &(String, u32, Option<u8>)| {
+        let base = name(area, *number);
+        bit.map_or(base.clone(), |bit| format!("{base}.{bit:X}"))
+    };
     let mut findings = Vec::new();
 
     let mut unsourced = Found::new();
@@ -187,17 +193,17 @@ fn check(ir: &TrialIr, raw: &Value, comments: Comments, names: &unit_compare::La
                 .find_map(|number| comments.of(&usage.area, number, usage.bit));
             let written = value
                 .clone()
-                .any(|number| index.written(&usage.area, number));
+                .any(|number| index.written(&usage.area, number, usage.bit));
             if usage.access == Access::Read && !written {
-                if value.any(|number| comments.any(&usage.area, number)) {
-                    described.insert(name(&usage.area, number));
+                if value.any(|number| comments.any(&usage.area, number, usage.bit)) {
+                    described.insert(spelled(&key));
                 } else {
-                    let key = (usage.area.clone(), number, None);
-                    unsourced.entry(key).or_default().push(place(&index, usage));
+                    let found = unsourced.entry(key.clone()).or_default();
+                    found.push(place(&index, usage));
                 }
             }
             let Some(comment) = comment else {
-                undescribed.insert((usage.area.clone(), number));
+                undescribed.insert(key);
                 continue;
             };
             if reserved(comment) {
@@ -214,10 +220,6 @@ fn check(ir: &TrialIr, raw: &Value, comments: Comments, names: &unit_compare::La
             }
         }
     }
-    let spelled = |(area, number, bit): &(String, u32, Option<u8>)| {
-        let base = name(area, *number);
-        bit.map_or(base.clone(), |bit| format!("{base}.{bit:X}"))
-    };
     for (key, places) in unsourced {
         findings.push(Finding {
             category: if outside(&key.0) {
@@ -257,8 +259,8 @@ fn check(ir: &TrialIr, raw: &Value, comments: Comments, names: &unit_compare::La
         };
         // The first device is the one that nothing writes.
         for (dry, wet, dry_text, wet_text) in [(one, two, a, b), (two, one, b, a)] {
-            let unwritten = described.contains(&name(&dry.0, dry.1));
-            if unwritten && !system(&dry.0) && index.written(&wet.0, wet.1) {
+            let unwritten = described.contains(&spelled(dry));
+            if unwritten && !system(&dry.0) && index.written(&wet.0, wet.1, wet.2) {
                 let key = (
                     [spelled(dry), spelled(wet)],
                     [dry_text.to_owned(), wet_text.to_owned()],
