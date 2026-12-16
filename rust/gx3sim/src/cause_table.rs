@@ -388,7 +388,7 @@ fn function_device(operand: &str) -> Option<u32> {
 
 /// `@D0` (or `Ats` in IR form): the word holds the address, so it may be
 /// anywhere.
-fn is_indirect(operand: &str) -> bool {
+pub(crate) fn is_indirect(operand: &str) -> bool {
     operand.starts_with('@') || operand.contains("s=Ats")
 }
 
@@ -406,17 +406,17 @@ fn type_units(code: &str) -> Option<u32> {
 /// The devices one write covers: from `start` in `area`, `units` bits of a
 /// bit device or words of a word device (`None` when the width is unknown).
 #[derive(Debug)]
-struct Span {
-    name: String,
-    area: String,
-    start: u32,
-    units: Option<u32>,
+pub(crate) struct Span {
+    pub name: String,
+    pub area: String,
+    pub start: u32,
+    pub units: Option<u32>,
 }
 
 /// What a write through `operand` covers when it writes `items` items of
 /// its type (`None` when that count is not a constant). `None` when the
 /// operand is not one named device (indexed, indirect, a constant).
-fn span(ir: &TrialIr, operand: &str, code: &str, items: Option<u32>) -> Option<Span> {
+pub(crate) fn span(ir: &TrialIr, operand: &str, code: &str, items: Option<u32>) -> Option<Span> {
     if let Some((base, bits)) = digits(operand) {
         let found = device::parse(&base)?;
         return Some(Span {
@@ -1465,7 +1465,7 @@ fn previous_scan(prior: &BTreeMap<String, Vec<Writer>>, name: &str, seq: usize) 
     )
 }
 
-fn constant(operand: &str) -> Option<i64> {
+pub(crate) fn constant(operand: &str) -> Option<i64> {
     let body = operand.strip_prefix("c{s=")?.strip_suffix('}')?;
     let mut fields = body.split(':');
     let kind = fields.next()?;

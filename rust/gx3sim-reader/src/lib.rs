@@ -3,6 +3,7 @@ pub mod archive;
 mod callees;
 mod database;
 pub mod device;
+pub mod device_comments;
 mod fbd;
 mod fbd_layout;
 pub use fbd_layout::FbdLayoutReader;
