@@ -33,7 +33,7 @@ pub(super) struct Operand {
 }
 
 /// Names of labels (`_lid/table/row`) and of POUs (`_pouid/id`).
-pub(super) type Names = BTreeMap<String, SymbolName>;
+pub(crate) type Names = BTreeMap<String, SymbolName>;
 
 fn split(text: &str, separator: char) -> Vec<&str> {
     let (mut depth, mut start, mut parts) = (0_i32, 0, Vec::new());

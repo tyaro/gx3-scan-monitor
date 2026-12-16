@@ -58,7 +58,7 @@ pub(super) fn marks(name: &str) -> Vec<Mark> {
 }
 
 /// The name without its unit marks, to see whether two names correspond.
-pub(super) fn unmarked(name: &str) -> String {
+pub(crate) fn unmarked(name: &str) -> String {
     let mut chars: Vec<char> = name.chars().collect();
     for mark in marks(name) {
         chars[mark.at] = '#';

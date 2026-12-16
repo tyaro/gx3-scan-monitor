@@ -12,6 +12,8 @@ mod votes;
 use gx3sim_ir::{fbd::MilEntry, TrialIr};
 use gx3sim_reader::Options;
 use operand::{Atom, Operand};
+pub(crate) use operand::Names as Labels;
+pub(crate) use votes::unmarked;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -426,6 +428,73 @@ fn match_steps(pair: &mut Pair, rules: &Rules) -> bool {
     }
 }
 
+/// Area, number and, for one bit of a word, the bit.
+pub(crate) type DeviceKey = (String, u32, Option<u8>);
+
+/// The same operand of two steps that correspond between the units.
+pub(crate) struct PairedDevices {
+    pub devices: [DeviceKey; 2],
+    pub places: Vec<Value>,
+}
+
+pub(crate) fn paired_devices(ir: &TrialIr, names: &Labels) -> Vec<PairedDevices> {
+    let key = |atom: &Atom| match atom {
+        Atom::Device(area, number, bit) => {
+            let bit = match bit.strip_prefix('.') {
+                Some(bit) => Some(u8::from_str_radix(bit, 16).ok()?),
+                None => None,
+            };
+            Some((area.clone(), u32::try_from(*number).ok()?, bit))
+        }
+        _ => None,
+    };
+    let blocks = blocks(ir, names);
+    let Ok((pairs, _, _)) = align_pairs(&blocks, &Settings::default()) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for pair in &pairs {
+        for &(i, j) in &pair.matched {
+            let (one, two) = (&pair.one.steps[i], &pair.two.steps[j]);
+            for (a, b) in atoms(one, two) {
+                let (Some(a), Some(b)) = (key(a), key(b)) else {
+                    continue;
+                };
+                let place = |block: &Block, step: &Step| {
+                    json!({
+                        "program": block.name.program, "block": block.name.block,
+                        "place": step.place, "text": step.text(),
+                    })
+                };
+                found.push(PairedDevices {
+                    devices: [a, b],
+                    places: vec![place(pair.one, one), place(pair.two, two)],
+                });
+            }
+        }
+    }
+    found
+}
+
+/// The unit that the names of a program and its block state clearly: `1号`,
+/// or `_1` at the end. `ALARM2` may just be the second list of alarms.
+pub(crate) fn unit_of_block(program: &str, block: &str) -> Option<u32> {
+    let name = BlockName {
+        program: program.to_owned(),
+        block: block.to_owned(),
+    };
+    let unit = unit_of(&name).1?;
+    let clear = [program, block]
+        .iter()
+        .any(|text| text.contains(&format!("{unit}号")) || text.ends_with(&format!("_{unit}")));
+    clear.then(|| unit.to_digit(10)).flatten()
+}
+
+/// An operand as people read it.
+pub(crate) fn operand_text(raw: &str, names: &Labels) -> String {
+    operand::parse(raw, names).text
+}
+
 fn read_settings(path: Option<PathBuf>) -> Result<Settings, String> {
     let Some(path) = path else {
         return Ok(Settings::default());
@@ -440,7 +509,7 @@ fn read_settings(path: Option<PathBuf>) -> Result<Settings, String> {
     Ok(settings)
 }
 
-fn incomplete(ir: &TrialIr) -> Vec<&'static str> {
+pub(crate) fn incomplete(ir: &TrialIr) -> Vec<&'static str> {
     let mut found = Vec::new();
     if ir
         .plan
@@ -460,7 +529,11 @@ fn incomplete(ir: &TrialIr) -> Vec<&'static str> {
     found
 }
 
-fn compare(blocks: &[Block], settings: &Settings) -> Result<Value, String> {
+/// The paired blocks with their matched steps, and the blocks left alone.
+fn align_pairs<'a>(
+    blocks: &'a [Block],
+    settings: &Settings,
+) -> Result<(Vec<Pair<'a>>, Vec<Unpaired>, Rules), String> {
     let (mut pairs, mut unpaired) = pair_up(blocks, settings)?;
     // Names decide the first round; later rounds know how devices move.
     let mut rules = Rules::default();
@@ -489,6 +562,11 @@ fn compare(blocks: &[Block], settings: &Settings) -> Result<Value, String> {
         });
         rules = Rules::learn(&pairs);
     }
+    Ok((pairs, unpaired, rules))
+}
+
+fn compare(blocks: &[Block], settings: &Settings) -> Result<Value, String> {
+    let (pairs, unpaired, rules) = align_pairs(blocks, settings)?;
     let findings = judge::judge(blocks, &pairs, &rules, settings)?;
     let mut summary = BTreeMap::<_, usize>::new();
     for finding in &findings {
@@ -506,6 +584,19 @@ fn compare(blocks: &[Block], settings: &Settings) -> Result<Value, String> {
         "unpaired": unpaired,
         "findings": findings,
     }))
+}
+
+pub(crate) fn render_incomplete(report: &Value) -> String {
+    let mut out = String::new();
+    for reason in report["incomplete"].as_array().into_iter().flatten() {
+        let reason = match reason.as_str() {
+            Some("unsupported_languages") => "LD・FBD 以外の回路は比べていません",
+            Some("programs_not_run") => "実行しないプログラムは比べていません",
+            _ => "読めなかった LD の回路があります",
+        };
+        out += &format!("\n注意: {reason}\n");
+    }
+    out
 }
 
 fn render(report: &Value) -> String {
@@ -567,14 +658,7 @@ fn render(report: &Value) -> String {
             out += &format!("- {}: {reason}\n", names.join(" ⇔ "));
         }
     }
-    for reason in list("incomplete") {
-        let reason = match reason.as_str() {
-            Some("unsupported_languages") => "LD・FBD 以外の回路は比べていません",
-            Some("programs_not_run") => "実行しないプログラムは比べていません",
-            _ => "読めなかった LD の回路があります",
-        };
-        out += &format!("\n注意: {reason}\n");
-    }
+    out += &render_incomplete(report);
     out
 }
 

@@ -1,4 +1,5 @@
 mod cause_table;
+mod comment_check;
 mod external_if;
 mod monitor;
 mod multi;
@@ -31,6 +32,7 @@ CC-Link IE Control自動復元: gx3sim --multi 局1.gx3 [局1の試走設定] �
 設備IF照合: gx3sim --check-external-if <標準GX3> <定義.json> [<圧縮GX3>]
 出力の原因の表: gx3sim --cause-table <標準GX3> [--tree-from <圧縮GX3>] [--json <出力.json>] <出力>...
 1号と2号の回路の比較: gx3sim --compare-units <標準GX3> [--tree-from <圧縮GX3>] [--settings <設定.json>] [--json <出力.json>]
+デバイスコメントと回路の照合: gx3sim --check-comments <標準GX3> [--tree-from <圧縮GX3>] [--json <出力.json>]
 試験台本の下書き: gx3sim --scenario-draft <標準GX3> [--tree-from <圧縮GX3>] --classification <分類.json> [--json <台本.json>]
 PLCopen XML予約名検査: gx3sim --check-plcopen-names <PLCopen XML>
 ST図面試作: gx3sim --generate-st-diagrams <ST本文> <試走XML> <LD出力オフセット> <FBD出力オフセット>
@@ -74,6 +76,10 @@ fn run() -> Result<(), String> {
     if args.peek().is_some_and(|arg| arg == "--compare-units") {
         args.next();
         return unit_compare::run(args);
+    }
+    if args.peek().is_some_and(|arg| arg == "--check-comments") {
+        args.next();
+        return comment_check::run(args);
     }
     if args.peek().is_some_and(|arg| arg == "--scenario-draft") {
         args.next();
