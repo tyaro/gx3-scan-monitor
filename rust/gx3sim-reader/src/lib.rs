@@ -71,6 +71,32 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
     convert_project(path, options, None)
 }
 
+/// The name of a label or POU, and whether it is known only inside one program.
+pub struct SymbolName {
+    pub name: String,
+    pub local: bool,
+}
+
+/// Names of every label (`_lid/table/row`) and POU (`_pouid/id`), for display.
+pub fn symbol_names(path: &Path) -> Result<std::collections::BTreeMap<String, SymbolName>> {
+    let symbols = Symbols::open(&Archive::open(path)?)?;
+    let labels = symbols.declarations().map(|(key, label)| {
+        let name = SymbolName {
+            name: label.name.clone(),
+            local: !symbols.global(&label.table) && !symbols.structure(&label.table),
+        };
+        (key.to_owned(), name)
+    });
+    let pous = symbols.pous().map(|(id, pou)| {
+        let name = SymbolName {
+            name: pou.name.clone(),
+            local: false,
+        };
+        (format!("_pouid/{id}"), name)
+    });
+    Ok(labels.chain(pous).collect())
+}
+
 /// Saved ST/FBD MIL or an LD callee row identity from the same archive as the IR.
 pub struct SheetMil {
     pub key: gx3sim_ir::Key,

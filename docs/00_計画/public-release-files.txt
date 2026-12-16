@@ -236,6 +236,12 @@ rust/gx3sim/Cargo.toml
 rust/gx3sim/src/main.rs
 rust/gx3sim/src/cause_table.rs
 rust/gx3sim/src/cause_table/tests.rs
+rust/gx3sim/src/unit_compare.rs
+rust/gx3sim/src/unit_compare/align.rs
+rust/gx3sim/src/unit_compare/judge.rs
+rust/gx3sim/src/unit_compare/operand.rs
+rust/gx3sim/src/unit_compare/tests.rs
+rust/gx3sim/src/unit_compare/votes.rs
 rust/gx3sim/src/external_if.rs
 rust/gx3sim/src/external_if/addressing.rs
 rust/gx3sim/src/external_if/fb_ports.rs
