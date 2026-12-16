@@ -328,6 +328,18 @@ fn contacts_that_join_or_trigger_differently_are_reported() {
 }
 
 #[test]
+fn writes_in_another_order_are_reported() {
+    let one = [ONE, &["SET M500", "RST M500"]].concat();
+    let two = [TWO, &["RST M500", "SET M500"]].concat();
+    let all = found(&check(&units(&one, &two), &Settings::default()));
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(
+        (all[0].0.as_str(), all[0].1.as_str()),
+        ("sequence", "different_order")
+    );
+}
+
+#[test]
 fn logic_condition_and_types_are_read_from_the_project() {
     let sample =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");

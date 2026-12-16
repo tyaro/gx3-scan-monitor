@@ -19,6 +19,7 @@ pub(super) const CATEGORIES: &[(&str, &str)] = &[
         "片側だけにある回路（相手にも同じ機器があり、抜けの候補）",
     ),
     ("review", "要確認"),
+    ("sequence", "命令の順番が違う回路"),
     ("one_unit", "片側だけの機器（相手の回路に見当たらない）"),
 ];
 
@@ -472,8 +473,10 @@ pub(super) fn judge(
             left[i] = false;
             right[j] = false;
         }
-        // A step that only moved within the circuit is not missing. A step with
-        // the same signals but another instruction is a changed step.
+        // A step found at another place is not missing, but its order may matter
+        // (the last write wins). A step with the same signals but another
+        // instruction is a changed step.
+        let mut moves = Vec::new();
         for same_operation in [true, false] {
             for i in 0..one.len() {
                 let named = step_atoms(&one[i])
@@ -496,8 +499,33 @@ pub(super) fn judge(
                     left[i] = false;
                     right[j] = false;
                     matched.push((i, j));
+                    if same_operation {
+                        moves.push((i, j));
+                    }
                 }
             }
+        }
+        // A long reordered circuit is one point to check, not many.
+        moves.sort_unstable();
+        moves.retain(|&(i, _)| {
+            step_atoms(&one[i]).any(|atom| match atom {
+                Atom::Label(_) | Atom::Local(_) => true,
+                Atom::Device(area, ..) => !special(area),
+                _ => false,
+            })
+        });
+        if !moves.is_empty() {
+            let a: Vec<&Step> = moves.iter().map(|&(i, _)| &one[i]).collect();
+            let b: Vec<&Step> = moves.iter().map(|&(_, j)| &two[j]).collect();
+            let found = Verdict {
+                category: "sequence",
+                reason: "different_order",
+                message: format!(
+                    "同じ命令がありますが、回路の中の順番が違います（{} 命令）。順番で結果が変わらないかを確かめてください",
+                    moves.len()
+                ),
+            };
+            findings.push(finding(pair, found, &a, &b, ""));
         }
         let mutual: BTreeSet<&Atom> = matched
             .iter()
