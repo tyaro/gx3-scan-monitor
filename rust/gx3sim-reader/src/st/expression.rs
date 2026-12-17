@@ -575,7 +575,9 @@ impl Arithmetic {
             return Err("expected ST operator".into());
         };
         let logic = matches!(*op, "AND" | "&" | "OR" | "XOR");
-        // GX Works3 calculates the more complex side of a logical operation first.
+        // GX Works3 calculates the more complex side of AND and OR first. When both sides start with a
+        // call it keeps the written order (ST_CALLS of samples/st-operation-order.gx3), which is all that
+        // can be told here: the start of a call matches any call. Another order would not bind below.
         let right_first = match (children.as_slice(), entries.peek()) {
             ([left, right], Some(entry)) if logic => {
                 !starts_with(left, entry, bindings) && starts_with(right, entry, bindings)

@@ -2,6 +2,7 @@
 //   ST_NOT      NOT of a bit joined to comparisons of array elements
 //   ST_GROUP    a comparison joined to a group in parentheses, and arithmetic, which keeps its order
 //   ST_CONVERT  WORD_TO_INT and INT_TO_WORD as operands of comparisons and arithmetic
+//   ST_CALLS    AND, OR and XOR whose sides start with those conversions: both, only the left, only the right
 // The expected values were read from the CPU simulator of GX Works3 running this project.
 // samples/st-operation-order/build.mjs writes the import XML the programs come from.
 // Usage: node tools/check_st_operation_order.mjs <gx3sim> [samples/st-operation-order.gx3]
@@ -21,6 +22,8 @@ await withMonitor(executable, sample, [], async ({ command, read }) => {
   await checkDevices(read, 'word', 'D', 20, [1, 1, 1, 1, 1, 1, 65534, 32766]);
   await checkDevices(read, 'auto', 'M', 0, bits('1000011'));
   await checkDevices(read, 'auto', 'M', 10, bits('101'));
+  await checkDevices(read, 'word', 'D', 30, [1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1]);
   await checkDevices(read, 'auto', 'M', 20, bits('10'));
+  await checkDevices(read, 'auto', 'M', 30, bits('11'));
 });
 console.log('ST operation order passed: every checked value matches the CPU simulator of GX Works3.');
