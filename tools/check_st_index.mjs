@@ -22,6 +22,8 @@ const samples = {
     [340, [5, 88]],
     [350, [207, 54]],
     [360, [1, 1, 2]],
+    // ST_ORDER: calculated indexes and inputs use the values before the call, a plain index the one after it.
+    [400, [0, 0, 0, 0, 0, 109, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 110, 0, 0, 80, 7]],
   ],
   'samples/st-long-index.gx3': [
     [0, [11, 12, 13, 14, 14, 15, 57920, 1, 40202, 0, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]],
