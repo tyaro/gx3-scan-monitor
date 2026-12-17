@@ -240,9 +240,7 @@ impl Call {
         compiler.instance = Some((&instance, &body.table));
         compiler.fb_depth = scope.fb_depth + 1;
         compiler.next_edge = scope.next_edge;
-        let prepared = compiler
-            .compile_body(&body)
-            .map_err(|reason| format!("{}: {reason}", body.name))?;
+        let prepared = compiler.compile_body(&body)?;
         scope.next_edge = compiler.next_edge;
         Ok(Self {
             before: program(before),

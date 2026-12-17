@@ -432,7 +432,7 @@ impl<'a> Functions<'a> {
         let mut nested = stack.to_vec();
         nested.push(pou.to_owned());
         let mut compiler = Compiler::new(&body, labels, self, &nested)?;
-        let program = compiler.compile_body(&body).map_err(|reason| format!("{}: {reason}", body.name))?;
+        let program = compiler.compile_body(&body)?;
         let rows = body
             .labels
             .iter()

@@ -414,7 +414,7 @@ impl Callees {
                         "version": body["models"]["function"], "verification": "provisional_oracle",
                         "statements": body["statements"], "operators": body["operators"],
                         "calls": body["calls"], "rows": rows,
-                        "shapes": body["shapes"],
+                        "shapes": body["shapes"], "lines": body["lines"],
                         "string_limits": body.get("string_limits").cloned().unwrap_or_else(|| json!({})),
                     },
                 }),
