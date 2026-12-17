@@ -1921,7 +1921,7 @@ impl Expression {
         mem.store_transfer(destination, value)
     }
 
-    fn assignment_value(
+    pub(crate) fn assignment_value(
         &self,
         mem: &mut impl StMemory,
         destination: Option<&Address>,

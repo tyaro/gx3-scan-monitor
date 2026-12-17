@@ -61,6 +61,7 @@ impl Address {
         match (self, calculated) {
             (Self::Indexed { .. }, [Some(index)]) => self.element_at(*index),
             (Self::Chained(chained), _) => chained.element_with(memory, 0, calculated),
+            (Self::Shared(arg), _) => Ok(arg.clone()),
             _ => self.element(memory, 0),
         }
     }
