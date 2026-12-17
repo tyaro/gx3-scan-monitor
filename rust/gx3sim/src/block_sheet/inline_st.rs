@@ -114,7 +114,13 @@ impl St<'_, '_> {
             ("member", [base]) => {
                 format!("{}.{}", self.text(base, access, used), node.value)
             }
-            ("paren", [inner]) => format!("({})", self.text(inner, access, used)),
+            ("paren", [inner]) => {
+                // The saved type belongs to the parentheses.
+                if let Some(code) = self.types.get(&place(node)).cloned() {
+                    self.types.entry(place(inner)).or_insert(code);
+                }
+                format!("({})", self.text(inner, access, used))
+            }
             ("unary", [value]) => {
                 let gap = if node.value == "-" { "" } else { " " };
                 format!("{}{gap}{}", node.value, self.text(value, access, used))
@@ -544,6 +550,38 @@ mod tests {
             [
                 line("list[4] := a", "a", "D102〜D103"),
                 line("b := list[D30]", "D100〜D103? D30", "b"),
+            ]
+        );
+    }
+
+    #[test]
+    fn sheets_inline_st_parentheses_keep_the_width() {
+        let paren = |at: i64, inner: Value| node("paren", at, "", &[inner]);
+        let element = node("index", 40, "", &[name(3), node("number", 30, "4", &[])]);
+        let sum = node("binary", 50, "+", &[paren(51, element), name(1)]);
+        let statements = json!([
+            assign(60, name(1), paren(41, paren(42, name(3)))),
+            assign(61, name(2), paren(52, sum)),
+        ]);
+        let found = lines(statements, |body| {
+            body["shapes"] = json!({"_lid/1/3": [4, [[3, 2]]]});
+            body["operators"]["assignments"] = json!([{
+                "start": 1, "end": 99, "status": "bound", "reason": "", "position": 1,
+                "operation": "MOV", "operand_types": ["A32s", "A32s"],
+                "source_kind": "label", "condition_load": false
+            }]);
+            body["operators"]["operators"] = json!([{
+                "start": 50, "end": 51, "operator": "+", "arity": 2, "status": "bound",
+                "reason": "", "position": 2, "operation": "StAddOp",
+                "operand_kinds": ["label", "label"], "result": "temporary",
+                "operand_types": ["A32s", "A32s", "A32s"]
+            }]);
+        });
+        assert_eq!(
+            found,
+            [
+                line("a := ((list))", "D100〜D101", "a"),
+                line("b := ((list[4]) + a)", "D102〜D103 a", "b"),
             ]
         );
     }
