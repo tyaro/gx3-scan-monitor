@@ -1,6 +1,7 @@
 // rust/gx3sim-reader/tests/fixtures/retain-labels.gx3 の中身（ラベル・構造体・ST）を、GX Works3 へ取り込む IEC 61131-10 XML にする。
 // 使い方: node samples/retain-labels/build.mjs 出力.xml
 // 停電保持のラベルと、しないラベルに同じ値を入れる。M0 が ON の間だけ書くので、再起動の後に残ったかが分かる。
+// ラッチ範囲は XML に書けないので、取り込んだ後に CPU パラメータのラッチ(1)へ B100〜B10F・D500〜D509・W100〜W10F を入れる。
 import { writeProject } from '../st-import-xml.mjs';
 
 const struct = { name: 'KeepData', members: [['ID', 'WORD'], ['FLAG', 'BOOL'], ['TOTAL', 'DINT'], ['RATE', 'REAL'], ['SLOT', 'ARRAY[0..3] OF INT']] };
@@ -39,6 +40,12 @@ const programs = {
 IF M0 THEN
 ${write('Keep')}
 ${write('Lose')}
+    D500 := 21;
+    D600 := 22;
+    W100 := 23;
+    W200 := 24;
+    B100 := TRUE;
+    B200 := TRUE;
 END_IF;
 ${show('Keep', 100)}
 ${show('Lose', 200)}`,
