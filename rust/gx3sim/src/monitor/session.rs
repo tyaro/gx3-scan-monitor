@@ -84,7 +84,7 @@ impl Point {
     }
 
     pub fn validate_input(&self) -> Result<(), String> {
-        if matches!(self.range.area.as_str(), "X" | "M" | "B" | "D" | "W" | "ZR")
+        if matches!(self.range.area.as_str(), "X" | "M" | "B" | "D" | "W" | "ZR" | "SW")
             && self
                 .range
                 .start
@@ -1274,6 +1274,33 @@ mod checkpoint_tests {
             set_input(session, false);
             session.step().unwrap();
             assert_eq!(snapshot(session), (2, 400_000_000, false, false));
+        }
+    }
+
+    #[test]
+    fn link_special_registers_take_inputs_while_the_trial_runs() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");
+        let options = ["--watch", "SWB0", "--manual-input", "SW0B0", "--scan-ms", "200"]
+            .into_iter()
+            .map(std::ffi::OsString::from);
+        let mut session = prepare(Config::parse(path, options).unwrap(), "contact-coil.gx3", None)
+            .unwrap()
+            .session;
+        session.step().unwrap();
+        let value = |session: &Session| session.view.frame.as_ref().unwrap().points[0]["value"].clone();
+        assert_eq!(value(&session), json!(0));
+        for word in [0x8001, 2] {
+            session.action(&Command {
+                generation: session.view.generation,
+                expected_cursor: session.view.cursor,
+                op_id: format!("link-{word}"),
+                action: Action::Reserve,
+                inputs: vec![input("SWB0", json!(word))],
+                trace_fc: None,
+                trace_addresses: false, feedback: None,
+            }).unwrap();
+            session.step().unwrap();
+            assert_eq!(value(&session), json!(word));
         }
     }
 
