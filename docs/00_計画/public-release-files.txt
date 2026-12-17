@@ -350,6 +350,8 @@ samples/st-operation-order.gx3
 samples/st-operation-order/build.mjs
 tools/check_st_operation_order.mjs
 tools/gx3_monitor.mjs
+rust/gx3sim-reader/tests/fixtures/retain-labels.gx3
+samples/retain-labels/build.mjs
 tools/check_gx3_monitor.mjs
 rust/gx3sim-engine/src/st/chained.rs
 rust/gx3sim-reader/src/st/path.rs

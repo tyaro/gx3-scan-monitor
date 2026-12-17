@@ -29,10 +29,11 @@ pub(crate) fn checkpoint_profile(
     if let Some(source) = ir["source"].as_object_mut() {
         source.remove("cpu_model");
     }
-    // Latch ranges are derived from the already hashed GX3. They apply to a
+    // Latch ranges and retained labels are derived from the already hashed GX3. They apply to a
     // CPU restart, while checkpoint resume restores the entire saved state.
     if let Some(root) = ir.as_object_mut() {
         root.remove("latch_ranges");
+        root.remove("retained_labels");
     }
     fn strip_trace(rows: &mut Value) {
         for row in rows.as_array_mut().into_iter().flatten() {

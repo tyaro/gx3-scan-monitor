@@ -135,6 +135,7 @@ pub(crate) struct Labels {
     pub shapes: Json,
     pub aliases: DeviceAliases,
     pub constants: Vec<((String, i64), String)>,
+    pub retained: Vec<(String, i64)>,
     pub unsupported: Vec<Unsupported>,
 }
 
@@ -200,6 +201,18 @@ fn label_constants(
         }
     }
     Ok(constants)
+}
+
+/// Global labels that keep their values over a power cycle or reset of the CPU.
+fn retained_labels(db: &Database) -> Result<Vec<(String, i64)>> {
+    db.query(
+        "SELECT LabelID,RowID FROM ColumnDataTbl
+         WHERE ColumnID=1 AND RowID>0 AND ColumnStrValue='VAR_GLOBAL_RETAIN'
+         ORDER BY LabelID,RowID",
+    )?
+    .iter()
+    .map(|row| Ok((id_part(&row[0])?, row[1].integer().ok_or("保持ラベルの行IDが不正")?)))
+    .collect()
 }
 
 /// Refuse a circuit that uses a label whose value or storage would differ.
@@ -338,6 +351,7 @@ pub(crate) fn labels(archive: &Archive) -> Result<Labels> {
     let mut member_at = Vec::new();
     let mut aliases = DeviceAliases::new();
     let mut constants = Vec::new();
+    let mut retained = Vec::new();
     let mut unsupported = Vec::new();
     if archive.names().any(|name| name == "LabelData.db") {
         let db = Database::member(archive, "LabelData.db")?;
@@ -373,6 +387,7 @@ pub(crate) fn labels(archive: &Archive) -> Result<Labels> {
             }
         }
         constants = label_constants(&db, &declarations, &mut unsupported)?;
+        retained = retained_labels(&db)?;
         if has("labeltbl") && has("deviceassigntbl") {
             aliases = device_aliases(&db, &declarations, &mut unsupported)?;
             if has("instancelayertbl") {
@@ -448,6 +463,7 @@ pub(crate) fn labels(archive: &Archive) -> Result<Labels> {
         "member_locations": member_locations, "member_at": member_at }),
         aliases,
         constants,
+        retained,
         unsupported,
     })
 }

@@ -95,6 +95,9 @@ pub struct TrialIr {
     pub label_constants: Vec<(LabelKey, String)>,
     pub initial_state: Option<InitialState>,
     pub latch_ranges: Option<Vec<LatchRange>>,
+    /// Global labels that keep their values over a CPU restart (VAR_GLOBAL_RETAIN).
+    #[serde(default)]
+    pub retained_labels: Vec<LabelKey>,
     // Mixed-language MIL and syntax are retained for versioned consumers.
     pub fbd: Option<fbd::FbdSection>,
     pub st: Option<Vec<st::StSheet>>,

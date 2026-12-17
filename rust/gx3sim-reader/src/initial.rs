@@ -581,6 +581,40 @@ mod first_scan_tests {
             [vec![0, 0], vec![0, 987], vec![1, 0], vec![0, 987]].map(Ok)
         );
     }
+
+    /// While M0 is ON the sample (samples/retain-labels/build.mjs) writes the same values to
+    /// VAR_GLOBAL_RETAIN labels and to ordinary ones, and to devices inside and outside its latch
+    /// ranges (B100-B10F, D500-D509, W100-W10F). It copies the labels to D100/M100 and D200/M200.
+    /// The values after the restart are those of the CPU simulator of GX Works3 after STOP and RESET.
+    #[test]
+    fn retained_global_labels_and_latched_devices_survive_a_restart() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/retain-labels.gx3");
+        let options = crate::Options { initial: "latch".into(), ..Default::default() };
+        let (decoded, _) = crate::convert(&path, &options).unwrap();
+        let doc = crate::decode(&decoded).unwrap();
+        let word = |area: &str, start, points| DeviceRange { area: area.into(), start, points, unit: AccessUnit::Word };
+        let bit = |area: &str, start, points| DeviceRange { area: area.into(), start, points, unit: AccessUnit::Bit };
+        let shown = |labels, device, link| {
+            [word("D", labels, 15), bit("M", labels, 2), word("D", device, 1), word("W", link, 1), bit("B", link, 1)]
+        };
+        let ranges = [shown(100, 500, 0x100), shown(200, 600, 0x200)].concat();
+        let m0 = |on| DeviceWrite { area: "M".into(), start: 0, values: vec![on], unit: AccessUnit::Bit };
+        // D109 and D209 are not written.
+        let words = vec![11, 0, 4464, 1, 0, 16416, 12, 13, 14, 0, 16, 17, 14464, 1, 18];
+        let written = |device, link| [words.clone(), vec![1, 1], vec![device], vec![link], vec![1]].map(Ok);
+        let (kept, lost) = (written(21, 23), written(22, 24));
+        let cleared = [vec![0; 15], vec![0, 0], vec![0], vec![0], vec![0]].map(Ok);
+
+        let mut runner = ScanRunner::new(Engine::new(&doc).unwrap());
+        let (_, values) = runner.scan_observed_with_inputs(&[m0(1)], &ranges).unwrap();
+        assert_eq!(values, [kept.clone(), lost].concat());
+        runner.scan_observed_with_inputs(&[m0(0)], &ranges).unwrap();
+        let mut runner = runner.restart(&doc).unwrap();
+        let (end, values) = runner.scan_observed(&ranges).unwrap();
+        assert_eq!(end.scan, 0);
+        assert_eq!(values, [kept, cleared].concat());
+    }
 }
 
 

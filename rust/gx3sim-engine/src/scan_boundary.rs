@@ -564,7 +564,7 @@ impl ScanRunner {
     }
 
     /// Restart the same trial at scan zero, carrying forward only latched devices
-    /// from the last successful END. Pending writes belong to the old runner.
+    /// and retained labels from the last successful END. Pending writes belong to the old runner.
     pub fn restart(&self, doc: &gx3sim_ir::TrialIr) -> Result<Self> {
         let ranges = doc
             .latch_ranges
@@ -576,6 +576,7 @@ impl ScanRunner {
         let previous = self.memory_at_end()?;
         let mut engine = Engine::new(doc)?;
         engine.state.memory.retain_latched_devices(previous, ranges);
+        engine.state.memory.retain_labels(previous, &doc.retained_labels);
         Ok(Self::new(engine))
     }
 
