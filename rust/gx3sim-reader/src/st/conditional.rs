@@ -206,13 +206,7 @@ impl Statements {
                 text.punctuation(":=")?;
                 let expression = Expr::parse(text, 0)?;
                 let end = expression.range().1;
-                let destination_index = self.arithmetic.calculated_index(&target, entries, bindings)?;
-                let destination = |saved: &str, code: &str, bindings: &mut Bindings<'_>| {
-                    if let Some(i) = destination_index.as_ref() {
-                        if i.code != "A16s" { return Err("invalid calculated destination index type".into()); }
-                        target.indexed_value(saved, code, bindings, Some((&i.operand, i.node.clone())))
-                    } else { target.address(saved, code, bindings) }
-                };
+                let destination_index = self.arithmetic.calculated_indexes(&target, entries, bindings)?;
                 let (value, target, status, position, operation, types, kind) = match expression {
                     Expr::Leaf(source)
                         if source.raw.eq_ignore_ascii_case(target.raw)
@@ -238,22 +232,11 @@ impl Statements {
                     Expr::Leaf(source) => {
                         let index = self
                             .arithmetic
-                            .calculated_index(&source, entries, bindings)?;
+                            .calculated_indexes(&source, entries, bindings)?;
                         let (position, operands, types) = super::call_frame::move_entry(entries)?;
-                        let (target, _) = destination(&operands[1], &types[1], bindings)?;
-                        let (source, kind) = if let Some(i) = index {
-                            if i.code != "A16s" {
-                                return Err("invalid calculated index type".into());
-                            }
-                            source.indexed_value(
-                                &operands[0],
-                                &types[0],
-                                bindings,
-                                Some((&i.operand, i.node)),
-                            )?
-                        } else {
-                            source.source(&operands[0], &types[0], bindings)?
-                        };
+                        let (target, _) = target.address(&operands[1], &types[1], bindings)?;
+                        self.arithmetic.still_hold(&index)?;
+                        let (source, kind) = source.source(&operands[0], &types[0], bindings)?;
                         (
                             source,
                             target,
@@ -273,7 +256,7 @@ impl Statements {
                             if ops[0] != value.operand || types[0] != value.code {
                                 return Err("ST call result MOV differs".into());
                             }
-                            let (target, _) = destination(&ops[1], &types[1], bindings)?;
+                            let (target, _) = target.address(&ops[1], &types[1], bindings)?;
                             self.arithmetic.used(&value, at, "MOV", begin, end);
                             (
                                 value.node,
@@ -285,7 +268,7 @@ impl Statements {
                                 "temporary",
                             )
                         } else {
-                            let (target, _) = destination(&value.operand, &value.code, bindings)?;
+                            let (target, _) = target.address(&value.operand, &value.code, bindings)?;
                             (
                                 value.node,
                                 target,
@@ -337,7 +320,7 @@ impl Statements {
                         let value =
                             self.arithmetic
                                 .bind(&e, entries, bindings, "assignment_target")?;
-                        let (target, _) = destination(&value.operand, &value.code, bindings)?;
+                        let (target, _) = target.address(&value.operand, &value.code, bindings)?;
                         (
                             value.node,
                             target,
@@ -349,6 +332,7 @@ impl Statements {
                         )
                     }
                 };
+                self.arithmetic.still_hold(&destination_index)?;
                 statements.push(node("assign", begin, end, ":=", vec![target, value]));
                 self.assignments.push(json!({"start":begin,"end":end,"status":status,"reason":"","position":position,"operation":operation,"operand_types":types,"source_kind":kind,"condition_load":condition_load}));
             }
@@ -533,12 +517,12 @@ impl Statements {
                 || operands.len() != 2
                 || !matches!(
                     (*op, operation.as_str(), a.as_str()),
-                    (">", "GT", "Ar32" | "Ar64" | "A16s" | "A32s")
-                        | ("<=", "LE", "Ar32" | "A16s" | "A32s")
-                        | ("<", "LT", "Ar32" | "A16s" | "A32s")
-                        | (">=", "GE", "Ar32" | "A16s" | "A32s")
-                        | ("=", "EQ", "A16s" | "Ar32" | "A32s")
-                        | ("<>", "NE", "A16s" | "Ar32" | "A32s")
+                    (">", "GT", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s")
+                        | ("<=", "LE", "Ar32" | "A16s" | "A16u" | "A32s")
+                        | ("<", "LT", "Ar32" | "A16s" | "A16u" | "A32s")
+                        | (">=", "GE", "Ar32" | "A16s" | "A16u" | "A32s")
+                        | ("=", "EQ", "A16s" | "A16u" | "Ar32" | "A32s")
+                        | ("<>", "NE", "A16s" | "A16u" | "Ar32" | "A32s")
                 )
             {
                 return Err(format!("ST comparison {op} differs from MIL {operation}"));
@@ -592,6 +576,8 @@ impl Statements {
             let (begin, finish) = condition.range();
             let (load, value, kind, writer) = match &condition {
                 Expr::Leaf(span) => {
+                    let index = self.arithmetic.calculated_indexes(span, entries, bindings)?;
+                    self.arithmetic.still_hold(&index)?;
                     let (load, saved) = load(entries)?;
                     let (value, kind) = span.source(&saved, "Abl", bindings)?;
                     (load, value, kind, 0)

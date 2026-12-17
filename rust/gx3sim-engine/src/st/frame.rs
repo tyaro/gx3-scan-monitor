@@ -25,21 +25,15 @@ pub(crate) enum Address {
     Row(i64, Code),
     WideRow(i64),
     WordElement { row: i64, first: i64, count: i64, index: Box<Expression> },
+    Chained(Box<super::chained::Chained>),
 }
 
 impl Address {
-    pub(crate) fn shared(&self, memory: &mut Memory) -> Result<Cow<'_, Arg>> {
+    /// The cell `offset` elements after this array element.
+    pub(super) fn element(&self, memory: &mut Memory, offset: i64) -> Result<Arg> {
         match self {
-            Self::Shared(arg) => Ok(Cow::Borrowed(arg)),
-            Self::Row(..) | Self::WideRow(_) | Self::WordElement { .. } => Err("ST row outside function".into()),
-            Self::Indexed {
-                base,
-                index,
-                first,
-                count,
-                code,
-            } => {
-                let index = index.read(memory)?.integer()?;
+            Self::Indexed { base, index, first, count, code } => {
+                let index = index.read(memory)?.integer()? + offset;
                 if !index
                     .checked_sub(*first)
                     .is_some_and(|offset| (0..*count).contains(&offset))
@@ -47,8 +41,18 @@ impl Address {
                     return Err(format!("index_out_of_range: {base}[{index}]"));
                 }
                 let key = crate::memory::element_key(base, index as i16);
-                Ok(Cow::Owned(Arg::parse(&key, code, false)?))
+                Arg::parse(&key, code, false)
             }
+            Self::Chained(chained) => chained.element(memory, offset),
+            _ => Err("ST array element required".into()),
+        }
+    }
+
+    pub(crate) fn shared(&self, memory: &mut Memory) -> Result<Cow<'_, Arg>> {
+        match self {
+            Self::Shared(arg) => Ok(Cow::Borrowed(arg)),
+            Self::Row(..) | Self::WideRow(_) | Self::WordElement { .. } => Err("ST row outside function".into()),
+            Self::Indexed { .. } | Self::Chained(_) => Ok(Cow::Owned(self.element(memory, 0)?)),
         }
     }
 }

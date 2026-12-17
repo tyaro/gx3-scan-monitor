@@ -106,6 +106,7 @@ pub(crate) enum BinaryOp {
     Or,
     Xor,
     IntGreaterEqual,
+    Unsigned(UnsignedWord),
     And,
     BoolEqual,
     TextEqual,
@@ -118,6 +119,17 @@ pub(crate) enum TimeArithmetic {
     Subtract,
     Multiply,
     Divide,
+}
+
+pub(crate) enum UnsignedWord {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    And,
+    Or,
+    Xor,
 }
 
 pub(crate) enum WordFun {
@@ -149,15 +161,15 @@ impl BinaryOp {
             if left == right {
                 let operation = match (binding.result.as_str(), binding.operation.as_str()) {
                     ("condition", "GT")
-                        if matches!(left.as_str(), "Ar32" | "Ar64" | "A16s" | "A32s") =>
+                        if matches!(left.as_str(), "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") =>
                     {
                         "StGtOp"
                     }
-                    ("condition", "LE") if matches!(left.as_str(), "Ar32" | "A16s" | "A32s") => "StLeOp",
-                    ("condition", "LT") if matches!(left.as_str(), "Ar32" | "A16s" | "A32s") => "StLtOp",
-                    ("condition", "GE") if matches!(left.as_str(), "Ar32" | "Ar64" | "A16s" | "A32s") => "StGeOp",
-                    ("condition", "EQ") if matches!(left.as_str(), "Ar32" | "A16s" | "A32s") => "StEqOp",
-                    ("condition", "NE") if matches!(left.as_str(), "Ar32" | "A16s" | "A32s") => "StNeOp",
+                    ("condition", "LE") if matches!(left.as_str(), "Ar32" | "A16s" | "A16u" | "A32s") => "StLeOp",
+                    ("condition", "LT") if matches!(left.as_str(), "Ar32" | "A16s" | "A16u" | "A32s") => "StLtOp",
+                    ("condition", "GE") if matches!(left.as_str(), "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") => "StGeOp",
+                    ("condition", "EQ") if matches!(left.as_str(), "Ar32" | "A16s" | "A16u" | "A32s") => "StEqOp",
+                    ("condition", "NE") if matches!(left.as_str(), "Ar32" | "A16s" | "A16u" | "A32s") => "StNeOp",
                     ("condition", "AND_CONTACTS") if left == "Abl" => "BitAndOp",
                     ("condition", "OR_CONTACTS") if left == "Abl" => "BitOrOp",
                     (_, operation) => operation,
@@ -198,12 +210,20 @@ impl BinaryOp {
                     ("A16s", "A16s", "*", "StMulOp") => return Ok(Self::IntMultiply),
                     ("A16s", "A16s", "/", "StDivOp") => return Ok(Self::IntDivide),
                     ("A16s", "A16s", "MOD", "StModOp") => return Ok(Self::IntRemainder),
-                    ("A16s" | "A32s", "Abl", ">", "StGtOp") => return Ok(Self::IntGreater),
-                    ("A16s" | "A32s", "Abl", "<", "StLtOp") => return Ok(Self::IntLess),
-                    ("A16s" | "A32s", "Abl", "<=", "StLeOp") => return Ok(Self::IntLessEqual),
-                    ("A16s" | "A32s", "Abl", "<>", "StNeOp") => return Ok(Self::IntNotEqual),
-                    ("A16s" | "A32s", "Abl", "=", "StEqOp") => return Ok(Self::IntEqual),
-                    ("A16s" | "A32s", "Abl", ">=", "StGeOp") => return Ok(Self::IntGreaterEqual),
+                    ("A16u", "A16u", "+", "StAddOp") => return Ok(Self::Unsigned(UnsignedWord::Add)),
+                    ("A16u", "A16u", "-", "StSubOp") => return Ok(Self::Unsigned(UnsignedWord::Subtract)),
+                    ("A16u", "A16u", "*", "StMulOp") => return Ok(Self::Unsigned(UnsignedWord::Multiply)),
+                    ("A16u", "A16u", "/", "StDivOp") => return Ok(Self::Unsigned(UnsignedWord::Divide)),
+                    ("A16u", "A16u", "MOD", "StModOp") => return Ok(Self::Unsigned(UnsignedWord::Remainder)),
+                    ("A16u", "A16u", "AND" | "&", "BitAndOp") => return Ok(Self::Unsigned(UnsignedWord::And)),
+                    ("A16u", "A16u", "OR", "BitOrOp") => return Ok(Self::Unsigned(UnsignedWord::Or)),
+                    ("A16u", "A16u", "XOR", "BitXorOp") => return Ok(Self::Unsigned(UnsignedWord::Xor)),
+                    ("A16s" | "A16u" | "A32s", "Abl", ">", "StGtOp") => return Ok(Self::IntGreater),
+                    ("A16s" | "A16u" | "A32s", "Abl", "<", "StLtOp") => return Ok(Self::IntLess),
+                    ("A16s" | "A16u" | "A32s", "Abl", "<=", "StLeOp") => return Ok(Self::IntLessEqual),
+                    ("A16s" | "A16u" | "A32s", "Abl", "<>", "StNeOp") => return Ok(Self::IntNotEqual),
+                    ("A16s" | "A16u" | "A32s", "Abl", "=", "StEqOp") => return Ok(Self::IntEqual),
+                    ("A16s" | "A16u" | "A32s", "Abl", ">=", "StGeOp") => return Ok(Self::IntGreaterEqual),
                     ("Abl", "Abl", "OR", "BitOrOp") => return Ok(Self::Or),
                     ("Abl", "Abl", "XOR", "BitXorOp") => return Ok(Self::Xor),
                     ("Abl", "Abl", "<>", "StNeOp") => return Ok(Self::Xor),
@@ -313,6 +333,23 @@ impl BinaryOp {
                         result
                     },
                 )?)
+            }
+            Self::Unsigned(op) => {
+                let (a, b) = (left.integer()? as u16, right.integer()? as u16);
+                Scalar::Int(i64::from(match op {
+                    UnsignedWord::Add => a.wrapping_add(b),
+                    UnsignedWord::Subtract => a.wrapping_sub(b),
+                    UnsignedWord::Multiply => a.wrapping_mul(b),
+                    UnsignedWord::Divide => {
+                        a.checked_div(b).ok_or("division_by_zero: StDivOp")?
+                    }
+                    UnsignedWord::Remainder => {
+                        a.checked_rem(b).ok_or("division_by_zero: StModOp")?
+                    }
+                    UnsignedWord::And => a & b,
+                    UnsignedWord::Or => a | b,
+                    UnsignedWord::Xor => a ^ b,
+                }))
             }
             Self::IntGreaterEqual => Scalar::Bool(left.integer()? >= right.integer()?),
             Self::Or => Scalar::Bool(left.bit()? | right.bit()?),
@@ -622,6 +659,36 @@ pub(crate) fn strip_parens(mut node: &StNode) -> Result<&StNode> {
 }
 
 impl Expression {
+    /// The address of a reference that has members after an index, or calculated indexes.
+    pub(crate) fn indexed(
+        node: &StNode,
+        code: &str,
+        bindings: &mut Bindings<'_>,
+        calls: &mut Calls<'_>,
+        scope: &Compiler<'_>,
+    ) -> Result<Option<Address>> {
+        let chained = crate::st::chained::index_nodes(node);
+        let written = match (&chained, node.kind.as_str(), node.children.as_slice()) {
+            (Some(indexes), ..) => indexes.clone(),
+            (None, "index", [_, index]) if !matches!(index.kind.as_str(), "number" | "name") => {
+                vec![index]
+            }
+            _ => return Ok(None),
+        };
+        let mut indexes = Vec::with_capacity(written.len());
+        for index in written {
+            indexes.push(match scope.plain_index(index)? {
+                Some(index) => index,
+                None => Self::compile(index, "A16s", "temporary", None, bindings, calls, scope)?,
+            });
+        }
+        if chained.is_some() {
+            return Ok(Some(scope.chained_address(node, code, indexes)?));
+        }
+        let index = indexes.pop().ok_or("missing ST index")?;
+        Ok(Some(scope.calculated_element(&node.children[0], code, index)?))
+    }
+
     pub fn compile(
         node: &StNode,
         code: &str,
@@ -632,13 +699,9 @@ impl Expression {
         scope: &Compiler<'_>,
     ) -> Result<Self> {
         let node = strip_parens(node)?;
-        if let ("index", "label", [base, index]) =
-            (node.kind.as_str(), source_kind, node.children.as_slice())
-        {
-            if index.kind == "binary" && writer.is_none() {
-                let index =
-                    Self::compile(index, "A16s", "temporary", None, bindings, calls, scope)?;
-                return Ok(Self::Address(scope.calculated_element(base, code, index)?));
+        if source_kind == "label" && writer.is_none() {
+            if let Some(address) = Self::indexed(node, code, bindings, calls, scope)? {
+                return Ok(Self::Address(address));
             }
         }
         if node.kind == "unary"
@@ -675,6 +738,9 @@ impl Expression {
             ("unary", "NOT", "Abl", "temporary" | "assignment_target" | "condition") => {
                 Some(UnaryCall::NotBool)
             }
+            ("unary", "NOT", "A16u", "temporary" | "assignment_target") => {
+                Some(UnaryCall::NotWord)
+            }
             _ => None,
         };
         if let Some(unary) = unary {
@@ -707,8 +773,9 @@ impl Expression {
                 return Err("invalid ST negation operand".into());
             };
             if operand_kind != "label"
-                && !(matches!(unary, UnaryCall::NotBool)
-                    && (operand_kind == "device" || source_kind == "condition"))
+                && !(matches!(unary, UnaryCall::NotBool | UnaryCall::NotWord)
+                    && (matches!(operand_kind.as_str(), "device" | "temporary")
+                        || source_kind == "condition"))
             {
                 return Err("invalid ST negation operand".into());
             }
@@ -733,7 +800,7 @@ impl Expression {
                 || !matches!(source_kind, "temporary" | "assignment_target" | "condition")
                 || binding.result != source_kind
                 || !binding.operand_types.last().is_some_and(|actual| actual == code
-                    || source_kind == "temporary" && matches!((actual.as_str(), code), ("A16s", "A16") | ("A32s", "A32")))
+                    || source_kind == "temporary" && matches!((actual.as_str(), code), ("A16s" | "A16u", "A16") | ("A32s", "A32")))
             {
                 return Err(format!(
                     "invalid ST operator binding at {}..{}",
@@ -778,7 +845,7 @@ impl Expression {
             ));
         }
         match (node.kind.as_str(), code, source_kind) {
-            ("hex_word", "A16", "constant") => {
+            ("hex_word", "A16" | "A16u", "constant") => {
                 let value = u16::from_str_radix(&node.value, 16)
                     .map_err(|_| "invalid ST hexadecimal word")?;
                 Ok(Self::Literal(Scalar::Int(i64::from(value))))
@@ -797,7 +864,7 @@ impl Expression {
             ("number", "Abl", "bool_device") if matches!(node.value.as_str(), "0" | "1") => {
                 Ok(Self::Literal(Scalar::Bool(node.value == "1")))
             }
-            ("number" | "melsec_constant", "A16" | "A16s" | "A32s", "constant") => {
+            ("number" | "melsec_constant", "A16" | "A16s" | "A16u" | "A32s", "constant") => {
                 let raw = if node.kind == "melsec_constant" {
                     node.value
                         .strip_prefix(['K', 'k'])
@@ -812,6 +879,7 @@ impl Expression {
                 let limits = match code {
                     "A16" => -32768..=65535,
                     "A16s" => -32768..=32767,
+                    "A16u" => 0..=65535,
                     _ => i64::from(i32::MIN)..=i64::from(i32::MAX),
                 };
                 if !limits.contains(&value) {
@@ -855,7 +923,7 @@ impl Expression {
             ("name", _, "label" | "device")
             | ("device_type", _, "device")
             | ("member", _, "label")
-            | ("index", "Abl" | "Ar32" | "A32" | "A32s" | "A16" | "A16s" | "Ass", "label") => {
+            | ("index", "Abl" | "Ar32" | "Ar64" | "A32" | "A32s" | "A16" | "A16s" | "A16u" | "Ass", "label") => {
                 let (arg, kind) = scope.address(node, code, false, None)?;
                 if kind != source_kind {
                     return Err(format!(
@@ -1674,7 +1742,7 @@ impl Expression {
         }
     }
 
-    fn call_input(
+    pub(crate) fn call_input(
         input: &StNode,
         src: &str,
         arg: &StArgumentBinding,
@@ -1767,10 +1835,8 @@ impl Expression {
                     "name" | "index" | "device_type" | "member"
                 ) =>
             {
-                if let ("index", [_, index]) = (input.kind.as_str(), input.children.as_slice()) {
-                    if index.kind == "binary" && arg.actual_operand.starts_with("A{") {
-                        return Self::compile(input, src, "label", None, bindings, calls, scope);
-                    }
+                if let Some(address) = Self::indexed(input, src, bindings, calls, scope)? {
+                    return Ok(Self::Address(address));
                 }
                 let (arg, kind) = scope.address(input, src, false, Some(&arg.actual_operand))?;
                 if !matches!(kind, "label" | "device" | "member") {
@@ -1802,6 +1868,11 @@ impl Expression {
                         binding.operand_types.last().is_some_and(|ty| ty == "A16s")
                     }) {
                     "A16s"
+                } else if src == "A16"
+                    && bindings.get(&span).is_some_and(|binding| {
+                        binding.operand_types.last().is_some_and(|ty| ty == "A16u")
+                    }) {
+                    "A16u"
                 } else {
                     src
                 };

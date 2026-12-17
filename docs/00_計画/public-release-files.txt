@@ -342,6 +342,11 @@ samples/structure-array-members.gx3
 samples/label-device-alias.gx3
 samples/struct-member-arrays.gx3
 tools/check_structure_array_members.mjs
+samples/st-data-access.gx3
+samples/st-data-access/build.mjs
+tools/check_st_data_access.mjs
+rust/gx3sim-engine/src/st/chained.rs
+rust/gx3sim-reader/src/st/path.rs
 tools/check_slmp_labels.mjs
 rust/gx3sim-reader/src/unit_parameters.rs
 rust/gx3sim-reader/tests/fixtures/unit-parameters.zip

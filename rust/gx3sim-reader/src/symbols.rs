@@ -40,6 +40,7 @@ impl Declaration {
                 (self.type_id, code),
                 (1, "Abl")
                     | (2 | 4, "A16")
+                    | (2, "A16u")
                     | (4, "A16s")
                     | (3 | 5 | 8, "A32")
                     | (5, "A32s")

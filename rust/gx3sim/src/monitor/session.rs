@@ -1277,6 +1277,36 @@ mod checkpoint_tests {
         }
     }
 
+    /// Expected values come from the CPU simulator of GX Works3 (see tools/check_st_data_access.mjs).
+    #[test]
+    fn st_data_access_sample_matches_the_cpu_simulator() {
+        let expected = [
+            ("D0", json!(200)), ("D7", json!(201)), ("D1003", json!(33)), // constants
+            ("D10", json!(22)), ("W102", json!(22)), ("D1204:D", json!(70001)), ("M105", json!(true)), // assigned arrays
+            ("D22", json!(12)), ("D31", json!(203)), ("D33", json!(0x8004)), ("D36", json!(305)), // members
+            ("D41", json!(5)), ("D43", json!(21844)), ("M40", json!(true)), // unsigned words
+            ("D54", json!(0x3CF3)), ("D56", json!(0x0308)), // word logic
+            ("D60", json!(0x8001)), ("W107", json!(16)), // bits of elements
+            ("D1106", json!(502)), ("D1130", json!(0)), ("D1152", json!(7)), // block transfers
+        ];
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/st-data-access.gx3");
+        let options = expected.iter().flat_map(|(name, _)| ["--watch", name])
+            .chain(["--scan-ms", "200"])
+            .map(std::ffi::OsString::from);
+        let mut session = prepare(Config::parse(path, options).unwrap(), "st-data-access.gx3", None)
+            .unwrap()
+            .session;
+        let value = |session: &Session, name: &str| {
+            let frame = session.view.frame.as_ref().unwrap();
+            frame.points.iter().find(|point| point["name"] == name).unwrap()["value"].clone()
+        };
+        session.step().unwrap();
+        session.step().unwrap();
+        for (name, value_) in expected {
+            assert_eq!(value(&session, name), value_, "{name}");
+        }
+    }
+
     #[test]
     fn scenario_writes_inputs_at_their_end_and_pauses_after_the_last_step() {
         use crate::monitor::scenario::Operation;
