@@ -279,3 +279,50 @@ fn sheets_tell_a_sure_write_from_one_that_an_index_decides() {
     let writer = book.render(1);
     assert!(writer.contains("| D100〜D102（添字しだい） | "), "{writer}");
 }
+
+#[test]
+fn sheets_do_not_call_a_variable_unwritten_when_an_index_decides() {
+    let ir = blocks("LD SM400, MOV D1 D2, MOV D3 D4, MOV D5 D6, MOV D7 D8");
+    let mut pages = pages(&ir, &Labels::new());
+    // list[i] := D1; D4 := list[4]; D6 := never; out[1] := D7
+    let mut rename = |line: usize, access: Access, name: &str, maybe: bool| {
+        let mut touches = pages[0].lines[line].touches.iter_mut();
+        let touch = touches.find(|touch| touch.access == access).unwrap();
+        touch.signal = Signal::Local("1".into(), name.into());
+        touch.maybe = maybe;
+    };
+    rename(0, Access::Write, "list", true);
+    rename(1, Access::Read, "list[#4]", false);
+    rename(2, Access::Read, "never", false);
+    rename(3, Access::Write, "out[#1]", false);
+    let show = |pages: &[Page]| {
+        let comments = Comments(Default::default());
+        let book = Book {
+            pages,
+            uses: cross(pages),
+            comments: &comments,
+            index: &Index::build(&ir, &serde_json::json!({}), &Labels::new()),
+            findings: BTreeMap::new(),
+        };
+        let sheet = book.render(0);
+        let lines = sheet.lines().filter(|line| line.contains("の無い変数"));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        show(&pages),
+        [
+            "読むが、書く所の無い変数（初期値のまま。ST のブロックと FB の中は見ていない）: never",
+            "読むが、確かな書込みの無い変数（添字しだいで書く可能性あり）: list[#4]（この回路の 1 行）",
+            "書くが、読む所の無い変数: out[#1]",
+        ]
+    );
+    // The same for a read that an index decides.
+    let touch = &mut pages[0].lines[2].touches;
+    let read = touch.iter_mut().find(|touch| touch.access == Access::Read);
+    let read = read.unwrap();
+    (read.signal, read.maybe) = (Signal::Local("1".into(), "out".into()), true);
+    let found = show(&pages);
+    let wanted =
+        "書くが、確かな読出しの無い変数（添字しだいで読む可能性あり）: out[#1]（この回路の 3 行）";
+    assert_eq!(found[1..], [wanted]);
+}

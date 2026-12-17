@@ -558,33 +558,41 @@ impl Book<'_> {
         // Variables stay out of the tables unless one side is missing. What a
         // body reads can come from its caller.
         let called = matches!(sheet.program.as_str(), "FB" | "FUN");
-        for (signals, writes, note) in [
+        for (signals, writes, note, perhaps) in [
             (
                 &mut reads,
                 true,
                 "読むが、書く所の無い変数（初期値のまま。ST のブロックと FB の中は見ていない）",
+                "読むが、確かな書込みの無い変数（添字しだいで書く可能性あり）",
             ),
-            (&mut writes, false, "書くが、読む所の無い変数"),
+            (
+                &mut writes,
+                false,
+                "書くが、読む所の無い変数",
+                "書くが、確かな読出しの無い変数（添字しだいで読む可能性あり）",
+            ),
         ] {
             let local = |(signal, _): &(Signal, u32)| matches!(signal, Signal::Local(..));
             let (variables, kept): (BTreeMap<_, _>, BTreeMap<_, _>) =
                 std::mem::take(signals).into_iter().partition(local);
             *signals = kept;
-            let lone: Vec<_> = variables
-                .keys()
-                .filter(|signal| !called && self.found(signal, writes).is_empty())
-                .map(|signal| {
-                    let maybe = !self.perhaps(signal, writes).is_empty();
-                    let note = if maybe {
-                        "（添字しだいの候補あり）"
-                    } else {
-                        ""
-                    };
-                    Self::spelled(signal) + note
-                })
-                .collect();
-            if !lone.is_empty() {
-                let _ = writeln!(out, "\n{note}: {}", lone.join("、"));
+            let (mut lone, mut unsure) = (Vec::new(), Vec::new());
+            for signal in variables.keys() {
+                if called || !self.found(signal, writes).is_empty() {
+                    continue;
+                }
+                let maybe = self.perhaps(signal, writes);
+                if maybe.is_empty() {
+                    lone.push(Self::spelled(signal));
+                } else {
+                    let places = self.places(page, &maybe).join("、");
+                    unsure.push(format!("{}（{places}）", Self::spelled(signal)));
+                }
+            }
+            for (note, names) in [(note, lone), (perhaps, unsure)] {
+                if !names.is_empty() {
+                    let _ = writeln!(out, "\n{note}: {}", names.join("、"));
+                }
             }
         }
         for (title, heading, signals, other) in [
