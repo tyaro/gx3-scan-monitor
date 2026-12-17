@@ -249,3 +249,13 @@ fn comments_product_covers_what_its_saved_type_says() {
     assert_eq!(of("DivOpe", "A16sa"), ["D102", "D103", "D104"]);
     assert_eq!(of("DivOpe", "Ar32"), ["D102", "D103", "D104"]);
 }
+
+#[test]
+fn comments_device_in_inline_st_may_be_written() {
+    let ir = circuits(&[("MAIN", "A", "LD SM400, MOV D10 D11")]);
+    let index = |raw: &Value| Index::build(&ir, raw, &Default::default()).written("D", 10, None);
+    assert!(!index(&json!({"fbd": {"sheets": [{"binding": {}}]}})));
+    let action = json!({"source": "1", "body": {"devices": [[0, 3, "D10"]]}});
+    let binding = json!({"inline_actions": {"3": action}});
+    assert!(index(&json!({"fbd": {"sheets": [{"binding": binding}]}})));
+}

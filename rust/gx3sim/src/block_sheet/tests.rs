@@ -204,3 +204,33 @@ fn sheets_show_where_signals_come_from_and_go() {
         "{sub}"
     );
 }
+
+#[test]
+fn sheets_inline_st_stands_where_the_fbd_has_it() {
+    let load = |at: usize| {
+        serde_json::json!({"position": at, "kind": "lct", "logic_type": "l", "condition": "a",
+            "operation": "A", "operands": ["SM400"], "operand_types": ["Abl"]})
+    };
+    let copy = |at: usize, from: &str, to: &str| {
+        serde_json::json!({"position": at, "kind": "cl", "logic_type": "", "condition": "a",
+            "operation": "MOV", "operands": [from, to], "operand_types": ["A16", "A16"]})
+    };
+    let note = |at: usize, name: &str| serde_json::json!({"position": at, "annotation": name, "parameters": []});
+    let row: FbdRow = serde_json::from_value(serde_json::json!({
+        "entries": [
+            load(1), copy(2, "D0", "D1"), note(3, "@FE/IST_START"), note(4, "@BE/INLINE"),
+            note(5, "@FE/IST_END"), load(6), copy(7, "D2", "D3")
+        ],
+        "binding": {"stop": null, "functions": [], "fb_calls": [], "ld_forms": [],
+            "inline_actions": {"4": {"source": "1", "body": {}}}}
+    }))
+    .unwrap();
+    let ir = program("LD X0, OUT Y0");
+    let lines = Reader::new(&ir, &Labels::new()).read(&fbd_items(&row), "");
+    let texts: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+    // This body has no statements at all, which must not pass in silence.
+    assert_eq!(
+        texts,
+        ["D1 := D0", "（埋め込みの ST を読めません）", "D3 := D2"]
+    );
+}

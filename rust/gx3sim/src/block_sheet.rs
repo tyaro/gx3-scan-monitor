@@ -2,11 +2,15 @@
 //! circuit as formulas, what its signals mean, which other circuits write
 //! and read them, and what the other checks found there. It needs no names
 //! or pairs to be known, so it works on a project nobody has read.
+mod inline_st;
 mod listing;
 
 use crate::comment_check::{self, uses::Access, uses::Index, Comments};
 use crate::unit_compare::{self, Labels};
-use gx3sim_ir::{fbd::MilEntry, Key, TrialIr};
+use gx3sim_ir::{
+    fbd::{FbdRow, MilEntry},
+    Key, TrialIr,
+};
 use gx3sim_reader::{device_comments::device_comments, Options};
 use listing::{Item, Line, Reader, Signal};
 use serde_json::Value;
@@ -32,8 +36,8 @@ struct Page {
     unread: usize,
 }
 
-fn fbd_items(entries: &[MilEntry]) -> Vec<Item<'_>> {
-    entries
+fn fbd_items(row: &FbdRow) -> Vec<Item<'_>> {
+    row.entries
         .iter()
         .filter_map(|entry| match entry {
             MilEntry::Instruction(step) => Some(Item {
@@ -45,8 +49,23 @@ fn fbd_items(entries: &[MilEntry]) -> Vec<Item<'_>> {
                 condition: &step.condition,
                 operands: step.operands.iter().map(String::as_str).collect(),
                 types: step.operand_types.iter().map(String::as_str).collect(),
+                st: None,
             }),
-            MilEntry::Annotation(_) => None,
+            MilEntry::Annotation(note) => {
+                let place = note.position.to_string();
+                let st = row.binding.inline_actions.get(&place)?;
+                Some(Item {
+                    place,
+                    operation: "",
+                    written: "",
+                    contact: false,
+                    logic: "",
+                    condition: "",
+                    operands: Vec::new(),
+                    types: Vec::new(),
+                    st: Some(st),
+                })
+            }
         })
         .collect()
 }
@@ -69,6 +88,7 @@ fn pages(ir: &TrialIr, names: &Labels) -> Vec<Page> {
                     condition: &step.condition,
                     operands: step.operands.iter().map(|o| o.operand.as_str()).collect(),
                     types: step.operands.iter().map(|o| o.type_code.as_str()).collect(),
+                    st: None,
                 })
                 .collect();
             reader.read(&items, own)
@@ -101,7 +121,7 @@ fn pages(ir: &TrialIr, names: &Labels) -> Vec<Page> {
             });
         let mut lines = ladder(&sheet.key, "");
         if let Some(sheet) = fbd.get(&sheet.key) {
-            lines.extend(reader.read(&fbd_items(&sheet.row.entries), ""));
+            lines.extend(reader.read(&fbd_items(&sheet.row), ""));
         }
         if !matches!(sheet.language.as_str(), "LD" | "FBD") {
             pages[index].unread += 1;
@@ -120,9 +140,9 @@ fn pages(ir: &TrialIr, names: &Labels) -> Vec<Page> {
         });
     };
     for section in ir.fbd.iter() {
-        let drawn = |rows: &[gx3sim_ir::fbd::FbdRow], own: &str| {
+        let drawn = |rows: &[FbdRow], own: &str| {
             let rows = rows.iter();
-            rows.flat_map(|row| reader.read(&fbd_items(&row.entries), own))
+            rows.flat_map(|row| reader.read(&fbd_items(row), own))
                 .collect::<Vec<_>>()
         };
         let keyed = |rows: &[Key], own: &str| {
@@ -272,6 +292,15 @@ fn short(text: &str) -> String {
     cut.replace('|', "\\|")
 }
 
+/// A line as another sheet quotes it, with the branch of an ST around it.
+fn quoted(line: &Line) -> String {
+    let text = line.text.trim_start();
+    match line.within.as_str() {
+        "" => text.to_owned(),
+        within => format!("{text}  ⟵ {within}"),
+    }
+}
+
 impl Book<'_> {
     fn spelled(signal: &Signal) -> String {
         match signal {
@@ -373,7 +402,7 @@ impl Book<'_> {
                 "{} {} 行 `{}`",
                 there.title,
                 l + 1,
-                short(&line.text)
+                short(&quoted(line))
             ));
         }
         if other.len() > SHOWN {
@@ -438,7 +467,7 @@ impl Book<'_> {
             let _ = writeln!(out, "呼び出すファンクション・FB: {}\n", calls.join("、"));
         }
         if sheet.unread > 0 {
-            out += "注意: ST・SFC の本文は載せていません。\n\n";
+            out += "注意: ST・SFC のブロックの本文は載せていません。\n\n";
         }
         let key = (sheet.program.clone(), sheet.block.clone());
         if let Some(found) = self.findings.get(&key) {
@@ -479,7 +508,7 @@ impl Book<'_> {
             (
                 &mut reads,
                 true,
-                "読むが、書く所の無い変数（初期値のまま。ST・FB の中は見ていない）",
+                "読むが、書く所の無い変数（初期値のまま。ST のブロックと FB の中は見ていない）",
             ),
             (&mut writes, false, "書くが、読む所の無い変数"),
         ] {
