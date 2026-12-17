@@ -1,6 +1,6 @@
 // st-data-access.gx3 の中身（ラベル・構造体・ST）を、GX Works3 へ取り込む IEC 61131-10 XML にする。
 // 使い方: node samples/st-data-access/build.mjs 出力.xml
-import { writeFileSync } from 'node:fs';
+import { writeProject } from '../st-import-xml.mjs';
 
 const struct = { name: 'ItemData', members: [['ID', 'WORD'], ['FLAG', 'BOOL'], ['TOTAL', 'DINT'], ['RATE', 'REAL'],
   ['SLOT', 'ARRAY[0..3] OF INT'], ['MARK', 'ARRAY[1..4] OF WORD']] };
@@ -156,26 +156,4 @@ BMOV(M70, BlockFrom[0], 2, D1130);
 BMOV(TRUE, LinkIn[2], 2, D1140);
 FMOV(TRUE, 7, 3, D1150);`,
 };
-const only = process.argv.slice(3);
-const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-const data = (kind, body) => `<Data name="http://www.mitsubishielectric.com/xml/${kind}" handleUnknown="implementation">${body}</Data>`;
-const variable = ([name, type, init, at], line, tag) => `<${tag} name="${name}"><AddData>${data('VariableLineNumber', `<VariableLineNumber number="${line}"/>`)}</AddData>`
-  + `<Type><TypeName>${type}</TypeName></Type>${init ? `<InitialValue><SimpleValue value="${init}"/></InitialValue>` : ''}${at ? `<Address address="${at}"/>` : ''}</${tag}>`;
-const chosen = Object.entries(programs).filter(([name]) => !only.length || only.includes(name));
-
-writeFileSync(process.argv[2], `<?xml version="1.0" encoding="utf-8"?>
-<Project xmlns="www.iec.ch/public/TC65SC65BWG7TF10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" schemaVersion="1.000">
-<FileHeader companyName="GX3 Simulator" productName="GX Works3" productVersion="1.130"/>
-<ContentHeader name="StDataAccess" creationDateTime="2026-12-17T00:00:00Z"/>
-<Types><GlobalNamespace>
-<DataTypeDecl name="${struct.name}"><UserDefinedTypeSpec xsi:type="StructTypeSpec">${struct.members.map((m, i) => variable(m, i + 1, 'Member')).join('\n')}</UserDefinedTypeSpec></DataTypeDecl>
-${chosen.map(([name, text]) => `<Program name="${name}"><MainBody><AddData>${data('BodyProperties', '<BodyProperties orderWithinBodyProperties="1" workSheetName="STSheet" executeOrder="1"/>')}</AddData><BodyContent xsi:type="ST"><ST>${esc(text)}</ST></BodyContent></MainBody></Program>`).join('\n')}
-</GlobalNamespace></Types>
-<Instances><Configuration name="StDataAccess"><Resource name="ST_DATA" resourceTypeName="prgFile">
-<AddData>${data('ResourceExecutionType', '<ResourceExecutionType type="scan"/>')}</AddData>
-${chosen.map(([name], i) => `<ProgramInstance name="${name}" typeName="pou" evaluationOrder="${i + 1}"/>`).join('\n')}
-</Resource>
-${globals.map((g) => `<GlobalVars constant="${!!g.constant}" retain="false"><AddData>${data('GlobalVarsProperties', `<GlobalVarsProperties name="${g.name}"/>`)}</AddData>${g.vars.map((v, i) => variable(v, i + 1, 'Variable')).join('\n')}</GlobalVars>`).join('\n')}
-</Configuration></Instances>
-</Project>
-`);
+writeProject({ name: 'StDataAccess', resource: 'ST_DATA', struct, globals, programs });

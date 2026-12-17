@@ -452,6 +452,7 @@ pub(crate) enum UnaryCall {
     BoolToInteger,
     IntegerToBool,
     LowWord,
+    SignedLowWord,
     SignExtendWord(Code),
     FromSignedWord,
     FromSignedDoubleWord,
@@ -543,6 +544,7 @@ impl UnaryCall {
             Self::BoolToInteger => Scalar::Int(i64::from(source.bit()?)),
             Self::IntegerToBool => Scalar::Bool(source.integer()? != 0),
             Self::LowWord => Scalar::Int(i64::from(source.integer()? as u16)),
+            Self::SignedLowWord => Scalar::Int(i64::from(source.integer()? as i16)),
             Self::FromSignedWord => {
                 Scalar::Float(Real32::new(f64::from(source.integer()? as i16))?)
             }
@@ -1136,6 +1138,8 @@ impl Expression {
                 (Some(UnaryCall::IntegerToBool), "A32", "Abl", &["IN"])
             }
             "GET_INT_ADDR" | "GET_WORD_ADDR" => (Some(UnaryCall::LowWord), "A32", "A16", &["s"]),
+            // As an operand of an INT operation the result is the signed value.
+            "WORD_TO_INT" if code == "A16s" => (Some(UnaryCall::SignedLowWord), "A16", "A16", &["IN"]),
             "WORD_TO_INT" | "INT_TO_WORD" => (Some(UnaryCall::LowWord), "A16", "A16", &["IN"]),
             "INT_TO_DINT" | "INT_TO_TIME" => (
                 Some(UnaryCall::SignExtendWord(Code::parse(code)?)),
@@ -1344,8 +1348,12 @@ impl Expression {
             "LIMIT" if enable.is_none() => (None, "Ar32", "Ar32", &["MN", "IN", "MX"]),
             _ => return Err(format!("unsupported ST expression call {}", call.callee)),
         };
+        let operand_of_typed_operation = matches!(
+            (call.callee.as_str(), code),
+            ("DINT_TO_INT" | "WORD_TO_INT", "A16s") | ("INT_TO_WORD", "A16u")
+        );
         if call.callee_origin != "external"
-            || !(code == dest || dest == "A32" && code == "A32s" || call.callee == "DINT_TO_INT" && code == "A16s")
+            || !(code == dest || dest == "A32" && code == "A32s" || operand_of_typed_operation)
             || result_types.as_slice() != [dest, dest]
             || arguments.len() != formals.len() + offset
         {

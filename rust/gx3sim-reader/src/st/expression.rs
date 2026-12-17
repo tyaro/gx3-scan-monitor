@@ -147,6 +147,62 @@ impl<'a> Expr<'a> {
     }
 }
 
+/// The MIL operation an ST operator is compiled to.
+fn mnemonic(op: &str) -> Option<&'static str> {
+    Some(match op {
+        "+" => "StAddOp",
+        "-" => "StSubOp",
+        "**" => "StPowerOp",
+        "*" => "StMulOp",
+        "/" => "StDivOp",
+        "MOD" => "StModOp",
+        "=" => "StEqOp",
+        "<>" => "StNeOp",
+        "<" => "StLtOp",
+        "<=" => "StLeOp",
+        ">" => "StGtOp",
+        ">=" => "StGeOp",
+        "AND" | "&" => "BitAndOp",
+        "OR" => "BitOrOp",
+        "XOR" => "BitXorOp",
+        "NOT" | "negate" => "StNotOp",
+        _ => return None,
+    })
+}
+
+/// Whether the next MIL entry can be the first one calculated for this expression.
+fn starts_with(expr: &Expr<'_>, entry: &MilEntry, bindings: &mut Bindings<'_>) -> bool {
+    match expr {
+        Expr::Paren(_, _, inner) => starts_with(inner, entry, bindings),
+        Expr::Leaf(span) => super::path::indexes(span.raw).into_iter().any(|(start, index)| {
+            let mut source = Source { rest: index, offset: span.start + start };
+            Expr::parse(&mut source, 0).is_ok_and(|index| starts_with(&index, entry, bindings))
+        }),
+        Expr::Call(_, _, args) => {
+            matches!(entry, MilEntry::Annotation { key, .. } if key == "@FE/FUN_START")
+                || args.iter().any(|arg| starts_with(arg, entry, bindings))
+        }
+        Expr::Op { op, children, .. } => {
+            if children.iter().any(|child| starts_with(child, entry, bindings)) {
+                return true;
+            }
+            let MilEntry::Instruction { operation, operands, operand_types, .. } = entry else {
+                return false;
+            };
+            if mnemonic(op) != Some(operation.as_str()) || operands.len() <= children.len() {
+                return false;
+            }
+            // Reading a negative literal records it as folded; only the binding itself may do that.
+            let folded = bindings.folded.len();
+            let matches = children.iter().zip(operands).zip(operand_types).all(|((child, operand), ty)| {
+                child.leaf().is_some_and(|leaf| leaf.source(operand, ty, bindings).is_ok())
+            });
+            bindings.folded.truncate(folded);
+            matches
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Arithmetic {
     types: BTreeMap<String, String>,
@@ -518,9 +574,18 @@ impl Arithmetic {
         else {
             return Err("expected ST operator".into());
         };
+        let logic = matches!(*op, "AND" | "&" | "OR" | "XOR");
+        // GX Works3 calculates the more complex side of a logical operation first.
+        let right_first = match (children.as_slice(), entries.peek()) {
+            ([left, right], Some(entry)) if logic => {
+                !starts_with(left, entry, bindings) && starts_with(right, entry, bindings)
+            }
+            _ => false,
+        };
         let mut inputs = Vec::new();
         let mut indexes = Vec::new();
-        for child in children {
+        for at in 0..children.len() {
+            let child = &children[if right_first { 1 - at } else { at }];
             if let Some(span) = child.leaf() {
                 let calculated = self.calculated_indexes(span, entries, bindings)?;
                 indexes.push(calculated);
@@ -529,6 +594,9 @@ impl Arithmetic {
                 indexes.push(Calculated::default());
                 inputs.push(Some(self.bind(child, entries, bindings, "temporary")?));
             }
+        }
+        if right_first {
+            inputs.reverse();
         }
         let Some(MilEntry::Instruction {
             position,
@@ -547,33 +615,24 @@ impl Arithmetic {
             .first()
             .map(String::as_str)
             .unwrap_or_default();
-        let (expected, out) = match (*op, ty) {
-            ("+", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") => ("StAddOp", ty),
-            ("-", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") => ("StSubOp", ty),
-            ("**", "Ar32") => ("StPowerOp", ty),
-            ("*", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") => ("StMulOp", ty),
-            ("/", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") => ("StDivOp", ty),
-            ("=", "Ar32" | "A16s" | "A16u" | "A32s" | "Abl" | "Ass") => ("StEqOp", "Abl"),
-            ("<>", "Ar32" | "A16s" | "A16u" | "A32s" | "Abl") => ("StNeOp", "Abl"),
-            ("<", "Ar64" | "Ar32" | "A16s" | "A16u" | "A32s" | "Ass") => ("StLtOp", "Abl"),
-            ("<=", "Ar64" | "Ar32" | "A16s" | "A16u" | "A32s") => ("StLeOp", "Abl"),
-            (">", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s" | "Ass") => ("StGtOp", "Abl"),
-            (">=", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") => ("StGeOp", "Abl"),
-            ("AND" | "&", "Abl" | "A16u") => ("BitAndOp", ty),
-            ("OR", "Abl" | "A16u") => ("BitOrOp", ty),
-            ("XOR", "Abl" | "A16u") => ("BitXorOp", ty),
-            ("MOD", "A16s" | "A16u" | "A32s") => ("StModOp", ty),
-            ("negate", "Ar32") => ("StNotOp", ty),
-            ("NOT", "Abl" | "A16u") => ("StNotOp", ty),
+        let out = match (*op, ty) {
+            ("+" | "-" | "*" | "/", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s")
+            | ("**" | "negate", "Ar32")
+            | ("AND" | "&" | "OR" | "XOR" | "NOT", "Abl" | "A16u")
+            | ("MOD", "A16s" | "A16u" | "A32s") => ty,
+            ("=", "Ar32" | "A16s" | "A16u" | "A32s" | "Abl" | "Ass")
+            | ("<>", "Ar32" | "A16s" | "A16u" | "A32s" | "Abl")
+            | ("<" | ">", "Ar64" | "Ar32" | "A16s" | "A16u" | "A32s" | "Ass")
+            | ("<=" | ">=", "Ar64" | "Ar32" | "A16s" | "A16u" | "A32s") => "Abl",
             _ => return Err(format!("unsupported ST operator {op} ({ty})")),
         };
-        let (mil_kind, mil_condition) = if matches!(*op, "AND" | "&" | "OR" | "XOR") {
+        let (mil_kind, mil_condition) = if logic {
             ("cl", "a")
         } else {
             ("m", "")
         };
         if kind != mil_kind
-            || operation != expected
+            || mnemonic(op) != Some(operation.as_str())
             || !logic_type.is_empty()
             || condition != mil_condition
             || operands.len() != arity + 1
@@ -585,9 +644,12 @@ impl Arithmetic {
         }
         let mut nodes = Vec::new();
         let mut kinds = Vec::new();
-        let reversed = matches!(*op, "AND" | "&" | "OR" | "XOR") && match inputs.as_slice() {
+        let reversed = logic && match inputs.as_slice() {
             [Some(left), None] => left.operand != operands[0] && left.operand == operands[1],
             [None, Some(right)] => right.operand != operands[1] && right.operand == operands[0],
+            [Some(left), Some(right)] => {
+                left.operand != right.operand && left.operand == operands[1] && right.operand == operands[0]
+            }
             _ => false,
         };
         for calculated in &indexes {
