@@ -115,5 +115,51 @@ IntB := WORD_TO_INT(STORE[IntA].ID) + 1;
 D26 := INT_TO_WORD(IntB);
 WordD := INT_TO_WORD(IntC) / 2;
 D27 := WordD;`,
+  ST_CALLS: `IntA := 4;
+IntB := 5;
+IntC := 6;
+WordA := 4;
+WordB := 5;
+WordC := 6;
+IF WORD_TO_INT(WordA) = IntB OR (WORD_TO_INT(WordB) = IntB AND WORD_TO_INT(WordC) = IntC) THEN
+    D30 := 1;
+END_IF;
+IF WORD_TO_INT(WordA) = IntA AND (WORD_TO_INT(WordB) = IntA OR WORD_TO_INT(WordC) = IntC) THEN
+    D31 := 1;
+END_IF;
+IF INT_TO_WORD(IntA) = WordB OR (WORD_TO_INT(WordB) = IntB AND INT_TO_WORD(IntC) = WordC) THEN
+    D32 := 1;
+END_IF;
+IF (WORD_TO_INT(WordB) = IntB AND WORD_TO_INT(WordC) = IntC) OR WORD_TO_INT(WordA) = IntB THEN
+    D33 := 1;
+END_IF;
+IF WordA = WordB OR (WORD_TO_INT(WordB) = IntB AND WORD_TO_INT(WordC) = IntC) THEN
+    D34 := 1;
+END_IF;
+IF WORD_TO_INT(WordA) = IntA AND WORD_TO_INT(WordB) = IntB THEN
+    D35 := 1;
+END_IF;
+IF WORD_TO_INT(WordA) = IntB OR (WORD_TO_INT(WordB) = IntA AND WORD_TO_INT(WordC) = IntC) THEN
+    D36 := 1;
+END_IF;
+IF WORD_TO_INT(WordA) = IntA AND WORD_TO_INT(WordB) = IntB AND WORD_TO_INT(WordC) = IntA THEN
+    D37 := 1;
+END_IF;
+IF WORD_TO_INT(WordA) = IntB OR (WordB = 5 AND WordC = 6) THEN
+    D38 := 1;
+END_IF;
+IF WORD_TO_INT(WordA) = IntB OR (WORD_TO_INT(WordA) = IntA AND WORD_TO_INT(WordA) <> IntC) THEN
+    D39 := 1;
+END_IF;
+IntA := 1;
+ListA[1] := 4;
+ListB[1] := 5;
+IF WORD_TO_INT(ListA[IntA]) = IntB OR (WORD_TO_INT(ListB[IntA]) = IntB AND WORD_TO_INT(ListB[IntA]) < IntC) THEN
+    D40 := 1;
+END_IF;
+FlagC := WordA < WordB XOR (WordA = WordB OR WordB = WordC);
+M30 := FlagC;
+FlagC := WORD_TO_INT(WordA) = IntB XOR (WORD_TO_INT(WordB) = IntB AND WORD_TO_INT(WordC) = IntC);
+M31 := FlagC;`,
 };
 writeProject({ name: 'StOperationOrder', resource: 'ST_ORDER', struct, globals, programs });
