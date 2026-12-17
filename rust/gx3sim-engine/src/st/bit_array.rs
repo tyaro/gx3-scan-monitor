@@ -296,7 +296,7 @@ fn slice(
     let key = scope.bound_label(key)?;
     (start..last)
         .map(|i| {
-            let i = i16::try_from(i).map_err(|_| "BOOL array index out of range")?;
+            let i = i32::try_from(i).map_err(|_| "BOOL array index out of range")?;
             Ok(Address::Shared(Arg::parse(
                 &element_key(&key, i),
                 "Abl",

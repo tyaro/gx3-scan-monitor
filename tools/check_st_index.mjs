@@ -1,6 +1,7 @@
 // GX Works3 projects (R08EN) whose programs are all ST, about array indexes:
 //   samples/st-fb-index.gx3    calculated indexes in FB bodies (STORE[No + 1].COUNT) and in the arguments of
 //                              FB calls, and comparisons that follow one another with AND
+//   samples/st-long-index.gx3  LZ registers (ZR16LZ0), DINT indexes and arrays of more than 32767 elements
 // The expected values were read from the CPU simulator of GX Works3 running these projects.
 // samples/<name>/build.mjs writes the import XML the programs come from.
 // Usage: node tools/check_st_index.mjs <gx3sim>
@@ -21,6 +22,10 @@ const samples = {
     [340, [5, 88]],
     [350, [207, 54]],
     [360, [1, 1, 2]],
+  ],
+  'samples/st-long-index.gx3': [
+    [0, [11, 12, 13, 14, 14, 15, 57920, 1, 40202, 0, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]],
+    [20, [0, 0, 0, 0, 0, 14, 0, 0, 0, 0, 12, 0, 31, 21, 22, 22]],
   ],
 };
 

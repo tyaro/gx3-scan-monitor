@@ -663,7 +663,7 @@ impl BoundFunction {
         for offset in 0..count / 2 {
             let index = first
                 .checked_add(i64::from(offset))
-                .and_then(|n| i16::try_from(n).ok())
+                .and_then(|n| i32::try_from(n).ok())
                 .ok_or("array index out of range")?;
             elements.push(Arg::parse(&element_key(target, index), "Ar32", true)?);
         }

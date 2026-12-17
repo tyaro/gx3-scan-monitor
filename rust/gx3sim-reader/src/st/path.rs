@@ -98,12 +98,14 @@ impl Span<'_> {
         let inner = text.trim();
         let start = start + text.chars().take_while(|c| c.is_whitespace()).count();
         let span = Span::new(start, inner);
-        if let Ok(n) = inner.parse::<i16>() {
+        if let Ok(n) = inner.parse::<i32>() {
+            // GX Works3 saves a constant that does not fit INT as DINT.
+            let size = if i16::try_from(n).is_ok() { "K_1" } else { "K_2" };
             if !i64::from(n)
                 .checked_sub(first)
                 .is_some_and(|i| (0..count).contains(&i))
-                || (saved != format!("c{{s=K_1:v={n}:si=s}}")
-                    && saved != format!("c{{s=K_1:v={n}:t={n}:si=s}}"))
+                || (saved != format!("c{{s={size}:v={n}:si=s}}")
+                    && saved != format!("c{{s={size}:v={n}:t={n}:si=s}}"))
             {
                 return Err("ST constant index differs from saved MIL or bounds".into());
             }
@@ -113,7 +115,11 @@ impl Span<'_> {
             .strip_prefix("l{id=")
             .and_then(|s| s.strip_suffix('}'))
             .ok_or("unsupported dynamic ST array index")?;
-        Ok(span.address(raw, "A16s", bindings)?.0)
+        let long = bindings
+            .symbols
+            .and_then(|symbols| symbols.declaration(raw))
+            .is_some_and(|label| label.type_id == 5);
+        Ok(span.address(raw, if long { "A32s" } else { "A16s" }, bindings)?.0)
     }
 
     pub(super) fn chained(

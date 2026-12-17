@@ -128,6 +128,7 @@ mod tests {
                 base: ("D".into(), 61),
                 register: 0,
                 word: true,
+                long: false,
             },
             code: Code::Word,
         };
@@ -168,6 +169,7 @@ mod tests {
                 base: ("Z".into(), 0),
                 register: 0,
                 word: true,
+                long: false,
             },
             code: Code::Word,
         };

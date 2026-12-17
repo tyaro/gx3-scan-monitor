@@ -24,7 +24,7 @@ pub struct Resolution {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_register: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub index_value: Option<i16>,
+    pub index_value: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub word_bit: Option<u8>,
 }

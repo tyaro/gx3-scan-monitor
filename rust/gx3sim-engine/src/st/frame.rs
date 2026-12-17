@@ -75,7 +75,8 @@ impl Address {
                 {
                     return Err(format!("index_out_of_range: {base}[{index}]"));
                 }
-                let key = crate::memory::element_key(base, index as i16);
+                let index = i32::try_from(index).map_err(|_| format!("index_out_of_range: {base}[{index}]"))?;
+                let key = crate::memory::element_key(base, index);
                 Arg::parse(&key, code, false)
             }
             _ => Err("ST array element required".into()),

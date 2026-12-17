@@ -1262,7 +1262,7 @@ impl<'a> Compiler<'a> {
                 if expected.is_some_and(|value| value != saved) {
                     return Err("unsupported ST indexed call operand".into());
                 }
-                let index = self.address(index, "A16s", false, None)?.0;
+                let index = self.address(index, self.index_code(index)?, false, None)?.0;
                 return Ok((
                     self.indexed_address(raw, code, *first, *count, Expression::Address(index))?,
                     kind,
@@ -1270,7 +1270,7 @@ impl<'a> Compiler<'a> {
             }
             let index = index
                 .value
-                .parse::<i16>()
+                .parse::<i32>()
                 .map_err(|_| "invalid ST array index")?;
             if !i64::from(index)
                 .checked_sub(*first)
@@ -1281,7 +1281,8 @@ impl<'a> Compiler<'a> {
             // Call MIL may omit the decimal display text. Address memory by
             // the same canonical element key as FBD aggregate MOV and Python.
             if let Some(expected) = expected {
-                let saved = format!("A{{a=l{{id={raw}}}:i=[c{{s=K_1:v={index}:si=s}}]}}");
+                let size = if i16::try_from(index).is_ok() { "K_1" } else { "K_2" };
+                let saved = format!("A{{a=l{{id={raw}}}:i=[c{{s={size}:v={index}:si=s}}]}}");
                 if expected != saved && expected != element_key(raw, index) {
                     return Err("ST call operand differs".into());
                 }

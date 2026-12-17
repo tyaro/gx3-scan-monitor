@@ -170,11 +170,14 @@ enum Place {
         base: Device,
         register: u32,
         word: bool,
+        /// An LZ register, whose 32-bit value is the offset.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        long: bool,
     },
     IndexedElement(IndexedElement),
     ArrayWordBlock {
         label: String,
-        first: i16,
+        first: i32,
         length: u32,
     },
     MemberWordBlock(Arc<[String]>),
@@ -224,6 +227,24 @@ pub(crate) struct Arg {
 const AREAS: &[&str] = &[
     "DY", "SM", "SD", "ZR", "SW", "SB", "D", "R", "W", "Z", "X", "Y", "M", "L", "F", "V", "B",
 ];
+
+/// The long index registers LZn, kept as two words each: the low word at 2n and the high word after
+/// it. They are outside `AREAS` because one register is one 32-bit value, not a word.
+const LONG_REGISTERS: &str = "LZ";
+
+fn long_register(register: u32) -> Option<u32> {
+    register.checked_mul(2)
+}
+
+/// The number of a long index register written as `LZ0` or saved as `d{s=LZ:a=0:vt=nn}`.
+fn long_register_number(raw: &str) -> Option<u32> {
+    let digits = raw
+        .strip_prefix("d{s=LZ:a=")
+        .and_then(|rest| rest.strip_suffix(":vt=nn}"))
+        .or_else(|| raw.strip_prefix(LONG_REGISTERS))?;
+    (!digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()))
+        .then(|| digits.parse().ok())?
+}
 
 fn word_area(area: &str) -> bool {
     matches!(area, "D" | "SD" | "R" | "ZR" | "W" | "SW" | "Z")
@@ -307,15 +328,15 @@ fn array_fields(raw: &str) -> Option<(&str, &str)> {
     Some((base, index))
 }
 
-fn array_element(raw: &str) -> Option<(&str, i16)> {
+fn array_element(raw: &str) -> Option<(&str, i32)> {
     let (base, index) = array_fields(raw)?;
     let base = base.strip_prefix("l{id=")?.strip_suffix('}')?;
     Some((base, constant_array_index(index)?))
 }
 
-fn constant_array_index(index: &str) -> Option<i16> {
+fn constant_array_index(index: &str) -> Option<i32> {
     let index = node_fields(index, "c").filter(|index| index.len() == 4)?;
-    let value = index.get("v")?.parse::<i16>().ok()?;
+    let value = index.get("v")?.parse::<i32>().ok()?;
     let text = value.to_string();
     if index.get("s") != Some(&"K_1")
         || index.get("si") != Some(&"s")
@@ -334,7 +355,7 @@ fn root_label(name: &str) -> Option<(&str, i64)> {
     Some((table, row[..digits].parse().ok()?))
 }
 
-pub(crate) fn element_key(base: &str, index: i16) -> String {
+pub(crate) fn element_key(base: &str, index: i32) -> String {
     format!("A{{a=l{{id={base}}}:i=[c{{s=K_1:v={index}:t={index}:si=s}}]}}")
 }
 
@@ -353,7 +374,7 @@ struct IndexedElement {
 }
 
 /// The current value of an array index, within `first..first + count`.
-fn index_in_range(memory: &Memory, index: &Arg, first: i64, count: i64, label: &str) -> Result<i16> {
+fn index_in_range(memory: &Memory, index: &Arg, first: i64, count: i64, label: &str) -> Result<i32> {
     let index = memory.read(index)?.integer()?;
     if !index
         .checked_sub(first)
@@ -361,11 +382,11 @@ fn index_in_range(memory: &Memory, index: &Arg, first: i64, count: i64, label: &
     {
         return Err(format!("address_out_of_range: {label}[{index}]"));
     }
-    i16::try_from(index).map_err(|_| format!("address_out_of_range: {label}[{index}]"))
+    i32::try_from(index).map_err(|_| format!("address_out_of_range: {label}[{index}]"))
 }
 
 impl IndexedElement {
-    fn current_index(&self, memory: &Memory) -> Result<i16> {
+    fn current_index(&self, memory: &Memory) -> Result<i32> {
         index_in_range(memory, &self.index, self.first, self.count, &self.label)
     }
 
@@ -640,7 +661,7 @@ fn member_word_block(raw: &str, labels: &gx3sim_ir::LabelShapes) -> Option<Arc<[
 
 #[derive(Clone, Copy)]
 struct WordArray {
-    first: i16,
+    first: i32,
     length: u32,
 }
 
@@ -664,7 +685,7 @@ impl WordArray {
             return None;
         };
         Some(Self {
-            first: i16::try_from(*first).ok()?,
+            first: i32::try_from(*first).ok()?,
             length: u32::try_from(*length).ok()?,
         })
     }
@@ -683,7 +704,7 @@ impl WordArray {
             .then(|| Self::declared(member, labels))?
     }
 
-    fn index(self, offset: u32, code: Code) -> Option<i16> {
+    fn index(self, offset: u32, code: Code) -> Option<i32> {
         let width = match code {
             Code::Real64 => 4,
             Code::Double | Code::Unsigned32 | Code::Signed32 | Code::Real32 => 2,
@@ -693,7 +714,7 @@ impl WordArray {
         if end > self.length {
             return None;
         }
-        i16::try_from(i64::from(self.first) + i64::from(offset)).ok()
+        i32::try_from(i64::from(self.first) + i64::from(offset)).ok()
     }
 }
 
@@ -834,6 +855,7 @@ impl Arg {
             }
         };
         match &self.place {
+            Place::Word((area, low)) if area == LONG_REGISTERS => Some(device(area, low / 2)),
             Place::Label(label) => Some(label.to_string()),
             Place::MemberWord { member, .. } => Some(member.clone()),
             Place::Word((area, address)) | Place::Bit((area, address)) => {
@@ -843,8 +865,13 @@ impl Arg {
             Place::Indexed {
                 base: (area, address),
                 register,
+                long,
                 ..
-            } => Some(format!("{}Z{register}", device(area, *address))),
+            } => Some(format!(
+                "{}{}{register}",
+                device(area, *address),
+                if *long { LONG_REGISTERS } else { "Z" }
+            )),
             Place::Timer(name, _) => Some(name.clone()),
             _ => None,
         }
@@ -982,7 +1009,7 @@ impl Arg {
         if *length < 2 {
             return Ok(None);
         }
-        let first = i16::try_from(*first).map_err(|_| "array origin out of range")?;
+        let first = i32::try_from(*first).map_err(|_| "array origin out of range")?;
         let next = first.checked_add(1).ok_or("array index out of range")?;
         Ok(Some(
             [first, next]
@@ -1210,7 +1237,7 @@ impl Arg {
             if let Some(index) = node_fields(modifier, "d") {
                 if !base.starts_with("d{")
                     || index.len() != 3
-                    || index.get("s") != Some(&"Zs")
+                    || !matches!(index.get("s"), Some(&"Zs" | &"LZs"))
                     || index.get("vt") != Some(&"nn")
                 {
                     return Err(invalid());
@@ -1231,6 +1258,7 @@ impl Arg {
                         base,
                         register,
                         word,
+                        long: index.get("s") == Some(&"LZs"),
                     },
                     code,
                 });
@@ -1248,7 +1276,9 @@ impl Arg {
                     let direct = base.starts_with("d{");
                     let indexed = node_fields(base, "M").is_some_and(|fields| {
                         fields.get("m").is_some_and(|value| {
-                            value.starts_with("d{s=Zs:") || *value == "c{s=Ats:v=0}"
+                            value.starts_with("d{s=Zs:")
+                                || value.starts_with("d{s=LZs:")
+                                || *value == "c{s=Ats:v=0}"
                         })
                     });
                     let label = base.starts_with("A{")
@@ -1352,6 +1382,12 @@ impl Arg {
                 return Err(invalid());
             }
             Place::Constant(code.normalize(Scalar::Int(n))?)
+        } else if let Some(register) = long_register_number(raw) {
+            if !matches!(code, Code::Double | Code::Unsigned32 | Code::Signed32) {
+                return Err(invalid());
+            }
+            let low = long_register(register).ok_or_else(invalid)?;
+            Place::Word((LONG_REGISTERS.to_owned(), low))
         } else {
             let (area, address) =
                 if let Some(body) = raw.strip_prefix("d{").and_then(|s| s.strip_suffix('}')) {
@@ -1541,6 +1577,7 @@ impl Arg {
             base: (area, number),
             register,
             word: true,
+            long,
         } = &self.place
         {
             let address = number.checked_add(offset).ok_or("word address overflow")?;
@@ -1549,6 +1586,7 @@ impl Arg {
                     base: (area.clone(), address),
                     register: *register,
                     word: true,
+                    long: *long,
                 },
                 code: self.code,
             });
@@ -1560,10 +1598,10 @@ impl Arg {
         } = &self.place
         {
             let index = i64::from(*first) + i64::from(offset);
-            if offset >= *length || index > i64::from(i16::MAX) {
+            if offset >= *length || index > i64::from(i32::MAX) {
                 return Err(format!("block_unresolved: {label} at word {offset}"));
             }
-            let operand = element_key(label, index as i16);
+            let operand = element_key(label, index as i32);
             return Ok(Self {
                 place: Place::Label(operand.into()),
                 code: self.code,
@@ -1604,7 +1642,7 @@ impl Arg {
         let shape =
             WordArray::from_dimensions(dims).ok_or_else(|| format!("block_unresolved: {raw}"))?;
         let first = element.unwrap_or(shape.first);
-        let offset = u32::try_from(i32::from(first) - i32::from(shape.first))
+        let offset = u32::try_from(i64::from(first) - i64::from(shape.first))
             .ok()
             .filter(|n| *n < shape.length)
             .ok_or_else(|| format!("block_unresolved: {raw}"))?;
@@ -1631,7 +1669,7 @@ impl Arg {
             array_element(raw).map_or((raw, None), |(label, i)| (label, Some(i)));
         if let Some(shape) = WordArray::declared(label, labels) {
             let first = element.unwrap_or(shape.first);
-            let offset = u32::try_from(i32::from(first) - i32::from(shape.first))
+            let offset = u32::try_from(i64::from(first) - i64::from(shape.first))
                 .ok()
                 .filter(|offset| *offset < shape.length)
                 .ok_or_else(|| format!("block_unresolved: {raw}"))?;
@@ -1669,9 +1707,7 @@ impl Arg {
             if count != 0 {
                 let first = element.current_index(memory)?;
                 let remaining = element.count - (i64::from(first) - element.first);
-                if i64::from(count) > remaining
-                    || i32::from(first) + i32::from(count) - 1 > i32::from(i16::MAX)
-                {
+                if i64::from(count) > remaining {
                     return Err(format!("block_unresolved: {} from {first}", element.label));
                 }
                 return Ok(std::borrow::Cow::Owned(Self {
@@ -1941,7 +1977,7 @@ impl Memory {
         if key.slot().is_none() && code.double() && key.starts_with("A{a=l{id=I{") {
             if let Some((base, first)) = array_element(key) {
                 if let Some(shape) = self.allocated_word_arrays.get(base) {
-                    let offset = u32::try_from(i32::from(first) - i32::from(shape.first))
+                    let offset = u32::try_from(i64::from(first) - i64::from(shape.first))
                         .map_err(|_| "block_unresolved")?;
                     let second = offset
                         .checked_add(1)
@@ -1954,15 +1990,30 @@ impl Memory {
         Ok(None)
     }
 
-    fn indexed_arg(&self, base: &Device, register: u32, word: bool, code: Code) -> Result<Arg> {
-        let value = self.read_words("Z", register, false)?.number()? as i16;
-        Self::indexed_at(base, value, word, code)
+    fn indexed_arg(
+        &self,
+        base: &Device,
+        register: (u32, bool),
+        word: bool,
+        code: Code,
+    ) -> Result<Arg> {
+        Self::indexed_at(base, self.index_register(register)?, word, code)
     }
 
-    fn indexed_at(base: &Device, value: i16, word: bool, code: Code) -> Result<Arg> {
+    /// The offset in an index register: Z is INT, LZ is DINT.
+    fn index_register(&self, (register, long): (u32, bool)) -> Result<i32> {
+        if long {
+            let low = long_register(register).ok_or("device_out_of_range")?;
+            Ok(self.read_words(LONG_REGISTERS, low, true)?.number()? as i32)
+        } else {
+            Ok(i32::from(self.read_words("Z", register, false)?.number()? as i16))
+        }
+    }
+
+    fn indexed_at(base: &Device, value: i32, word: bool, code: Code) -> Result<Arg> {
         let address = base
             .1
-            .checked_add_signed(i32::from(value))
+            .checked_add_signed(value)
             .filter(|addr| !code.double() || *addr != u32::MAX)
             .ok_or("device_out_of_range")?;
         let key = (base.0.clone(), address);
@@ -2008,10 +2059,9 @@ impl Memory {
                 base,
                 register,
                 word,
+                long,
             } => {
-                let index = self
-                    .read_words("Z", *register, false)
-                    .and_then(|value| value.number().map(|number| number as i16));
+                let index = self.index_register((*register, *long));
                 let mut index_value = None;
                 let target = index.and_then(|value| {
                     index_value = Some(value);
@@ -2402,7 +2452,8 @@ impl Memory {
                 base,
                 register,
                 word: true,
-            } => self.storage_key(&self.indexed_arg(base, *register, true, arg.code)?)?,
+                long,
+            } => self.storage_key(&self.indexed_arg(base, (*register, *long), true, arg.code)?)?,
             Place::Indirect(pointer, offset) => {
                 self.storage_key(&self.indirect_arg(pointer, *offset, arg.code)?)?
             }
@@ -4797,5 +4848,21 @@ mod tests {
         }
         assert!(memory.address_target(&address, 1, Code::Real32).is_err());
         assert!(memory.address_target(&address, 4, Code::Word).is_err());
+    }
+
+    #[test]
+    fn a_long_index_register_moves_a_device_by_a_32_bit_offset() {
+        let mut memory = Memory::default();
+        let arg = |raw: &str, code: &str| Arg::parse(raw, code, true).unwrap();
+        let moved = arg("M{b=d{s=ZR:a=16:vt=nn}:m=d{s=LZs:a=1:vt=nn}}", "A16");
+        memory.write(&arg("LZ0", "A32s"), Scalar::Int(7)).unwrap();
+        memory.write(&arg("d{s=LZ:a=1:vt=nn}", "A32s"), Scalar::Int(320_000)).unwrap();
+        memory.write(&moved, Scalar::Int(5)).unwrap();
+        assert_eq!(memory.read(&arg("ZR320016", "A16")).unwrap(), Scalar::Int(5));
+        assert_eq!(memory.read(&arg("LZ0", "A32s")).unwrap(), Scalar::Int(7));
+        assert_eq!(moved.trace_target().as_deref(), Some("ZR16LZ1"));
+        memory.write(&arg("LZ1", "A32s"), Scalar::Int(-17)).unwrap();
+        assert_eq!(memory.read(&moved), Err("device_out_of_range".into()));
+        assert!(Arg::parse("LZ0", "A16", true).is_err());
     }
 }

@@ -681,7 +681,15 @@ impl Expression {
         for index in written {
             indexes.push(match scope.plain_index(index)? {
                 Some(index) => index,
-                None => Self::compile(index, "A16s", "temporary", None, bindings, calls, scope)?,
+                None => {
+                    let written = strip_parens(index)?;
+                    let long = bindings
+                        .get(&(written.start, written.end))
+                        .and_then(|operator| operator.operand_types.last())
+                        .is_some_and(|code| code == "A32s");
+                    let code = if long { "A32s" } else { "A16s" };
+                    Self::compile(index, code, "temporary", None, bindings, calls, scope)?
+                }
             });
         }
         if chained.is_some() {
