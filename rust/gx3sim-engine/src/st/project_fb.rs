@@ -10,7 +10,7 @@ pub(super) struct TextArrayMove {
 
 impl TextArrayMove {
     fn compile(from: &str, to: &str, shapes: &gx3sim_ir::fbd::Aggregates, capacity: usize) -> Result<Self> {
-        let bounds = |operand: &str| -> Result<(i16, i16)> {
+        let bounds = |operand: &str| -> Result<(i32, i32)> {
             let label = crate::memory::member_fields(operand).map_or(operand, |(_, leaf)| leaf);
             let (Some(9), dims, _) = shapes.declarations.get(label).ok_or("ST FB STRING array declaration missing")? else {
                 return Err("ST FB STRING array type differs".into());
@@ -18,8 +18,8 @@ impl TextArrayMove {
             let [(first, count)] = dims.as_slice() else { return Err("ST FB STRING array rank differs".into()); };
             let last = first.checked_add(*count).and_then(|end| end.checked_sub(1)).ok_or("ST FB STRING array bounds overflow")?;
             if *count <= 0 { return Err("ST FB STRING array is empty".into()); }
-            Ok((i16::try_from(*first).map_err(|_| "ST FB STRING array lower bound")?,
-                i16::try_from(last).map_err(|_| "ST FB STRING array upper bound")?))
+            Ok((i32::try_from(*first).map_err(|_| "ST FB STRING array lower bound")?,
+                i32::try_from(last).map_err(|_| "ST FB STRING array upper bound")?))
         };
         let (first, last) = bounds(from)?;
         if bounds(to)? != (first, last) || !(1..=255).contains(&capacity) {

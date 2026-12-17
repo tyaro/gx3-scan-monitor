@@ -11,8 +11,8 @@ use order::DeviceOrder;
 
 const PAGE_WORDS: usize = 64;
 const SPARSE_LIMIT: usize = 8;
-const AREAS: [&str; 17] = [
-    "B", "D", "DY", "F", "L", "M", "R", "SB", "SD", "SM", "SW", "V", "W", "X", "Y", "Z", "ZR",
+const AREAS: [&str; 18] = [
+    "B", "D", "DY", "F", "L", "LZ", "M", "R", "SB", "SD", "SM", "SW", "V", "W", "X", "Y", "Z", "ZR",
 ];
 
 fn area_index(area: &str) -> Option<usize> {
@@ -22,18 +22,19 @@ fn area_index(area: &str) -> Option<usize> {
         b"DY" => 2,
         b"F" => 3,
         b"L" => 4,
-        b"M" => 5,
-        b"R" => 6,
-        b"SB" => 7,
-        b"SD" => 8,
-        b"SM" => 9,
-        b"SW" => 10,
-        b"V" => 11,
-        b"W" => 12,
-        b"X" => 13,
-        b"Y" => 14,
-        b"Z" => 15,
-        b"ZR" => 16,
+        b"LZ" => 5,
+        b"M" => 6,
+        b"R" => 7,
+        b"SB" => 8,
+        b"SD" => 9,
+        b"SM" => 10,
+        b"SW" => 11,
+        b"V" => 12,
+        b"W" => 13,
+        b"X" => 14,
+        b"Y" => 15,
+        b"Z" => 16,
+        b"ZR" => 17,
         _ => return None,
     })
 }
@@ -358,6 +359,7 @@ mod tests {
     #[test]
     fn flat_checkpoint_order_sparse_addresses_and_snapshot_isolation() {
         let mut parsed_areas = super::super::AREAS.to_vec();
+        parsed_areas.push(super::super::LONG_REGISTERS);
         parsed_areas.sort_unstable();
         assert_eq!(parsed_areas, AREAS);
         for (index, area) in AREAS.into_iter().enumerate() {

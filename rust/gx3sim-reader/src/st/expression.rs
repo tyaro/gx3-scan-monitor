@@ -531,7 +531,7 @@ impl Arithmetic {
             }
             if inner.leaf().is_none() {
                 let value = self.bind(&inner, entries, bindings, "temporary")?;
-                if value.code != "A16s" {
+                if !matches!(value.code.as_str(), "A16s" | "A32s") {
                     return Err("invalid calculated index type".into());
                 }
                 bindings

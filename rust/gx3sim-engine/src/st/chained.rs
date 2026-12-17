@@ -166,18 +166,27 @@ impl Compiler<'_> {
         Ok(Address::Chained(Box::new(chained)))
     }
 
+    /// The type of a label used as an index: DINT, or INT.
+    pub(super) fn index_code(&self, index: &StNode) -> Result<&'static str> {
+        let (label, _) = self.name_binding(index)?;
+        Ok(match self.labels.declarations.get(label) {
+            Some((Some(5), _)) => "A32s",
+            _ => "A16s",
+        })
+    }
+
     /// An index whose value needs no operation of its own.
     pub(crate) fn plain_index(&self, index: &StNode) -> Result<Option<Expression>> {
         Ok(match index.kind.as_str() {
             "number" if index.children.is_empty() => {
                 let value = index
                     .value
-                    .parse::<i16>()
+                    .parse::<i32>()
                     .map_err(|_| "invalid ST array index")?;
                 Some(Expression::Literal(Scalar::Int(i64::from(value))))
             }
             "name" => Some(Expression::Address(
-                self.address(index, "A16s", false, None)?.0,
+                self.address(index, self.index_code(index)?, false, None)?.0,
             )),
             _ => None,
         })

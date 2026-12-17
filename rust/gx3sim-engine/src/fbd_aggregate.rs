@@ -12,8 +12,8 @@ pub(crate) struct AggregateMove {
 
 #[derive(PartialEq)]
 struct ArrayShape {
-    first: i16,
-    last: i16,
+    first: i32,
+    last: i32,
     access: &'static str,
 }
 
@@ -190,8 +190,8 @@ impl ArrayShape {
             .and_then(|offset| first.checked_add(offset))
             .ok_or_else(range_error)?;
         Ok(Self {
-            first: i16::try_from(*first).map_err(|_| range_error())?,
-            last: i16::try_from(last).map_err(|_| range_error())?,
+            first: i32::try_from(*first).map_err(|_| range_error())?,
+            last: i32::try_from(last).map_err(|_| range_error())?,
             access,
         })
     }

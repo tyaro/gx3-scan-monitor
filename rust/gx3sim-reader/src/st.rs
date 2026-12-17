@@ -271,6 +271,19 @@ impl Span<'_> {
             .split_once(':')
             .map_or((self.raw, None), |(base, suffix)| (base, Some(suffix)));
         let name = base.to_ascii_uppercase();
+        if let Some(register) = name.strip_prefix("LZ").filter(|_| suffix.is_none()) {
+            // A long index register is one 32-bit value, which no other device here is.
+            if !register.is_empty()
+                && register.bytes().all(|digit| digit.is_ascii_digit())
+                && matches!(code, "A32" | "A32s")
+                && saved == format!("d{{s=LZ:a={register}:vt=nn}}")
+            {
+                bindings
+                    .devices
+                    .insert((self.start, self.end(), saved.to_owned()));
+                return Ok(node("name", self.start, self.end(), self.raw, vec![]));
+            }
+        }
         let (device, index) = if let Some(device) = crate::device::parse(&name) {
             (device, None)
         } else {
@@ -278,7 +291,14 @@ impl Span<'_> {
                 if index.is_empty() || !index.bytes().all(|digit| digit.is_ascii_digit()) {
                     return None;
                 }
-                Some((crate::device::parse(base)?, Some(index.parse::<u32>().ok()?)))
+                let (base, register) = match base.strip_suffix('L') {
+                    Some(base) => (base, "LZs"),
+                    None => (base, "Zs"),
+                };
+                Some((
+                    crate::device::parse(base)?,
+                    Some((register, index.parse::<u32>().ok()?)),
+                ))
             });
             indexed.ok_or_else(|| format!("STの直接デバイスが未対応 {}", self.raw))?
         };
@@ -290,15 +310,15 @@ impl Span<'_> {
             (None, "A16" | "A16s" | "A16u") if !bit => "nn",
             (Some("E"), "Ar32") if matches!(area, "D" | "W") => "r",
             (Some("ED"), "Ar64") if index.is_none() && matches!(area, "D" | "W") => "lr",
-            (Some("D"), "A32s" | "A32") if matches!(area, "D" | "W") => "d",
+            (Some("D"), "A32s" | "A32") if matches!(area, "D" | "W" | "ZR") => "d",
             (Some("U"), "A16") if matches!(area, "D" | "W") => "u",
             (Some("UD"), "A32") if matches!(area, "D" | "W") => "ud",
             _ => return Err(format!("STデバイス {} とMIL型 {code} が不一致", self.raw)),
         };
         let canonical = device.name();
         let raw = format!("d{{s={area}:a={address}:vt={view}}}");
-        let expected = if let Some(index) = index {
-            format!("M{{b={raw}:m=d{{s=Zs:a={index}:vt=nn}}}}")
+        let expected = if let Some((register, index)) = index {
+            format!("M{{b={raw}:m=d{{s={register}:a={index}:vt=nn}}}}")
         } else {
             raw
         };

@@ -224,8 +224,9 @@ impl Memory {
                 base,
                 register,
                 word,
+                long,
             } => {
-                let resolved = self.indexed_arg(base, *register, *word, arg.code).ok()?;
+                let resolved = self.indexed_arg(base, (*register, *long), *word, arg.code).ok()?;
                 return self.held_devices(&resolved);
             }
             _ => return None,

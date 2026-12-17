@@ -8,8 +8,8 @@ use std::path::Path;
 
 pub fn valid_word_array_device_alias((first, count): (i64, i64), address: u32) -> bool {
     count > 0
-        && i16::try_from(first).is_ok()
-        && first.checked_add(count - 1).is_some_and(|last| i16::try_from(last).is_ok())
+        && i32::try_from(first).is_ok()
+        && first.checked_add(count - 1).is_some_and(|last| i32::try_from(last).is_ok())
         && u32::try_from(count - 1).is_ok_and(|offset| address.checked_add(offset).is_some())
 }
 
