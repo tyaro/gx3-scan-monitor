@@ -76,6 +76,7 @@ struct Config {
 }
 
 /// Watched devices of one run, and separately its manual inputs or SLMP write permissions.
+/// An SLMP range such as `ZR0-ZR10239` counts as one, however many words it covers.
 const POINT_LIMIT: usize = 4096;
 /// How far the devices of the sheet shown first may fill the watched devices by themselves.
 const SHEET_POINT_LIMIT: usize = 512;
@@ -1748,6 +1749,15 @@ mod tests {
         };
         assert_eq!(parse(4096).unwrap().manual.len(), 4096);
         assert!(parse(4097).err().unwrap().contains("上限"));
+
+        // Each SLMP range is one permission: 4096 ranges of two words are 8192 words.
+        let ranges = |count: usize| {
+            let args = (0..count).flat_map(|n| ["--slmp-write".to_owned(), format!("ZR{}-ZR{}", n * 2, n * 2 + 1)]);
+            let args = ["--slmp".to_owned(), "0".to_owned()].into_iter().chain(args);
+            Config::parse(PathBuf::from("trial.gx3"), args.map(OsString::from))
+        };
+        assert_eq!(ranges(4096).unwrap().slmp_writes.len(), 4096);
+        assert!(ranges(4097).err().unwrap().contains("上限"));
     }
 
     #[test]
