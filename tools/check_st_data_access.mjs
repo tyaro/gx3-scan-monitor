@@ -98,9 +98,11 @@ try {
     const shown = await read(names, 'word');
     names.forEach((name, i) => values[i] === null || assert.equal(shown[i], values[i], name));
   }
-  const bits = [10, 20, 21, 40, 41, 42, 43, 44, 45, 50, 60, 61, 62, 102, 103, 105, 120].map((n) => `M${n}`);
-  const on = (await read(bits, 'auto')).flatMap((value, i) => (value === true ? [bits[i]] : []));
-  assert.deepEqual(on, ['M10', 'M20', 'M21', 'M40', 'M42', 'M45', 'M50', 'M60', 'M61', 'M62', 'M102', 'M105', 'M120']);
+  // Every bit is compared by name, so a bit that cannot be read fails even where OFF is expected.
+  const bits = { M10: true, M20: true, M21: true, M40: true, M41: false, M42: true, M43: false, M44: false,
+    M45: true, M50: true, M60: true, M61: true, M62: true, M102: true, M103: false, M105: true, M120: true };
+  const shown = await read(Object.keys(bits), 'auto');
+  assert.deepEqual(Object.fromEntries(Object.keys(bits).map((name, i) => [name, shown[i]])), bits);
   // The same cells by label name.
   assert.deepEqual(await read(['ITEMS[1].ID', 'ITEMS[2].TOTAL', 'ITEMS[2].RATE'], 'auto'), [3, 70000, 2.5]);
   assert.equal(await request('/api/v1/shutdown', {}), null);
