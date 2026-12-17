@@ -1105,7 +1105,7 @@ mod tests {
             format!("mc{{op=cl{{op={op}:ct=a:as=[as{{vt=Abl}}:as{{vt=Abl}}:as{{vt=Abl}}]}}:as=[{left}:{right}:{}]}}", temp(to))
         };
         let marker = |name: &str| format!("mc{{op=m{{op={name}}}}}");
-        let bind = |steps: Vec<String>| {
+        let bind_source = |source: &str, steps: Vec<String>| {
             let mut entries: Vec<_> = (1..=4).map(|n| note("DEF_TEMP", declared, n)).collect();
             entries.extend([marker("StIf"), load("SM400")]);
             entries.extend(steps);
@@ -1118,6 +1118,7 @@ mod tests {
             entries.extend((1..=4).map(|n| note("FREE_TEMP", "", n)));
             worksheet("chain", source, &format!("V1:0:ms{{el=[{}]}}", entries.join(":")), "", None)
         };
+        let bind = |steps| bind_source(source, steps);
         let and = |left: &str, right: &str, to| join("BitAndOp", left, right, to);
         let (t1, t2, t3) = (temp(1), temp(2), temp(3));
 
@@ -1140,6 +1141,15 @@ mod tests {
         assert!(changed(3, join("BitOrOp", "M3", &t1, 3)).is_err());
         assert!(changed(3, and("M3", &t1, 2)).is_err());
         assert!(bind(vec![not("M2", 1), and(&t1, "M1", 2), and(&t2, "M3", 4)]).is_err());
+
+        // A name may be read twice where the source has it twice, but a result never.
+        let xor = |left: &str, right: &str, to| join("BitXorOp", left, right, to);
+        let twice = "IF M0 XOR M0 XOR M1 THEN D0 := D1; END_IF;";
+        bind_source(twice, vec![xor("M0", "M0", 1), xor(&t1, "M1", 4)]).unwrap();
+        bind_source(twice, vec![xor("M0", "M1", 1), xor(&t1, "M0", 4)]).unwrap();
+        assert!(bind_source(twice, vec![xor("M1", "M1", 1), xor(&t1, "M0", 4)]).is_err());
+        assert!(bind_source(twice, vec![xor("M0", "M0", 1), xor(&t1, "M0", 4)]).is_err());
+        assert!(bind_source(twice, vec![xor("M0", "M0", 1), xor(&t1, &t1, 4)]).is_err());
     }
 
     #[test]

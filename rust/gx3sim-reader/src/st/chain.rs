@@ -78,10 +78,7 @@ impl Arithmetic {
                     if operation == expected
                         && operands.len() == 3
                         && operand_types.len() == 3
-                        && operands[0] != operands[1]
-                        && (0..2).all(|i| {
-                            self.find(&operands[i], &operand_types[i], sources, &terms, &partial, bindings).is_some()
-                        })
+                        && self.both(operands, &operand_types[0], sources, &terms, &partial, bindings)
                     {
                         let Some(MilEntry::Instruction { position, kind, logic_type, condition, operands, operand_types, .. }) =
                             entries.next()
@@ -122,7 +119,7 @@ impl Arithmetic {
             let ty = &operand_types[0];
             for operand in &operands[..2] {
                 let found = self
-                    .find(operand, ty, sources, &terms, &partial, bindings)
+                    .find(operand, ty, sources, &terms, &partial, bindings, None)
                     .ok_or_else(|| format!("ST位置{start}の一時変数が生成元と不一致"))?;
                 let Found::Term(i) = found else {
                     partial.retain(|(name, _)| name != operand);
@@ -173,7 +170,27 @@ impl Arithmetic {
         Err("expected ST operator".into())
     }
 
-    /// The unused result or term that the saved operand reads.
+    /// Whether the two operands read two different values. The same name is two values only where the
+    /// source has it twice, as in `a XOR a XOR b`.
+    fn both(
+        &self,
+        operands: &[String],
+        ty: &str,
+        sources: &[&Expr<'_>],
+        terms: &[Term],
+        partial: &[(String, usize)],
+        bindings: &mut Bindings<'_>,
+    ) -> bool {
+        let left = match self.find(&operands[0], ty, sources, terms, partial, bindings, None) {
+            Some(Found::Term(i)) => Some(i),
+            Some(Found::Partial) if operands[0] != operands[1] => None,
+            _ => return false,
+        };
+        self.find(&operands[1], ty, sources, terms, partial, bindings, left).is_some()
+    }
+
+    /// The unused result or term that the saved operand reads, other than the term `except`.
+    #[allow(clippy::too_many_arguments)]
     fn find(
         &self,
         operand: &str,
@@ -182,12 +199,14 @@ impl Arithmetic {
         terms: &[Term],
         partial: &[(String, usize)],
         bindings: &mut Bindings<'_>,
+        except: Option<usize>,
     ) -> Option<Found> {
         if partial.iter().any(|(name, position)| name == operand && self.written_at(name, *position)) {
             return Some(Found::Partial);
         }
         let folded = bindings.folded.len();
-        let found = terms.iter().zip(sources).position(|(term, source)| match term {
+        let found = terms.iter().zip(sources).enumerate().position(|(i, (term, source))| match term {
+            _ if except == Some(i) => false,
             Term::Value(value) => {
                 value.operand == operand
                     && (value.code == ty || value.code == "A16" && ty == "A16u")
