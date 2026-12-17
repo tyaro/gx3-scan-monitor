@@ -45,7 +45,7 @@ export async function withMonitor(executable, sample, args, check, limits = {}) 
     { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
   let failure;
   const exited = new Promise((done) => {
-    child.once('exit', done);
+    child.once('exit', (code, signal) => done(signal ?? code));
     child.once('error', (error) => { failure = error; done(); });
   });
   try {
@@ -89,8 +89,10 @@ export async function withMonitor(executable, sample, args, check, limits = {}) 
     };
     await check({ command, read });
     assert.equal(await request('/api/v1/shutdown', {}), null);
-    await within(shutdown, 'gx3sim shutdown timed out', () => exited);
+    const ending = await within(shutdown, 'gx3sim shutdown timed out', () => exited);
+    if (ending !== 0) throw new Error(`gx3sim ended with ${ending}`);
   } catch (error) {
+    if (child.exitCode !== null || child.signalCode !== null) throw error;
     try {
       await stop(child, exited, kill);
     } catch (left) {

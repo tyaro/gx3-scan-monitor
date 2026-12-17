@@ -18,8 +18,11 @@ function play(mode, pidFile) {
   if (mode === 'silent') return;
   const server = createServer((request, response) => {
     if (request.url === '/api/v1/shutdown') {
+      response.once('close', () => {
+        if (mode === 'good') process.exit();
+        if (mode === 'crash') process.exit(1);
+      });
       response.writeHead(204).end();
-      if (mode === 'good') process.exit();
       return;
     }
     const state = mode === 'loading' ? 'loading' : 'paused';
@@ -54,6 +57,7 @@ if (process.argv[2] === '--monitor') {
   };
   try {
     assert.equal(await attempt('good'), undefined);
+    assert.equal(await attempt('crash'), 'gx3sim ended with 1');
     assert.equal(await attempt('silent'), 'gx3sim startup timed out');
     assert.equal(await attempt('loading'), 'gx3sim startup timed out');
     assert.equal(await attempt('stubborn'), 'gx3sim shutdown timed out');
