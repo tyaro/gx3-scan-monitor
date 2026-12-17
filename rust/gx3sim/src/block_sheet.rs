@@ -172,6 +172,15 @@ fn covered(signal: &Signal, count: u32) -> Vec<Signal> {
     }
 }
 
+/// The signal with the last one that an operand covers: `D10〜D11`.
+fn ranged(signal: &Signal, count: u32) -> String {
+    let first = Book::spelled(signal);
+    match covered(signal, count).pop().filter(|last| last != signal) {
+        Some(last) => format!("{first}〜{}", Book::spelled(&last)),
+        None => first,
+    }
+}
+
 /// Uses of every device that an operand covers.
 fn cross(pages: &[Page]) -> BTreeMap<Signal, Uses> {
     let mut uses = BTreeMap::<Signal, Uses>::new();
@@ -500,12 +509,10 @@ impl Book<'_> {
             );
             for (signal, count) in signals {
                 let label = labels.get(signal);
-                let last = covered(signal, *count).pop().filter(|last| last != signal);
                 let _ = writeln!(
                     out,
-                    "| {}{}{} | {} | {} |",
-                    Self::spelled(signal),
-                    last.map_or(String::new(), |last| format!("〜{}", Self::spelled(&last))),
+                    "| {}{} | {} | {} |",
+                    ranged(signal, *count),
                     label.map_or(String::new(), |label| format!("（{label}）")),
                     self.comment(signal),
                     self.others(page, signal, *count, other)

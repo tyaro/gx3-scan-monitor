@@ -149,6 +149,8 @@ struct Flow {
     calls: Vec<String>,
     /// Table of the function whose enable input was set last.
     enabled: Option<String>,
+    /// Operands of this instruction that cover more devices than they name.
+    wide: BTreeMap<usize, String>,
     /// What no line shows yet.
     unseen: Vec<Touch>,
     numbered: usize,
@@ -223,17 +225,40 @@ impl<'a> Reader<'a> {
             || label(operand).is_some_and(|(table, _)| table != own && self.frames.contains(table))
     }
 
-    fn value(&self, flow: &Flow, operand: &str) -> String {
-        match flow.held.get(operand) {
-            Some(held) => held.text.clone(),
-            None => operand_text(operand, self.names),
+    /// The text of the `nth` operand of the instruction being read.
+    fn value(&self, flow: &Flow, nth: usize, operand: &str) -> String {
+        match (flow.held.get(operand), flow.wide.get(&nth)) {
+            (Some(held), _) => held.text.clone(),
+            (None, Some(range)) => range.clone(),
+            (None, None) => operand_text(operand, self.names),
         }
+    }
+
+    fn values(&self, flow: &Flow, item: &Item) -> Vec<String> {
+        let operands = item.operands.iter().enumerate();
+        operands
+            .map(|(nth, operand)| self.value(flow, nth, operand))
+            .collect()
+    }
+
+    /// `D0` of a 32-bit instruction as `D0〜D1`: a formula has no mnemonic
+    /// that tells the width. Labels and digit-specified bits tell it already.
+    fn range(&self, operand: &str, signal: &Signal, count: u32) -> Option<String> {
+        if count < 2 {
+            return None;
+        }
+        let text = operand_text(operand, self.names);
+        if text == super::Book::spelled(signal) {
+            return Some(super::ranged(signal, count));
+        }
+        (is_indirect(operand) && !operand.contains("_lid/"))
+            .then(|| format!("{text}（{count} 点）"))
     }
 
     fn contact(&self, flow: &mut Flow, item: &Item, used: Vec<Touch>) {
         let cond = match item.operation {
             "A" | "B" if item.operands.len() == 1 => {
-                let name = self.value(flow, item.operands[0]);
+                let name = self.value(flow, 0, item.operands[0]);
                 if name == "SM400" && item.operation == "A" && item.condition == "a" {
                     Cond::default()
                 } else {
@@ -257,7 +282,7 @@ impl<'a> Reader<'a> {
                     "LE" => "<=",
                     _ => "",
                 };
-                let values: Vec<_> = item.operands.iter().map(|o| self.value(flow, o)).collect();
+                let values = self.values(flow, item);
                 let text = if sign.is_empty() || values.len() != 2 {
                     format!("{operation}({})", values.join(", "))
                 } else {
@@ -325,7 +350,7 @@ impl<'a> Reader<'a> {
     }
 
     fn statement(&self, flow: &Flow, item: &Item) -> String {
-        let v: Vec<_> = item.operands.iter().map(|o| self.value(flow, o)).collect();
+        let v = self.values(flow, item);
         let sign = match item.operation {
             "AddOpe" => "+",
             "SubOpe" => "-",
@@ -391,7 +416,7 @@ impl<'a> Reader<'a> {
                 return;
             }
             ("MOV" | "CML", [from, to]) if self.carried(to, own) => {
-                let mut text = self.value(flow, from);
+                let mut text = self.value(flow, 0, from);
                 if item.operation == "CML" {
                     text = format!("NOT {text}");
                 }
@@ -410,7 +435,7 @@ impl<'a> Reader<'a> {
             }
             ("MOV", [from, to]) => {
                 // `SET()` and the copy of its result are one instruction.
-                let held = self.value(flow, from);
+                let held = self.value(flow, 0, from);
                 if let Some(line) = flow.lines.last_mut() {
                     for name in ["SET", "RST", "OUT", "FF"] {
                         let result = format!("t{}", flow.numbered);
@@ -434,7 +459,7 @@ impl<'a> Reader<'a> {
                         .is_some_and(|call| *call > flow.at)
                     {
                         let name = operand_text(parameter, self.names);
-                        let text = self.value(flow, from);
+                        let text = self.value(flow, 0, from);
                         merge(&mut used, &guard.unwrap_or_default().touches);
                         let value = Held {
                             text,
@@ -578,6 +603,7 @@ impl<'a> Reader<'a> {
             };
             let roles = access(item.operation, item.operands.len());
             let mut used = Vec::new();
+            flow.wide.clear();
             for (nth, (operand, role)) in item.operands.iter().zip(roles).enumerate() {
                 let (code, items) = size(&step, nth);
                 if role != Access::Write {
@@ -589,6 +615,9 @@ impl<'a> Reader<'a> {
                     continue;
                 }
                 if let Some((signal, count)) = self.signal(operand, code, items) {
+                    if let Some(range) = self.range(operand, &signal, count) {
+                        flow.wide.insert(nth, range);
+                    }
                     if signal != Signal::Device("SM".into(), 400, None) {
                         let access = if is_indirect(operand) {
                             Access::Either
@@ -691,7 +720,10 @@ mod tests {
                     logic: if contact { "l" } else { "" },
                     condition: "a",
                     operands: rest.split(' ').collect(),
-                    types: vec![if contact { "Abl" } else { "A16" }],
+                    types: rest
+                        .split(' ')
+                        .map(|name| if name.starts_with('D') { "A16" } else { "Abl" })
+                        .collect(),
                 }
             })
             .collect();

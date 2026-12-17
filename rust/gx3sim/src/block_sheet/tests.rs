@@ -121,9 +121,21 @@ fn sheets_look_up_every_device_of_a_wide_operand() {
         "| D0〜D1 | （コメントなし） | MAIN／C 1 行 `D1 := D30  ⟵ X2`<br>D0は書く回路なし |";
     assert!(found[0].contains(writer), "{}", found[0]);
     assert!(
-        found[1].contains("| D11 | （コメントなし） | MAIN／A 1 行 `D10 := D0  ⟵ X0` |"),
+        found[1].contains("| D11 | （コメントなし） | MAIN／A 1 行 `D10〜D11 := D0〜D1  ⟵ X0` |"),
         "{}",
         found[1]
+    );
+}
+
+#[test]
+fn sheets_formulas_show_the_width() {
+    assert_eq!(
+        lines("LD X0, MOV D0 D10, DMOV D0 D10, BMOV D0 D10 K3"),
+        [
+            "D10 := D0  ⟵ X0",
+            "D10〜D11 := D0〜D1  ⟵ X0",
+            "BMOV D0〜D2, D10〜D12, #3  ⟵ X0"
+        ]
     );
 }
 
