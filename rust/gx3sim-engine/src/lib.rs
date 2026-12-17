@@ -185,6 +185,8 @@ impl Engine {
                 if let Some(labels) = &state.labels {
                     memory.initial_labels = initial::PreparedLabels::new(labels);
                 }
+                memory.initial_labels =
+                    std::mem::take(&mut memory.initial_labels).with_constants(&doc.label_constants);
                 memory.load_timer_presets(state)?;
             }
             _ => {

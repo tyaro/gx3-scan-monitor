@@ -252,7 +252,7 @@ mod sample_tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/label-device-alias.gx3");
         let archive = Archive::open(&path).unwrap();
         let labels = InputLabels::from_archive(&archive).unwrap();
-        let (_, aliases) = crate::settings::labels(&archive).unwrap();
+        let aliases = crate::settings::labels(&archive).unwrap().aliases;
         for (name, address) in [("ALIASR", 210), ("ALIASW", 200)] {
             let (operand, code) = labels.resolve(name).unwrap();
             assert_eq!(code, "A16s", "{name}");

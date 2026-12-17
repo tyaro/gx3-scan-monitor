@@ -127,8 +127,107 @@ fn label_key(columns: &[Value]) -> Result<String> {
 
 type Shapes = BTreeMap<String, (Option<i64>, Vec<(i64, i64)>)>;
 type DeviceAliases = BTreeMap<String, (String, u32)>;
+/// A label and what the trial cannot honour about it. It stops the conversion
+/// only when a circuit uses the label.
+pub(crate) type Unsupported = (String, String);
 
-fn device_aliases(db: &Database, declarations: &Shapes) -> Result<DeviceAliases> {
+pub(crate) struct Labels {
+    pub shapes: Json,
+    pub aliases: DeviceAliases,
+    pub constants: Vec<((String, i64), String)>,
+    pub unsupported: Vec<Unsupported>,
+}
+
+/// The decimal (or TRUE/FALSE) text the engine reads as an initial value.
+fn constant_value(kind: Option<i64>, text: &str) -> Option<String> {
+    let text = text.trim().replace('_', "").to_ascii_uppercase();
+    if kind == Some(1) {
+        return match text.strip_prefix("BOOL#").unwrap_or(&text) {
+            "TRUE" | "1" => Some("TRUE".into()),
+            "FALSE" | "0" => Some("FALSE".into()),
+            _ => None,
+        };
+    }
+    if matches!(kind, Some(6 | 7)) {
+        let digits = ["LREAL#", "REAL#", "E"].iter().find_map(|prefix| text.strip_prefix(prefix)).unwrap_or(&text);
+        return digits.parse::<f64>().ok().filter(|value| value.is_finite()).map(|_| digits.to_owned());
+    }
+    let limits = match kind {
+        Some(2 | 4) => i64::from(i16::MIN)..=i64::from(u16::MAX),
+        Some(3 | 5) => i64::from(i32::MIN)..=i64::from(u32::MAX),
+        _ => return None,
+    };
+    let digits = ["DWORD#", "UDINT#", "DINT#", "WORD#", "UINT#", "INT#", "K"]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+        .unwrap_or(&text);
+    let radix = [("16#", 16), ("H", 16), ("8#", 8), ("2#", 2)]
+        .into_iter()
+        .find_map(|(prefix, radix)| digits.strip_prefix(prefix).map(|digits| (digits, radix)));
+    let value = match radix {
+        Some((digits, _)) if digits.starts_with(['+', '-']) => return None,
+        Some((digits, radix)) => i64::from_str_radix(digits, radix),
+        None => digits.parse(),
+    };
+    value.ok().filter(|value| limits.contains(value)).map(|value| value.to_string())
+}
+
+fn label_constants(
+    db: &Database,
+    declarations: &Shapes,
+    unsupported: &mut Vec<Unsupported>,
+) -> Result<Vec<((String, i64), String)>> {
+    let mut constants = Vec::new();
+    for row in db.query(
+        "SELECT class.LabelID,class.RowID,value.ColumnStrValue
+         FROM ColumnDataTbl class LEFT JOIN ColumnDataTbl value
+           ON value.LabelID=class.LabelID AND value.RowID=class.RowID AND value.ColumnID=5
+         WHERE class.ColumnID=1 AND class.RowID>0
+           AND class.ColumnStrValue IN ('VAR_GLOBAL_CONSTANT','VAR_CONSTANT')
+         ORDER BY class.LabelID,class.RowID",
+    )? {
+        let key = label_key(&row)?;
+        let text = row[2].text().unwrap_or_default();
+        let Some((kind, dims)) = declarations.get(&key) else {
+            continue;
+        };
+        match constant_value(*kind, text).filter(|_| dims.is_empty()) {
+            Some(value) => constants.push((
+                (id_part(&row[0])?, row[1].integer().ok_or("定数ラベルの行IDが不正")?),
+                value,
+            )),
+            None => unsupported.push((key, format!("定数ラベルの値 {text}"))),
+        }
+    }
+    Ok(constants)
+}
+
+/// Refuse a circuit that uses a label whose value or storage would differ.
+pub(crate) fn check_used(unsupported: &[Unsupported], names: impl Fn(&str) -> String, circuits: &[&Json]) -> Result<()> {
+    fn uses(value: &Json, id: &str) -> bool {
+        match value {
+            Json::String(text) => text.match_indices(id).any(|(at, _)| {
+                !text[at + id.len()..].starts_with(|next: char| next.is_ascii_digit())
+            }),
+            Json::Array(items) => items.iter().any(|item| uses(item, id)),
+            // Object keys name every declaration; only operands are uses.
+            Json::Object(fields) => fields.values().any(|field| uses(field, id)),
+            _ => false,
+        }
+    }
+    for (id, reason) in unsupported {
+        if circuits.iter().any(|circuit| uses(circuit, id)) {
+            return Err(format!("ラベル {} を使う回路があるが、{reason} に未対応", names(id)));
+        }
+    }
+    Ok(())
+}
+
+fn device_aliases(
+    db: &Database,
+    declarations: &Shapes,
+    unsupported: &mut Vec<Unsupported>,
+) -> Result<DeviceAliases> {
     let columns = db.query("PRAGMA table_info(DeviceAssignTbl)")?;
     if ![
         "LabelID",
@@ -159,20 +258,22 @@ fn device_aliases(db: &Database, declarations: &Shapes) -> Result<DeviceAliases>
         let Some((kind, dims)) = declarations.get(&key) else {
             continue;
         };
-        let device = row[2].text().map(str::to_ascii_uppercase);
-        let device = device.as_deref().and_then(crate::device::parse);
-        let assignment = device
+        let written = row[2].text().unwrap_or_default().to_ascii_uppercase();
+        let assignment = crate::device::parse(&written)
             .filter(|device| {
                 row[3].integer() == Some(0)
                     && match dims.as_slice() {
                         [] => gx3sim_ir::valid_scalar_device_alias(device.area, *kind, device.address),
-                        [bounds] => matches!((device.area, kind), ("D", Some(2 | 4)))
-                            && row[4].integer() == Some(1)
-                            && gx3sim_ir::valid_word_array_device_alias(*bounds, device.address),
+                        [bounds] => row[4].integer() == Some(1)
+                            && gx3sim_ir::valid_array_device_alias(device.area, *kind, *bounds, device.address),
                         _ => false,
                     }
             })
             .map(|device| (device.area.to_owned(), device.address));
+        // The trial would otherwise keep such an array apart from its devices.
+        if assignment.is_none() && !dims.is_empty() && row[4].integer() == Some(1) && !written.is_empty() {
+            unsupported.push((key.clone(), format!("配列ラベルのデバイス割付 {written}")));
+        }
         candidates
             .entry(key)
             .and_modify(|previous| {
@@ -230,12 +331,14 @@ fn real_member_aliases(db: &Database, declarations: &Shapes) -> Result<DeviceAli
     Ok(candidates.into_iter().filter_map(|(key, value)| value.map(|device| (key, device))).collect())
 }
 
-pub(crate) fn labels(archive: &Archive) -> Result<(Json, DeviceAliases)> {
+pub(crate) fn labels(archive: &Archive) -> Result<Labels> {
     let mut declarations = Shapes::new();
     let mut fb_tables = BTreeSet::new();
     let mut member_locations = Vec::new();
     let mut member_at = Vec::new();
     let mut aliases = DeviceAliases::new();
+    let mut constants = Vec::new();
+    let mut unsupported = Vec::new();
     if archive.names().any(|name| name == "LabelData.db") {
         let db = Database::member(archive, "LabelData.db")?;
         let tables = db.query("SELECT lower(name) FROM sqlite_master WHERE type='table'")?;
@@ -269,8 +372,9 @@ pub(crate) fn labels(archive: &Archive) -> Result<(Json, DeviceAliases)> {
                 }
             }
         }
+        constants = label_constants(&db, &declarations, &mut unsupported)?;
         if has("labeltbl") && has("deviceassigntbl") {
-            aliases = device_aliases(&db, &declarations)?;
+            aliases = device_aliases(&db, &declarations, &mut unsupported)?;
             if has("instancelayertbl") {
                 let columns = db.query("PRAGMA table_info(DeviceAssignTbl)")?;
                 if ["InstanceID", "RelatedLabelID", "RelatedRowID", "UseBit", "MELSECDevice"]
@@ -339,11 +443,13 @@ pub(crate) fn labels(archive: &Archive) -> Result<(Json, DeviceAliases)> {
             }
         }
     }
-    Ok((
-        json!({ "declarations": declarations, "fb_tables": fb_tables,
+    Ok(Labels {
+        shapes: json!({ "declarations": declarations, "fb_tables": fb_tables,
         "member_locations": member_locations, "member_at": member_at }),
         aliases,
-    ))
+        constants,
+        unsupported,
+    })
 }
 
 pub(crate) fn fbd_aggregates(archive: &Archive) -> Result<Json> {

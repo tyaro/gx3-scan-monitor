@@ -730,17 +730,39 @@ fn assigned_device<'a>(aliases: &'a BTreeMap<String, Device>, id: &str) -> Optio
     })
 }
 
-fn assigned_word_element(
+/// Bounds and element storage of an array that can be assigned to devices.
+/// Words and bits have no separate storage: the device cell is the element.
+type AliasArray = (WordArray, Option<Code>);
+
+fn alias_array(shape: &gx3sim_ir::LabelShape) -> Option<AliasArray> {
+    let storage = match shape.0 {
+        Some(1 | 2 | 4) => None,
+        Some(3) => Some(Code::Double),
+        Some(5) => Some(Code::Signed32),
+        Some(6) => Some(Code::Real32),
+        Some(7) => Some(Code::Real64),
+        _ => return None,
+    };
+    Some((WordArray::from_dimensions(&shape.1)?, storage))
+}
+
+fn assigned_element(
     aliases: &BTreeMap<String, Device>,
     key: &str,
-    shape: impl FnOnce(&str) -> Option<WordArray>,
-) -> Option<Device> {
+    shape: impl FnOnce(&str) -> Option<AliasArray>,
+) -> Option<(Device, Option<Code>)> {
     let (base, index) = array_element(key)?;
     let (area, start) = aliases.get(base)?;
-    let array = shape(base)?;
+    let (array, storage) = shape(base)?;
     let offset = u32::try_from(i32::from(index) - i32::from(array.first)).ok()?;
-    if area != "D" || offset >= array.length { return None; }
-    Some((area.clone(), start.checked_add(offset)?))
+    if offset >= array.length { return None; }
+    let width = match storage {
+        None => 1,
+        Some(Code::Real64) => 4,
+        Some(_) => 2,
+    };
+    let device = (area.clone(), start.checked_add(offset.checked_mul(width)?)?);
+    Some((device, storage))
 }
 
 #[cfg(test)]
@@ -756,6 +778,35 @@ fn manually_assigned_word_array_and_direct_device_share_storage() {
     assert_eq!(memory.read(&device).unwrap(), Scalar::Int(-12));
     memory.write(&device, Scalar::Int(34)).unwrap();
     assert_eq!(memory.read(&element).unwrap(), Scalar::Int(34));
+}
+
+#[cfg(test)]
+#[test]
+fn assigned_arrays_of_every_plain_type_share_the_device_cells() {
+    let cases = [
+        (1, "M", 100, 0, "Abl", 2, "M102", Scalar::Bool(true)),
+        (2, "W", 0x200, 1, "A16u", 3, "W202", Scalar::Int(65000)),
+        (4, "ZR", 40, -1, "A16s", 1, "ZR42", Scalar::Int(-7)),
+        (5, "D", 1200, 0, "A32s", 2, "D1204", Scalar::Int(-70_001)),
+        (6, "D", 1300, 1, "Ar32", 2, "D1302", Scalar::Float(Real32::new(2.5).unwrap())),
+    ];
+    for (kind, area, start, first, code, index, device, value) in cases {
+        let base = "_lid/10/3";
+        let mut memory = Memory::default();
+        memory.label_device_aliases.insert(base.into(), (area.into(), start));
+        memory.alias_arrays.insert(base.into(), alias_array(&(Some(kind), vec![(first, 4)])).unwrap());
+        let element = Arg::parse(&element_key(base, index), code, true).unwrap();
+        let device = Arg::parse(device, code, true).unwrap();
+        memory.write(&element, value.clone()).unwrap();
+        assert_eq!(memory.read(&device).unwrap(), value, "{area}");
+        let cleared = match value {
+            Scalar::Bool(_) => Scalar::Bool(false),
+            Scalar::Int(_) => Scalar::Int(0),
+            _ => Scalar::Float(Real32::new(0.0).unwrap()),
+        };
+        memory.write(&device, cleared.clone()).unwrap();
+        assert_eq!(memory.read(&element).unwrap(), cleared, "{area}");
+    }
 }
 
 impl Arg {
@@ -810,10 +861,10 @@ impl Arg {
                     .strip_prefix("l{id=")
                     .and_then(|v| v.strip_suffix('}'))
                     .unwrap_or(key);
-                if let Some(device) = assigned_word_element(&doc.label_device_aliases, id, |base| {
-                    WordArray::declared(base, &doc.labels)
+                if let Some((device, storage)) = assigned_element(&doc.label_device_aliases, id, |base| {
+                    alias_array(doc.labels.declarations.get(base)?)
                 }) {
-                    key.binding = Some(Arc::new(LabelBinding::Alias { device, storage: None }));
+                    key.binding = Some(Arc::new(LabelBinding::Alias { device, storage }));
                     return;
                 }
                 if let Some(device) = assigned_device(&doc.label_device_aliases, id) {
@@ -1730,6 +1781,9 @@ pub(crate) struct Memory {
     declared_word_arrays: BTreeMap<String, WordArray>,
     #[serde(skip)]
     declared_real_arrays: BTreeMap<String, WordArray>,
+    /// Arrays of bits and of multi-word values, for device assignments.
+    #[serde(skip)]
+    alias_arrays: BTreeMap<String, AliasArray>,
     #[serde(skip)]
     allocated_word_arrays: BTreeMap<String, WordArray>,
     #[serde(skip)]
@@ -1817,6 +1871,7 @@ impl Memory {
         self.label_device_aliases = initial.label_device_aliases;
         self.declared_word_arrays = initial.declared_word_arrays;
         self.declared_real_arrays = initial.declared_real_arrays;
+        self.alias_arrays = initial.alias_arrays;
         self.allocated_word_arrays = initial.allocated_word_arrays;
         self.scalar_storage = initial.scalar_storage;
         self.long_real_scalars = initial.long_real_scalars;
@@ -1856,6 +1911,9 @@ impl Memory {
                 self.declared_word_arrays.insert(leaf.clone(), array);
             } else if let Some(array) = WordArray::real_from_shape(shape) {
                 self.declared_real_arrays.insert(leaf.clone(), array);
+            }
+            if let Some(array) = alias_array(shape) {
+                self.alias_arrays.insert(leaf.clone(), array);
             }
         }
         for (instance, member, register, first) in &labels.member_locations {
@@ -2250,10 +2308,11 @@ impl Memory {
             .strip_prefix("l{id=")
             .and_then(|key| key.strip_suffix('}'))
             .unwrap_or(raw);
-        if let Some(device) = assigned_word_element(&self.label_device_aliases, key, |base| {
-            self.declared_word_arrays.get(base).copied()
+        if let Some((device, storage)) = assigned_element(&self.label_device_aliases, key, |base| {
+            let words = self.declared_word_arrays.get(base).map(|array| (*array, None));
+            words.or_else(|| self.alias_arrays.get(base).copied())
         }) {
-            return Ok(Some(Arg { place: alias_place(key, &device, arg.code, None)?, code: arg.code }));
+            return Ok(Some(Arg { place: alias_place(key, &device, arg.code, storage)?, code: arg.code }));
         }
         let Some(device) = assigned_device(&self.label_device_aliases, key) else {
             return Ok(None);
