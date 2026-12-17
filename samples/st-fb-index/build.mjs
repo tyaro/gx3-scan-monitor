@@ -4,7 +4,7 @@ import { writeProject } from '../st-import-xml.mjs';
 
 const struct = { name: 'StoreData', members: [['ID', 'WORD'], ['COUNT', 'INT'], ['SLOT', 'ARRAY[0..3] OF INT']] };
 const globals = [
-  { name: 'G_AREA', vars: [['SourceList', 'ARRAY[0..19] OF INT', '', 'D100'], ['TargetList', 'ARRAY[0..19] OF INT', '', 'D200'], ['PlainList', 'ARRAY[0..19] OF INT']] },
+  { name: 'G_AREA', vars: [['SourceList', 'ARRAY[0..19] OF INT', '', 'D100'], ['TargetList', 'ARRAY[0..19] OF INT', '', 'D200'], ['PlainList', 'ARRAY[0..19] OF INT'], ['EarlyList', 'ARRAY[0..9] OF INT', '', 'D400'], ['LateList', 'ARRAY[0..9] OF INT', '', 'D410']] },
   { name: 'G_STORE', vars: [['STORE', 'ARRAY[0..5] OF StoreData']] },
   { name: 'G_WORK', vars: [['Base', 'INT'], ['Depart', 'INT'], ['Num', 'INT'], ['Now', 'BOOL'], ['Later', 'BOOL']] },
 ];
@@ -32,6 +32,11 @@ END_FOR;` },
   // 引数の添字（本文は写すだけ）
   { name: 'FB_PORT', inputs: [['InA', 'INT'], ['InB', 'WORD']], outputs: [['OutA', 'INT'], ['OutB', 'WORD']], text: `OutA := InA;
 OutB := InB;` },
+  // 引数の添字や計算に使う値を、ほかの引数と本文が変える
+  { name: 'FB_ORDER', inputs: [['Pos', 'INT'], ['InA', 'INT'], ['InB', 'INT']], outputs: [['OutA', 'INT'], ['OutB', 'INT'], ['OutC', 'INT']], text: `Base := 7;
+OutA := InA;
+OutB := InA + 1;
+OutC := InB;` },
 ];
 const programs = {
   ST_SETUP: `FOR Num := 0 TO 19 BY 1 DO
@@ -72,5 +77,11 @@ D341 := STORE[5].ID;` },
   ST_BOTH: { locals: [['Port1', 'FB_PORT']], text: `Port1(InA := SourceList[Base + 1] + PlainList[Depart + 9], InB := STORE[Depart * 2].ID, OutA => TargetList[Base * 2 + 1], OutB => STORE[Base - 4].ID);
 D350 := INT_TO_WORD(TargetList[9]);
 D351 := STORE[0].ID;` },
+  // 計算した添字と入力の計算は呼ぶ前の値、ただの変数の添字は呼んだ後の値
+  ST_ORDER: { locals: [['Order1', 'FB_ORDER'], ['Got', 'INT']], text: `Order1(Pos := 8, InA := 0, InB := 0);
+Base := 4;
+Order1(Pos := 5, InA := SourceList[Order1.Pos + 1], InB := Order1.Pos * 10, OutA => EarlyList[Base + 1], OutB => LateList[Base], OutC => Got);
+D420 := INT_TO_WORD(Got);
+D421 := INT_TO_WORD(Base);` },
 };
 writeProject({ name: 'StFbIndex', resource: 'ST_FB', struct, globals, functionBlocks, programs });

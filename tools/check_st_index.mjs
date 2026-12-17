@@ -21,6 +21,8 @@ const samples = {
     [340, [5, 88]],
     [350, [207, 54]],
     [360, [1, 1, 2]],
+    // ST_ORDER: calculated indexes and inputs use the values before the call, a plain index the one after it.
+    [400, [0, 0, 0, 0, 0, 109, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 110, 0, 0, 80, 7]],
   ],
 };
 
