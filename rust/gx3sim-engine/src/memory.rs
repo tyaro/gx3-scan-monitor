@@ -327,6 +327,13 @@ fn constant_array_index(index: &str) -> Option<i16> {
     Some(value)
 }
 
+/// The outermost label of a cell name such as `I{b=A{a=l{id=_lid/1/7}:i=[...]}:m=pl{...}}`.
+fn root_label(name: &str) -> Option<(&str, i64)> {
+    let (table, row) = name.split_once("_lid/")?.1.split_once('/')?;
+    let digits = row.len() - row.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    Some((table, row[..digits].parse().ok()?))
+}
+
 pub(crate) fn element_key(base: &str, index: i16) -> String {
     format!("A{{a=l{{id={base}}}:i=[c{{s=K_1:v={index}:t={index}:si=s}}]}}")
 }
@@ -2727,6 +2734,20 @@ impl Memory {
             }
         }
         self.has_stored_address |= previous.has_stored_address;
+    }
+
+    /// Carry forward every cell of these labels, their elements and members included.
+    pub(crate) fn retain_labels(&mut self, previous: &Self, labels: &[gx3sim_ir::LabelKey]) {
+        if labels.is_empty() {
+            return;
+        }
+        let retained: BTreeSet<(&str, i64)> =
+            labels.iter().map(|(table, row)| (table.as_str(), *row)).collect();
+        for (name, cell) in previous.labels.ordered() {
+            if root_label(name).is_some_and(|root| retained.contains(&root)) {
+                self.labels.insert(&name.as_str().into(), cell.clone());
+            }
+        }
     }
 
     pub fn load_timer_presets(&mut self, state: &gx3sim_ir::InitialState) -> Result<()> {

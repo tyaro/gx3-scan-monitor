@@ -333,6 +333,7 @@ fn convert_schedule(
         shapes: labels,
         aliases: label_device_aliases,
         constants: label_constants,
+        retained: retained_labels,
         unsupported: unsupported_labels,
     } = settings::labels(archive)?;
     let mut st_sheets = Vec::new();
@@ -504,6 +505,9 @@ fn convert_schedule(
     }
     if !label_constants.is_empty() {
         doc["label_constants"] = json!(label_constants);
+    }
+    if !retained_labels.is_empty() {
+        doc["retained_labels"] = json!(retained_labels);
     }
     if v2 {
         doc["initial_state"] = match options.initial.as_str() {
