@@ -13,6 +13,27 @@ pub fn valid_word_array_device_alias((first, count): (i64, i64), address: u32) -
         && u32::try_from(count - 1).is_ok_and(|offset| address.checked_add(offset).is_some())
 }
 
+/// A one-dimensional global array directly assigned to a plain device occupies
+/// consecutive devices: one bit or word per element, or two or four words for
+/// the wider types. The kinds and areas match `valid_scalar_device_alias`.
+pub fn valid_array_device_alias(area: &str, kind: Option<i64>, (first, count): (i64, i64), address: u32) -> bool {
+    valid_word_array_device_alias((first, count), address)
+        && u32::try_from(count - 1)
+            .ok()
+            .and_then(|last| last.checked_mul(alias_stride(kind)))
+            .and_then(|offset| address.checked_add(offset))
+            .is_some_and(|last| valid_scalar_device_alias(area, kind, last))
+}
+
+/// Devices one element of an assigned label takes, by declared kind.
+pub fn alias_stride(kind: Option<i64>) -> u32 {
+    match kind {
+        Some(3 | 5 | 6) => 2,
+        Some(7) => 4,
+        _ => 1,
+    }
+}
+
 /// A scalar global label directly assigned to a plain device is that device.
 /// Kind codes: 1 BOOL, 2 WORD, 3 DWORD, 4 INT, 5 DINT, 6 REAL, 7 LREAL.
 /// Bits go to ordinary bit areas and words to ordinary word areas; system
@@ -27,6 +48,16 @@ pub fn valid_scalar_device_alias(area: &str, kind: Option<i64>, address: u32) ->
         _ => return false,
     };
     matches!(area, "D" | "W" | "R" | "ZR" | "SW") && address.checked_add(words - 1).is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn array_assignments_must_fit_the_device_area() {
+    assert!(valid_array_device_alias("ZR", Some(4), (0, 8), 40));
+    assert!(valid_array_device_alias("M", Some(1), (0, 8), 100));
+    assert!(!valid_array_device_alias("M", Some(4), (0, 8), 100));
+    assert!(!valid_array_device_alias("D", Some(1), (0, 8), 100));
+    assert!(!valid_array_device_alias("D", Some(6), (1, 2), u32::MAX - 2));
 }
 
 pub mod database;
@@ -58,6 +89,10 @@ pub struct TrialIr {
     pub labels: LabelShapes,
     #[serde(default)]
     pub label_device_aliases: BTreeMap<String, (String, u32)>,
+    /// Declared values of constant labels (VAR_GLOBAL_CONSTANT, VAR_CONSTANT).
+    /// They hold in every initial mode, unlike the initial values of variables.
+    #[serde(default)]
+    pub label_constants: Vec<(LabelKey, String)>,
     pub initial_state: Option<InitialState>,
     pub latch_ranges: Option<Vec<LatchRange>>,
     // Mixed-language MIL and syntax are retained for versioned consumers.

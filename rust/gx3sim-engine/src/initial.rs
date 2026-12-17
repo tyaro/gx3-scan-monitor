@@ -20,6 +20,7 @@ struct InitialValue {
 #[derive(Clone, Default)]
 pub(crate) struct PreparedLabels {
     tables: Arc<LabelTable<InitialValue>>,
+    constants: Arc<LabelTable<String>>,
 }
 
 fn entry<'a, T: Default>(tables: &'a mut LabelTable<T>, key: &LabelKey) -> &'a mut T {
@@ -50,10 +51,35 @@ impl PreparedLabels {
         }
         Self {
             tables: Arc::new(tables),
+            constants: Arc::default(),
         }
     }
 
+    /// A constant label has its declared value in every initial mode.
+    pub(crate) fn with_constants(mut self, constants: &[(LabelKey, String)]) -> Self {
+        let mut tables = LabelTable::default();
+        for (leaf, text) in constants {
+            *entry(&mut tables, leaf) = text.clone();
+        }
+        self.constants = Arc::new(tables);
+        self
+    }
+
+    fn constant(&self, raw: &str, code: Code) -> Option<Scalar> {
+        if self.constants.is_empty() {
+            return None;
+        }
+        // LD and ST name a scalar label without the `l{id=}` around it.
+        let leaf = label_path(raw)
+            .or_else(|| label_key(raw))
+            .or_else(|| instance_member(raw).map(|(_, leaf)| leaf))?;
+        parse_value(lookup(&self.constants, leaf)?, code)
+    }
+
     pub(crate) fn resolve(&self, raw: &str, code: Code) -> Option<Scalar> {
+        if let Some(value) = self.constant(raw, code) {
+            return Some(value);
+        }
         let (owner, leaf) = if raw.starts_with("I{") {
             if let Some(pair) = instance_member(raw) {
                 pair
@@ -86,7 +112,11 @@ pub(crate) fn instance_member(raw: &str) -> Option<(KeyRef<'_>, KeyRef<'_>)> {
 }
 
 fn label_key(raw: &str) -> Option<KeyRef<'_>> {
-    let path = raw.strip_prefix("l{id=_lid/")?.strip_suffix('}')?;
+    label_path(raw.strip_prefix("l{id=")?.strip_suffix('}')?)
+}
+
+fn label_path(raw: &str) -> Option<KeyRef<'_>> {
+    let path = raw.strip_prefix("_lid/")?;
     let (table, row) = path.split_once('/')?;
     let digits = row.strip_prefix('-').unwrap_or(row);
     if table.is_empty()
@@ -264,6 +294,21 @@ mod tests {
         ] {
             assert_eq!(labels.resolve(raw, Code::Word), None);
         }
+    }
+
+    #[test]
+    fn constants_apply_to_every_way_of_naming_the_label() {
+        let labels = PreparedLabels::new(&InitialLabels {
+            declarations: vec![(key(1), "70".into())],
+            individual: vec![],
+            ambiguous: vec![],
+            device_assigned: vec![],
+        })
+        .with_constants(&[(key(1), "200".into()), (key(2), "16#F0F0".into())]);
+        for raw in ["_lid/01/1", "l{id=_lid/01/1}"] {
+            assert_eq!(labels.resolve(raw, Code::Word), Some(Scalar::Int(200)));
+        }
+        assert_eq!(labels.resolve("_lid/01/3", Code::Word), None);
     }
 
     #[test]

@@ -329,7 +329,12 @@ fn convert_schedule(
     let limits = settings::timer_limits(&archive.read("CPU.PRM")?)?;
     let hardware = settings::hardware(archive)?;
     let control_system = hardware.control_system;
-    let (labels, label_device_aliases) = settings::labels(archive)?;
+    let settings::Labels {
+        shapes: labels,
+        aliases: label_device_aliases,
+        constants: label_constants,
+        unsupported: unsupported_labels,
+    } = settings::labels(archive)?;
     let mut st_sheets = Vec::new();
     let mut fbd = fbd::Section::default();
     let mut callees = callees::Callees::default();
@@ -497,6 +502,9 @@ fn convert_schedule(
     if !label_device_aliases.is_empty() {
         doc["label_device_aliases"] = json!(label_device_aliases);
     }
+    if !label_constants.is_empty() {
+        doc["label_constants"] = json!(label_constants);
+    }
     if v2 {
         doc["initial_state"] = match options.initial.as_str() {
             "zero" => {
@@ -533,6 +541,9 @@ fn convert_schedule(
             });
         }
     }
+    let circuits: Vec<_> = ["rows", "st", "fbd", "sfc"].iter().filter_map(|key| doc.get(key)).collect();
+    let label_name = |id: &str| symbols.declaration(id).map_or_else(|| id.to_owned(), |row| row.name.clone());
+    settings::check_used(&unsupported_labels, label_name, &circuits)?;
     let parsed = decode(&doc)?;
     Ok((doc, parsed))
 }

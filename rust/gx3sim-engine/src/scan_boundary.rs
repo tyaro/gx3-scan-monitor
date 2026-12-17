@@ -1168,6 +1168,20 @@ mod tests {
     }
 
     #[test]
+    fn constant_labels_have_their_value_in_ladder_only_trials() {
+        let mut doc = fixture("relay.json");
+        assert_eq!(doc.version, 1);
+        doc.trial.timed_inputs.clear();
+        doc.rows[1].instructions[0].operands[0].operand = "_lid/9/1".into();
+        doc.label_constants = vec![(("9".into(), 1), "TRUE".into())];
+        let coil = [DeviceRange { area: "M".into(), start: 10, points: 1, unit: AccessUnit::Bit }];
+        let mut cpu = ScanRunner::new(Engine::new(&doc).unwrap());
+        assert_eq!(cpu.scan_observed(&coil).unwrap().1, [Ok(vec![1])]);
+        let mut cpu = ScanRunner::from_checkpoint(&doc, &cpu.checkpoint().unwrap()).unwrap();
+        assert_eq!(cpu.scan_observed(&coil).unwrap().1, [Ok(vec![1])]);
+    }
+
+    #[test]
     fn run_pulse_and_clocks_are_published_at_end_and_survive_restore() {
         let mut doc = fixture("relay.json");
         doc.trial.scan_ms = 5.0;

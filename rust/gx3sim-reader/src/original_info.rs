@@ -96,7 +96,7 @@ pub fn read_section(archive: &Archive, companion: Result<Option<&Tree>, &str>, n
 
 fn label_rows(archive: &Archive, symbols: &Symbols) -> Vec<Value> {
     let label_settings = settings::labels(archive);
-    let aliases = label_settings.as_ref().ok().map(|(_, aliases)| aliases);
+    let aliases = label_settings.as_ref().ok().map(|labels| &labels.aliases);
     let saved = initial::label_initial(archive).ok();
     let initial_values: BTreeMap<_, _> = saved
         .as_ref()
