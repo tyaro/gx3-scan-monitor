@@ -1,9 +1,10 @@
 //! A circuit as lines that read like formulas: conditions in front, calls
 //! with their arguments, and no temporary values that only join instructions.
+use super::inline_st;
 use crate::cause_table::{is_indirect, span};
 use crate::comment_check::uses::{access, bit_of, size, Access, Step};
 use crate::unit_compare::{operand_text, Labels};
-use gx3sim_ir::TrialIr;
+use gx3sim_ir::{fbd::InlineAction, TrialIr};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One instruction, from a ladder or from the saved steps of an FBD.
@@ -17,6 +18,8 @@ pub(crate) struct Item<'a> {
     pub condition: &'a str,
     pub operands: Vec<&'a str>,
     pub types: Vec<&'a str>,
+    /// ST written in the place of this instruction.
+    pub st: Option<&'a InlineAction>,
 }
 
 /// What other circuits can see: a device, or a global label without one.
@@ -32,11 +35,13 @@ pub(crate) enum Signal {
 pub(crate) struct Touch {
     /// Instruction and operand in the circuit. A value or a condition that is
     /// used twice brings the same touch to both lines.
-    at: (usize, usize),
+    pub at: (usize, usize),
     pub signal: Signal,
     /// Devices one operand covers, from the one in `signal`.
     pub count: u32,
     pub access: Access,
+    /// An index chosen while running decides whether it is this one.
+    pub maybe: bool,
     /// The label that stands for the device in the circuit.
     pub label: Option<String>,
 }
@@ -44,6 +49,8 @@ pub(crate) struct Touch {
 #[derive(Debug, Default)]
 pub(crate) struct Line {
     pub text: String,
+    /// The branch of an ST that the line is in; the text does not say it.
+    pub within: String,
     pub touches: Vec<Touch>,
     /// Called functions and function blocks.
     pub calls: Vec<String>,
@@ -127,7 +134,7 @@ const INLINE: usize = 70;
 
 pub(crate) struct Reader<'a> {
     ir: &'a TrialIr,
-    names: &'a Labels,
+    pub names: &'a Labels,
     /// Label tables whose rows are the arguments and results of a function.
     frames: BTreeSet<&'a str>,
     instances: BTreeMap<&'a str, &'a str>,
@@ -193,7 +200,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn signal(&self, operand: &str, code: &str, items: Option<u32>) -> Option<(Signal, u32)> {
+    pub fn signal(&self, operand: &str, code: &str, items: Option<u32>) -> Option<(Signal, u32)> {
         if let Some(found) = span(self.ir, operand, code, items) {
             let bit = bit_of(&found.name);
             let signal = Signal::Device(found.area, found.start, bit);
@@ -243,7 +250,7 @@ impl<'a> Reader<'a> {
 
     /// `D0` of a 32-bit instruction as `D0〜D1`: a formula has no mnemonic
     /// that tells the width. Labels and digit-specified bits tell it already.
-    fn range(&self, operand: &str, signal: &Signal, count: u32) -> Option<String> {
+    pub fn range(&self, operand: &str, signal: &Signal, count: u32) -> Option<String> {
         if count < 2 {
             return None;
         }
@@ -388,6 +395,7 @@ impl<'a> Reader<'a> {
         };
         flow.lines.push(Line {
             text,
+            within: String::new(),
             touches,
             calls: std::mem::take(&mut flow.calls),
         });
@@ -594,6 +602,16 @@ impl<'a> Reader<'a> {
         }
         for (at, item) in items.iter().enumerate() {
             flow.at = at;
+            if let Some(action) = item.st {
+                match action.decode_body() {
+                    Ok(body) => flow.lines.extend(inline_st::read(self, &body, at)),
+                    Err(_) => {
+                        let note = "（埋め込みの ST を読めません）".to_owned();
+                        self.push(&mut flow, note, None, Vec::new());
+                    }
+                }
+                continue;
+            }
             let step = Step {
                 site: 0,
                 place: &item.place,
@@ -633,6 +651,7 @@ impl<'a> Reader<'a> {
                             signal,
                             count,
                             access,
+                            maybe: false,
                             label,
                         };
                         flow.unseen.push(touch.clone());
@@ -724,6 +743,7 @@ mod tests {
                         .split(' ')
                         .map(|name| if name.starts_with('D') { "A16" } else { "Abl" })
                         .collect(),
+                    st: None,
                 }
             })
             .collect();

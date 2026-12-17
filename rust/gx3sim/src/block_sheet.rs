@@ -2,11 +2,15 @@
 //! circuit as formulas, what its signals mean, which other circuits write
 //! and read them, and what the other checks found there. It needs no names
 //! or pairs to be known, so it works on a project nobody has read.
+mod inline_st;
 mod listing;
 
 use crate::comment_check::{self, uses::Access, uses::Index, Comments};
 use crate::unit_compare::{self, Labels};
-use gx3sim_ir::{fbd::MilEntry, Key, TrialIr};
+use gx3sim_ir::{
+    fbd::{FbdRow, MilEntry},
+    Key, TrialIr,
+};
 use gx3sim_reader::{device_comments::device_comments, Options};
 use listing::{Item, Line, Reader, Signal};
 use serde_json::Value;
@@ -32,8 +36,8 @@ struct Page {
     unread: usize,
 }
 
-fn fbd_items(entries: &[MilEntry]) -> Vec<Item<'_>> {
-    entries
+fn fbd_items(row: &FbdRow) -> Vec<Item<'_>> {
+    row.entries
         .iter()
         .filter_map(|entry| match entry {
             MilEntry::Instruction(step) => Some(Item {
@@ -45,8 +49,23 @@ fn fbd_items(entries: &[MilEntry]) -> Vec<Item<'_>> {
                 condition: &step.condition,
                 operands: step.operands.iter().map(String::as_str).collect(),
                 types: step.operand_types.iter().map(String::as_str).collect(),
+                st: None,
             }),
-            MilEntry::Annotation(_) => None,
+            MilEntry::Annotation(note) => {
+                let place = note.position.to_string();
+                let st = row.binding.inline_actions.get(&place)?;
+                Some(Item {
+                    place,
+                    operation: "",
+                    written: "",
+                    contact: false,
+                    logic: "",
+                    condition: "",
+                    operands: Vec::new(),
+                    types: Vec::new(),
+                    st: Some(st),
+                })
+            }
         })
         .collect()
 }
@@ -69,6 +88,7 @@ fn pages(ir: &TrialIr, names: &Labels) -> Vec<Page> {
                     condition: &step.condition,
                     operands: step.operands.iter().map(|o| o.operand.as_str()).collect(),
                     types: step.operands.iter().map(|o| o.type_code.as_str()).collect(),
+                    st: None,
                 })
                 .collect();
             reader.read(&items, own)
@@ -101,7 +121,7 @@ fn pages(ir: &TrialIr, names: &Labels) -> Vec<Page> {
             });
         let mut lines = ladder(&sheet.key, "");
         if let Some(sheet) = fbd.get(&sheet.key) {
-            lines.extend(reader.read(&fbd_items(&sheet.row.entries), ""));
+            lines.extend(reader.read(&fbd_items(&sheet.row), ""));
         }
         if !matches!(sheet.language.as_str(), "LD" | "FBD") {
             pages[index].unread += 1;
@@ -120,9 +140,9 @@ fn pages(ir: &TrialIr, names: &Labels) -> Vec<Page> {
         });
     };
     for section in ir.fbd.iter() {
-        let drawn = |rows: &[gx3sim_ir::fbd::FbdRow], own: &str| {
+        let drawn = |rows: &[FbdRow], own: &str| {
             let rows = rows.iter();
-            rows.flat_map(|row| reader.read(&fbd_items(&row.entries), own))
+            rows.flat_map(|row| reader.read(&fbd_items(row), own))
                 .collect::<Vec<_>>()
         };
         let keyed = |rows: &[Key], own: &str| {
@@ -151,7 +171,14 @@ fn pages(ir: &TrialIr, names: &Labels) -> Vec<Page> {
 struct Uses {
     writes: Vec<(usize, usize)>,
     reads: Vec<(usize, usize)>,
+    /// Uses of one element of an array, where an index chosen while running
+    /// decides whether it is this one.
+    may_write: Vec<(usize, usize)>,
+    may_read: Vec<(usize, usize)>,
 }
+
+/// One of the lists in `Uses`.
+type Pick = fn(&Uses) -> &Vec<(usize, usize)>;
 
 /// What one sheet is made from.
 struct Book<'a> {
@@ -189,11 +216,16 @@ fn cross(pages: &[Page]) -> BTreeMap<Signal, Uses> {
             for touch in &line.touches {
                 for signal in covered(&touch.signal, touch.count) {
                     let found = uses.entry(signal).or_default();
+                    let (writes, reads) = if touch.maybe {
+                        (&mut found.may_write, &mut found.may_read)
+                    } else {
+                        (&mut found.writes, &mut found.reads)
+                    };
                     if touch.access != Access::Read {
-                        found.writes.push((page, at));
+                        writes.push((page, at));
                     }
                     if touch.access != Access::Write {
-                        found.reads.push((page, at));
+                        reads.push((page, at));
                     }
                 }
             }
@@ -272,6 +304,15 @@ fn short(text: &str) -> String {
     cut.replace('|', "\\|")
 }
 
+/// A line as another sheet quotes it, with the branch of an ST around it.
+fn quoted(line: &Line) -> String {
+    let text = line.text.trim_start();
+    match line.within.as_str() {
+        "" => text.to_owned(),
+        within => format!("{text}  ⟵ {within}"),
+    }
+}
+
 impl Book<'_> {
     fn spelled(signal: &Signal) -> String {
         match signal {
@@ -296,13 +337,23 @@ impl Book<'_> {
     /// Uses of the signal, and for a bit or a word also of the other form. A
     /// member of a structure is also used with the whole, and the reverse.
     fn found(&self, signal: &Signal, writes: bool) -> BTreeSet<(usize, usize)> {
-        let pick = |uses: &Uses| {
+        self.listed(signal, if writes { |u| &u.writes } else { |u| &u.reads })
+    }
+
+    /// Uses that may be of the signal, depending on an index.
+    fn perhaps(&self, signal: &Signal, writes: bool) -> BTreeSet<(usize, usize)> {
+        self.listed(
+            signal,
             if writes {
-                uses.writes.clone()
+                |u| &u.may_write
             } else {
-                uses.reads.clone()
-            }
-        };
+                |u| &u.may_read
+            },
+        )
+    }
+
+    fn listed(&self, signal: &Signal, list: Pick) -> BTreeSet<(usize, usize)> {
+        let pick = |uses: &Uses| list(uses).clone();
         let mut all: BTreeSet<_> = self
             .uses
             .get(signal)
@@ -350,16 +401,21 @@ impl Book<'_> {
     /// The other circuits of a signal, each with its formula. `count` is how
     /// many devices this circuit uses from there.
     fn others(&self, page: usize, signal: &Signal, count: u32, writes: bool) -> String {
-        let mut all = BTreeSet::new();
-        let mut lone = Vec::new();
-        let covered = covered(signal, count);
-        for signal in &covered {
-            let found = self.found(signal, writes);
-            if found.is_empty() {
-                lone.push(signal);
-            }
-            all.extend(found);
+        let maybe: BTreeSet<_> = covered(signal, count)
+            .iter()
+            .flat_map(|signal| self.perhaps(signal, writes))
+            .collect();
+        let sure = self.sure(page, signal, count, writes, !maybe.is_empty());
+        if maybe.is_empty() {
+            return sure;
         }
+        let can = if writes { "書く" } else { "読む" };
+        let places = self.places(page, &maybe).join("<br>");
+        format!("{sure}<br>添字しだいで{can}可能性: {places}")
+    }
+
+    /// The places of uses, the ones of other circuits with their formula.
+    fn places(&self, page: usize, all: &BTreeSet<(usize, usize)>) -> Vec<String> {
         let mut parts = Vec::new();
         let own: Vec<_> = all.iter().filter(|(p, _)| *p == page).collect();
         if !own.is_empty() {
@@ -373,12 +429,29 @@ impl Book<'_> {
                 "{} {} 行 `{}`",
                 there.title,
                 l + 1,
-                short(&line.text)
+                short(&quoted(line))
             ));
         }
         if other.len() > SHOWN {
             parts.push(format!("ほか {} か所", other.len() - SHOWN));
         }
+        parts
+    }
+
+    /// The uses that do not depend on an index, or that there is none.
+    /// `maybe` says that others may be uses too.
+    fn sure(&self, page: usize, signal: &Signal, count: u32, writes: bool, maybe: bool) -> String {
+        let mut all = BTreeSet::new();
+        let mut lone = Vec::new();
+        let covered = covered(signal, count);
+        for signal in &covered {
+            let found = self.found(signal, writes);
+            if found.is_empty() {
+                lone.push(signal);
+            }
+            all.extend(found);
+        }
+        let mut parts = self.places(page, &all);
         if !parts.is_empty() {
             // Part of the range has a writer; do not hide that the rest has none.
             let lone: Vec<_> = lone
@@ -394,6 +467,10 @@ impl Book<'_> {
                 parts.push(format!("{first}{rest}は書く回路なし"));
             }
             return parts.join("<br>");
+        }
+        if maybe {
+            let can = if writes { "書込み" } else { "読出し" };
+            return format!("**確かな{can}なし**");
         }
         if !writes {
             return "**どの回路も読まない**".into();
@@ -438,7 +515,7 @@ impl Book<'_> {
             let _ = writeln!(out, "呼び出すファンクション・FB: {}\n", calls.join("、"));
         }
         if sheet.unread > 0 {
-            out += "注意: ST・SFC の本文は載せていません。\n\n";
+            out += "注意: ST・SFC のブロックの本文は載せていません。\n\n";
         }
         let key = (sheet.program.clone(), sheet.block.clone());
         if let Some(found) = self.findings.get(&key) {
@@ -461,7 +538,13 @@ impl Book<'_> {
             *count = touch.count.max(*count);
         };
         let mut labels = BTreeMap::new();
+        // Signals that the circuit uses whatever an index says.
+        let mut plain = BTreeSet::new();
         for touch in sheet.lines.iter().flat_map(|line| &line.touches) {
+            if !touch.maybe {
+                plain.extend((touch.access != Access::Write).then_some((false, &touch.signal)));
+                plain.extend((touch.access != Access::Read).then_some((true, &touch.signal)));
+            }
             if let Some(label) = &touch.label {
                 labels.insert(&touch.signal, label);
             }
@@ -475,25 +558,41 @@ impl Book<'_> {
         // Variables stay out of the tables unless one side is missing. What a
         // body reads can come from its caller.
         let called = matches!(sheet.program.as_str(), "FB" | "FUN");
-        for (signals, writes, note) in [
+        for (signals, writes, note, perhaps) in [
             (
                 &mut reads,
                 true,
-                "読むが、書く所の無い変数（初期値のまま。ST・FB の中は見ていない）",
+                "読むが、書く所の無い変数（初期値のまま。ST のブロックと FB の中は見ていない）",
+                "読むが、確かな書込みの無い変数（添字しだいで書く可能性あり）",
             ),
-            (&mut writes, false, "書くが、読む所の無い変数"),
+            (
+                &mut writes,
+                false,
+                "書くが、読む所の無い変数",
+                "書くが、確かな読出しの無い変数（添字しだいで読む可能性あり）",
+            ),
         ] {
             let local = |(signal, _): &(Signal, u32)| matches!(signal, Signal::Local(..));
             let (variables, kept): (BTreeMap<_, _>, BTreeMap<_, _>) =
                 std::mem::take(signals).into_iter().partition(local);
             *signals = kept;
-            let lone: Vec<_> = variables
-                .keys()
-                .filter(|signal| !called && self.found(signal, writes).is_empty())
-                .map(Self::spelled)
-                .collect();
-            if !lone.is_empty() {
-                let _ = writeln!(out, "\n{note}: {}", lone.join("、"));
+            let (mut lone, mut unsure) = (Vec::new(), Vec::new());
+            for signal in variables.keys() {
+                if called || !self.found(signal, writes).is_empty() {
+                    continue;
+                }
+                let maybe = self.perhaps(signal, writes);
+                if maybe.is_empty() {
+                    lone.push(Self::spelled(signal));
+                } else {
+                    let places = self.places(page, &maybe).join("、");
+                    unsure.push(format!("{}（{places}）", Self::spelled(signal)));
+                }
+            }
+            for (note, names) in [(note, lone), (perhaps, unsure)] {
+                if !names.is_empty() {
+                    let _ = writeln!(out, "\n{note}: {}", names.join("、"));
+                }
             }
         }
         for (title, heading, signals, other) in [
@@ -511,8 +610,13 @@ impl Book<'_> {
                 let label = labels.get(signal);
                 let _ = writeln!(
                     out,
-                    "| {}{} | {} | {} |",
+                    "| {}{}{} | {} | {} |",
                     ranged(signal, *count),
+                    if plain.contains(&(!other, signal)) {
+                        ""
+                    } else {
+                        "（添字しだい）"
+                    },
                     label.map_or(String::new(), |label| format!("（{label}）")),
                     self.comment(signal),
                     self.others(page, signal, *count, other)

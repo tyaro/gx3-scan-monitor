@@ -197,6 +197,11 @@ impl Index {
                     for (part, value) in value.as_object().into_iter().flatten() {
                         if part != "sheets" {
                             index.mention(ir, value);
+                            continue;
+                        }
+                        // ST written inside an FBD has no instructions there.
+                        for sheet in value.as_array().into_iter().flatten() {
+                            index.mention(ir, &sheet["binding"]["inline_actions"]);
                         }
                     }
                 }

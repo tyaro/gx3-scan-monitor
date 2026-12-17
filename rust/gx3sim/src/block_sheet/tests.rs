@@ -204,3 +204,125 @@ fn sheets_show_where_signals_come_from_and_go() {
         "{sub}"
     );
 }
+
+#[test]
+fn sheets_inline_st_stands_where_the_fbd_has_it() {
+    let load = |at: usize| {
+        serde_json::json!({"position": at, "kind": "lct", "logic_type": "l", "condition": "a",
+            "operation": "A", "operands": ["SM400"], "operand_types": ["Abl"]})
+    };
+    let copy = |at: usize, from: &str, to: &str| {
+        serde_json::json!({"position": at, "kind": "cl", "logic_type": "", "condition": "a",
+            "operation": "MOV", "operands": [from, to], "operand_types": ["A16", "A16"]})
+    };
+    let note = |at: usize, name: &str| serde_json::json!({"position": at, "annotation": name, "parameters": []});
+    let row: FbdRow = serde_json::from_value(serde_json::json!({
+        "entries": [
+            load(1), copy(2, "D0", "D1"), note(3, "@FE/IST_START"), note(4, "@BE/INLINE"),
+            note(5, "@FE/IST_END"), load(6), copy(7, "D2", "D3")
+        ],
+        "binding": {"stop": null, "functions": [], "fb_calls": [], "ld_forms": [],
+            "inline_actions": {"4": {"source": "1", "body": {}}}}
+    }))
+    .unwrap();
+    let ir = program("LD X0, OUT Y0");
+    let lines = Reader::new(&ir, &Labels::new()).read(&fbd_items(&row), "");
+    let texts: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+    // This body has no statements at all, which must not pass in silence.
+    assert_eq!(
+        texts,
+        ["D1 := D0", "（埋め込みの ST を読めません）", "D3 := D2"]
+    );
+}
+
+#[test]
+fn sheets_tell_a_sure_write_from_one_that_an_index_decides() {
+    // B writes D100 by an index chosen while running, and D102 for certain.
+    let ir =
+        blocks("LD X0, MOV D100 D0, MOV D102 D1, MOV D104 D2; LD X1, MOV D9 D100, MOV D9 D102");
+    let mut pages = pages(&ir, &Labels::new());
+    let touch = pages[1].lines[0].touches.iter_mut();
+    for touch in touch.filter(|touch| touch.access == Access::Write) {
+        touch.maybe = true;
+        touch.count = 3;
+    }
+    pages[1].lines[0].text = "list[i] := D9".into();
+    let comments = Comments(Default::default());
+    let book = Book {
+        pages: &pages,
+        uses: cross(&pages),
+        comments: &comments,
+        index: &Index::build(&ir, &serde_json::json!({}), &Labels::new()),
+        findings: BTreeMap::new(),
+    };
+    let perhaps = "添字しだいで書く可能性: MAIN／B 1 行 `list[i] := D9";
+    let sheet = book.render(0);
+    let row = |name: &str| {
+        let start = format!("| {name} | ");
+        let found = sheet.lines().find(|line| line.starts_with(&start));
+        found.unwrap_or_else(|| panic!("{sheet}")).to_owned()
+    };
+    let only = row("D100");
+    assert!(
+        only.contains("**確かな書込みなし**") && only.contains(perhaps),
+        "{only}"
+    );
+    let both = row("D102");
+    assert!(both.contains("MAIN／B 2 行 `D102 := D9"), "{both}");
+    assert!(both.contains(perhaps) && !both.contains("なし**"), "{both}");
+    let none = row("D104");
+    assert!(
+        none.contains("書く回路なし") && !none.contains("添字"),
+        "{none}"
+    );
+    // The sheet that writes says that the index decides, and who reads it.
+    let writer = book.render(1);
+    assert!(writer.contains("| D100〜D102（添字しだい） | "), "{writer}");
+}
+
+#[test]
+fn sheets_do_not_call_a_variable_unwritten_when_an_index_decides() {
+    let ir = blocks("LD SM400, MOV D1 D2, MOV D3 D4, MOV D5 D6, MOV D7 D8");
+    let mut pages = pages(&ir, &Labels::new());
+    // list[i] := D1; D4 := list[4]; D6 := never; out[1] := D7
+    let mut rename = |line: usize, access: Access, name: &str, maybe: bool| {
+        let mut touches = pages[0].lines[line].touches.iter_mut();
+        let touch = touches.find(|touch| touch.access == access).unwrap();
+        touch.signal = Signal::Local("1".into(), name.into());
+        touch.maybe = maybe;
+    };
+    rename(0, Access::Write, "list", true);
+    rename(1, Access::Read, "list[#4]", false);
+    rename(2, Access::Read, "never", false);
+    rename(3, Access::Write, "out[#1]", false);
+    let show = |pages: &[Page]| {
+        let comments = Comments(Default::default());
+        let book = Book {
+            pages,
+            uses: cross(pages),
+            comments: &comments,
+            index: &Index::build(&ir, &serde_json::json!({}), &Labels::new()),
+            findings: BTreeMap::new(),
+        };
+        let sheet = book.render(0);
+        let lines = sheet.lines().filter(|line| line.contains("の無い変数"));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        show(&pages),
+        [
+            "読むが、書く所の無い変数（初期値のまま。ST のブロックと FB の中は見ていない）: never",
+            "読むが、確かな書込みの無い変数（添字しだいで書く可能性あり）: list[#4]（この回路の 1 行）",
+            "書くが、読む所の無い変数: out[#1]",
+        ]
+    );
+    // The same for a read that an index decides.
+    let touch = &mut pages[0].lines[2].touches;
+    let read = touch.iter_mut().find(|touch| touch.access == Access::Read);
+    let read = read.unwrap();
+    (read.signal, read.maybe) = (Signal::Local("1".into(), "out".into()), true);
+    let found = show(&pages);
+    let wanted =
+        "書くが、確かな読出しの無い変数（添字しだいで読む可能性あり）: out[#1]（この回路の 3 行）";
+    assert_eq!(found[1..], [wanted]);
+}
