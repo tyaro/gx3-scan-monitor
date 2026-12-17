@@ -29,6 +29,16 @@ pub(crate) struct Section {
     generated: generated::Evidence,
 }
 
+/// Match an ST worksheet of plain calls and moves with its saved MIL.
+pub fn bind_st_calls(
+    statements: &[crate::st::CallSheetStatement<'_>],
+    saved: &[mil::MilEntry],
+    context: (&Symbols, &str, &Archive),
+) -> Result<calls::Bindings> {
+    let (symbols, table, archive) = context;
+    calls::bind_st(statements, saved, symbols, table, archive)
+}
+
 impl Section {
     #[cfg(test)]
     fn push(
@@ -118,12 +128,9 @@ impl Section {
         &mut self,
         block: (i64, i64),
         key: (&str, &str),
-        statements: &[crate::st::CallSheetStatement<'_>],
+        bound: calls::Bindings,
         saved: &[mil::MilEntry],
-        context: (&Symbols, &str, &Archive),
     ) -> Result<()> {
-        let (symbols, table, archive) = context;
-        let bound = calls::bind_st(statements, saved, symbols, table, archive)?;
         let binding = bound.row();
         self.table_names.extend(bound.table_names);
         self.fb_instances.extend(bound.fb_instances);

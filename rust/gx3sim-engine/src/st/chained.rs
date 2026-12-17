@@ -18,9 +18,30 @@ pub(crate) struct Chained {
 impl Chained {
     /// The cell `offset` elements after the one the last index names.
     pub(super) fn element(&self, memory: &mut Memory, offset: i64) -> Result<Arg> {
+        self.element_with(memory, offset, &[])
+    }
+
+    /// The values of the indexes that have an operation of their own.
+    pub(super) fn calculated(&self, memory: &mut Memory) -> Result<Vec<Option<i64>>> {
+        self.indexes
+            .iter()
+            .map(|(index, ..)| calculated_index(index, memory))
+            .collect()
+    }
+
+    /// `element` with the index values `calculated` gave earlier.
+    pub(super) fn element_with(
+        &self,
+        memory: &mut Memory,
+        offset: i64,
+        calculated: &[Option<i64>],
+    ) -> Result<Arg> {
         let mut key = self.parts[0].clone();
         for (i, (index, first, count)) in self.indexes.iter().enumerate() {
-            let mut value = index.read(memory)?.integer()?;
+            let mut value = match calculated.get(i) {
+                Some(Some(value)) => *value,
+                _ => index.read(memory)?.integer()?,
+            };
             if i + 1 == self.indexes.len() {
                 value += offset;
             }
@@ -39,6 +60,15 @@ impl Chained {
     /// Whether the reference ends at an array element, so that the next one follows it.
     fn ends_at_element(&self) -> bool {
         self.parts.last().is_some_and(|tail| tail == "]}")
+    }
+}
+
+/// The value of an index that has an operation of its own; None for a constant or a label, which
+/// the saved MIL reads together with the element.
+pub(super) fn calculated_index(index: &Expression, memory: &mut Memory) -> Result<Option<i64>> {
+    match index {
+        Expression::Literal(_) | Expression::Address(_) => Ok(None),
+        index => Ok(Some(index.read(memory)?.integer()?)),
     }
 }
 

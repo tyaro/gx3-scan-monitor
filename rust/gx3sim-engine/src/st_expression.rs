@@ -1306,7 +1306,7 @@ impl Expression {
                 )
             }
             "NOT" if enable.is_some() => (Some(UnaryCall::NotWord), "A16", "A16", &["IN"]),
-            "SEL" if enable.is_some() => (None, "A16", "A16", &["G", "IN0", "IN1"]),
+            "SEL" => (None, "A16", "A16", &["G", "IN0", "IN1"]),
             "SET_BIT_OF_INT" if source_kind == "call_result" => (None, "A16", "A16", &["s", "n"]),
             "CPY_BIT_OF_INT" if source_kind == "call_result" => {
                 (None, "A16", "A16", &["s", "n1", "n2"])

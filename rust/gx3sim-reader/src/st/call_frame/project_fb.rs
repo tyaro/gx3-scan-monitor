@@ -40,6 +40,7 @@ pub(super) fn bind(
     let symbols = bindings.symbols.ok_or("ST FB symbols missing")?;
     text.punctuation("(")?;
     let mut ports = Vec::new();
+    let mut calculated = Vec::new();
     loop {
         text.spaces()?;
         if text.rest.starts_with(')') {
@@ -53,13 +54,20 @@ pub(super) fn bind(
         let output = text.rest.starts_with("=>");
         text.punctuation(if output { "=>" } else { ":=" })?;
         let (span, computed) = if output {
-            (text.operand()?, None)
+            // The saved index of an output is calculated here, before the call.
+            text.spaces()?;
+            let target = text.operand()?;
+            calculated.push(arithmetic.calculated_indexes(&target, entries, bindings)?);
+            (target, None)
         } else {
             expression_argument(text, entries, bindings, arithmetic)?
         };
         ports.push((name, output, span, computed));
     }
     text.punctuation(")")?;
+    for indexes in &calculated {
+        arithmetic.still_hold(indexes)?;
+    }
     let end = text.offset;
     let first = match entries.next() {
         Some(MilEntry::Annotation {
@@ -183,7 +191,13 @@ pub(super) fn bind(
                 );
             }
             if let Some(result) = computed {
-                if inout || &result.code != code || &result.operand != actual {
+                // Integer operators name the sign of their result, which a MOV of a word does not.
+                let same_type = &result.code == code
+                    || matches!(
+                        (result.code.as_str(), code.as_str()),
+                        ("A16s" | "A16u", "A16") | ("A32s", "A32")
+                    );
+                if inout || !same_type || &result.operand != actual {
                     return Err("ST FB input expression differs from its saved MOV".into());
                 }
                 arithmetic.used(&result, at, "MOV", span.start, span.end());

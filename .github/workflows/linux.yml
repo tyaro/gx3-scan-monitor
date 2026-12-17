@@ -128,6 +128,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_data_access.mjs rust/target/release/gx3sim
 
+      - name: Verify ST array indexes against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_st_index.mjs rust/target/release/gx3sim
+
       - name: Verify that the monitor helper never waits without end
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_gx3_monitor.mjs

@@ -41,10 +41,18 @@ impl TextArrayMove {
     }
 }
 
+/// An output whose array element has a calculated index. The saved MIL calculates the index before
+/// the call and stores the port after it.
+struct IndexedOutput {
+    target: Address,
+    formal: Address,
+}
+
 pub(super) struct Call {
     before: StProgram,
     body: StProgram,
-    after: StProgram,
+    /// In the saved order: plain moves, then the indexed output that follows them.
+    after: Vec<(StProgram, Option<IndexedOutput>)>,
 }
 
 fn program(moves: BTreeMap<i64, (Span, Statement)>) -> StProgram {
@@ -94,6 +102,7 @@ impl Call {
             .ok_or("ST FB port declarations missing")?;
         let mut before = BTreeMap::new();
         let mut after = BTreeMap::new();
+        let mut indexed = BTreeMap::new();
         for (syntax, port) in syntax.iter().zip(&binding.arguments) {
             let ([node], [code, dest_code]) =
                 (syntax.children.as_slice(), port.move_types.as_slice())
@@ -167,6 +176,18 @@ impl Call {
                 } else {
                     (transfer(&actual, &member)?, reverse)
                 }
+            } else if output && chained::has_calculated_index(node) {
+                if code == "Ass" {
+                    return Err("ST FB STRING output with a calculated index is unsupported".into());
+                }
+                let output = IndexedOutput {
+                    target: scope.reference(node, code, true)?,
+                    formal: Address::Shared(Arg::parse(&member, code, false)?),
+                };
+                if indexed.insert(port.move_position, output).is_some() {
+                    return Err("duplicate ST nested FB port position".into());
+                }
+                continue;
             } else if output {
                 let actual = scope
                     .address(node, code, true, Some(&port.actual_operand))?
@@ -246,16 +267,35 @@ impl Call {
         compiler.next_edge = scope.next_edge;
         let prepared = compiler.compile_body(&body)?;
         scope.next_edge = compiler.next_edge;
+        let mut steps = Vec::with_capacity(indexed.len() + 1);
+        for (position, output) in indexed {
+            let later = after.split_off(&position);
+            steps.push((program(after), Some(output)));
+            after = later;
+        }
+        steps.push((program(after), None));
         Ok(Self {
             before: program(before),
             body: prepared,
-            after: program(after),
+            after: steps,
         })
     }
 
     pub(super) fn run(&self, mem: &mut impl StMemory, edges: &mut [bool]) -> Result<()> {
+        let mut indexes = Vec::new();
+        for output in self.after.iter().filter_map(|(_, output)| output.as_ref()) {
+            indexes.push(output.target.calculated_indexes(mem.shared_memory()?)?);
+        }
         self.before.run(mem, edges)?;
         self.body.run(mem, edges)?;
-        self.after.run(mem, edges)
+        let mut indexes = indexes.iter();
+        for (moves, output) in &self.after {
+            moves.run(mem, edges)?;
+            if let Some((output, indexes)) = output.as_ref().zip(indexes.next()) {
+                let target = output.target.element_with(mem.shared_memory()?, indexes)?;
+                mem.copy_value(&output.formal, &Address::Shared(target))?;
+            }
+        }
+        Ok(())
     }
 }

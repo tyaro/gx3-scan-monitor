@@ -6,7 +6,7 @@ const struct = { name: 'StoreData', members: [['ID', 'WORD'], ['COUNT', 'INT'], 
 const globals = [
   { name: 'G_AREA', vars: [['SourceList', 'ARRAY[0..19] OF INT', '', 'D100'], ['TargetList', 'ARRAY[0..19] OF INT', '', 'D200'], ['PlainList', 'ARRAY[0..19] OF INT']] },
   { name: 'G_STORE', vars: [['STORE', 'ARRAY[0..5] OF StoreData']] },
-  { name: 'G_WORK', vars: [['Base', 'INT'], ['Step', 'INT'], ['Num', 'INT'], ['Now', 'BOOL'], ['Next', 'BOOL']] },
+  { name: 'G_WORK', vars: [['Base', 'INT'], ['Depart', 'INT'], ['Num', 'INT'], ['Now', 'BOOL'], ['Later', 'BOOL']] },
 ];
 const functionBlocks = [
   // 本文の計算した添字（デバイス割付・割付なし・FB の中の配列・FOR）
@@ -42,22 +42,22 @@ FOR Num := 0 TO 5 BY 1 DO
     STORE[Num].COUNT := Num + 60;
 END_FOR;
 Base := 4;
-Step := 2;`,
+Depart := 2;`,
   ST_BODY: { locals: [['Body1', 'FB_BODY'], ['Got', 'INT']], text: `Body1(Pos := 10, Last => Got);
 D300 := INT_TO_WORD(Got);` },
-  ST_STORE: { locals: [['Store1', 'FB_STORE'], ['Old', 'WORD'], ['Sum', 'INT']], text: `Store1(No := 2, NewID := 77, OldID => Old, Total => Sum);
-D310 := Old;
+  ST_STORE: { locals: [['Store1', 'FB_STORE'], ['GotID', 'WORD'], ['GotTotal', 'INT']], text: `Store1(No := 2, NewID := 77, OldID => GotID, Total => GotTotal);
+D310 := GotID;
 D311 := STORE[2].ID;
 D312 := INT_TO_WORD(STORE[3].COUNT);
-D313 := INT_TO_WORD(Sum);` },
-  ST_PLAIN: { locals: [['Port1', 'FB_PORT']], text: `Port1(InA := SourceList[Base], InB := STORE[Base].ID, OutA => TargetList[Step], OutB => STORE[Step].ID);
+D313 := INT_TO_WORD(GotTotal);` },
+  ST_PLAIN: { locals: [['Port1', 'FB_PORT']], text: `Port1(InA := SourceList[Base], InB := STORE[Base].ID, OutA => TargetList[Depart], OutB => STORE[Depart].ID);
 D320 := INT_TO_WORD(TargetList[2]);
 D321 := STORE[2].ID;` },
   // 比較の並び（右の比較に、配列の要素や計算がある）
   ST_COMPARE: `Now := Num <> 0 AND Num <> SourceList[Base];
-Next := Num <> 0 AND Num <> SourceList[Base] AND Base = 6 - Step;
+Later := Num <> 0 AND Num <> SourceList[Base] AND Base = 6 - Depart;
 D360 := SEL(Now, 0, 1);
-D361 := SEL(Next, 0, 1);
+D361 := SEL(Later, 0, 1);
 Num := SourceList[Base];
 Now := Num <> 0 AND Num <> SourceList[Base];
 D362 := SEL(Now, 2, 3);`,
@@ -65,11 +65,11 @@ D362 := SEL(Now, 2, 3);`,
 D330 := INT_TO_WORD(Got);` },
   ST_IN_MEMBER: { locals: [['Port1', 'FB_PORT'], ['Got', 'WORD']], text: `Port1(InB := STORE[Base - 1].ID, OutB => Got);
 D331 := Got;` },
-  ST_OUT: { locals: [['Port1', 'FB_PORT']], text: `Port1(InA := 5, OutA => TargetList[Base + Step]);
+  ST_OUT: { locals: [['Port1', 'FB_PORT']], text: `Port1(InA := 5, OutA => TargetList[Base + Depart]);
 D340 := INT_TO_WORD(TargetList[6]);` },
   ST_OUT_MEMBER: { locals: [['Port1', 'FB_PORT']], text: `Port1(InB := 88, OutB => STORE[Base + 1].ID);
 D341 := STORE[5].ID;` },
-  ST_BOTH: { locals: [['Port1', 'FB_PORT']], text: `Port1(InA := SourceList[Base + 1] + PlainList[Step + 9], InB := STORE[Step * 2].ID, OutA => TargetList[Base * 2 + 1], OutB => STORE[Base - 4].ID);
+  ST_BOTH: { locals: [['Port1', 'FB_PORT']], text: `Port1(InA := SourceList[Base + 1] + PlainList[Depart + 9], InB := STORE[Depart * 2].ID, OutA => TargetList[Base * 2 + 1], OutB => STORE[Base - 4].ID);
 D350 := INT_TO_WORD(TargetList[9]);
 D351 := STORE[0].ID;` },
 };

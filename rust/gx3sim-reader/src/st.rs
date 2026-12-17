@@ -543,6 +543,14 @@ pub(crate) enum CallSheetStatement<'a> {
     },
 }
 
+/// Whether a reference has an index other than a number or a name. The common call executor would
+/// read such an index from its temporary only.
+fn calculated_index(raw: &str) -> bool {
+    path::indexes(raw).into_iter().any(|(_, index)| {
+        !index.trim().chars().all(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
 /// Parse the subset in which a worksheet can use the common MIL call executor.
 pub(crate) fn call_sheet(source: &str) -> Result<Vec<CallSheetStatement<'_>>> {
     let mut text = Source {
@@ -586,10 +594,20 @@ pub(crate) fn call_sheet(source: &str) -> Result<Vec<CallSheetStatement<'_>>> {
                 text.skip(1);
             }
             text.punctuation(")")?;
+            if args.iter().any(|arg| match arg {
+                CallArgument::Named { value, .. } | CallArgument::Positional(value) => {
+                    calculated_index(value)
+                }
+            }) {
+                return Err("ST call sheet has a calculated index".into());
+            }
             statements.push(CallSheetStatement::Call { name, args });
         } else {
             text.punctuation(":=")?;
             let source = text.operand()?.raw;
+            if calculated_index(name) || calculated_index(source) {
+                return Err("ST call sheet has a calculated index".into());
+            }
             statements.push(CallSheetStatement::Move {
                 target: name,
                 source,
