@@ -1,0 +1,227 @@
+//! References that chain members and indexes, such as `STORE[i].ARR[j].3`.
+//! The source is split from its right end, in step with the nesting of the saved MIL operand.
+use super::*;
+use crate::symbols::Declaration;
+
+/// Types of one array element, or of a scalar member, by declared kind.
+pub(super) fn value_matches(kind: i64, code: &str) -> bool {
+    matches!(
+        (kind, code),
+        (1, "Abl")
+            | (2, "A16" | "A16u")
+            | (4, "A16" | "A16s")
+            | (3, "A32")
+            | (5, "A32" | "A32s")
+            | (6, "Ar32")
+            | (7, "Ar64")
+    )
+}
+
+/// `A{a=X:i=[Y]}` as `(X, Y)`, and likewise `I{b=X:m=Y}` and `M{b=X:m=Y}`.
+fn saved_pair<'s>(saved: &'s str, kind: &str, second: &str) -> Option<(&'s str, &'s str)> {
+    let inner = saved.strip_prefix(kind)?.strip_prefix('{')?.strip_suffix('}')?;
+    let mut depth = 0i32;
+    let colon = inner.bytes().position(|byte| {
+        match byte {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+        byte == b':' && depth == 0
+    })?;
+    let (_, base) = inner[..colon].split_once('=')?;
+    Some((base, inner[colon + 1..].strip_prefix(second)?))
+}
+
+/// The brackets written at the end of `raw`: its base and the text between them.
+fn last_index(raw: &str) -> Option<(&str, &str)> {
+    let inner = raw.strip_suffix(']')?;
+    let mut depth = 1;
+    let open = inner.bytes().rposition(|byte| {
+        match byte {
+            b']' => depth += 1,
+            b'[' => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    })?;
+    Some((&inner[..open], &inner[open + 1..]))
+}
+
+/// Every written index, left to right, with the character offset just after its bracket.
+pub(super) fn indexes(raw: &str) -> Vec<(usize, &str)> {
+    if raw.starts_with(['\'', '"']) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let (mut depth, mut open) = (0, 0);
+    for (at, ch) in raw.char_indices() {
+        if ch == '[' {
+            depth += 1;
+            if depth == 1 {
+                open = at + 1;
+            }
+        } else if ch == ']' {
+            depth -= 1;
+            if depth == 0 {
+                found.push((raw[..open].chars().count(), &raw[open..at]));
+            }
+        }
+    }
+    found
+}
+
+/// Whether the saved operand needs this module rather than the single-level bindings.
+pub(super) fn is_chained(saved: &str) -> bool {
+    ["A{a=", "I{b=", "M{b="]
+        .iter()
+        .any(|prefix| saved.strip_prefix(prefix).is_some_and(|base| {
+            ["A{", "I{", "M{"].iter().any(|nested| base.starts_with(nested))
+        }))
+}
+
+impl Span<'_> {
+    /// The index written after a bracket at `start`, checked against its saved operand.
+    pub(super) fn bind_index(
+        start: usize,
+        text: &str,
+        saved: &str,
+        (first, count): (i64, i64),
+        bindings: &mut Bindings<'_>,
+    ) -> Result<Value> {
+        if let Some((operand, value)) = bindings.calculated.get(&start) {
+            if operand != saved {
+                return Err("ST calculated index differs from producing temporary".into());
+            }
+            return Ok(value.clone());
+        }
+        let inner = text.trim();
+        let start = start + text.chars().take_while(|c| c.is_whitespace()).count();
+        let span = Span::new(start, inner);
+        if let Ok(n) = inner.parse::<i16>() {
+            if !i64::from(n)
+                .checked_sub(first)
+                .is_some_and(|i| (0..count).contains(&i))
+                || (saved != format!("c{{s=K_1:v={n}:si=s}}")
+                    && saved != format!("c{{s=K_1:v={n}:t={n}:si=s}}"))
+            {
+                return Err("ST constant index differs from saved MIL or bounds".into());
+            }
+            return Ok(node("number", span.start, span.end(), inner, vec![]));
+        }
+        let raw = saved
+            .strip_prefix("l{id=")
+            .and_then(|s| s.strip_suffix('}'))
+            .ok_or("unsupported dynamic ST array index")?;
+        Ok(span.address(raw, "A16s", bindings)?.0)
+    }
+
+    pub(super) fn chained(
+        &self,
+        saved: &str,
+        code: &str,
+        bindings: &mut Bindings<'_>,
+    ) -> Result<(Value, &'static str)> {
+        let mismatch = || format!("ST {} とMIL {saved} ({code}) が不一致", self.raw);
+        let value = if let Some((base, bit)) = saved_pair(saved, "M", "m=") {
+            let (name, written) = self.raw.rsplit_once('.').ok_or_else(mismatch)?;
+            let offset = u8::from_str_radix(written, 16).map_err(|_| mismatch())?;
+            let (value, declared, indexed) = Span::new(self.start, name).walk(base, bindings)?;
+            if code != "Abl"
+                || offset >= 16
+                || bit != format!("c{{s=Dots:v={offset}}}")
+                || !matches!(declared.type_id, 2 | 4)
+                || declared.array != indexed
+            {
+                return Err(mismatch());
+            }
+            node("member", self.start, self.end(), written, vec![value])
+        } else {
+            let (value, declared, indexed) = self.walk(saved, bindings)?;
+            if declared.array != indexed || !value_matches(declared.type_id, code) {
+                return Err(mismatch());
+            }
+            value
+        };
+        bindings
+            .members
+            .insert((self.start, self.end(), saved.to_owned()));
+        Ok((value, "label"))
+    }
+
+    /// The source node, the declaration it ends at, and whether that array is already indexed.
+    fn walk<'b>(
+        &self,
+        saved: &str,
+        bindings: &mut Bindings<'b>,
+    ) -> Result<(Value, &'b Declaration, bool)> {
+        let symbols = bindings.symbols.ok_or("missing ST declarations")?;
+        let mismatch = || format!("ST {} とMIL {saved} が不一致", self.raw);
+        if let Some((base, index)) = saved_pair(saved, "A", "i=") {
+            let index = index
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or_else(mismatch)?;
+            let (name, text) = last_index(self.raw).ok_or_else(mismatch)?;
+            let (value, declared, indexed) = Span::new(self.start, name).walk(base, bindings)?;
+            let id = format!("_lid/{}/{}", declared.table, declared.row);
+            let dims = symbols.array_dimensions(&id).ok_or("missing ST array bounds")?;
+            let [bounds] = dims else {
+                return Err("unsupported multidimensional ST array".into());
+            };
+            if !declared.array || indexed {
+                return Err(mismatch());
+            }
+            let open = self.start + name.chars().count() + 1;
+            let index = Self::bind_index(open, text, index, *bounds, bindings)?;
+            return Ok((
+                node("index", self.start, self.end(), "", vec![value, index]),
+                declared,
+                true,
+            ));
+        }
+        if let Some((base, member)) = saved_pair(saved, "I", "m=") {
+            let (name, field) = self.raw.rsplit_once('.').ok_or_else(mismatch)?;
+            let (value, owner, indexed) = Span::new(self.start, name).walk(base, bindings)?;
+            let member = member
+                .strip_prefix("pl{id=")
+                .or_else(|| member.strip_prefix("l{id="))
+                .and_then(|s| s.strip_suffix('}'))
+                .and_then(|id| symbols.declaration(id))
+                .ok_or("STメンバーの宣言がない")?;
+            let mut named = bindings
+                .names
+                .get(&field.to_lowercase())
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|row| row.table == member.table);
+            if owner.array != indexed
+                || owner.target_table.as_deref() != Some(&member.table)
+                || !named.next().is_some_and(|row| std::ptr::eq(row, member))
+                || named.next().is_some()
+            {
+                return Err(mismatch());
+            }
+            return Ok((
+                node("member", self.start, self.end(), field, vec![value]),
+                member,
+                false,
+            ));
+        }
+        let id = saved
+            .strip_prefix("l{id=")
+            .and_then(|s| s.strip_suffix('}'))
+            .ok_or_else(mismatch)?;
+        let declared = symbols.declaration(id).ok_or("STラベルの宣言がない")?;
+        if !bindings.resolves(self.raw, declared) {
+            return Err(mismatch());
+        }
+        bindings.labels.insert((self.start, self.end(), id.into()));
+        Ok((
+            node("name", self.start, self.end(), self.raw, vec![]),
+            declared,
+            false,
+        ))
+    }
+}

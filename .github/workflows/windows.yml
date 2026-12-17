@@ -204,6 +204,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_structure_array_members.mjs rust/target/release/gx3sim.exe
 
+      - name: Verify ST data accesses against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_st_data_access.mjs rust/target/release/gx3sim.exe
+
       - name: Verify SLMP label read and write
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_slmp_labels.mjs rust/target/release/gx3sim.exe

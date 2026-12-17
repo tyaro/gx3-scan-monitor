@@ -2,6 +2,7 @@
 //! lookups and checks of source ranges against saved MIL happen at compile time.
 mod bit_array;
 mod case;
+pub(crate) mod chained;
 mod for_loop;
 pub(crate) mod frame;
 mod native_fb;
@@ -29,6 +30,9 @@ fn array_element_code(declaration: Option<i64>, code: &str) -> Option<&'static s
         (Some(1), "Abl") => Some("Abl"),
         (Some(6), "Ar32") => Some("Ar32"),
         (Some(2 | 4), "A16") => Some("A16"),
+        (Some(2), "A16u") => Some("A16u"),
+        (Some(3), "A32") => Some("A32"),
+        (Some(7), "Ar64") => Some("Ar64"),
         (Some(4), "A16s") => Some("A16s"),
         (Some(5), "A32s") => Some("A32s"),
         (Some(5), "A32") => Some("A32"),
@@ -49,6 +53,7 @@ enum Statement {
     Aggregate(Box<crate::fbd_aggregate::AggregateMove>),
     TextArray(Box<project_fb::TextArrayMove>),
     BitArray(Box<bit_array::Call>),
+    BlockTransfer(Box<chained::BlockTransfer>),
     TextMove(Address, Expression, usize),
     Library(Box<native_fb::Call>),
     Exit,
@@ -268,6 +273,10 @@ impl StProgram {
                         Flow::Next
                     }
                     Statement::BitArray(call) => {
+                        call.run(mem)?;
+                        Flow::Next
+                    }
+                    Statement::BlockTransfer(call) => {
                         call.run(mem)?;
                         Flow::Next
                     }
@@ -702,8 +711,12 @@ impl<'a> Compiler<'a> {
                         {
                             return Err("ST direct call result differs from assignment".into());
                         }
-                        if let ("index", [base, index]) = (target.kind.as_str(), target.children.as_slice()) {
-                            if index.kind == "binary" {
+                        if chained::index_nodes(target).is_some() {
+                            if self.name_binding(target)?.0 != operand {
+                                return Err("ST direct call result differs from assignment".into());
+                            }
+                        } else if let ("index", [base, index]) = (target.kind.as_str(), target.children.as_slice()) {
+                            if !matches!(index.kind.as_str(), "number" | "name") {
                                 let (label, _) = self.name_binding(base)?;
                                 if !operand.starts_with(&format!("A{{a=l{{id={label}}}:i=[tl{{")) {
                                     return Err("ST direct call result array differs from assignment".into());
@@ -761,13 +774,7 @@ impl<'a> Compiler<'a> {
                 ))
             }
         };
-        let dest = match (target.kind.as_str(), target.children.as_slice()) {
-            ("index", [base, index]) if index.kind == "binary" => {
-                let index = self.source(index, "A16s", "temporary", None)?;
-                self.calculated_element(base, code, index)?
-            }
-            _ => self.address(target, code, true, None)?.0,
-        };
+        let dest = self.reference(target, code, true)?;
         if code == "Ass" {
             let label = match (target.kind.as_str(), target.children.as_slice()) {
                 ("index", [base, _]) => base,
@@ -806,6 +813,9 @@ impl<'a> Compiler<'a> {
             }
             "SET" => self.bit_output(call, binding, BitAction::Set(true)),
             "RST" => self.bit_output(call, binding, BitAction::Set(false)),
+            "BMOV" | "FMOV" => Ok(Statement::BlockTransfer(Box::new(
+                self.block_transfer(call, binding)?,
+            ))),
             _ => self.conversion(call, binding),
         }
     }
@@ -1088,6 +1098,34 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    fn call_input(
+        &mut self,
+        node: &StNode,
+        code: &str,
+        binding: &gx3sim_ir::st::StArgumentBinding,
+    ) -> Result<Expression> {
+        let mut operators = std::mem::take(&mut self.operators);
+        let mut calls = std::mem::take(&mut self.calls);
+        let result =
+            Expression::call_input(node, code, binding, &mut operators, &mut calls, self);
+        self.operators = operators;
+        self.calls = calls;
+        result
+    }
+
+    /// An address that may have calculated indexes.
+    fn reference(&mut self, node: &StNode, code: &str, target: bool) -> Result<Address> {
+        let mut operators = std::mem::take(&mut self.operators);
+        let mut calls = std::mem::take(&mut self.calls);
+        let result = Expression::indexed(node, code, &mut operators, &mut calls, self);
+        self.operators = operators;
+        self.calls = calls;
+        match result? {
+            Some(address) => Ok(address),
+            None => Ok(self.address(node, code, target, None)?.0),
+        }
+    }
+
     fn name_binding(&self, node: &StNode) -> Result<(&'a str, &'static str)> {
         self.names
             .get(&(node.start, node.end))
@@ -1161,6 +1199,20 @@ impl<'a> Compiler<'a> {
                 return Err("invalid ST typed device binding".into());
             }
             return self.address(name, code, target, expected);
+        }
+        if let Some(indexes) = chained::index_nodes(node) {
+            let raw = self.name_binding(node)?.0;
+            if expected.is_some_and(|operand| operand != raw) {
+                return Err("ST call operand differs".into());
+            }
+            let indexes = indexes
+                .into_iter()
+                .map(|index| {
+                    self.plain_index(index)?
+                        .ok_or_else(|| "unsupported calculated ST index here".to_owned())
+                })
+                .collect::<Result<_>>()?;
+            return Ok((self.chained_address(node, code, indexes)?, "label"));
         }
         if node.kind == "member" {
             return self.member_address(node, code, target, expected);

@@ -58,7 +58,7 @@ impl<'a> Expr<'a> {
             Self::Paren(start, text.offset, Box::new(value))
         } else if text.word("NOT") {
             text.skip("NOT".len());
-            let value = Self::parse(text, 6)?;
+            let value = Self::parse(text, 7)?;
             Self::Op {
                 start,
                 end: value.range().1,
@@ -69,7 +69,7 @@ impl<'a> Expr<'a> {
             && !text.rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
         {
             text.skip(1);
-            let value = Self::parse(text, 5)?;
+            let value = Self::parse(text, 6)?;
             Self::Op {
                 start,
                 end: value.range().1,
@@ -100,25 +100,26 @@ impl<'a> Expr<'a> {
             text.spaces()?;
             let Some((op, precedence)) = [
                 ("OR", 0),
-                ("AND", 1),
-                ("MOD", 4),
-                ("&", 1),
-                ("<>", 2),
-                ("<=", 2),
-                (">=", 2),
-                ("=", 2),
-                ("<", 2),
-                (">", 2),
-                ("+", 3),
-                ("-", 3),
-                ("**", 5),
-                ("*", 4),
-                ("/", 4),
+                ("XOR", 1),
+                ("AND", 2),
+                ("MOD", 5),
+                ("&", 2),
+                ("<>", 3),
+                ("<=", 3),
+                (">=", 3),
+                ("=", 3),
+                ("<", 3),
+                (">", 3),
+                ("+", 4),
+                ("-", 4),
+                ("**", 6),
+                ("*", 5),
+                ("/", 5),
             ]
             .into_iter()
             .find(|(op, p)| {
                 *p >= minimum
-                    && (if matches!(*op, "OR" | "AND" | "MOD") {
+                    && (if matches!(*op, "OR" | "XOR" | "AND" | "MOD") {
                         text.word(op)
                     } else {
                         text.rest.starts_with(op)
@@ -153,6 +154,10 @@ pub(super) struct Arithmetic {
     pub operators: Vec<Value>,
     pub calls: Vec<Value>,
 }
+
+/// Temporaries holding calculated indexes and the positions that wrote them.
+#[derive(Default)]
+pub(super) struct Calculated(Vec<(String, usize)>);
 
 pub(super) struct Output {
     pub node: Value,
@@ -240,9 +245,9 @@ impl Arithmetic {
         let mut inputs = Vec::new();
         for arg in args {
             inputs.push(if let Expr::Leaf(span) = arg {
-                (None, self.calculated_index(span, entries, bindings)?)
+                (None, self.calculated_indexes(span, entries, bindings)?)
             } else {
-                (Some(self.bind(arg, entries, bindings, "temporary")?), None)
+                (Some(self.bind(arg, entries, bindings, "temporary")?), Calculated::default())
             });
         }
         let first = note(entries, "@FE/FUN_START")?;
@@ -299,17 +304,13 @@ impl Arithmetic {
                 return Err("unsupported or inconsistent ST function input order".into());
             }
             let (start, end) = arg.range();
+            self.still_hold(&index)?;
             let (value, source) = match (arg, input) {
-                (Expr::Leaf(s), None) if index.is_some() => {
-                    let index = index.unwrap();
-                    if index.code != "A16s" { return Err("invalid ST function argument index type".into()); }
-                    (s.indexed_value(&ops[0], &types[0], bindings, Some((&index.operand, index.node)))?.0, json!([]))
-                }
                 (Expr::Leaf(s), None) => (s.source(&ops[0], &types[0], bindings)?.0, json!([])),
                 (_, Some(v))
                     if v.operand == ops[0]
                         && (v.code == types[0]
-                            || v.code == "A16s" && types[0] == "A16"
+                            || matches!(v.code.as_str(), "A16s" | "A16u") && types[0] == "A16"
                             || v.code == "A32s" && types[0] == "A32")
                         && self.writers.get(&v.operand) == Some(&v.position) =>
                 {
@@ -456,32 +457,42 @@ impl Arithmetic {
     pub fn is_temporary(&self, operand: &str) -> bool {
         self.types.contains_key(operand)
     }
-    pub fn calculated_index(
+    /// Bind the operations that calculate the indexes of a reference, before its own MIL.
+    pub fn calculated_indexes(
         &mut self,
         span: &Span<'_>,
         entries: &mut Entries,
         bindings: &mut Bindings<'_>,
-    ) -> Result<Option<Output>> {
-        Ok(
-            if let Some((base, index)) = span.raw.strip_suffix(']').and_then(|s| s.split_once('['))
-            {
-                let mut source = Source {
-                    rest: index,
-                    offset: span.start + base.chars().count() + 1,
-                };
-                let inner = Expr::parse(&mut source, 0)?;
-                if !source.rest.is_empty() {
-                    return Err("invalid array index expression".into());
+    ) -> Result<Calculated> {
+        let mut calculated = Vec::new();
+        for (start, index) in super::path::indexes(span.raw) {
+            let start = span.start + start;
+            let mut source = Source { rest: index, offset: start };
+            let inner = Expr::parse(&mut source, 0)?;
+            source.spaces()?;
+            if !source.rest.is_empty() {
+                return Err("invalid array index expression".into());
+            }
+            if inner.leaf().is_none() {
+                let value = self.bind(&inner, entries, bindings, "temporary")?;
+                if value.code != "A16s" {
+                    return Err("invalid calculated index type".into());
                 }
-                if matches!(inner, Expr::Op { .. }) {
-                    Some(self.bind(&inner, entries, bindings, "temporary")?)
-                } else {
-                    None
-                }
-            } else {
-                None
-            },
-        )
+                bindings
+                    .calculated
+                    .insert(start, (value.operand.clone(), value.node));
+                calculated.push((value.operand, value.position));
+            }
+        }
+        Ok(Calculated(calculated))
+    }
+    /// The index temporaries must still hold the values of the operations bound for them.
+    pub fn still_hold(&self, calculated: &Calculated) -> Result<()> {
+        if calculated.0.iter().all(|(operand, position)| self.writers.get(operand) == Some(position)) {
+            Ok(())
+        } else {
+            Err("ST calculated index was overwritten before use".into())
+        }
     }
     pub fn bind(
         &mut self,
@@ -508,11 +519,14 @@ impl Arithmetic {
             return Err("expected ST operator".into());
         };
         let mut inputs = Vec::new();
+        let mut indexes = Vec::new();
         for child in children {
             if let Some(span) = child.leaf() {
-                let calculated = self.calculated_index(span, entries, bindings)?;
-                inputs.push(calculated);
+                let calculated = self.calculated_indexes(span, entries, bindings)?;
+                indexes.push(calculated);
+                inputs.push(None);
             } else {
+                indexes.push(Calculated::default());
                 inputs.push(Some(self.bind(child, entries, bindings, "temporary")?));
             }
         }
@@ -534,25 +548,26 @@ impl Arithmetic {
             .map(String::as_str)
             .unwrap_or_default();
         let (expected, out) = match (*op, ty) {
-            ("+", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StAddOp", ty),
-            ("-", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StSubOp", ty),
+            ("+", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") => ("StAddOp", ty),
+            ("-", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") => ("StSubOp", ty),
             ("**", "Ar32") => ("StPowerOp", ty),
-            ("*", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StMulOp", ty),
-            ("/", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StDivOp", ty),
-            ("=", "Ar32" | "A16s" | "A32s" | "Abl" | "Ass") => ("StEqOp", "Abl"),
-            ("<>", "Ar32" | "A16s" | "A32s" | "Abl") => ("StNeOp", "Abl"),
-            ("<", "Ar64" | "Ar32" | "A16s" | "A32s" | "Ass") => ("StLtOp", "Abl"),
-            ("<=", "Ar64" | "Ar32" | "A16s" | "A32s") => ("StLeOp", "Abl"),
-            (">", "Ar32" | "Ar64" | "A16s" | "A32s" | "Ass") => ("StGtOp", "Abl"),
-            (">=", "Ar32" | "Ar64" | "A16s" | "A32s") => ("StGeOp", "Abl"),
-            ("AND" | "&", "Abl") => ("BitAndOp", "Abl"),
-            ("OR", "Abl") => ("BitOrOp", "Abl"),
-            ("MOD", "A16s" | "A32s") => ("StModOp", ty),
+            ("*", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") => ("StMulOp", ty),
+            ("/", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") => ("StDivOp", ty),
+            ("=", "Ar32" | "A16s" | "A16u" | "A32s" | "Abl" | "Ass") => ("StEqOp", "Abl"),
+            ("<>", "Ar32" | "A16s" | "A16u" | "A32s" | "Abl") => ("StNeOp", "Abl"),
+            ("<", "Ar64" | "Ar32" | "A16s" | "A16u" | "A32s" | "Ass") => ("StLtOp", "Abl"),
+            ("<=", "Ar64" | "Ar32" | "A16s" | "A16u" | "A32s") => ("StLeOp", "Abl"),
+            (">", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s" | "Ass") => ("StGtOp", "Abl"),
+            (">=", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") => ("StGeOp", "Abl"),
+            ("AND" | "&", "Abl" | "A16u") => ("BitAndOp", ty),
+            ("OR", "Abl" | "A16u") => ("BitOrOp", ty),
+            ("XOR", "Abl" | "A16u") => ("BitXorOp", ty),
+            ("MOD", "A16s" | "A16u" | "A32s") => ("StModOp", ty),
             ("negate", "Ar32") => ("StNotOp", ty),
-            ("NOT", "Abl") => ("StNotOp", ty),
+            ("NOT", "Abl" | "A16u") => ("StNotOp", ty),
             _ => return Err(format!("unsupported ST operator {op} ({ty})")),
         };
-        let (mil_kind, mil_condition) = if matches!(*op, "AND" | "&" | "OR") {
+        let (mil_kind, mil_condition) = if matches!(*op, "AND" | "&" | "OR" | "XOR") {
             ("cl", "a")
         } else {
             ("m", "")
@@ -570,11 +585,14 @@ impl Arithmetic {
         }
         let mut nodes = Vec::new();
         let mut kinds = Vec::new();
-        let reversed = matches!(*op, "AND" | "&" | "OR") && match inputs.as_slice() {
+        let reversed = matches!(*op, "AND" | "&" | "OR" | "XOR") && match inputs.as_slice() {
             [Some(left), None] => left.operand != operands[0] && left.operand == operands[1],
             [None, Some(right)] => right.operand != operands[1] && right.operand == operands[0],
             _ => false,
         };
+        for calculated in &indexes {
+            self.still_hold(calculated)?;
+        }
         for (i, (input, child)) in inputs.into_iter().zip(children).enumerate() {
             let i = if reversed { 1 - i } else { i };
             let (n, k) = match (input, child.leaf()) {
@@ -582,17 +600,10 @@ impl Arithmetic {
                     let (value, kind) = leaf.source(&operands[i], ty, bindings)?;
                     (child.wrap_leaf(value), kind)
                 }
-                (Some(v), Some(leaf))
-                    if v.code == "A16s" && self.writers.get(&v.operand) == Some(&v.position) =>
-                {
-                    let (value, kind) =
-                        leaf.indexed_value(&operands[i], ty, bindings, Some((&v.operand, v.node)))?;
-                    (child.wrap_leaf(value), kind)
-                }
                 (Some(v), _)
                     if (v.code == ty
                         || v.code == "A32" && ty == "A32s"
-                        || v.code == "A16" && ty == "A16s")
+                        || v.code == "A16" && matches!(ty, "A16s" | "A16u"))
                         && v.operand == operands[i]
                         && self.writers.get(&v.operand) == Some(&v.position) =>
                 {
@@ -606,7 +617,9 @@ impl Arithmetic {
         }
         let operand = operands[arity].clone();
         if result_kind == "temporary" {
-            if self.types.get(&operand).map(String::as_str) != Some(out) {
+            // A WORD temporary holds the result of an unsigned operation.
+            let declared = if out == "A16u" { "A16" } else { out };
+            if self.types.get(&operand).map(String::as_str) != Some(declared) {
                 return Err("ST temporary destination type mismatch".into());
             }
             self.writers.insert(operand.clone(), position);

@@ -37,16 +37,6 @@ impl Span<'_> {
         code: &str,
         bindings: &mut Bindings<'_>,
     ) -> Result<(Value, &'static str)> {
-        self.indexed_value(saved, code, bindings, None)
-    }
-
-    pub(super) fn indexed_value(
-        &self,
-        saved: &str,
-        code: &str,
-        bindings: &mut Bindings<'_>,
-        calculated: Option<(&str, Value)>,
-    ) -> Result<(Value, &'static str)> {
         let symbols = bindings.symbols.ok_or("missing array declarations")?;
         let (name, index) = self
             .raw
@@ -64,20 +54,12 @@ impl Span<'_> {
         let dims = symbols
             .array_dimensions(id)
             .ok_or("missing ST array bounds")?;
-        let [(first, count)] = dims else {
+        let [bounds] = dims else {
             return Err("unsupported multidimensional ST array".into());
         };
         if !bindings.resolves(name, array)
             || !array.array
-            || !matches!(
-                (array.type_id, code),
-                (1, "Abl")
-                    | (2, "A16")
-                    | (4, "A16" | "A16s")
-                    | (5, "A32" | "A32s")
-                    | (6, "Ar32")
-                    | (9, "Ass")
-            )
+            || !(path::value_matches(array.type_id, code) || (array.type_id, code) == (9, "Ass"))
         {
             return Err(format!("ST array {} differs from {id} ({code})", self.raw));
         }
@@ -92,31 +74,7 @@ impl Span<'_> {
             .shapes
             .insert(id.into(), json!([array.type_id, dims]));
         let base = node("name", self.start, base_end, name, vec![]);
-        let inner = index.trim();
-        let index_start = base_end + 1 + index.chars().take_while(|c| c.is_whitespace()).count();
-        let index_span = Span::new(index_start, inner);
-        let n = if let Some((operand, value)) = calculated {
-            if operand != saved_index {
-                return Err("ST calculated index differs from producing temporary".into());
-            }
-            value
-        } else if let Ok(n) = inner.parse::<i16>() {
-            if !i64::from(n)
-                .checked_sub(*first)
-                .is_some_and(|i| (0..*count).contains(&i))
-                || (saved_index != format!("c{{s=K_1:v={n}:si=s}}")
-                    && saved_index != format!("c{{s=K_1:v={n}:t={n}:si=s}}"))
-            {
-                return Err("ST constant index differs from saved MIL or bounds".into());
-            }
-            node("number", index_span.start, index_span.end(), inner, vec![])
-        } else {
-            let raw = saved_index
-                .strip_prefix("l{id=")
-                .and_then(|s| s.strip_suffix('}'))
-                .ok_or("unsupported dynamic ST array index")?;
-            index_span.address(raw, "A16s", bindings)?.0
-        };
+        let n = Self::bind_index(base_end + 1, index, saved_index, *bounds, bindings)?;
         Ok((
             node("index", self.start, self.end(), "", vec![base, n]),
             "label",

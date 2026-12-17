@@ -49,6 +49,11 @@ fn expression_argument<'a>(
     let start = text.offset;
     let source = text.rest;
     let expression = Expr::parse(text, 0)?;
+    let mut index = super::expression::Calculated::default();
+    if let Expr::Leaf(span) = &expression {
+        index = arithmetic.calculated_indexes(span, entries, bindings)?;
+    }
+    arithmetic.still_hold(&index)?;
     let length = source
         .char_indices()
         .nth(expression.range().1 - start)
@@ -77,33 +82,37 @@ pub(super) fn statement(
         }
     }
     let signature = match callee.raw.to_ascii_uppercase().as_str() {
-        "UDINT2DBL" => (Some("A32"), "Ar64"),
-        "DBL2FLT" => (Some("Ar64"), "Ar32"),
-        "INT2FLT" => (Some("A16"), "Ar32"),
-        "FLT2INT" => (Some("Ar32"), "A16"),
-        "EMOVP" => (Some("Ar32"), "Ar32"),
-        "PLS" | "SET" | "RST" => (None, "Abl"),
+        "UDINT2DBL" => (&["A32"][..], "Ar64"),
+        "DBL2FLT" => (&["Ar64"][..], "Ar32"),
+        "INT2FLT" => (&["A16"][..], "Ar32"),
+        "FLT2INT" => (&["Ar32"][..], "A16"),
+        "EMOVP" => (&["Ar32"][..], "Ar32"),
+        "BMOV" | "FMOV" => (&["A16", "A16"][..], "A16"),
+        "PLS" | "SET" | "RST" => (&[][..], "Abl"),
         _ => return Err(format!("未登録のST手続き {}", callee.raw)),
     };
     text.punctuation("(")?;
     let (enable, enable_result) = expression_argument(text, entries, bindings, arithmetic)?;
     text.punctuation(",")?;
-    let input = signature
-        .0
-        .map(|code| {
-            let (span, computed) = expression_argument(text, entries, bindings, arithmetic)?;
-            text.punctuation(",")?;
-            Ok::<_, String>((span, code, computed))
-        })
-        .transpose()?;
+    let mut inputs = Vec::new();
+    for code in signature.0 {
+        let (span, computed) = expression_argument(text, entries, bindings, arithmetic)?;
+        text.punctuation(",")?;
+        inputs.push((span, *code, computed));
+    }
     let output = text.operand()?;
+    let output_index = arithmetic.calculated_indexes(&output, entries, bindings)?;
     text.punctuation(")")?;
     let end = text.offset;
     let first = note(entries, "@FE/FUN_START")?;
     let mov_enable = move_entry(entries)?;
-    let input = input
-        .map(|(span, code, computed)| move_entry(entries).map(|mov| (span, mov, 1, code, computed)))
-        .transpose()?;
+    let out_row = inputs.len() as i64 + 1;
+    let inputs = (1..)
+        .zip(inputs)
+        .map(|(row, (span, code, computed))| {
+            move_entry(entries).map(|mov| (span, mov, row, code, computed))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let Some(MilEntry::Instruction {
         position,
         kind,
@@ -134,6 +143,7 @@ pub(super) fn statement(
         return Err("expected external ST FUNCALL".into());
     }
     enabled(entries)?;
+    arithmetic.still_hold(&output_index)?;
     let mov_output = move_entry(entries)?;
     let last = note(entries, "@FE/FUN_END")?;
     let table = mov_enable.1[1]
@@ -149,11 +159,10 @@ pub(super) fn statement(
     }
     let mut args = vec![];
     let mut nodes = vec![node("name", callee.start, callee.end(), callee.raw, vec![])];
-    let out_row = if input.is_some() { 2 } else { 1 };
     let mut formal_rows = Vec::new();
     for (i, (span, (at, ops, types), row, code, computed)) in
         std::iter::once((enable, mov_enable, -2, "Abl", enable_result))
-            .chain(input)
+            .chain(inputs)
             .chain(std::iter::once((
                 output,
                 mov_output,
@@ -176,7 +185,7 @@ pub(super) fn statement(
                     (225, "A32")
                         | (216, "Ar64")
                         | (217, "Ar32")
-                        | (221, "A16")
+                        | (220 | 221, "A16")
                         | (207 | 211, "Abl")
                 );
             if !typed || f.class != if writes { "VAR_OUTPUT" } else { "VAR_INPUT" } {

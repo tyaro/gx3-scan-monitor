@@ -3,6 +3,7 @@ mod call_frame;
 mod conditional;
 mod expression;
 mod inline;
+mod path;
 #[cfg(all(test, gx3sim_private_regressions))]
 pub(crate) use inline::inline_worksheets;
 pub(crate) use inline::inline_worksheets_scoped;
@@ -126,7 +127,7 @@ impl<'a> Source<'a> {
                 length += 1 + suffix;
             }
         }
-        if self.rest[length..].starts_with('[') {
+        while self.rest[length..].starts_with('[') {
             let mut depth = 0;
             let end = self.rest[length..]
                 .bytes()
@@ -140,6 +141,15 @@ impl<'a> Source<'a> {
                 })
                 .ok_or("unterminated ST array index")?;
             length += end + 1;
+            // A member or a word bit of the element, which may be an array itself.
+            if let Some(member) = self.rest[length..].strip_prefix('.') {
+                let name = member
+                    .find(|ch: char| {
+                        !(ch.is_alphanumeric() || !ch.is_ascii() && !ch.is_whitespace() || matches!(ch, '.' | '_'))
+                    })
+                    .unwrap_or(member.len());
+                length += 1 + name;
+            }
         }
         let raw = &self.rest[..length];
         self.skip(length);
@@ -181,6 +191,8 @@ struct Bindings<'a> {
     string_limits: std::collections::BTreeMap<String, usize>,
     labels: BTreeSet<(usize, usize, String)>,
     devices: BTreeSet<(usize, usize, String)>,
+    /// Calculated indexes by the offset after their bracket: the temporary and its source.
+    calculated: HashMap<usize, (String, Value)>,
 }
 
 impl Span<'_> {
@@ -202,6 +214,9 @@ impl Span<'_> {
             return self.unit_bit(saved, code, bindings);
         }
         if let Some(symbols) = bindings.symbols {
+            if path::is_chained(saved) {
+                return self.chained(saved, code, bindings);
+            }
             if saved.starts_with("A{") {
                 return self.array_element(saved, code, bindings);
             }
@@ -351,13 +366,14 @@ impl Span<'_> {
         let canonical = ordinary.to_ascii_uppercase();
         let typed = canonical.split_once('#').filter(|(ty, _)| {
             matches!((*ty, code), ("INT", "A16" | "A16s") | ("DINT", "A32" | "A32s")
-                | ("WORD", "A16") | ("DWORD", "A32") | ("REAL", "Ar32") | ("LREAL", "Ar64")
+                | ("WORD", "A16" | "A16u") | ("DWORD", "A32") | ("REAL", "Ar32") | ("LREAL", "Ar64")
                 | ("T" | "TIME", "A32" | "A32s"))
         });
         let digits_or_literal = typed.map_or(canonical.as_str(), |(_, value)| value);
-        if let Some(digits) = digits_or_literal.strip_prefix("16#").filter(|_| matches!(code, "A16" | "A32")) {
+        if let Some(digits) = digits_or_literal.strip_prefix("16#").filter(|_| matches!(code, "A16" | "A16u" | "A32")) {
             let value = u32::from_str_radix(digits, 16).map_err(|_| "invalid ST hexadecimal literal")?;
-            let tag = if code == "A16" {
+            let word = matches!(code, "A16" | "A16u");
+            let tag = if word {
                 u16::try_from(value).map_err(|_| "invalid ST 16-bit hexadecimal literal")?;
                 "H_1"
             } else {
@@ -368,7 +384,7 @@ impl Span<'_> {
             {
                 return Err(format!("ST十六進定数 {ordinary} とMIL {saved} が不一致"));
             }
-            let (kind, value) = if code == "A16" {
+            let (kind, value) = if word {
                 ("hex_word", digits.to_owned())
             } else {
                 ("number", value.to_string())
@@ -407,7 +423,7 @@ impl Span<'_> {
         let saved_kind = member("s=").ok_or("ST定数のMIL種別がない")?;
         let saved_value = member("v=").ok_or("ST定数のMIL値がない")?;
         let agrees = match code {
-            "A16" | "A16s" | "A32" | "A32s" if matches!(saved_kind, "K_1" | "K_2") => value
+            "A16" | "A16s" | "A16u" | "A32" | "A32s" if matches!(saved_kind, "K_1" | "K_2") => value
                 .parse::<i64>()
                 .ok()
                 .zip(saved_value.parse::<i64>().ok())
