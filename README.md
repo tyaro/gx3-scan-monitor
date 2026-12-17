@@ -29,7 +29,7 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 - WORD（符号なし）の四則・`MOD`・比較、WORD 同士の `AND`・`OR`・`XOR`・`NOT`、配列の要素のビット（`Arr[2].0`）
 - `BMOV`・`FMOV`（デバイスと配列の要素）
 
-[`samples/st-operation-order.gx3`](samples/st-operation-order.gx3)（同じく R08EN）は、書いた順と違う順に変換される条件式の見本です。`NOT b AND 配列[i] <> 0` や `a < b OR (a = b AND c < d)` のほか、比較と四則の中の `WORD_TO_INT`・`INT_TO_WORD` を、[`tools/check_st_operation_order.mjs`](tools/check_st_operation_order.mjs) で同じように確かめています。
+[`samples/st-operation-order.gx3`](samples/st-operation-order.gx3)（同じく R08EN）は、書いた順と違う順に変換される条件式の見本です。`NOT b AND 配列[i] <> 0` や `a < b OR (a = b AND c < d)`、`AND`・`OR`・`XOR` で 3 つ以上つないだ式（GX Works3 が、かっこをまたいで組み直します）のほか、比較と四則の中の `WORD_TO_INT`・`INT_TO_WORD` を、[`tools/check_st_operation_order.mjs`](tools/check_st_operation_order.mjs) で同じように確かめています。
 
 [`samples/st-fb-index.gx3`](samples/st-fb-index.gx3)（同じく R08EN）は、FB と計算した添字の見本です。FB の本文の `配列[Pos + 1 + Cnt]`・`STORE[No + 1].COUNT`・`STORE[No].SLOT[3 - Cnt]` と、FB の呼出しの入力・出力の引数に書いた `配列[Base + 1]`・`STORE[Base + 1].ID` を、[`tools/check_st_index.mjs`](tools/check_st_index.mjs) で確かめています。出力の引数の計算した添字は、保存された回路のとおり、FB を呼ぶ前の値を使います。
 

@@ -161,5 +161,98 @@ FlagC := WordA < WordB XOR (WordA = WordB OR WordB = WordC);
 M30 := FlagC;
 FlagC := WORD_TO_INT(WordA) = IntB XOR (WORD_TO_INT(WordB) = IntB AND WORD_TO_INT(WordC) = IntC);
 M31 := FlagC;`,
+  ST_CHAIN: `ListA[0] := 0;
+ListA[1] := 7;
+ListA[2] := 5;
+ListA[3] := 9;
+ListB[0] := 5;
+ListB[1] := 0;
+ListB[2] := 5;
+ListB[3] := 5;
+D50 := 0;
+D51 := 0;
+D52 := 0;
+D53 := 0;
+D54 := 0;
+D55 := 0;
+D56 := 0;
+D57 := 0;
+D58 := 0;
+D59 := 0;
+D60 := 0;
+D61 := 0;
+D62 := 0;
+D63 := 0;
+D64 := 0;
+D65 := 0;
+D66 := 0;
+D67 := 0;
+D68 := 0;
+D69 := 0;
+WordA := 1;
+FOR IntC := 0 TO 3 BY 1 DO
+    IntA := IntC;
+    IntB := IntC;
+    FlagA := IntC = 3;
+    WordB := ListB[IntC];
+    IF NOT FlagA AND WordB <> 0 AND ListA[IntA] <> WordB THEN
+        D50 := D50 + WordA;
+    END_IF;
+    IF NOT FlagA AND WordB <> 0 AND ListA[IntA] <> WordB AND IntB < 2 THEN
+        D51 := D51 + WordA;
+    END_IF;
+    IF NOT FlagA AND IntB < 2 AND WordB <> 0 AND ListA[IntA] <> WordB THEN
+        D52 := D52 + WordA;
+    END_IF;
+    IF FlagA OR WordB = 0 OR ListA[IntA] = WordB THEN
+        D53 := D53 + WordA;
+    END_IF;
+    IF NOT FlagA AND (WordB <> 0 AND ListA[IntA] <> WordB) THEN
+        D54 := D54 + WordA;
+    END_IF;
+    IF (NOT FlagA AND WordB <> 0) AND ListA[IntA] <> WordB THEN
+        D55 := D55 + WordA;
+    END_IF;
+    IF NOT FlagA AND WordB <> 0 AND (ListA[IntA] = WordB OR IntB = 0) THEN
+        D56 := D56 + WordA;
+    END_IF;
+    IF NOT FlagA AND IntB = 1 OR WordB <> 0 AND ListA[IntA] <> WordB THEN
+        D57 := D57 + WordA;
+    END_IF;
+    IF NOT FlagA AND WordB <> 0 AND WORD_TO_INT(ListA[IntA]) <> IntB THEN
+        D58 := D58 + WordA;
+    END_IF;
+    IF NOT FlagA AND ListA[IntA] <> WordB AND WordB <> 0 THEN
+        D59 := D59 + WordA;
+    END_IF;
+    IF WordB <> 0 AND ListA[IntA] <> WordB AND ListA[IntB] < ListB[IntA] THEN
+        D60 := D60 + WordA;
+    END_IF;
+    IF NOT FlagA AND WordB <> 0 AND ListA[IntA] <> WordB AND IntB < 2 AND ListB[IntB] = WordB THEN
+        D61 := D61 + WordA;
+    END_IF;
+    IF WordB <> 0 AND IntB < 3 AND WordB = 5 THEN
+        D62 := D62 + WordA;
+    END_IF;
+    IF NOT FlagA AND WordB <> 0 AND IntB < 2 THEN
+        D63 := D63 + WordA;
+    END_IF;
+    FlagC := NOT FlagA AND WordB <> 0 AND ListA[IntA] <> WordB;
+    IF FlagC THEN
+        D64 := D64 + WordA;
+    END_IF;
+    FlagC := FlagA XOR WordB <> 0 XOR ListA[IntA] <> WordB;
+    IF FlagC THEN
+        D65 := D65 + WordA;
+    END_IF;
+    WordC := 13;
+    WordD := WordC AND 7 AND ListA[IntA];
+    D66 := D66 + WordD;
+    WordD := WordA + WordC + ListA[IntA] * ListB[IntA];
+    D67 := D67 + WordD;
+    WordD := WordC - WordA - ListA[IntA];
+    D68 := D68 + WordD;
+    WordA := WordA * 2;
+END_FOR;`,
 };
 writeProject({ name: 'StOperationOrder', resource: 'ST_ORDER', struct, globals, programs });

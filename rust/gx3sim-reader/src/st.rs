@@ -1,5 +1,6 @@
 //! ST conversion for direct and single-operator assignments confirmed by MIL.
 mod call_frame;
+mod chain;
 mod conditional;
 mod expression;
 mod inline;
@@ -1088,6 +1089,57 @@ mod tests {
         .join(":");
         let mil = format!("V1:0:ms{{el=[{entries}]}}");
         worksheet("branches", source, &mil, "", None).unwrap();
+    }
+
+    #[test]
+    fn terms_of_one_operator_bind_in_any_saved_grouping_but_each_only_once() {
+        let source = "IF NOT M0 AND M1 AND (NOT M2 AND M3) THEN D0 := D1; END_IF;";
+        let temp = |n: u32| format!("tl{{id=_iid/{n}}}");
+        let note = |key: &str, rest: &str, n: u32| format!("ma{{k=@BE/{key}:ps=[p{{k=ID:v={n}}}{rest}]}}");
+        let declared = ":p{k=TYPE:v=BOOL}:p{k=ALLLOC:v=NO}";
+        let load = |device: &str| format!("mc{{op=lct{{op=A:lt=l:ct=a:as=[as{{vt=Abl}}]}}:as=[{device}]}}");
+        let not = |from: &str, to: u32| {
+            format!("mc{{op=m{{op=StNotOp:as=[as{{vt=Abl}}:as{{vt=Abl}}]}}:as=[{from}:{}]}}", temp(to))
+        };
+        let join = |op: &str, left: &str, right: &str, to: u32| {
+            format!("mc{{op=cl{{op={op}:ct=a:as=[as{{vt=Abl}}:as{{vt=Abl}}:as{{vt=Abl}}]}}:as=[{left}:{right}:{}]}}", temp(to))
+        };
+        let marker = |name: &str| format!("mc{{op=m{{op={name}}}}}");
+        let bind = |steps: Vec<String>| {
+            let mut entries: Vec<_> = (1..=4).map(|n| note("DEF_TEMP", declared, n)).collect();
+            entries.extend([marker("StIf"), load("SM400")]);
+            entries.extend(steps);
+            entries.extend([
+                load(&temp(4)),
+                marker("StThen"),
+                "mc{op=cl{op=MOV:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[D1:D0]}".into(),
+                marker("StEndIf"),
+            ]);
+            entries.extend((1..=4).map(|n| note("FREE_TEMP", "", n)));
+            worksheet("chain", source, &format!("V1:0:ms{{el=[{}]}}", entries.join(":")), "", None)
+        };
+        let and = |left: &str, right: &str, to| join("BitAndOp", left, right, to);
+        let (t1, t2, t3) = (temp(1), temp(2), temp(3));
+
+        // (NOT M2 AND M1) AND (M3 AND NOT M0)
+        let saved = vec![not("M2", 1), and(&t1, "M1", 2), not("M0", 1), and("M3", &t1, 3), and(&t2, &t3, 4)];
+        let body = bind(saved.clone()).unwrap();
+        let operators = body["operators"]["operators"].as_array().unwrap();
+        let joined: Vec<_> = operators.iter().filter(|op| op["operator"] == "AND").collect();
+        // The source keeps its own grouping, and its operators end with the last saved one.
+        assert_eq!(joined.len(), 3);
+        assert!(joined.iter().all(|op| op["position"] == joined[0]["position"]));
+
+        let changed = |at: usize, step: String| {
+            let mut steps = saved.clone();
+            steps[at] = step;
+            bind(steps)
+        };
+        // M1 twice and M3 never, another operator, a result that was overwritten, and a missing term.
+        assert!(changed(3, and("M1", &t1, 3)).is_err());
+        assert!(changed(3, join("BitOrOp", "M3", &t1, 3)).is_err());
+        assert!(changed(3, and("M3", &t1, 2)).is_err());
+        assert!(bind(vec![not("M2", 1), and(&t1, "M1", 2), and(&t2, "M3", 4)]).is_err());
     }
 
     #[test]

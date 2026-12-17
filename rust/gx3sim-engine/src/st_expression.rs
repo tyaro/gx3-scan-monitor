@@ -823,7 +823,11 @@ impl Expression {
                 if bindings.get(&(child.start, child.end)).is_some_and(|b| {
                     b.position > binding.position
                         || (b.position == binding.position
-                            && !(source_kind == "condition" && kind == "condition"))
+                            && !(source_kind == "condition" && kind == "condition")
+                            // Terms joined by one operator are saved in another grouping than the source
+                            // has; all of its operators are done at the last saved one.
+                            && !(b.operation == binding.operation
+                                && matches!(b.operation.as_str(), "BitAndOp" | "BitOrOp" | "BitXorOp")))
                 }) {
                     return Err("ST operator input written after its consumer".into());
                 }
