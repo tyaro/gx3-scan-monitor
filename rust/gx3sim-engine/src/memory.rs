@@ -359,6 +359,15 @@ pub(crate) fn element_key(base: &str, index: i32) -> String {
     format!("A{{a=l{{id={base}}}:i=[c{{s=K_1:v={index}:t={index}:si=s}}]}}")
 }
 
+/// Whether the saved operand is this element. GX Works3 saves an index that does not fit INT as
+/// DINT (`K_2`), and may leave the display text `t` out. `element_key` is the one name used here.
+pub(crate) fn is_saved_element(saved: &str, base: &str, index: i64) -> bool {
+    let size = if i16::try_from(index).is_ok() { "K_1" } else { "K_2" };
+    ["", &format!(":t={index}")].iter().any(|text| {
+        saved == format!("A{{a=l{{id={base}}}:i=[c{{s={size}:v={index}{text}:si=s}}]}}")
+    })
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct IndexedElement {
     label: String,

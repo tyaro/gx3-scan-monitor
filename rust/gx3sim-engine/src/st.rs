@@ -9,7 +9,7 @@ mod native_fb;
 mod project_fb;
 use crate::fb::bind_operand;
 use crate::fc_trace;
-use crate::memory::{element_key, Arg, Scalar};
+use crate::memory::{element_key, is_saved_element, Arg, Scalar};
 use crate::real::Real32;
 use crate::st_expression::Expression;
 use frame::{Address, Functions, StMemory};
@@ -1280,12 +1280,8 @@ impl<'a> Compiler<'a> {
             }
             // Call MIL may omit the decimal display text. Address memory by
             // the same canonical element key as FBD aggregate MOV and Python.
-            if let Some(expected) = expected {
-                let size = if i16::try_from(index).is_ok() { "K_1" } else { "K_2" };
-                let saved = format!("A{{a=l{{id={raw}}}:i=[c{{s={size}:v={index}:si=s}}]}}");
-                if expected != saved && expected != element_key(raw, index) {
-                    return Err("ST call operand differs".into());
-                }
+            if expected.is_some_and(|saved| !is_saved_element(saved, raw, index.into())) {
+                return Err("ST call operand differs".into());
             }
             if !self.call_stack.is_empty() {
                 return Ok((self.indexed_address(raw, code, *first, *count,
@@ -1563,7 +1559,10 @@ mod tests {
     fn negative_real_array_index_reads_the_element_written_by_an_assignment() {
         let label = "_lid/3/-1";
         let shapes = LabelShapes {
-            declarations: BTreeMap::from([(label.into(), (Some(6), vec![(-1, 8)]))]),
+            declarations: BTreeMap::from([
+                (label.into(), (Some(6), vec![(-1, 8)])),
+                ("_lid/3/9".into(), (Some(4), vec![(0, 50_000)])),
+            ]),
             fb_tables: vec![],
             member_locations: vec![],
             member_at: vec![],
@@ -1574,7 +1573,11 @@ mod tests {
             functions: &Functions::default(),
             call_stack: &[],
             fb_depth: 0,
-            names: HashMap::from([((0, 1), (label, "label")), ((6, 10), ("_lid/3/1", "label"))]),
+            names: HashMap::from([
+                ((0, 1), (label, "label")),
+                ((6, 10), ("_lid/3/1", "label")),
+                ((20, 27), ("_lid/3/9", "label")),
+            ]),
             moves: HashMap::from([((0, 10), &mov)]),
             conditions: HashMap::new(),
             operators: HashMap::new(),
@@ -1641,6 +1644,29 @@ mod tests {
                 .unwrap(),
             value
         );
+        // A call argument with an index beyond INT, with and without its saved display text.
+        let big = node(
+            "index",
+            20,
+            34,
+            "",
+            vec![
+                node("name", 20, 27, "BigList", vec![]),
+                node("number", 28, 33, "40310", vec![]),
+            ],
+        );
+        let cell = Arg::parse(&element_key("_lid/3/9", 40310), "A16", true).unwrap();
+        mem.write(&cell, Scalar::Int(23)).unwrap();
+        let mut bind = |index: &str| {
+            let saved = format!("A{{a=l{{id=_lid/3/9}}:i=[c{{{index}:si=s}}]}}");
+            let address = compiler.address(&big, "A16", false, Some(&saved))?.0;
+            mem.load(&address)
+        };
+        for index in ["s=K_2:v=40310", "s=K_2:v=40310:t=40310"] {
+            assert_eq!(bind(index), Ok(Scalar::Int(23)), "{index}");
+        }
+        assert!(bind("s=K_2:v=40311").is_err());
+        assert!(bind("s=K_1:v=40310").is_err());
     }
 
     #[test]

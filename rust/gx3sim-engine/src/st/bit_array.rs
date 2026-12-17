@@ -284,12 +284,12 @@ fn slice(
         return Err(format!("index_out_of_range: {key}[{start}]"));
     }
     if let Some(raw) = expected {
-        let saved = if whole {
-            key.to_owned()
+        let matches = if whole {
+            raw == key
         } else {
-            format!("A{{a=l{{id={key}}}:i=[c{{s=K_1:v={start}:si=s}}]}}")
+            crate::memory::is_saved_element(raw, key, start)
         };
-        if raw != saved {
+        if !matches {
             return Err("ST bit array source differs from MIL".into());
         }
     }
