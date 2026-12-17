@@ -65,6 +65,17 @@ pub(crate) fn index_nodes(node: &StNode) -> Option<Vec<&StNode>> {
     (members > 0 && !indexes.is_empty()).then_some(indexes)
 }
 
+/// Whether an index of the reference needs an operation of its own, as in `LIST[Base + 1]`.
+pub(super) fn has_calculated_index(node: &StNode) -> bool {
+    match (node.kind.as_str(), node.children.as_slice()) {
+        ("member", [base]) => has_calculated_index(base),
+        ("index", [base, index]) => {
+            !matches!(index.kind.as_str(), "number" | "name") || has_calculated_index(base)
+        }
+        _ => false,
+    }
+}
+
 impl Compiler<'_> {
     pub(crate) fn chained_address(
         &self,

@@ -181,11 +181,15 @@ impl Call {
                             "name" | "index" | "member" | "device_type"
                         ) =>
                     {
-                        Expression::Address(
+                        // The reader has matched a calculated index with the saved temporary, whose
+                        // name is all that `actual_operand` would say about it.
+                        Expression::Address(if !inout && chained::has_calculated_index(node) {
+                            scope.reference(node, code, false)?
+                        } else {
                             scope
                                 .address(node, code, false, Some(&port.actual_operand))?
-                                .0,
-                        )
+                                .0
+                        })
                     }
                     ActualSource::Empty(_) => scope.source(node, code, "constant", None)?,
                     ActualSource::Writer((position, _, _, _))
