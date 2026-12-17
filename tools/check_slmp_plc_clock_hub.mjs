@@ -1,4 +1,4 @@
-// The banto-hub clock set (guest clock-v1) against the simulator, frame for frame: 4E frames,
+// The clock set of banto-hub's WASM driver (guest clock-v1) against the simulator, frame for frame: 4E frames,
 // iQ-R device specification (subcommands 0002/0003), one connection, running, with
 // --slmp-reply-after-end so each write is answered after the END that applies it, as a CPU does.
 // The hub reads SM210-SM211, writes SD210-SD216, turns SM210 ON, then reads SM210-SM211 up to
@@ -6,7 +6,8 @@
 // - SM213 OFF: the first read after SM210 already shows the result, and the clock is set.
 // - SM213 ON (kept ON for the hub's clock read): the SD write and SM210 land in different ENDs,
 //   SM213 copies the clock over SD210-SD216 in between (H-5), and the hub sees "success" while
-//   the clock is unchanged. An R08ENCPU does the same (2026-12-17).
+//   the clock is unchanged. H-5 was seen on an R08ENCPU too (2026-12-17), with the
+//   hub's native driver, which waits 100 ms before each read after SM210.
 // Usage: node tools/check_slmp_plc_clock_hub.mjs <gx3sim> [sample.gx3]
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
