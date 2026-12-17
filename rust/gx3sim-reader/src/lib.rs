@@ -366,8 +366,12 @@ fn convert_schedule(
                     })
                     .then(|| st::call_sheet(&source).ok())
                     .flatten()
-                    .filter(|_| !st::calls_fb_with_inout(&entries, symbols));
-                if let Some(statements) = call_sheet {
+                    .filter(|_| !st::calls_fb_with_inout(&entries, symbols))
+                    // What the common call executor cannot bind is left to the ST worksheet below.
+                    .and_then(|statements| {
+                        fbd::bind_st_calls(&statements, &entries, (symbols, table, archive)).ok()
+                    });
+                if let Some(bound) = call_sheet {
                     versioned_key = mil_row_key(sheet)?;
                     fbd.push_st_calls(
                         (
@@ -375,9 +379,8 @@ fn convert_schedule(
                             sheet.block_position as i64 - 1,
                         ),
                         (&versioned_key.0, &versioned_key.1),
-                        &statements,
+                        bound,
                         &entries,
-                        (symbols, table, archive),
                     )
                     .map_err(|e| format!("{place}: {e}"))?;
                     has_fbd = true;

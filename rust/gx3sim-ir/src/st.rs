@@ -38,6 +38,9 @@ pub struct StBody {
     pub string32_labels: Vec<String>,
     #[serde(default)]
     pub string_limits: BTreeMap<String, usize>,
+    /// The character offset of each source line, to name a line in an error.
+    #[serde(default)]
+    pub lines: Vec<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +77,8 @@ struct StFunctionDefinition {
     shapes: BTreeMap<String, LabelShape>,
     #[serde(default)]
     string_limits: BTreeMap<String, usize>,
+    #[serde(default)]
+    lines: Vec<i64>,
 }
 
 impl crate::fbd::StContext {
@@ -112,6 +117,7 @@ impl crate::fbd::StContext {
             shapes: definition.shapes,
             string32_labels: Vec::new(),
             string_limits: definition.string_limits,
+            lines: definition.lines,
         };
         body.validate()?;
         Ok(body)
@@ -371,6 +377,14 @@ impl StNode {
 }
 
 impl StBody {
+    /// The one-based line of a character offset, when the reader recorded the lines.
+    pub fn line(&self, offset: i64) -> Option<usize> {
+        match self.lines.partition_point(|start| *start <= offset) {
+            0 => None,
+            line => Some(line),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         let models = &self.models;
         if self.version != BODY_VERSION

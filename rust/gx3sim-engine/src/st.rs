@@ -466,7 +466,12 @@ fn run_loop(
 
 impl Compiler<'_> {
     fn compile_body(&mut self, body: &StBody) -> Result<StProgram> {
-        let result = self.statements(&body.statements)?;
+        let result = self.statements(&body.statements).map_err(|reason| {
+            match self.failed.and_then(|offset| body.line(offset)) {
+                Some(line) => format!("{} {line}行目: {reason}", body.name),
+                None => format!("{}: {reason}", body.name),
+            }
+        })?;
         if !self.moves.is_empty()
             || !self.conditions.is_empty()
             || !self.operators.is_empty()
@@ -474,7 +479,7 @@ impl Compiler<'_> {
             || !self.transfers.is_empty()
             || !self.constructs.is_empty()
         {
-            return Err("unused ST binding".into());
+            return Err(format!("{}: unused ST binding", body.name));
         }
         Ok(result)
     }
@@ -494,6 +499,8 @@ pub(crate) struct Compiler<'a> {
     constructs: HashMap<Span, &'a gx3sim_ir::st::StConstructBinding>,
     instance: Option<(&'a str, &'a str)>,
     next_edge: Option<usize>,
+    /// Where the innermost statement that could not be compiled begins.
+    failed: Option<i64>,
     labels: &'a LabelShapes,
     arrays: &'a BTreeMap<String, LabelShape>,
     string32_labels: &'a [String],
@@ -536,6 +543,7 @@ impl<'a> Compiler<'a> {
             constructs: HashMap::new(),
             instance: None,
             next_edge: None,
+            failed: None,
             labels,
             arrays: &body.shapes,
             string32_labels: &body.string32_labels,
@@ -632,32 +640,12 @@ impl<'a> Compiler<'a> {
         let mut statements = Vec::new();
         let mut positions = Vec::new();
         for node in nodes {
-            let statement = match node.kind.as_str() {
-                "empty" if node.children.is_empty() => continue,
-                "assign" => self.assignment(node)?,
-                "if" => self.if_statement(node)?,
-                "call_statement" => self.call_statement(node)?,
-                "case" => Statement::WordCase(self.word_case(node)?),
-                "for" => Statement::For(Box::new(self.word_loop(node)?)),
-                "exit" if node.children.is_empty() => Statement::Exit,
-                "return" if node.children.is_empty() => Statement::Return,
-                "repeat" => {
-                    let [block, until] = node.children.as_slice() else {
-                        return Err("invalid ST REPEAT".into());
-                    };
-                    Statement::Repeat {
-                        body: self.block(block)?,
-                        condition: self.condition(node, "repeat", until)?,
-                    }
-                }
-                "while" => self.while_statement(node)?,
-                _ => {
-                    return Err(format!(
-                        "unsupported ST statement {} at {}..{}",
-                        node.kind, node.start, node.end
-                    ))
-                }
-            };
+            if node.kind == "empty" && node.children.is_empty() {
+                continue;
+            }
+            let statement = self.statement(node).inspect_err(|_| {
+                self.failed.get_or_insert(node.start);
+            })?;
             statements.push(statement);
             positions.push((node.start, node.end));
         }
@@ -665,6 +653,34 @@ impl<'a> Compiler<'a> {
             statements,
             positions,
             block_span: None,
+        })
+    }
+
+    fn statement(&mut self, node: &StNode) -> Result<Statement> {
+        Ok(match node.kind.as_str() {
+            "assign" => self.assignment(node)?,
+            "if" => self.if_statement(node)?,
+            "call_statement" => self.call_statement(node)?,
+            "case" => Statement::WordCase(self.word_case(node)?),
+            "for" => Statement::For(Box::new(self.word_loop(node)?)),
+            "exit" if node.children.is_empty() => Statement::Exit,
+            "return" if node.children.is_empty() => Statement::Return,
+            "repeat" => {
+                let [block, until] = node.children.as_slice() else {
+                    return Err("invalid ST REPEAT".into());
+                };
+                Statement::Repeat {
+                    body: self.block(block)?,
+                    condition: self.condition(node, "repeat", until)?,
+                }
+            }
+            "while" => self.while_statement(node)?,
+            _ => {
+                return Err(format!(
+                    "unsupported ST statement {} at {}..{}",
+                    node.kind, node.start, node.end
+                ))
+            }
         })
     }
 
@@ -1459,6 +1475,33 @@ mod tests {
     }
 
     #[test]
+    fn a_statement_that_cannot_run_is_reported_with_its_pou_and_line() {
+        let mut body: StBody = serde_json::from_value(serde_json::json!({
+            "name": "FB_A", "table": "7", "version": "", "models": {"operator": "", "control": "",
+                "call": "", "constant": "", "empty": "", "function": ""},
+            "statements": [
+                {"kind": "exit", "start": 0, "end": 4, "value": "", "children": []},
+                {"kind": "later", "start": 12, "end": 16, "value": "", "children": []}],
+            "operators": {"status": "bound", "operators": [], "construct_operations": [],
+                "constructs": [], "assignments": [], "control": null},
+            "calls": null, "labels": [], "members": [], "devices": [], "shapes": {},
+            "lines": [0, 6, 10, 20]
+        }))
+        .unwrap();
+        let labels: LabelShapes = serde_json::from_value(serde_json::json!({
+            "declarations": {}, "fb_tables": [], "member_locations": [], "member_at": []
+        }))
+        .unwrap();
+        let compile = |body: &StBody| {
+            let error = StProgram::compile_function(body, &labels, &[], &[], None);
+            error.err().unwrap()
+        };
+        assert_eq!(compile(&body), "FB_A 3行目: unsupported ST statement later at 12..16");
+        body.lines.clear();
+        assert_eq!(compile(&body), "FB_A: unsupported ST statement later at 12..16");
+    }
+
+    #[test]
     fn exit_leaves_nearest_loop_and_return_leaves_the_whole_program() {
         let mut memory = Memory::default();
         let flag = Arg::parse("M1", "Abl", true).unwrap();
@@ -1539,6 +1582,7 @@ mod tests {
             constructs: HashMap::new(),
             instance: None,
             next_edge: None,
+            failed: None,
             labels: &shapes,
             arrays: &shapes.declarations,
             string32_labels: &[],
@@ -1640,6 +1684,7 @@ mod tests {
             constructs: HashMap::new(),
             instance: None,
             next_edge: None,
+            failed: None,
             labels: &shapes,
             arrays: &shapes.declarations,
             string32_labels: &[],

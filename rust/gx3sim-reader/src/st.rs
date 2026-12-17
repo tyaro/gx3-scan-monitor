@@ -543,6 +543,14 @@ pub(crate) enum CallSheetStatement<'a> {
     },
 }
 
+/// Whether a reference has an index other than a number or a name. The common call executor would
+/// read such an index from its temporary only.
+fn calculated_index(raw: &str) -> bool {
+    path::indexes(raw).into_iter().any(|(_, index)| {
+        !index.trim().chars().all(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
 /// Parse the subset in which a worksheet can use the common MIL call executor.
 pub(crate) fn call_sheet(source: &str) -> Result<Vec<CallSheetStatement<'_>>> {
     let mut text = Source {
@@ -586,10 +594,20 @@ pub(crate) fn call_sheet(source: &str) -> Result<Vec<CallSheetStatement<'_>>> {
                 text.skip(1);
             }
             text.punctuation(")")?;
+            if args.iter().any(|arg| match arg {
+                CallArgument::Named { value, .. } | CallArgument::Positional(value) => {
+                    calculated_index(value)
+                }
+            }) {
+                return Err("ST call sheet has a calculated index".into());
+            }
             statements.push(CallSheetStatement::Call { name, args });
         } else {
             text.punctuation(":=")?;
             let source = text.operand()?.raw;
+            if calculated_index(name) || calculated_index(source) {
+                return Err("ST call sheet has a calculated index".into());
+            }
             statements.push(CallSheetStatement::Move {
                 target: name,
                 source,
@@ -674,6 +692,41 @@ fn worksheet_entries(
         rest: source,
         offset: 0,
     };
+    let mut body = worksheet_body(name, &mut text, entries, table, symbols, monitor)
+        .map_err(|error| match text.rest {
+            // Everything was read, so no line is to blame.
+            "" => error,
+            rest => format!("{}: {error}", source_line(source, rest)),
+        })?;
+    body["lines"] = json!(line_starts(source));
+    Ok(body)
+}
+
+/// The line where `rest` begins, as `12行目「A := B;」`.
+fn source_line(source: &str, rest: &str) -> String {
+    let read = &source[..source.len() - rest.len()];
+    let begin = read.rfind('\n').map_or(0, |at| at + 1);
+    let line = source[begin..].lines().next().unwrap_or_default().trim();
+    let number = read.matches('\n').count() + 1;
+    let shown: String = line.chars().take(80).collect();
+    let more = if shown.len() < line.len() { "…" } else { "" };
+    format!("{number}行目「{shown}{more}」")
+}
+
+/// The character offset of each line, in the units of the node spans.
+fn line_starts(source: &str) -> Vec<usize> {
+    let breaks = source.chars().enumerate().filter(|(_, c)| *c == '\n');
+    std::iter::once(0).chain(breaks.map(|(at, _)| at + 1)).collect()
+}
+
+fn worksheet_body(
+    name: &str,
+    text: &mut Source<'_>,
+    entries: Vec<MilEntry>,
+    table: &str,
+    symbols: Option<&Symbols>,
+    monitor: Option<&mut Vec<crate::st_layout::Reference>>,
+) -> Result<Value> {
     let has_temporaries = entries.iter().any(|entry| {
         matches!(entry,
         MilEntry::Annotation{key,..} if key=="@BE/DEF_TEMP")
@@ -705,7 +758,7 @@ fn worksheet_entries(
     let mut calls = Value::Null;
     if complex {
         let mut structured = conditional::Statements::default();
-        statements = structured.parse(&mut text, &mut mil, &mut bindings)?;
+        statements = structured.parse(text, &mut mil, &mut bindings)?;
         operators = structured.operators();
         assignments = structured.assignments;
         constructs = structured.constructs;
@@ -926,6 +979,28 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn an_unmatched_statement_is_reported_with_its_line() {
+        let source = "(* 転送 *)\r\nD3 := D0;\r\n\r\n  D4 := D1;\r\nD5 := D2;";
+        let mov = |from: &str, to: &str| {
+            format!(
+                "mc{{op=lct{{op=A:lt=l:ct=a:as=[as{{vt=Abl}}]}}:as=[SM400]}}:\
+                 mc{{op=cl{{op=MOV:ct=a:as=[as{{vt=A16}}:as{{vt=A16}}]}}:as=[{from}:{to}]}}"
+            )
+        };
+        let mil = |second: &str| {
+            let moves = [mov("D0", "D3"), mov(second, "D4"), mov("D2", "D5")];
+            format!("V1:0:ms{{el=[{}]}}", moves.join(":"))
+        };
+        let body = worksheet("moves", source, &mil("D1"), "", None).unwrap();
+        let lines = body["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 5);
+        let start = body["statements"][1]["start"].as_i64().unwrap();
+        assert!(lines[3].as_i64().unwrap() <= start && start < lines[4].as_i64().unwrap());
+        let error = worksheet("moves", source, &mil("D9"), "", None).unwrap_err();
+        assert!(error.starts_with("4行目「"), "{error}");
     }
 
     #[test]

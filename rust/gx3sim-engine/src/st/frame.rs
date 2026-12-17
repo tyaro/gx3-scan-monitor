@@ -32,8 +32,43 @@ impl Address {
     /// The cell `offset` elements after this array element.
     pub(super) fn element(&self, memory: &mut Memory, offset: i64) -> Result<Arg> {
         match self {
-            Self::Indexed { base, index, first, count, code } => {
+            Self::Indexed { index, .. } => {
                 let index = index.read(memory)?.integer()? + offset;
+                self.element_at(index)
+            }
+            Self::Chained(chained) => chained.element(memory, offset),
+            _ => Err("ST array element required".into()),
+        }
+    }
+
+    /// The values of the calculated indexes, for an element written after a call that may change them.
+    pub(super) fn calculated_indexes(&self, memory: &mut Memory) -> Result<Vec<Option<i64>>> {
+        match self {
+            Self::Indexed { index, .. } => {
+                Ok(vec![super::chained::calculated_index(index, memory)?])
+            }
+            Self::Chained(chained) => chained.calculated(memory),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// The element named by the index values `calculated_indexes` gave earlier.
+    pub(super) fn element_with(
+        &self,
+        memory: &mut Memory,
+        calculated: &[Option<i64>],
+    ) -> Result<Arg> {
+        match (self, calculated) {
+            (Self::Indexed { .. }, [Some(index)]) => self.element_at(*index),
+            (Self::Chained(chained), _) => chained.element_with(memory, 0, calculated),
+            (Self::Shared(arg), _) => Ok(arg.clone()),
+            _ => self.element(memory, 0),
+        }
+    }
+
+    fn element_at(&self, index: i64) -> Result<Arg> {
+        match self {
+            Self::Indexed { base, first, count, code, .. } => {
                 if !index
                     .checked_sub(*first)
                     .is_some_and(|offset| (0..*count).contains(&offset))
@@ -43,7 +78,6 @@ impl Address {
                 let key = crate::memory::element_key(base, index as i16);
                 Arg::parse(&key, code, false)
             }
-            Self::Chained(chained) => chained.element(memory, offset),
             _ => Err("ST array element required".into()),
         }
     }
@@ -432,7 +466,7 @@ impl<'a> Functions<'a> {
         let mut nested = stack.to_vec();
         nested.push(pou.to_owned());
         let mut compiler = Compiler::new(&body, labels, self, &nested)?;
-        let program = compiler.compile_body(&body).map_err(|reason| format!("{}: {reason}", body.name))?;
+        let program = compiler.compile_body(&body)?;
         let rows = body
             .labels
             .iter()

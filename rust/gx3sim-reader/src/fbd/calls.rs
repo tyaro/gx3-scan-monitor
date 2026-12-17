@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
-pub(super) struct Bindings {
+pub(crate) struct Bindings {
     pub functions: Vec<Value>,
     pub fb_calls: Vec<Value>,
     pub table_names: BTreeMap<String, String>,

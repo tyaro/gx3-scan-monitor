@@ -345,6 +345,9 @@ tools/check_structure_array_members.mjs
 samples/st-data-access.gx3
 samples/st-data-access/build.mjs
 tools/check_st_data_access.mjs
+samples/st-fb-index.gx3
+samples/st-fb-index/build.mjs
+tools/check_st_index.mjs
 samples/st-import-xml.mjs
 samples/st-operation-order.gx3
 samples/st-operation-order/build.mjs
