@@ -162,19 +162,23 @@ struct Book<'a> {
     findings: BTreeMap<(String, String), Vec<String>>,
 }
 
+/// Every signal that an operand covers.
+fn covered(signal: &Signal, count: u32) -> Vec<Signal> {
+    match signal {
+        Signal::Device(area, start, None) => (0..count.clamp(1, 1 << 12))
+            .map(|step| Signal::Device(area.clone(), start + step, None))
+            .collect(),
+        other => vec![other.clone()],
+    }
+}
+
 /// Uses of every device that an operand covers.
 fn cross(pages: &[Page]) -> BTreeMap<Signal, Uses> {
     let mut uses = BTreeMap::<Signal, Uses>::new();
     for (page, sheet) in pages.iter().enumerate() {
         for (at, line) in sheet.lines.iter().enumerate() {
             for touch in &line.touches {
-                let covered = match &touch.signal {
-                    Signal::Device(area, start, None) => (0..touch.count.clamp(1, 1 << 12))
-                        .map(|step| Signal::Device(area.clone(), start + step, None))
-                        .collect(),
-                    other => vec![other.clone()],
-                };
-                for signal in covered {
+                for signal in covered(&touch.signal, touch.count) {
                     let found = uses.entry(signal).or_default();
                     if touch.access != Access::Read {
                         found.writes.push((page, at));
@@ -334,9 +338,19 @@ impl Book<'_> {
         all
     }
 
-    /// The other circuits of a signal, each with its formula.
-    fn others(&self, page: usize, signal: &Signal, writes: bool) -> String {
-        let all = self.found(signal, writes);
+    /// The other circuits of a signal, each with its formula. `count` is how
+    /// many devices this circuit uses from there.
+    fn others(&self, page: usize, signal: &Signal, count: u32, writes: bool) -> String {
+        let mut all = BTreeSet::new();
+        let mut lone = Vec::new();
+        let covered = covered(signal, count);
+        for signal in &covered {
+            let found = self.found(signal, writes);
+            if found.is_empty() {
+                lone.push(signal);
+            }
+            all.extend(found);
+        }
         let mut parts = Vec::new();
         let own: Vec<_> = all.iter().filter(|(p, _)| *p == page).collect();
         if !own.is_empty() {
@@ -357,18 +371,34 @@ impl Book<'_> {
             parts.push(format!("ほか {} か所", other.len() - SHOWN));
         }
         if !parts.is_empty() {
+            // Part of the range has a writer; do not hide that the rest has none.
+            let lone: Vec<_> = lone
+                .into_iter()
+                .filter(|signal| writes && self.unwritten(signal))
+                .map(Self::spelled)
+                .collect();
+            if let Some(first) = lone.first() {
+                let rest = match lone.len() {
+                    1 => String::new(),
+                    count => format!(" など {count} 個"),
+                };
+                parts.push(format!("{first}{rest}は書く回路なし"));
+            }
             return parts.join("<br>");
         }
         if !writes {
             return "**どの回路も読まない**".into();
         }
-        let Signal::Device(area, number, bit) = signal else {
+        let Signal::Device(area, number, _) = signal else {
             return "**同じ名前で書く回路なし**（割り付けた番地から来る可能性）".into();
         };
         if matches!(area.as_str(), "SM" | "SD" | "SB" | "SW") {
             return "（システムが書く）".into();
         }
-        let hidden = self.index.written(area, *number, *bit);
+        let hidden = covered.iter().any(|signal| match signal {
+            Signal::Device(area, number, bit) => self.index.written(area, *number, *bit),
+            _ => false,
+        });
         match (hidden, self.index.doubt(area, *number)) {
             (true, _) => "ST・FB の本体などに出てくる（書くかは未確認）".into(),
             (_, Some(_)) => "直接は無い。近くへのインデックス付き・長さ不明の書込みあり".into(),
@@ -377,6 +407,17 @@ impl Book<'_> {
             }
             _ => "**書く回路なし**（画面などの外部が書くか、抜け）".into(),
         }
+    }
+
+    /// Nothing in the project is known to write the device.
+    fn unwritten(&self, signal: &Signal) -> bool {
+        let Signal::Device(area, number, bit) = signal else {
+            return false;
+        };
+        !matches!(area.as_str(), "SM" | "SD" | "SB" | "SW")
+            && !comment_check::outside(area)
+            && !self.index.written(area, *number, *bit)
+            && self.index.doubt(area, *number).is_none()
     }
 
     fn render(&self, page: usize) -> String {
@@ -403,17 +444,23 @@ impl Book<'_> {
             let _ = writeln!(out, "{:>3}: {}", at + 1, line.text);
         }
         out += "```\n";
-        let (mut reads, mut writes) = (BTreeSet::new(), BTreeSet::new());
+        // Signals with the most devices that one operand covers from there.
+        let (mut reads, mut writes) = (BTreeMap::new(), BTreeMap::new());
+        let widen = |signals: &mut BTreeMap<_, u32>, touch: &'_ _| {
+            let touch: &listing::Touch = touch;
+            let count = signals.entry(touch.signal.clone()).or_default();
+            *count = touch.count.max(*count);
+        };
         let mut labels = BTreeMap::new();
         for touch in sheet.lines.iter().flat_map(|line| &line.touches) {
             if let Some(label) = &touch.label {
                 labels.insert(&touch.signal, label);
             }
             if touch.access != Access::Read {
-                writes.insert(&touch.signal);
+                widen(&mut writes, touch);
             }
             if touch.access != Access::Write {
-                reads.insert(&touch.signal);
+                widen(&mut reads, touch);
             }
         }
         // Variables stay out of the tables unless one side is missing. What a
@@ -427,12 +474,12 @@ impl Book<'_> {
             ),
             (&mut writes, false, "書くが、読む所の無い変数"),
         ] {
-            let local = |signal: &&Signal| matches!(signal, Signal::Local(..));
-            let (variables, kept): (BTreeSet<_>, BTreeSet<_>) =
+            let local = |(signal, _): &(Signal, u32)| matches!(signal, Signal::Local(..));
+            let (variables, kept): (BTreeMap<_, _>, BTreeMap<_, _>) =
                 std::mem::take(signals).into_iter().partition(local);
             *signals = kept;
             let lone: Vec<_> = variables
-                .into_iter()
+                .keys()
                 .filter(|signal| !called && self.found(signal, writes).is_empty())
                 .map(Self::spelled)
                 .collect();
@@ -451,15 +498,17 @@ impl Book<'_> {
                 out,
                 "\n## {title}\n\n| 信号 | コメント | {heading} |\n| --- | --- | --- |\n"
             );
-            for signal in signals {
+            for (signal, count) in signals {
                 let label = labels.get(signal);
+                let last = covered(signal, *count).pop().filter(|last| last != signal);
                 let _ = writeln!(
                     out,
-                    "| {}{} | {} | {} |",
+                    "| {}{}{} | {} | {} |",
                     Self::spelled(signal),
+                    last.map_or(String::new(), |last| format!("〜{}", Self::spelled(&last))),
                     label.map_or(String::new(), |label| format!("（{label}）")),
                     self.comment(signal),
-                    self.others(page, signal, other)
+                    self.others(page, signal, *count, other)
                 );
             }
         }
@@ -482,6 +531,19 @@ fn file_name(at: usize, title: &str) -> String {
 
 fn write(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|error| format!("{} に書けません: {error}", path.display()))
+}
+
+/// Sheets of another project or version must not be read as part of this one.
+fn empty(out: &Path) -> Result<(), String> {
+    match std::fs::read_dir(out).map(Iterator::count) {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(format!(
+            "{} は空ではありません。前の調査票が混ざらないように、空のフォルダか、まだ無いフォルダを指定してください",
+            out.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{} を開けません: {error}", out.display())),
+    }
 }
 
 pub(crate) fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
@@ -507,6 +569,7 @@ pub(crate) fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         }
     }
     let (project, out) = (project.ok_or(USAGE)?, out.ok_or(USAGE)?);
+    empty(&out)?;
     let only = only.map(|name| name.to_string_lossy().into_owned());
     let options = Options {
         tree_from: tree,

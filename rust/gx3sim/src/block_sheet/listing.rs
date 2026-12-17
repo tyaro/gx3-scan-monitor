@@ -28,8 +28,11 @@ pub(crate) enum Signal {
     Local(String, String),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Touch {
+    /// Instruction and operand in the circuit. A value or a condition that is
+    /// used twice brings the same touch to both lines.
+    at: (usize, usize),
     pub signal: Signal,
     /// Devices one operand covers, from the one in `signal`.
     pub count: u32,
@@ -46,18 +49,47 @@ pub(crate) struct Line {
     pub calls: Vec<String>,
 }
 
+/// Adds what is not there yet.
+fn merge(into: &mut Vec<Touch>, more: &[Touch]) {
+    for touch in more {
+        if into.iter().all(|known| known.at != touch.at) {
+            into.push(touch.clone());
+        }
+    }
+}
+
+/// The text of a value that is not printed yet, and what was read for it.
+#[derive(Clone, Debug, Default)]
+struct Held {
+    text: String,
+    touches: Vec<Touch>,
+}
+
 /// A condition as text; `None` is always ON.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Cond {
     text: Option<String>,
     /// How loosely it binds: 0 one signal, 1 AND, 2 OR.
     loose: u8,
+    /// What the condition reads. It goes to every line under the condition.
+    touches: Vec<Touch>,
 }
 
 impl Cond {
-    fn one(text: String) -> Self {
-        let text = Some(text);
-        Self { text, loose: 0 }
+    fn one(text: String, touches: Vec<Touch>) -> Self {
+        Self {
+            text: Some(text),
+            loose: 0,
+            touches,
+        }
+    }
+
+    /// The condition as a value for a later instruction.
+    fn held(&self, loose: u8) -> Held {
+        Held {
+            text: self.inside(loose),
+            touches: self.touches.clone(),
+        }
     }
 
     fn inside(&self, loose: u8) -> String {
@@ -70,24 +102,22 @@ impl Cond {
     }
 
     fn join(self, other: Self, loose: u8) -> Self {
-        if loose == 1 {
-            if self.text.is_none() {
-                return other;
+        let mut touches = self.touches.clone();
+        merge(&mut touches, &other.touches);
+        let (text, loose) = match (&self.text, &other.text) {
+            (None, _) if loose == 1 => (other.text, other.loose),
+            (_, None) if loose == 1 => (self.text, self.loose),
+            (None, _) | (_, None) => (None, 0),
+            _ => {
+                let mark = if loose == 1 { " & " } else { " | " };
+                let text = format!("{}{mark}{}", self.inside(loose), other.inside(loose));
+                (Some(text), loose)
             }
-            if other.text.is_none() {
-                return self;
-            }
-        } else if self.text.is_none() || other.text.is_none() {
-            return Self {
-                text: None,
-                loose: 0,
-            };
-        }
-        let mark = if loose == 1 { " & " } else { " | " };
-        let text = format!("{}{mark}{}", self.inside(loose), other.inside(loose));
+        };
         Self {
-            text: Some(text),
+            text,
             loose,
+            touches,
         }
     }
 }
@@ -108,11 +138,10 @@ pub(crate) struct Reader<'a> {
 struct Flow {
     stack: Vec<Cond>,
     branches: Vec<Cond>,
-    after_output: bool,
     /// Values of temporaries and of the rows of a function's table.
-    held: BTreeMap<String, String>,
+    held: BTreeMap<String, Held>,
     /// Arguments collected for the next call: (key, parameter, value).
-    arguments: Vec<(String, String, String)>,
+    arguments: Vec<(String, String, Held)>,
     /// Function blocks called later in the circuit, with the last place.
     ahead: BTreeMap<String, usize>,
     at: usize,
@@ -120,8 +149,8 @@ struct Flow {
     calls: Vec<String>,
     /// Table of the function whose enable input was set last.
     enabled: Option<String>,
-    /// What was read for a value that is not printed yet.
-    touches: Vec<Touch>,
+    /// What no line shows yet.
+    unseen: Vec<Touch>,
     numbered: usize,
     lines: Vec<Line>,
 }
@@ -196,20 +225,17 @@ impl<'a> Reader<'a> {
 
     fn value(&self, flow: &Flow, operand: &str) -> String {
         match flow.held.get(operand) {
-            Some(text) => text.clone(),
+            Some(held) => held.text.clone(),
             None => operand_text(operand, self.names),
         }
     }
 
-    fn contact(&self, flow: &mut Flow, item: &Item) {
+    fn contact(&self, flow: &mut Flow, item: &Item, used: Vec<Touch>) {
         let cond = match item.operation {
             "A" | "B" if item.operands.len() == 1 => {
                 let name = self.value(flow, item.operands[0]);
                 if name == "SM400" && item.operation == "A" && item.condition == "a" {
-                    Cond {
-                        text: None,
-                        loose: 0,
-                    }
+                    Cond::default()
                 } else {
                     let mark = match item.condition {
                         "p" => "↑",
@@ -218,7 +244,7 @@ impl<'a> Reader<'a> {
                     };
                     let closed = if item.operation == "B" { "!" } else { "" };
                     // `!` in front of a call's text needs no brackets.
-                    Cond::one(format!("{closed}{mark}{name}"))
+                    Cond::one(format!("{closed}{mark}{name}"), used)
                 }
             }
             operation => {
@@ -232,11 +258,12 @@ impl<'a> Reader<'a> {
                     _ => "",
                 };
                 let values: Vec<_> = item.operands.iter().map(|o| self.value(flow, o)).collect();
-                Cond::one(if sign.is_empty() || values.len() != 2 {
+                let text = if sign.is_empty() || values.len() != 2 {
                     format!("{operation}({})", values.join(", "))
                 } else {
                     format!("({} {sign} {})", values[0], values[1])
-                })
+                };
+                Cond::one(text, used)
             }
         };
         match item.logic {
@@ -249,13 +276,11 @@ impl<'a> Reader<'a> {
                 flow.stack.push(joined);
             }
             _ => {
-                if flow.after_output && flow.branches.is_empty() {
-                    flow.stack.clear();
-                }
+                // After an output this starts the next circuit, or a block that
+                // `ANB` joins to the condition still in force: keep that one.
                 flow.stack.push(cond);
             }
         }
-        flow.after_output = false;
     }
 
     /// Instructions that work on the condition itself; `false` for others.
@@ -284,13 +309,14 @@ impl<'a> Reader<'a> {
                         0 => format!("!{}", last.inside(0)),
                         _ => format!("!({})", last.inside(2)),
                     };
-                    *last = Cond::one(text);
+                    *last = Cond::one(text, std::mem::take(&mut last.touches));
                 }
             }
             "ME" => {
                 if let Some(last) = flow.stack.last_mut() {
                     let mark = if item.condition == "f" { "↓" } else { "↑" };
-                    *last = Cond::one(format!("{mark}({})", last.inside(2)));
+                    let text = format!("{mark}({})", last.inside(2));
+                    *last = Cond::one(text, std::mem::take(&mut last.touches));
                 }
             }
             _ => return false,
@@ -324,30 +350,44 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn push(&self, flow: &mut Flow, text: String, guard: Option<Cond>) {
-        let guard = guard.and_then(|guard| guard.text);
+    /// Prints a line with what it reads and writes, its condition included.
+    fn push(&self, flow: &mut Flow, text: String, guard: Option<Cond>, mut touches: Vec<Touch>) {
+        let guard = guard.unwrap_or_default();
+        merge(&mut touches, &guard.touches);
+        flow.unseen
+            .retain(|touch| touches.iter().all(|shown| shown.at != touch.at));
+        let guard = guard.text;
         let text = match guard.filter(|guard| guard != "常時ON") {
             Some(guard) => format!("{text}  ⟵ {guard}"),
             None => text,
         };
         flow.lines.push(Line {
             text,
-            touches: std::mem::take(&mut flow.touches),
+            touches,
             calls: std::mem::take(&mut flow.calls),
         });
     }
 
-    fn output(&self, flow: &mut Flow, item: &Item, own: &str) {
-        let guard = flow.stack.last().cloned();
+    fn output(&self, flow: &mut Flow, item: &Item, own: &str, mut used: Vec<Touch>) {
+        let mut guard = flow.stack.last().cloned();
+        // `INCP` says that it is a pulse; a formula or an FBD step does not.
+        let marked =
+            item.written.ends_with('P') && self.statement(flow, item).starts_with(item.written);
+        if item.condition == "p" && !marked {
+            let on = guard.unwrap_or_default();
+            let text = format!("↑({})", on.inside(2));
+            guard = Some(Cond::one(text, on.touches));
+        }
         let operands = &item.operands;
         match (item.operation, operands.as_slice()) {
             // A function's enable input and its copy are its condition.
             ("OUT", [to]) if self.carried(to, own) => {
-                let text = guard.map_or("常時ON".into(), |guard| guard.inside(2));
+                let mut value = guard.unwrap_or_default().held(2);
+                merge(&mut value.touches, &used);
                 if let Some((table, "-2")) = label(to) {
                     flow.enabled = Some(table.to_owned());
                 }
-                flow.held.insert((*to).to_owned(), text);
+                flow.held.insert((*to).to_owned(), value);
                 return;
             }
             ("MOV" | "CML", [from, to]) if self.carried(to, own) => {
@@ -355,11 +395,16 @@ impl<'a> Reader<'a> {
                 if item.operation == "CML" {
                     text = format!("NOT {text}");
                 }
+                merge(&mut used, &guard.unwrap_or_default().touches);
+                let value = Held {
+                    text,
+                    touches: used,
+                };
                 if to.starts_with("tl{") {
-                    flow.held.insert((*to).to_owned(), text);
+                    flow.held.insert((*to).to_owned(), value);
                 } else {
                     let name = operand_text(to, self.names);
-                    flow.arguments.push(((*to).to_owned(), name, text));
+                    flow.arguments.push(((*to).to_owned(), name, value));
                 }
                 return;
             }
@@ -373,7 +418,10 @@ impl<'a> Reader<'a> {
                         if held == format!("{result}.d") && line.text.starts_with(&call) {
                             let to = operand_text(to, self.names);
                             line.text = format!("{name} {to}{}", &line.text[call.len()..]);
-                            line.touches.append(&mut flow.touches);
+                            merge(&mut used, &guard.unwrap_or_default().touches);
+                            flow.unseen
+                                .retain(|touch| used.iter().all(|shown| shown.at != touch.at));
+                            merge(&mut line.touches, &used);
                             return;
                         }
                     }
@@ -387,7 +435,12 @@ impl<'a> Reader<'a> {
                     {
                         let name = operand_text(parameter, self.names);
                         let text = self.value(flow, from);
-                        flow.arguments.push((plain(base).to_owned(), name, text));
+                        merge(&mut used, &guard.unwrap_or_default().touches);
+                        let value = Held {
+                            text,
+                            touches: used,
+                        };
+                        flow.arguments.push((plain(base).to_owned(), name, value));
                         return;
                     }
                 }
@@ -402,7 +455,8 @@ impl<'a> Reader<'a> {
                         break;
                     }
                     flow.arguments.pop();
-                    arguments.push(format!("{parameter}:={value}"));
+                    arguments.push(format!("{parameter}:={}", value.text));
+                    merge(&mut used, &value.touches);
                 }
                 arguments.reverse();
                 // Enable names the table when there is no argument.
@@ -416,11 +470,19 @@ impl<'a> Reader<'a> {
                         .and_then(|table| self.ir.fbd.as_ref()?.table_names.get(table).cloned());
                     name = known.unwrap_or(name);
                 }
-                let mut guard = guard.filter(|guard| guard.text.is_some());
+                // What an always ON condition read stays with the call.
+                let mut guard = guard.filter(|guard| {
+                    if guard.text.is_none() {
+                        merge(&mut used, &guard.touches);
+                    }
+                    guard.text.is_some()
+                });
                 if let Some(table) = &table {
                     if let Some(on) = flow.held.remove(&format!("_lid/{table}/-2")) {
-                        if on != "常時ON" {
-                            guard = Some(Cond::one(on));
+                        if on.text == "常時ON" {
+                            merge(&mut used, &on.touches);
+                        } else {
+                            guard = Some(Cond::one(on.text, on.touches));
                         }
                     }
                 }
@@ -439,23 +501,35 @@ impl<'a> Reader<'a> {
                 if !pulse && (body || guard.is_some() || text.chars().count() > INLINE) {
                     flow.numbered += 1;
                     let result = format!("t{}", flow.numbered);
-                    self.push(flow, format!("{result} := {text}"), guard.clone());
+                    let line = format!("{result} := {text}");
+                    self.push(flow, line, guard.clone(), std::mem::take(&mut used));
                     text = result;
+                } else if let Some(guard) = &guard {
+                    merge(&mut used, &guard.touches);
                 }
                 if let Some(table) = table {
                     let prefix = format!("_lid/{table}/");
                     for key in self.names.keys().filter(|key| key.starts_with(&prefix)) {
+                        let mut touches = used.clone();
                         let text = match key[prefix.len()..].parse::<i64>() {
                             Ok(-1) => text.clone(),
                             Ok(-2) => continue,
-                            Ok(-3) => guard.as_ref().map_or("常時ON".into(), |g| g.inside(0)),
+                            Ok(-3) => {
+                                let on = guard.clone().unwrap_or_default().held(0);
+                                touches = on.touches;
+                                on.text
+                            }
                             _ if pulse => text.clone(),
                             _ => format!("{text}.{}", operand_text(key, self.names)),
                         };
-                        flow.held.insert(key.clone(), text);
+                        flow.held.insert(key.clone(), Held { text, touches });
                     }
                     // Without a declared result row, still name the result.
-                    flow.held.entry(format!("{prefix}-1")).or_insert(text);
+                    let result = flow.held.entry(format!("{prefix}-1"));
+                    result.or_insert(Held {
+                        text,
+                        touches: used,
+                    });
                 }
                 return;
             }
@@ -467,10 +541,14 @@ impl<'a> Reader<'a> {
                     .into_iter()
                     .partition::<Vec<_>, _>(|(key, _, _)| key == id);
                 flow.arguments = rest;
-                let given: Vec<_> = mine.iter().map(|(_, p, v)| format!("{p}:={v}")).collect();
+                let mut given = Vec::new();
+                for (_, parameter, value) in mine {
+                    given.push(format!("{parameter}:={}", value.text));
+                    merge(&mut used, &value.touches);
+                }
                 let text = format!("{name}<{kind}>({})", given.join(", "));
                 flow.calls.push(kind.to_owned());
-                self.push(flow, text, guard);
+                self.push(flow, text, guard, used);
                 return;
             }
             ("END", []) => return,
@@ -478,7 +556,7 @@ impl<'a> Reader<'a> {
         }
         let text = self.statement(flow, item);
         // Other instructions that only fill a temporary keep their own line.
-        self.push(flow, text, guard);
+        self.push(flow, text, guard, used);
     }
 
     /// The lines of one circuit. `own` is the label table of its body.
@@ -499,8 +577,14 @@ impl<'a> Reader<'a> {
                 types: item.types.clone(),
             };
             let roles = access(item.operation, item.operands.len());
-            for (at, (operand, role)) in item.operands.iter().zip(roles).enumerate() {
-                let (code, items) = size(&step, at);
+            let mut used = Vec::new();
+            for (nth, (operand, role)) in item.operands.iter().zip(roles).enumerate() {
+                let (code, items) = size(&step, nth);
+                if role != Access::Write {
+                    if let Some(held) = flow.held.get(*operand) {
+                        merge(&mut used, &held.touches);
+                    }
+                }
                 if self.carried(operand, own) {
                     continue;
                 }
@@ -515,31 +599,42 @@ impl<'a> Reader<'a> {
                             .then(|| operand.contains("_lid/"))
                             .filter(|labelled| *labelled)
                             .map(|_| operand_text(operand, self.names));
-                        flow.touches.push(Touch {
+                        let touch = Touch {
+                            at: (at, nth),
                             signal,
                             count,
                             access,
                             label,
-                        });
+                        };
+                        flow.unseen.push(touch.clone());
+                        used.push(touch);
                     }
                 }
             }
             if item.contact {
-                self.contact(&mut flow, item);
+                self.contact(&mut flow, item, used);
             } else if !Self::logic(&mut flow, item) {
-                self.output(&mut flow, item, own);
-                flow.after_output = true;
+                self.output(&mut flow, item, own, used);
             }
         }
         // Values that nothing took, so that nothing is left out silently.
         for (_, name, value) in std::mem::take(&mut flow.arguments) {
-            self.push(&mut flow, format!("{name} := {value}（呼出しなし）"), None);
+            let text = format!("{name} := {}（呼出しなし）", value.text);
+            self.push(&mut flow, text, None, value.touches);
         }
-        if !flow.touches.is_empty() || !flow.calls.is_empty() {
+        if !flow.unseen.is_empty() || !flow.calls.is_empty() {
             // The result of the last calls is not used; say what they read.
-            let calls = flow.calls.join("、");
-            let note = format!("（結果を使わない呼出し、または途中で終わる回路: {calls}）");
-            self.push(&mut flow, note, None);
+            let unseen = std::mem::take(&mut flow.unseen);
+            let mut left = flow.calls.clone();
+            for touch in &unseen {
+                let name = super::Book::spelled(&touch.signal);
+                if !left.contains(&name) {
+                    left.push(name);
+                }
+            }
+            let left = left.join("、");
+            let note = format!("（結果を使わない呼出し、または途中で終わる回路: {left}）");
+            self.push(&mut flow, note, None, unseen);
         }
         flow.lines
     }
