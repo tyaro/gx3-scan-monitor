@@ -75,13 +75,19 @@ struct Config {
     allowed_hosts: Vec<String>,
 }
 
+/// Watched devices of one run, and separately its manual inputs or SLMP write permissions.
+/// An SLMP range such as `ZR0-ZR10239` counts as one, however many words it covers.
+const POINT_LIMIT: usize = 4096;
+/// How far the devices of the sheet shown first may fill the watched devices by themselves.
+const SHEET_POINT_LIMIT: usize = 512;
+
 impl Config {
     fn add_watch(points: &mut Vec<Point>, name: &str, manual: bool) -> Result<(), String> {
         Self::add_point(points, Point::parse(name)?, manual, false)
     }
 
     fn add_point(points: &mut Vec<Point>, point: Point, manual: bool, slmp: bool) -> Result<(), String> {
-        if points.len() >= 512 || points.iter().any(|p| p.name == point.name) {
+        if points.len() >= POINT_LIMIT || points.iter().any(|p| p.name == point.name) {
             return Err(format!(
                 "監視点が上限を超えたか重複しています: {}",
                 point.name
@@ -519,7 +525,7 @@ fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Pre
         for name in devices.iter().filter_map(Value::as_str) {
             let point = Point::parse(name)?;
             if !points.iter().any(|p| p.name == point.name) {
-                if points.len() == 512 {
+                if points.len() >= POINT_LIMIT {
                     return Err("監視点の上限を超えています".into());
                 }
                 points.push(point);
@@ -536,7 +542,7 @@ fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Pre
             .flatten()
             .filter_map(Value::as_str)
         {
-            if points.len() == 512 {
+            if points.len() >= SHEET_POINT_LIMIT {
                 break;
             }
             if let Ok(point) = Point::parse(name) {
@@ -1727,10 +1733,31 @@ mod tests {
             assert!(parse(&["--slmp", "0", "--slmp-write", bad]).is_err(), "{bad}");
         }
         assert!(parse(&["--manual-input", "SD210"]).is_err(), "manual inputs stay plain devices");
+        assert!(parse(&["--manual-input", "SW0B0", "--slmp", "0", "--slmp-write", "SW0B1"]).is_ok());
+        assert!(parse(&["--manual-input", "SB0"]).is_err());
         let config = parse(&["--slmp", "0", "--slmp-label-write", "store[0]", "--slmp-label-write", "WVAL"]).unwrap();
         assert_eq!(config.slmp_label_writes, ["STORE[0]", "WVAL"]);
         assert!(parse(&["--slmp-label-write", "WVAL"]).is_err(), "label writes need --slmp");
         assert!(parse(&["--slmp", "0", "--slmp-label-write", "WVAL", "--slmp-label-write", "wval"]).is_err());
+    }
+
+    #[test]
+    fn a_run_takes_up_to_4096_inputs() {
+        let parse = |count: usize| {
+            let args = (0..count).flat_map(|n| ["--manual-input".to_owned(), format!("D{n}")]);
+            Config::parse(PathBuf::from("trial.gx3"), args.map(OsString::from))
+        };
+        assert_eq!(parse(4096).unwrap().manual.len(), 4096);
+        assert!(parse(4097).err().unwrap().contains("上限"));
+
+        // Each SLMP range is one permission: 4096 ranges of two words are 8192 words.
+        let ranges = |count: usize| {
+            let args = (0..count).flat_map(|n| ["--slmp-write".to_owned(), format!("ZR{}-ZR{}", n * 2, n * 2 + 1)]);
+            let args = ["--slmp".to_owned(), "0".to_owned()].into_iter().chain(args);
+            Config::parse(PathBuf::from("trial.gx3"), args.map(OsString::from))
+        };
+        assert_eq!(ranges(4096).unwrap().slmp_writes.len(), 4096);
+        assert!(ranges(4097).err().unwrap().contains("上限"));
     }
 
     #[test]
