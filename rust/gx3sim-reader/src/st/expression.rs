@@ -24,7 +24,7 @@ impl<'a> Expr<'a> {
             _ => false,
         }
     }
-    fn leaf(&self) -> Option<&Span<'a>> {
+    pub(super) fn leaf(&self) -> Option<&Span<'a>> {
         match self {
             Self::Leaf(span) => Some(span),
             Self::Paren(_, _, inner) => inner.leaf(),
@@ -32,7 +32,7 @@ impl<'a> Expr<'a> {
         }
     }
 
-    fn wrap_leaf(&self, value: Value) -> Value {
+    pub(super) fn wrap_leaf(&self, value: Value) -> Value {
         match self {
             Self::Paren(start, end, inner) => {
                 node("paren", *start, *end, "", vec![inner.wrap_leaf(value)])
@@ -148,7 +148,7 @@ impl<'a> Expr<'a> {
 }
 
 /// The MIL operation an ST operator is compiled to.
-fn mnemonic(op: &str) -> Option<&'static str> {
+pub(super) fn mnemonic(op: &str) -> Option<&'static str> {
     Some(match op {
         "+" => "StAddOp",
         "-" => "StSubOp",
@@ -171,7 +171,7 @@ fn mnemonic(op: &str) -> Option<&'static str> {
 }
 
 /// Whether the next MIL entry can be the first one calculated for this expression.
-fn starts_with(expr: &Expr<'_>, entry: &MilEntry, bindings: &mut Bindings<'_>) -> bool {
+pub(super) fn starts_with(expr: &Expr<'_>, entry: &MilEntry, bindings: &mut Bindings<'_>) -> bool {
     match expr {
         Expr::Paren(_, _, inner) => starts_with(inner, entry, bindings),
         Expr::Leaf(span) => super::path::indexes(span.raw).into_iter().any(|(start, index)| {
@@ -196,6 +196,12 @@ fn starts_with(expr: &Expr<'_>, entry: &MilEntry, bindings: &mut Bindings<'_>) -
             let folded = bindings.folded.len();
             let matches = children.iter().zip(operands).zip(operand_types).all(|((child, operand), ty)| {
                 child.leaf().is_some_and(|leaf| leaf.source(operand, ty, bindings).is_ok())
+            }) || super::chain::terms(expr).is_some_and(|terms| {
+                operands.iter().zip(operand_types).take(2).all(|(operand, ty)| {
+                    terms.iter().any(|term| {
+                        term.leaf().is_some_and(|leaf| leaf.source(operand, ty, bindings).is_ok())
+                    })
+                })
             });
             bindings.folded.truncate(folded);
             matches
@@ -510,6 +516,15 @@ impl Arithmetic {
             types,
         })
     }
+    pub(super) fn holds(&self, temporary: &str, code: &str) -> bool {
+        self.types.get(temporary).is_some_and(|declared| declared == code)
+    }
+    pub(super) fn wrote(&mut self, temporary: &str, position: usize) {
+        self.writers.insert(temporary.into(), position);
+    }
+    pub(super) fn written_at(&self, temporary: &str, position: usize) -> bool {
+        self.writers.get(temporary) == Some(&position)
+    }
     pub fn is_temporary(&self, operand: &str) -> bool {
         self.types.contains_key(operand)
     }
@@ -564,6 +579,9 @@ impl Arithmetic {
             let mut result = self.bind(inner, entries, bindings, result_kind)?;
             result.node = node("paren", *start, *end, "", vec![result.node]);
             return Ok(result);
+        }
+        if let Some(terms) = super::chain::terms(expr) {
+            return self.bind_chain(expr, &terms, entries, bindings, result_kind);
         }
         let Expr::Op {
             start,

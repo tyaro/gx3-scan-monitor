@@ -220,6 +220,7 @@ rust/gx3sim-reader/src/sfc.rs
 rust/gx3sim-reader/src/st.rs
 rust/gx3sim-reader/src/st/call_frame.rs
 rust/gx3sim-reader/src/st/call_frame/project_fb.rs
+rust/gx3sim-reader/src/st/chain.rs
 rust/gx3sim-reader/src/st/conditional.rs
 rust/gx3sim-reader/src/st/conditional/constructs.rs
 rust/gx3sim-reader/src/st/expression.rs
