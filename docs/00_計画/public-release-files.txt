@@ -345,6 +345,12 @@ tools/check_structure_array_members.mjs
 samples/st-data-access.gx3
 samples/st-data-access/build.mjs
 tools/check_st_data_access.mjs
+samples/st-import-xml.mjs
+samples/st-operation-order.gx3
+samples/st-operation-order/build.mjs
+tools/check_st_operation_order.mjs
+tools/gx3_monitor.mjs
+tools/check_gx3_monitor.mjs
 rust/gx3sim-engine/src/st/chained.rs
 rust/gx3sim-reader/src/st/path.rs
 tools/check_slmp_labels.mjs

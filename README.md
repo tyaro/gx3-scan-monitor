@@ -29,6 +29,8 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 - WORD（符号なし）の四則・`MOD`・比較、WORD 同士の `AND`・`OR`・`XOR`・`NOT`、配列の要素のビット（`Arr[2].0`）
 - `BMOV`・`FMOV`（デバイスと配列の要素）
 
+[`samples/st-operation-order.gx3`](samples/st-operation-order.gx3)（同じく R08EN）は、書いた順と違う順に変換される条件式の見本です。`NOT b AND 配列[i] <> 0` や `a < b OR (a = b AND c < d)` のほか、比較と四則の中の `WORD_TO_INT`・`INT_TO_WORD` を、[`tools/check_st_operation_order.mjs`](tools/check_st_operation_order.mjs) で同じように確かめています。
+
 DWORD（符号なし 32 ビット）の演算、32 ビットの要素の上位側のビット、多次元配列、配列の定数ラベル、配列の要素を添字にした書き方、ファンクションの中の構造体配列の参照には未対応です。これらを使う回路は、理由を出して止まります。
 
 ![単局試走の初期画面。GX3と試走条件を入力でき、設備シミュレーション欄は折りたたまれている](docs/images/windows-open-gx3.jpg)
