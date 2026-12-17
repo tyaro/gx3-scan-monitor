@@ -565,6 +565,11 @@ fn align_pairs<'a>(
     Ok((pairs, unpaired, rules))
 }
 
+/// The comparison with no settings, for other reports.
+pub(crate) fn findings(ir: &TrialIr, names: &Labels) -> Result<Value, String> {
+    compare(&blocks(ir, names), &Settings::default())
+}
+
 fn compare(blocks: &[Block], settings: &Settings) -> Result<Value, String> {
     let (pairs, unpaired, rules) = align_pairs(blocks, settings)?;
     let findings = judge::judge(blocks, &pairs, &rules, settings)?;

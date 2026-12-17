@@ -10,21 +10,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Access {
+pub(crate) enum Access {
     Read,
     Write,
     /// The instruction is not known well enough to tell.
     Either,
 }
 
-pub(super) struct Site {
+pub(crate) struct Site {
     pub program: String,
     pub block: String,
     /// The unit that the program or block name states.
     pub unit: Option<u32>,
 }
 
-pub(super) struct Use {
+pub(crate) struct Use {
     pub site: usize,
     pub area: String,
     pub start: u32,
@@ -39,7 +39,7 @@ pub(super) struct Use {
 }
 
 #[derive(Default)]
-pub(super) struct Index {
+pub(crate) struct Index {
     pub sites: Vec<Site>,
     pub uses: Vec<Use>,
     pub pointer_writes: usize,
@@ -57,7 +57,7 @@ pub(super) struct Index {
 /// How far a write of unknown length or index is expected to reach.
 const REACH: u32 = 1024;
 
-fn access(operation: &str, count: usize) -> Vec<Access> {
+pub(crate) fn access(operation: &str, count: usize) -> Vec<Access> {
     use Access::{Either, Read, Write};
     match (operation, count) {
         ("A" | "B", 1) | ("FOR", 1) | ("DATEWR", 1) => vec![Read],
@@ -89,7 +89,7 @@ fn items(operation: &str, at: usize, operands: &[&str]) -> Option<u32> {
 
 /// The type and the number of items one operand covers. A wide product, or a
 /// quotient with its remainder, is saved as an array type of two items.
-fn size<'a>(step: &Step<'a>, at: usize) -> (&'a str, Option<u32>) {
+pub(crate) fn size<'a>(step: &Step<'a>, at: usize) -> (&'a str, Option<u32>) {
     let code = step.types.get(at).copied().unwrap_or_default();
     if matches!(step.operation, "MulOpe" | "DivOpe") && at == 2 {
         if let Some(element) = code.strip_suffix('a') {
@@ -99,7 +99,7 @@ fn size<'a>(step: &Step<'a>, at: usize) -> (&'a str, Option<u32>) {
     (code, items(step.operation, at, &step.operands))
 }
 
-fn bit_of(name: &str) -> Option<u8> {
+pub(crate) fn bit_of(name: &str) -> Option<u8> {
     let (_, bit) = name.split_once('.')?;
     u8::from_str_radix(bit, 16).ok()
 }
@@ -121,12 +121,12 @@ fn indexed_base(operand: &str) -> Option<(String, u32)> {
     Some((area, fields.next()?.strip_prefix("a=")?.parse().ok()?))
 }
 
-struct Step<'a> {
-    site: usize,
-    place: &'a str,
-    operation: &'a str,
-    operands: Vec<&'a str>,
-    types: Vec<&'a str>,
+pub(crate) struct Step<'a> {
+    pub site: usize,
+    pub place: &'a str,
+    pub operation: &'a str,
+    pub operands: Vec<&'a str>,
+    pub types: Vec<&'a str>,
 }
 
 impl Index {
