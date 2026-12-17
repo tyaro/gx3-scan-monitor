@@ -582,54 +582,17 @@ mod first_scan_tests {
         );
     }
 
-    /// Drop the assignments that use `name.SLOT[...]`, with everything bound to their source ranges.
-    fn leave_out_plain_member_arrays(body: &mut Value) {
-        fn uses(node: &Value) -> bool {
-            node["kind"] == "member" && node["value"] == "SLOT" && node["children"][0]["kind"] == "name"
-                || node["children"].as_array().is_some_and(|children| children.iter().any(uses))
-        }
-        fn assignments(node: &Value, found: &mut Vec<(i64, i64)>) {
-            if node["kind"] == "assign" && uses(node) {
-                found.push((node["start"].as_i64().unwrap(), node["end"].as_i64().unwrap()));
-            }
-            node["children"].as_array().into_iter().flatten().for_each(|child| assignments(child, found));
-        }
-        fn strip(value: &mut Value, ranges: &[(i64, i64)]) {
-            if let Value::Array(items) = value {
-                items.retain(|item| {
-                    let (start, end) = match item {
-                        Value::Array(fields) if fields.len() == 3 => (&fields[0], &fields[1]),
-                        _ => (&item["start"], &item["end"]),
-                    };
-                    let (Some(start), Some(end)) = (start.as_i64(), end.as_i64()) else {
-                        return true;
-                    };
-                    !ranges.iter().any(|range| range.0 <= start && end <= range.1)
-                });
-                items.iter_mut().for_each(|item| strip(item, ranges));
-            } else if let Value::Object(fields) = value {
-                fields.values_mut().for_each(|field| strip(field, ranges));
-            }
-        }
-        let mut ranges = Vec::new();
-        body["statements"].as_array().unwrap().iter().for_each(|node| assignments(node, &mut ranges));
-        assert_eq!(ranges.len(), 4);
-        strip(body, &ranges);
-    }
-
     /// The sample (samples/retain-labels/build.mjs) writes the same values to VAR_GLOBAL_RETAIN labels and to ordinary ones while M0
     /// is ON and copies them to D100/M100 and D200/M200. The values after the restart are those of
-    /// the CPU simulator of GX Works3 after STOP and RESET. An array member of a structure that is
-    /// not an array element (KeepItem.SLOT[1], shown in D109 as 15) cannot be run yet, so the
-    /// statements that use it are left out.
+    /// the CPU simulator of GX Works3 after STOP and RESET. D109 and D209 are not written.
     #[test]
     fn retained_global_labels_survive_a_restart() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/retain-labels.gx3");
-        let (mut decoded, _) = crate::convert(&path, &crate::Options::default()).unwrap();
-        leave_out_plain_member_arrays(&mut decoded["st"][0]["body"]);
+        let (decoded, _) = crate::convert(&path, &crate::Options::default()).unwrap();
         let mut doc = crate::decode(&decoded).unwrap();
-        // The sample has default parameters, so it has no latch range of its own.
+        // The sample has default parameters, so it has no latch range of its own. The CPU simulator
+        // cleared D500 and M500 of this sample on RESET.
         doc.latch_ranges = Some(vec![]);
         let shown = |start| {
             [
