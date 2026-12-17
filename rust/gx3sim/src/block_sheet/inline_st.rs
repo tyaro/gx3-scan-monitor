@@ -10,7 +10,9 @@ type Place = (i64, i64);
 /// Elements of an array that an index can mean.
 #[derive(Clone, Copy)]
 enum Part {
-    One(i64),
+    /// This one: how far from the first, and its index as written.
+    One(i64, i64),
+    /// Any of so many.
     Any(i64),
 }
 
@@ -87,21 +89,25 @@ impl St<'_, '_> {
                     Some((*operand, shape.as_slice()))
                 });
                 let Some((operand, shape)) = shape else {
-                    let base = self.text(base, access, used);
+                    let base = match self.bound.get(&place(base)).copied() {
+                        // Nothing tells how many elements there are.
+                        Some(array) => self.touch(array, None, Some(Part::Any(1)), access, used),
+                        None => self.text(base, access, used),
+                    };
                     return format!("{base}[{}]", self.text(index, Access::Read, used));
                 };
                 let code = self.types.get(&place(node)).cloned();
                 let at = match shape {
-                    [(first, count)] => index.value.parse::<i64>().ok().and_then(|at| {
-                        let at = at
+                    [(first, count)] => index.value.parse::<i64>().ok().and_then(|raw| {
+                        let at = raw
                             .checked_sub(*first)
                             .filter(|at| (0..*count).contains(at))?;
-                        (index.kind == "number").then_some(at)
+                        (index.kind == "number").then_some(Part::One(at, raw))
                     }),
                     _ => None,
                 };
                 let all = shape.iter().map(|(_, count)| *count).product::<i64>();
-                let part = at.map_or(Part::Any(all), Part::One);
+                let part = at.unwrap_or(Part::Any(all));
                 let base = self.touch(operand, code.as_deref(), Some(part), access, used);
                 format!("{base}[{}]", self.text(index, Access::Read, used))
             }
@@ -168,9 +174,9 @@ impl St<'_, '_> {
         let Some((mut signal, mut count)) = self.reader.signal(operand, code, Some(1)) else {
             return text;
         };
-        if let Signal::Device(_, number, None) = &mut signal {
-            match part {
-                Some(Part::One(at)) => {
+        match &mut signal {
+            Signal::Device(_, number, None) => match part {
+                Some(Part::One(at, _)) => {
                     let step = u32::try_from(at).unwrap_or(0).saturating_mul(count);
                     *number = number.saturating_add(step);
                 }
@@ -178,7 +184,14 @@ impl St<'_, '_> {
                     count = count.saturating_mul(u32::try_from(all).unwrap_or(1));
                 }
                 None => {}
+            },
+            // The same name as an FBD gives to the element.
+            Signal::Label(name) | Signal::Local(_, name) => {
+                if let Some(Part::One(_, raw)) = part {
+                    *name += &format!("[#{raw}]");
+                }
             }
+            Signal::Device(..) => {}
         }
         let shown = self.reader.range(operand, &signal, count);
         let label = matches!(signal, Signal::Device(..)) && operand.contains("_lid/");
@@ -187,6 +200,7 @@ impl St<'_, '_> {
             signal,
             count,
             access,
+            maybe: matches!(part, Some(Part::Any(_))),
             label: label.then(|| text.clone()),
         });
         shown.unwrap_or(text)
@@ -460,7 +474,10 @@ mod tests {
         let lines = read(&Reader::new(&ir, &names), &body, 0);
         let uses = |line: &Line, without: Access| {
             let touches = line.touches.iter().filter(|t| t.access != without);
-            let names = touches.map(|t| super::super::ranged(&t.signal, t.count));
+            let names = touches.map(|t| {
+                let mark = if t.maybe { "?" } else { "" };
+                super::super::ranged(&t.signal, t.count) + mark
+            });
             names.collect::<Vec<_>>().join(" ")
         };
         lines
@@ -526,9 +543,31 @@ mod tests {
             found,
             [
                 line("list[4] := a", "a", "D102〜D103"),
-                line("b := list[D30]", "D100〜D103 D30", "b"),
+                line("b := list[D30]", "D100〜D103? D30", "b"),
             ]
         );
+    }
+
+    #[test]
+    fn sheets_inline_st_array_without_devices() {
+        let element = |at: i64, index: Value| node("index", at, "", &[name(2), index]);
+        let statements = json!([
+            assign(60, element(40, node("number", 30, "4", &[])), name(1)),
+            assign(61, element(41, name(12)), name(1)),
+        ]);
+        let found = |shapes: Value| {
+            let set = |body: &mut Value| body["shapes"] = shapes.clone();
+            lines(statements.clone(), set)
+        };
+        assert_eq!(
+            found(json!({"_lid/1/2": [4, [[3, 2]]]})),
+            [
+                line("b[4] := a", "a", "b[#4]"),
+                line("b[D30] := a", "a D30", "b?"),
+            ]
+        );
+        // Without the size nothing says that the index is inside.
+        assert_eq!(found(json!({}))[0], line("b[4] := a", "a", "b?"));
     }
 
     #[test]

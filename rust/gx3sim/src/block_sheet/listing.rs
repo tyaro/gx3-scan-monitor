@@ -40,6 +40,8 @@ pub(crate) struct Touch {
     /// Devices one operand covers, from the one in `signal`.
     pub count: u32,
     pub access: Access,
+    /// An index chosen while running decides whether it is this one.
+    pub maybe: bool,
     /// The label that stands for the device in the circuit.
     pub label: Option<String>,
 }
@@ -649,6 +651,7 @@ impl<'a> Reader<'a> {
                             signal,
                             count,
                             access,
+                            maybe: false,
                             label,
                         };
                         flow.unseen.push(touch.clone());

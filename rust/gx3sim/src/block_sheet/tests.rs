@@ -234,3 +234,48 @@ fn sheets_inline_st_stands_where_the_fbd_has_it() {
         ["D1 := D0", "（埋め込みの ST を読めません）", "D3 := D2"]
     );
 }
+
+#[test]
+fn sheets_tell_a_sure_write_from_one_that_an_index_decides() {
+    // B writes D100 by an index chosen while running, and D102 for certain.
+    let ir =
+        blocks("LD X0, MOV D100 D0, MOV D102 D1, MOV D104 D2; LD X1, MOV D9 D100, MOV D9 D102");
+    let mut pages = pages(&ir, &Labels::new());
+    let touch = pages[1].lines[0].touches.iter_mut();
+    for touch in touch.filter(|touch| touch.access == Access::Write) {
+        touch.maybe = true;
+        touch.count = 3;
+    }
+    pages[1].lines[0].text = "list[i] := D9".into();
+    let comments = Comments(Default::default());
+    let book = Book {
+        pages: &pages,
+        uses: cross(&pages),
+        comments: &comments,
+        index: &Index::build(&ir, &serde_json::json!({}), &Labels::new()),
+        findings: BTreeMap::new(),
+    };
+    let perhaps = "添字しだいで書く可能性: MAIN／B 1 行 `list[i] := D9";
+    let sheet = book.render(0);
+    let row = |name: &str| {
+        let start = format!("| {name} | ");
+        let found = sheet.lines().find(|line| line.starts_with(&start));
+        found.unwrap_or_else(|| panic!("{sheet}")).to_owned()
+    };
+    let only = row("D100");
+    assert!(
+        only.contains("**確かな書込みなし**") && only.contains(perhaps),
+        "{only}"
+    );
+    let both = row("D102");
+    assert!(both.contains("MAIN／B 2 行 `D102 := D9"), "{both}");
+    assert!(both.contains(perhaps) && !both.contains("なし**"), "{both}");
+    let none = row("D104");
+    assert!(
+        none.contains("書く回路なし") && !none.contains("添字"),
+        "{none}"
+    );
+    // The sheet that writes says that the index decides, and who reads it.
+    let writer = book.render(1);
+    assert!(writer.contains("| D100〜D102（添字しだい） | "), "{writer}");
+}
