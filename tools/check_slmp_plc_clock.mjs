@@ -200,7 +200,7 @@ try {
   assert.deepEqual(await relays(), [0, 0, 0, 1], 'SM211 turns OFF after the next accepted set');
   assert.deepEqual(await clock(), [2031, 6, 7, 8, 9, 10, 6]);
 
-  // H-5 (not yet confirmed on a real CPU): with SM213 ON, an END between the SD210-SD216 write
+  // H-5 (an R08ENCPU does the same): with SM213 ON, an END between the SD210-SD216 write
   // and SM210 copies the clock over the written value, so SM210 "succeeds" without a change.
   await client.writeWords(SD, 210, [2040, 1, 1, 0, 0, 0, 0]);
   await step();

@@ -6,7 +6,7 @@
 // - SM213 OFF: the first read after SM210 already shows the result, and the clock is set.
 // - SM213 ON (kept ON for the hub's clock read): the SD write and SM210 land in different ENDs,
 //   SM213 copies the clock over SD210-SD216 in between (H-5), and the hub sees "success" while
-//   the clock is unchanged. This reproduces the risk to confirm on a real CPU.
+//   the clock is unchanged. An R08ENCPU does the same (2026-12-17).
 // Usage: node tools/check_slmp_plc_clock_hub.mjs <gx3sim> [sample.gx3]
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
