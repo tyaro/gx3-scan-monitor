@@ -930,6 +930,76 @@ fn worksheet_body(
 mod tests {
     use super::{call_sheet, worksheet, CallArgument, CallSheetStatement, Source};
 
+    /// `DATERD(EN, d);` with a synthetic frame shaped like GX Works3's: the
+    /// whole INT array label is the output, read as seven clock words.
+    #[test]
+    fn binds_daterd_to_a_whole_int_array_label() {
+        use crate::mil::MilEntry;
+        use crate::symbols::{Declaration, Symbols};
+        let row = |table: &str, row, name: &str, class: &str, type_id, array| Declaration {
+            table: table.into(),
+            row,
+            name: name.into(),
+            class: class.into(),
+            type_id,
+            type_name: String::new(),
+            target_table: None,
+            array,
+            external: false,
+        };
+        let symbols = |dims: Vec<(i64, i64)>| {
+            Symbols::for_test(
+                vec![
+                    ("_lid/F/-1", row("F", -1, "DATERD", "", 0, false)),
+                    ("_lid/F/1", row("F", 1, "d", "VAR_OUTPUT", 231, false)),
+                    ("_lid/G/3", row("G", 3, "Now", "VAR_GLOBAL", 4, true)),
+                ],
+                vec![("_lid/G/3", dims)],
+                &["G"],
+            )
+        };
+        let code = |position, kind: &str, operation: &str, operands: &[&str], types: &[&str]| {
+            MilEntry::Instruction {
+                position,
+                kind: kind.into(),
+                operation: operation.into(),
+                logic_type: if kind == "lct" { "l".into() } else { String::new() },
+                condition: "a".into(),
+                operands: operands.iter().map(|o| (*o).into()).collect(),
+                operand_types: types.iter().map(|t| (*t).into()).collect(),
+            }
+        };
+        let note = |position, key: &str| MilEntry::Annotation {
+            position,
+            key: key.into(),
+            parameters: vec![],
+        };
+        let entries = || {
+            vec![
+                code(1, "lct", "A", &["SM400"], &["Abl"]),
+                note(2, "@FE/FUN_START"),
+                code(3, "cl", "MOV", &["SM400", "_lid/F/-2"], &["Abl", "Abl"]),
+                code(4, "cl", "FUNCALL", &["e{id=_pouid/77}"], &["fun"]),
+                code(5, "lct", "A", &["SM400"], &["Abl"]),
+                code(6, "cl", "MOV", &["_lid/F/1", "_lid/G/3"], &["Awa", "Awa"]),
+                note(7, "@FE/FUN_END"),
+            ]
+        };
+        let source = "DATERD(TRUE, Now);";
+        let read = |dims| {
+            super::worksheet_entries("clock", source, entries(), "P", Some(&symbols(dims)), None)
+        };
+        let body = read(vec![(0, 7)]).unwrap();
+        let call = &body["calls"]["calls"][0];
+        assert_eq!(call["callee"], "DATERD");
+        assert_eq!(call["arguments"][1]["direction"], "output");
+        assert_eq!(call["arguments"][1]["actual_operand"], "_lid/G/3");
+        assert_eq!(call["arguments"][1]["move_types"], serde_json::json!(["Awa", "Awa"]));
+        // Dimensions are (first index, element count): six cannot hold the clock.
+        let error = read(vec![(0, 6)]).unwrap_err();
+        assert!(error.contains("array shape"), "{error}");
+    }
+
     #[test]
     fn distinguishes_subtraction_from_signed_real_literals() {
         for (text, operand, rest) in [

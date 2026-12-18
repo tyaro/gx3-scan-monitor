@@ -2,6 +2,7 @@
 //! lookups and checks of source ranges against saved MIL happen at compile time.
 mod bit_array;
 mod case;
+mod clock;
 pub(crate) mod chained;
 mod for_loop;
 pub(crate) mod frame;
@@ -54,6 +55,7 @@ enum Statement {
     TextArray(Box<project_fb::TextArrayMove>),
     BitArray(Box<bit_array::Call>),
     BlockTransfer(Box<chained::BlockTransfer>),
+    ClockRead(Box<clock::ClockRead>),
     TextMove(Address, Expression, usize),
     Library(Box<native_fb::Call>),
     Exit,
@@ -277,6 +279,10 @@ impl StProgram {
                         Flow::Next
                     }
                     Statement::BlockTransfer(call) => {
+                        call.run(mem)?;
+                        Flow::Next
+                    }
+                    Statement::ClockRead(call) => {
                         call.run(mem)?;
                         Flow::Next
                     }
@@ -832,6 +838,7 @@ impl<'a> Compiler<'a> {
             "BMOV" | "FMOV" => Ok(Statement::BlockTransfer(Box::new(
                 self.block_transfer(call, binding)?,
             ))),
+            "DATERD" => Ok(Statement::ClockRead(Box::new(self.clock_read(call, binding)?))),
             _ => self.conversion(call, binding),
         }
     }

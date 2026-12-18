@@ -89,6 +89,7 @@ pub(super) fn statement(
         "EMOVP" => (&["Ar32"][..], "Ar32"),
         "BMOV" | "FMOV" => (&["A16", "A16"][..], "A16"),
         "PLS" | "SET" | "RST" => (&[][..], "Abl"),
+        "DATERD" => (&[][..], "Awa"),
         _ => return Err(format!("未登録のST手続き {}", callee.raw)),
     };
     text.punctuation("(")?;
@@ -187,6 +188,7 @@ pub(super) fn statement(
                         | (217, "Ar32")
                         | (220 | 221, "A16")
                         | (207 | 211, "Abl")
+                        | (231, "Awa")
                 );
             if !typed || f.class != if writes { "VAR_OUTPUT" } else { "VAR_INPUT" } {
                 return Err("ST procedure formal class or type mismatch".into());
@@ -204,6 +206,28 @@ pub(super) fn statement(
             arithmetic.used(&result, at, "MOV", span.start, span.end());
             let source = json!([result.position, result.operation, span.start, span.end()]);
             (result.node, source)
+        } else if code == "Awa" {
+            // DATERD writes seven words: only a whole one-dimensional
+            // INT/WORD array label of at least seven elements is taken.
+            let declaration = symbols
+                .declaration(actual)
+                .ok_or("ST procedure array actual is not a label")?;
+            let elements = match symbols.array_dimensions(actual) {
+                Some([(_first, count)]) => *count,
+                _ => 0,
+            };
+            if !writes
+                || !declaration.array
+                || !matches!(declaration.type_id, 2 | 4)
+                || elements < 7
+                || !bindings.resolves(span.raw, declaration)
+            {
+                return Err(format!("ST procedure array shape or source mismatch: {}", span.raw));
+            }
+            bindings
+                .labels
+                .insert((span.start, span.end(), actual.clone()));
+            (node("name", span.start, span.end(), span.raw, vec![]), json!([]))
         } else if writes {
             (span.address(actual, code, bindings)?.0, json!([]))
         } else {

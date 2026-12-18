@@ -214,6 +214,22 @@ impl Symbols {
         Ok(symbols)
     }
 
+    /// Declarations for synthetic tests: `(key, row)` pairs, array dimensions by
+    /// key, and the label tables that are global.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        declarations: Vec<(&str, Declaration)>,
+        dimensions: Vec<(&str, Vec<(i64, i64)>)>,
+        globals: &[&str],
+    ) -> Self {
+        Self {
+            declarations: declarations.into_iter().map(|(k, d)| (k.to_owned(), d)).collect(),
+            array_dimensions: dimensions.into_iter().map(|(k, d)| (k.to_owned(), d)).collect(),
+            kinds: globals.iter().map(|t| ((*t).to_owned(), 5122)).collect(),
+            ..Self::default()
+        }
+    }
+
     pub fn pou(&self, id: &str) -> Option<&Pou> {
         self.pous.get(id)
     }
