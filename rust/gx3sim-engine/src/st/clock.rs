@@ -138,8 +138,13 @@ mod tests {
     }
 
     fn labels() -> LabelShapes {
+        shaped(0, 7)
+    }
+
+    /// `Now` as an INT array of `count` elements from index `first`.
+    fn shaped(first: i64, count: i64) -> LabelShapes {
         serde_json::from_value(serde_json::json!({
-            "declarations": {"_lid/G/3": [4, [[0, 7]]]},
+            "declarations": {"_lid/G/3": [4, [[first, count]]]},
             "fb_tables": [], "member_locations": [], "member_at": []
         }))
         .unwrap()
@@ -195,5 +200,28 @@ mod tests {
         memory.clock = Some(CpuClock::new([2026, 12, 19, 8, 30, 15, 6]).unwrap());
         program.run(&mut memory, &mut []).unwrap();
         assert_eq!(now(&mut memory), [0; 7]);
+    }
+
+    /// `Now : ARRAY[1..8] OF INT`: the clock goes to Now[1]..Now[7], the first
+    /// seven elements, and Now[8] keeps its value.
+    #[test]
+    fn st_daterd_fills_the_first_seven_elements_from_the_lower_bound() {
+        let labels = shaped(1, 8);
+        let program = StProgram::compile_function(&body(true), &labels, &[], &[], None).unwrap();
+        let element = |index: i32| {
+            let key = crate::memory::element_key("_lid/G/3", index);
+            let words = Arg::block_words(&key, "A16s", true, &labels, 1).unwrap();
+            words.into_iter().next().unwrap()
+        };
+        let mut memory = Memory::default();
+        memory.clock = Some(CpuClock::new([2026, 12, 19, 8, 30, 15, 6]).unwrap());
+        memory.write(&element(8), Scalar::Int(-5)).unwrap();
+        program.run(&mut memory, &mut []).unwrap();
+        let values: Vec<_> = (1..=8).map(|i| memory.read(&element(i)).unwrap()).collect();
+        let expected: Vec<_> = [2026, 12, 19, 8, 30, 15, 6, -5]
+            .into_iter()
+            .map(Scalar::Int)
+            .collect();
+        assert_eq!(values, expected);
     }
 }
