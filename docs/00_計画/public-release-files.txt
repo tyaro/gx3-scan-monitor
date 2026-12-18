@@ -364,3 +364,4 @@ rust/gx3sim-reader/src/st/path.rs
 tools/check_slmp_labels.mjs
 rust/gx3sim-reader/src/unit_parameters.rs
 rust/gx3sim-reader/tests/fixtures/unit-parameters.zip
+rust/gx3sim-engine/src/st/clock.rs
