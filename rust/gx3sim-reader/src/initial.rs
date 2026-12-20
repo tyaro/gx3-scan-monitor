@@ -246,7 +246,7 @@ pub(crate) fn initial_latch(
     control_system: bool,
     selected: Option<&str>,
 ) -> Result<(Value, Vec<gx3sim_ir::LatchRange>)> {
-    let ranges = latch_ranges(&archive.read("CPU.PRM")?)?;
+    let ranges = latch_ranges(archive)?;
     let mut words = BTreeMap::new();
     let mut bits = control_bits(control_system);
     read_saved(archive, selected, |code, base, data| {
@@ -280,8 +280,8 @@ pub(crate) fn initial_latch(
     Ok((state, display_latch_ranges(ranges)))
 }
 
-pub(crate) fn configured_latch_ranges(cpu: &[u8]) -> Result<Vec<gx3sim_ir::LatchRange>> {
-    latch_ranges(cpu).map(display_latch_ranges)
+pub(crate) fn configured_latch_ranges(archive: &Archive) -> Result<Vec<gx3sim_ir::LatchRange>> {
+    latch_ranges(archive).map(display_latch_ranges)
 }
 
 fn display_latch_ranges(ranges: LatchRanges) -> Vec<gx3sim_ir::LatchRange> {
@@ -301,7 +301,24 @@ fn display_latch_ranges(ranges: LatchRanges) -> Vec<gx3sim_ir::LatchRange> {
         .collect()
 }
 
-fn latch_ranges(data: &[u8]) -> Result<LatchRanges> {
+fn latch_ranges(archive: &Archive) -> Result<LatchRanges> {
+    if let Some(ranges) = cpu_latch_ranges(&archive.read("CPU.PRM")?)? {
+        return Ok(ranges);
+    }
+
+    // An empty W3PA latch table has no row payload: only the table header
+    // (1, 1, 4 and zero rows) and the fixed 56-byte metadata trailer.
+    crate::project::parameters::find_item(archive, 2045, |record| {
+        let empty_header = [1u32, 1, 4, 0].map(u32::to_le_bytes);
+        if record.len() != 80 || &record[8..24] != empty_header.as_flattened() {
+            return Err("CPU.PRM に 0x3407 がなく、W3PA 項目2045は空のラッチ範囲表ではありません".into());
+        }
+        Ok(LatchRanges::new())
+    })?
+    .ok_or_else(|| "CPU.PRM にラッチ範囲のレコード0x3407がありません".into())
+}
+
+fn cpu_latch_ranges(data: &[u8]) -> Result<Option<LatchRanges>> {
     let invalid = || "CPU.PRM のラッチ範囲を読み取れません".to_owned();
     if data.len() < 16 || !data.starts_with(&[0x80, 0]) {
         return Err(invalid());
@@ -351,7 +368,7 @@ fn latch_ranges(data: &[u8]) -> Result<LatchRanges> {
         }
         at = end;
     }
-    result.ok_or_else(|| "CPU.PRM にラッチ範囲のレコード0x3407がありません".into())
+    Ok(result)
 }
 
 /// Preserve declaration and instance values as lazy label initialization rules.
@@ -445,6 +462,41 @@ mod first_scan_tests {
     use super::*;
     use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, DeviceWrite, ScanRunner};
     use gx3sim_engine::Engine;
+
+    #[test]
+    fn missing_latch_record_requires_an_explicit_empty_parameter_table() {
+        let sample =
+            Archive::from_bytes(include_bytes!("../../../samples/contact-coil.gx3").to_vec())
+                .unwrap();
+        let parameters = sample.read("main.w3pa").unwrap();
+        let with_table = |record: &[u8]| {
+            let mut data = parameters.clone();
+            data.extend_from_slice(record);
+            let bytes = sample.replace_template_member("main.w3pa", &data).unwrap();
+            Archive::from_bytes(bytes).unwrap()
+        };
+        // W3PA table header, row count zero, and fixed metadata trailer.
+        let mut empty: Vec<_> = [80u32, 2045, 1, 1, 4, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        empty.resize(80, 0);
+        let archive = with_table(&empty);
+        let (state, ranges) = initial_latch(&archive, false, None).unwrap();
+        assert!(ranges.is_empty());
+        assert_eq!(state["words"], json!([]));
+        assert_eq!(state["bits"], json!([]));
+
+        assert!(initial_latch(&sample, false, None).is_err());
+        let mut cpu = archive.read("CPU.PRM").unwrap();
+        cpu.pop(); // A damaged terminator must not trigger the fallback.
+        let bytes = archive.replace_template_member("CPU.PRM", &cpu).unwrap();
+        let damaged = Archive::from_bytes(bytes).unwrap();
+        assert!(initial_latch(&damaged, false, None).is_err());
+        assert!(initial_latch(&with_table(&empty.repeat(2)), false, None).is_err());
+        empty[20] = 1;
+        assert!(initial_latch(&with_table(&empty), false, None).is_err());
+    }
 
     #[test]
     fn first_scan_resets_unlatched_devices_and_preserves_latched_values() {
