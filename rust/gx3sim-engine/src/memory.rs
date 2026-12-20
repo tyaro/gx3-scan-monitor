@@ -1555,6 +1555,12 @@ impl Arg {
     }
 
     pub fn word_at(&self, offset: u32) -> Result<Self> {
+        if let Place::Buffer(buffer) = &self.place {
+            return Ok(Self {
+                place: Place::Buffer(buffer.word_at(offset)?),
+                code: self.code,
+            });
+        }
         if let Place::MemberWordBlock(keys) = &self.place {
             let key = keys
                 .get(offset as usize)

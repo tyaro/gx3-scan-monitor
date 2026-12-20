@@ -202,6 +202,18 @@ impl BufferRef {
         }
     }
 
+    pub(crate) fn word_at(&self, offset: u32) -> Result<Self> {
+        self.check_type(false)?;
+        let address = self
+            .address
+            .checked_add(u64::from(offset))
+            .ok_or("word address overflow")?;
+        Ok(Self {
+            address,
+            ..self.clone()
+        })
+    }
+
     fn resolve(&self, memory: &Memory) -> Result<u32> {
         let offset = match &self.index {
             Some(index) => memory.read(index)?.integer()?,
@@ -362,6 +374,36 @@ mod tests {
     }
 
     #[test]
+    fn fmov_fills_consecutive_words_in_the_selected_unit() {
+        use gx3sim_ir::fbd::MilEntry;
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/block.json.gz");
+        let mut ir = gx3sim_ir::read_ir(fixture).unwrap();
+        ir.units = Some(vec![(2, "A".into()), (3, "B".into())]);
+        let row = &mut ir.fbd.as_mut().unwrap().sheets[0].row;
+        let fill = row
+            .entries
+            .iter_mut()
+            .find_map(|entry| match entry {
+                MilEntry::Instruction(i) if i.operation == "FMOV" => Some(i),
+                _ => None,
+            })
+            .unwrap();
+        fill.operands = vec![
+            "c{s=K_1:v=37:si=s}".into(),
+            "B{b=d{s=Us:a=2:vt=nn}:e=d{s=G:a=8:vt=nn}}".into(),
+            "c{s=K_1:v=3:si=s}".into(),
+        ];
+        let mut engine = crate::Engine::new(&ir).unwrap();
+        engine.scan().unwrap();
+        let words = &engine.state.memory.units.words;
+        assert_eq!(
+            words,
+            &BTreeMap::from([((2, 8), 37), ((2, 9), 37), ((2, 10), 37)])
+        );
+    }
+
+    #[test]
     fn direct_indexed_bits_and_double_words_alias_to_and_from() {
         let mut memory = Memory::default();
         memory.units = UnitBuffers::new(Some(&[(14, "R60AD8-G".into()), (21, "R60TD8-G".into())]));
@@ -397,6 +439,11 @@ mod tests {
             word.read(&memory, true).unwrap(),
             Scalar::Int(i64::from(value.bits()))
         );
+        assert!(bit.word_at(1).is_err());
+        let next = word.word_at(1).unwrap();
+        set(&mut memory, "Z1", 21);
+        next.write(&mut memory, false, Scalar::Int(51)).unwrap();
+        assert_eq!(memory.units.read(21, 401), 51);
         set(&mut memory, "Z1", -1);
         assert!(word
             .read(&memory, false)
