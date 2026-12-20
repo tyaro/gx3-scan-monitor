@@ -180,7 +180,11 @@ fn parameter(mut data: &[u8]) -> Result<NetworkModule> {
     let mut refresh = Vec::new();
     if let Some(record) = records.get(&5110) {
         for (row, fields) in rows(record, 5110)? {
-            refresh.push(refresh_row(fields).map_err(|e| format!("項目 5110 行 {row}: {e}"))?);
+            if let Some(mapping) =
+                refresh_row(fields).map_err(|e| format!("項目 5110 行 {row}: {e}"))?
+            {
+                refresh.push(mapping);
+            }
         }
     }
     Ok(NetworkModule {
@@ -235,7 +239,7 @@ fn field<'a>(fields: &Fields<'a>, key: u16, size: usize) -> Result<&'a [u8]> {
         .ok_or_else(|| format!("列 {key} の形式が不正"))
 }
 
-fn refresh_row(fields: Fields<'_>) -> Result<Refresh> {
+fn refresh_row(fields: Fields<'_>) -> Result<Option<Refresh>> {
     if word(field(&fields, 1, 2)?, 0) != 0 {
         return Err("CPU側の指定方式が未対応".into());
     }
@@ -253,9 +257,13 @@ fn refresh_row(fields: Fields<'_>) -> Result<Refresh> {
     let name = String::from_utf16(&utf16)
         .map_err(|_| "CPU側デバイス名が不正")?
         .to_ascii_uppercase();
-    let cpu = device::parse(name.trim_end_matches('\0'))
-        .ok_or_else(|| format!("CPU側デバイス {name:?} が未対応"))?;
+    let name = name.trim_end_matches('\0');
     let address = field(&fields, 3, 10)?;
+    let words = dword(field(&fields, 4, 4)?, 0);
+    if name.is_empty() && words == 0 {
+        return Ok(None);
+    }
+    let cpu = device::parse(name).ok_or_else(|| format!("CPU側デバイス {name:?} が未対応"))?;
     let (link, bit) = match word(address, 0) {
         0x14 => ("LB", true),
         0x15 => ("SB", true),
@@ -265,7 +273,7 @@ fn refresh_row(fields: Fields<'_>) -> Result<Refresh> {
     };
     let start = dword(address, 2);
     // The count is in words for both widths: 16 points each for LB and SB.
-    let points = dword(field(&fields, 4, 4)?, 0)
+    let points = words
         .checked_mul(if bit { 16 } else { 1 })
         .ok_or("リフレッシュ範囲が不正")?;
     if dword(address, 6) != 0 || bit != cpu.bit {
@@ -277,13 +285,13 @@ fn refresh_row(fields: Fields<'_>) -> Result<Refresh> {
     {
         return Err("リフレッシュ範囲が不正".into());
     }
-    Ok(Refresh {
+    Ok(Some(Refresh {
         link: link.into(),
         start,
         points,
         cpu_area: cpu.area.into(),
         cpu_start: cpu.address,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -309,6 +317,54 @@ mod tests {
             data,
         ]
         .concat()
+    }
+
+    fn refresh_fields(index: u16, name: &[u8], addr: &[u8], points: u32) -> Vec<u8> {
+        [
+            column(index, 1, &[0; 2]),
+            column(index, 2, name),
+            column(index, 3, addr),
+            column(index, 4, &points.to_le_bytes()),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn skips_empty_refresh_rows_between_active_rows() {
+        let addr = [0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let cpu_name = |name: &str| {
+            name.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let parse = |empty_name: &[u8], count| {
+            let body = [
+                refresh_fields(0, &cpu_name("D7"), &addr, 1),
+                refresh_fields(1, empty_name, &addr, count),
+                refresh_fields(2, &cpu_name("D9"), &addr, 2),
+            ]
+            .concat();
+            parameter(
+                &[
+                    record(5003, 0, &[]),
+                    record(5004, 1, &[]),
+                    record(5007, 1, &[]),
+                    record(5110, 3, &body),
+                ]
+                .concat(),
+            )
+        };
+        for empty in [&[][..], &[0, 0]] {
+            let module = parse(empty, 0).unwrap();
+            let mappings: Vec<_> = module
+                .refresh
+                .iter()
+                .map(|r| (r.cpu_start, r.points))
+                .collect();
+            assert_eq!(mappings, [(7, 1), (9, 2)]);
+            assert!(parse(empty, 1).is_err());
+        }
+        assert!(parse(&cpu_name("D8"), 0).is_err());
     }
 
     #[test]
@@ -366,24 +422,18 @@ mod tests {
         let name: Vec<_> = "W20\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
         let mut word_addr = addr.clone();
         word_addr[..2].copy_from_slice(&0x30u16.to_le_bytes());
-        let row = |name: &[u8], addr: &[u8], points: u32| {
-            [
-                column(0, 1, &[0; 2]),
-                column(0, 2, name),
-                column(0, 3, addr),
-                column(0, 4, &points.to_le_bytes()),
-            ]
-            .concat()
-        };
-        let words = parse(&row(&name, &word_addr, 2), 1).unwrap();
+        let words = parse(&refresh_fields(0, &name, &word_addr, 2), 1).unwrap();
         assert_eq!(words.refresh[0].points, 2);
         let name: Vec<_> = "B0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert!(parse(&row(&name, &addr, 1 << 28), 1).is_err());
+        assert!(parse(&refresh_fields(0, &name, &addr, 1 << 28), 1).is_err());
         assert!(parse(&table, 2).is_err());
         assert!(parse(&table[..table.len() - 1], 1).is_err());
         assert!(parse(&[table, column(0, 4, &8u32.to_le_bytes())].concat(), 1).is_err());
     }
 
     #[cfg(gx3sim_private_regressions)]
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../private-regressions/gx3sim-reader/network-1.rs"));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../private-regressions/gx3sim-reader/network-1.rs"
+    ));
 }
