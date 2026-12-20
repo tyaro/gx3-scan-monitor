@@ -203,6 +203,16 @@ pub(crate) enum TimedDevice {
     LongCounter,
 }
 
+// Legacy states can contain the literal spelling used by the instruction.
+fn unpad_counter(name: &str) -> Option<String> {
+    let digits = name.strip_prefix("C0")?;
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let number = digits.trim_start_matches('0');
+    Some(format!("C{}", if number.is_empty() { "0" } else { number }))
+}
+
 impl TimedDevice {
     pub fn long(self) -> bool {
         matches!(
@@ -1171,7 +1181,7 @@ impl Arg {
                 return Err(format!("timer_read: {raw} as {code:?}"));
             }
             return Ok(Self {
-                place: Place::Timer(raw.into(), kind),
+                place: Place::Timer(unpad_counter(raw).unwrap_or_else(|| raw.into()), kind),
                 code,
             });
         }
@@ -1559,10 +1569,6 @@ impl Arg {
             let digits = name
                 .strip_prefix('C')
                 .ok_or("unsupported word block: expected a numbered counter")?;
-            // Direct operands keep the spelling of the counter as their storage key.
-            if digits.len() > 1 && digits.starts_with('0') {
-                return Err("unsupported word block: counter number has leading zeros".into());
-            }
             let first = digits
                 .parse::<u32>()
                 .map_err(|_| "unsupported word block: expected a numbered counter")?;
@@ -1925,7 +1931,7 @@ pub(crate) struct Memory {
     functions: FunctionMemory,
 }
 
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Timer {
     last_ms: Option<f64>,
     elapsed_ms: f64,
@@ -1943,6 +1949,21 @@ impl Memory {
 
     pub(crate) fn install_label_slots(&mut self, slots: LabelSlots) {
         self.labels.install(slots);
+    }
+
+    pub(crate) fn restore_counter_aliases(&mut self) -> Result<()> {
+        // Pre-normalization checkpoints may have either spelling, or both.
+        for (key, value) in std::mem::take(&mut self.timers) {
+            let name = unpad_counter(&key).unwrap_or(key);
+            if let Some(previous) = self.timers.get(&name) {
+                if previous != &value {
+                    return Err(format!("conflicting saved states for counter {name}"));
+                }
+            } else {
+                self.timers.insert(name, value);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn restore_layout(&mut self, initial: Self) {
@@ -4379,28 +4400,27 @@ mod tests {
     }
 
     #[test]
-    fn counter_word_blocks_require_unpadded_numbers() {
+    fn counter_spellings_share_the_current_value_and_contact() {
         let labels = gx3sim_ir::LabelShapes {
             declarations: Default::default(),
             fb_tables: vec![],
             member_locations: vec![],
             member_at: vec![],
         };
-        for name in ["C0", "C8"] {
-            assert!(
-                Arg::word_block(name, "A16", true, &labels).is_ok(),
-                "{name}"
-            );
-        }
-        for name in ["C00", "C008"] {
-            let direct = Arg::for_ld(name, "A16", true, &labels).unwrap();
-            assert!(
-                matches!(direct.place, Place::Timer(ref key, TimedDevice::Counter) if key == name)
-            );
-            assert!(
-                Arg::word_block(name, "A16", true, &labels).is_err(),
-                "{name}"
-            );
+        let mut mem = Memory::default();
+        for (padded, plain) in [("C00", "C0"), ("C008", "C8")] {
+            let current = Arg::for_ld(padded, "A16", true, &labels).unwrap();
+            mem.write(&current, Scalar::Int(7)).unwrap();
+            let block = Arg::word_block(plain, "A16", true, &labels).unwrap();
+            assert_eq!(mem.read(&block).unwrap(), Scalar::Int(7));
+            mem.write(&block, Scalar::Int(3)).unwrap();
+            assert_eq!(mem.read(&current).unwrap(), Scalar::Int(3));
+
+            let contact = Arg::for_ld(padded, "Abl", false, &labels).unwrap();
+            let (key, kind) = contact.timer().unwrap();
+            mem.timer_coil(key, kind, true, 4, false).unwrap();
+            assert_eq!(mem.timing_image(plain), (4, true, true));
+            assert_eq!(mem.read(&contact).unwrap(), Scalar::Bool(true));
         }
     }
 
@@ -4416,7 +4436,7 @@ mod tests {
             .find(|inst| inst.operation == "FMOV")
             .unwrap();
         fill.operands[0].operand = "c{s=K_1:v=0:si=s}".into();
-        fill.operands[1].operand = "C8".into();
+        fill.operands[1].operand = "C008".into();
         fill.operands[2].operand = "c{s=K_1:v=4:si=s}".into();
 
         let mut engine = crate::Engine::new(&ir).unwrap();
