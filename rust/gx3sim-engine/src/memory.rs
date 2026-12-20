@@ -1556,10 +1556,16 @@ impl Arg {
 
     pub fn word_at(&self, offset: u32) -> Result<Self> {
         if let Place::Timer(name, TimedDevice::Counter) = &self.place {
-            let first = name
+            let digits = name
                 .strip_prefix('C')
-                .and_then(|digits| digits.parse::<u32>().ok())
                 .ok_or("unsupported word block: expected a numbered counter")?;
+            // Direct operands keep the spelling of the counter as their storage key.
+            if digits.len() > 1 && digits.starts_with('0') {
+                return Err("unsupported word block: counter number has leading zeros".into());
+            }
+            let first = digits
+                .parse::<u32>()
+                .map_err(|_| "unsupported word block: expected a numbered counter")?;
             if !matches!(self.code, Code::Word | Code::Unsigned16 | Code::Signed16) {
                 return Err(
                     "unsupported word block: expected a 16-bit counter current value".into(),
@@ -4370,6 +4376,32 @@ mod tests {
         assert!(memory
             .timer_coil("T0", TimedDevice::Timer, false, 32768, false)
             .is_err());
+    }
+
+    #[test]
+    fn counter_word_blocks_require_unpadded_numbers() {
+        let labels = gx3sim_ir::LabelShapes {
+            declarations: Default::default(),
+            fb_tables: vec![],
+            member_locations: vec![],
+            member_at: vec![],
+        };
+        for name in ["C0", "C8"] {
+            assert!(
+                Arg::word_block(name, "A16", true, &labels).is_ok(),
+                "{name}"
+            );
+        }
+        for name in ["C00", "C008"] {
+            let direct = Arg::for_ld(name, "A16", true, &labels).unwrap();
+            assert!(
+                matches!(direct.place, Place::Timer(ref key, TimedDevice::Counter) if key == name)
+            );
+            assert!(
+                Arg::word_block(name, "A16", true, &labels).is_err(),
+                "{name}"
+            );
+        }
     }
 
     #[test]
