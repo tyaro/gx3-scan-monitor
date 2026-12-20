@@ -1555,6 +1555,22 @@ impl Arg {
     }
 
     pub fn word_at(&self, offset: u32) -> Result<Self> {
+        if let Place::Timer(name, TimedDevice::Counter) = &self.place {
+            let first = name
+                .strip_prefix('C')
+                .and_then(|digits| digits.parse::<u32>().ok())
+                .ok_or("unsupported word block: expected a numbered counter")?;
+            if !matches!(self.code, Code::Word | Code::Unsigned16 | Code::Signed16) {
+                return Err(
+                    "unsupported word block: expected a 16-bit counter current value".into(),
+                );
+            }
+            let number = first.checked_add(offset).ok_or("word address overflow")?;
+            return Ok(Self {
+                place: Place::Timer(format!("C{number}"), TimedDevice::Counter),
+                code: self.code,
+            });
+        }
         if let Place::Buffer(buffer) = &self.place {
             return Ok(Self {
                 place: Place::Buffer(buffer.word_at(offset)?),
@@ -4354,6 +4370,38 @@ mod tests {
         assert!(memory
             .timer_coil("T0", TimedDevice::Timer, false, 32768, false)
             .is_err());
+    }
+
+    #[test]
+    fn fmov_clears_only_the_selected_counter_current_values() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/block.json.gz");
+        let mut ir = gx3sim_ir::read_ir(path).unwrap();
+        let fill = ir
+            .rows
+            .iter_mut()
+            .flat_map(|row| &mut row.instructions)
+            .find(|inst| inst.operation == "FMOV")
+            .unwrap();
+        fill.operands[0].operand = "c{s=K_1:v=0:si=s}".into();
+        fill.operands[1].operand = "C8".into();
+        fill.operands[2].operand = "c{s=K_1:v=4:si=s}".into();
+
+        let mut engine = crate::Engine::new(&ir).unwrap();
+        for number in 7..=12 {
+            engine
+                .state
+                .memory
+                .timer_coil(&format!("C{number}"), TimedDevice::Counter, true, 1, false)
+                .unwrap();
+        }
+        engine.scan().unwrap();
+        for number in 7..=12 {
+            let state = &engine.state.memory.timers[&format!("C{number}")];
+            let expected = u32::from(number == 7 || number == 12);
+            assert_eq!(state.current, expected, "C{number}");
+            assert!(state.contact && state.counter_on, "C{number}");
+        }
     }
 
     #[test]
