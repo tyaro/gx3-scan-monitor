@@ -53,6 +53,7 @@ impl Engine {
             return Err("inconsistent engine checkpoint".into());
         }
         memory.r08en_address_layout = engine.state.memory.r08en_address_layout;
+        memory.restore_counter_aliases()?;
         memory.restore_layout(engine.state.memory);
         memory.first_run_scan = memory.scan_number == 0;
         engine.state.memory = memory;
@@ -167,6 +168,29 @@ pub(crate) mod module_io {
 mod tests {
     use super::*;
     use crate::memory::TimedDevice;
+
+    #[test]
+    fn legacy_counter_spellings_restore_to_one_device() {
+        let doc = gx3sim_ir::read_ir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
+        ).unwrap();
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.scan().unwrap();
+        // Construct the literal timer keys written by older versions.
+        cpu.state.memory.set_timing_image("C008", 12, true, false);
+        for duplicate in [false, true] {
+            if duplicate {
+                cpu.state.memory.set_timing_image("C8", 12, true, false);
+            }
+            let restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+            assert_eq!(restored.state.memory.timing_image("C8"), (12, true, false));
+        }
+        cpu.state.memory.set_timing_image("C8", 7, false, true);
+        assert!(matches!(
+            Engine::import_end(&doc, &cpu.export_end().unwrap()),
+            Err(e) if e.contains("conflicting saved states for counter C8")
+        ));
+    }
 
     #[test]
     fn fractional_timer_and_clock_carries_continue_after_end() {
