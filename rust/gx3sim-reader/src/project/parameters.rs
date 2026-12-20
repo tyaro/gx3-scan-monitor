@@ -176,8 +176,11 @@ fn table_rows(record: &[u8]) -> Result<Vec<(String, u16)>, String> {
     }
     Ok(settings)
 }
-pub(crate) fn settings(archive: &Archive) -> Result<Vec<(String, u16)>, String> {
-    let cpu = cpu_rows(&archive.read("CPU.PRM")?)?;
+pub(crate) fn find_item<T>(
+    archive: &Archive,
+    item: u32,
+    decode: impl Fn(&[u8]) -> Result<T, String>,
+) -> Result<Option<T>, String> {
     let mut table = None;
     for name in archive
         .names()
@@ -193,14 +196,20 @@ pub(crate) fn settings(archive: &Archive) -> Result<Vec<(String, u16)>, String> 
                 return Err(format!("{name}: invalid parameter size"));
             }
             let record = take(&mut b, size)?;
-            if key == 3601 {
+            if key == item {
                 if table.is_some() {
-                    return Err("duplicate item 3601".into());
+                    return Err(format!("duplicate item {item}"));
                 }
-                table = Some(table_rows(record)?);
+                table = Some(decode(record)?);
             }
         }
     }
+    Ok(table)
+}
+
+pub(crate) fn settings(archive: &Archive) -> Result<Vec<(String, u16)>, String> {
+    let cpu = cpu_rows(&archive.read("CPU.PRM")?)?;
+    let table = find_item(archive, 3601, table_rows)?;
     if table.as_ref() != Some(&cpu) {
         return Err("CPU.PRM 3700h and W3PA item 3601 disagree".into());
     }

@@ -42,10 +42,10 @@ pub fn read_section(archive: &Archive, companion: Result<Option<&Tree>, &str>, n
                 vec![limits]
             })
         }),
-        "latch" => archive.read("CPU.PRM").and_then(|data| {
-            Ok(initial::configured_latch_ranges(&data)?.into_iter().map(|range| json!({
-            "area": range.area, "start": range.start, "points": range.end - u64::from(range.start),
-        })).collect())
+        "latch" => initial::configured_latch_ranges(archive).map(|ranges| {
+            ranges.into_iter().map(|range| json!({
+                "area": range.area, "start": range.start, "points": range.end - u64::from(range.start),
+            })).collect()
         }),
         "execution" => project::parameters::settings(archive).map(|programs| {
             programs
