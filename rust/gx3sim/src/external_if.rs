@@ -178,6 +178,7 @@ fn operand_access(instruction: &Instruction) -> Option<&'static [Access]> {
             Some(&[Read, Write])
         }
         ("arithmetic", "AddOpe" | "SubOpe" | "MulOpe", 3) => Some(&[Read, Read, Write]),
+        ("limit", "LIMIT", 4) => Some(&[Read, Read, Read, Write]),
         ("subroutine_return", "RET", 0) => Some(&[]),
         _ => None,
     }
@@ -200,6 +201,14 @@ fn mixed_access(kind: &str, operation: &str, types: &[String]) -> Option<&'stati
             "StAddOp" | "StSubOp" | "StMulOp" | "AddOpe" | "SubOpe" | "MulOpe",
             [a, b, output],
         ) if a == b && a == output => Some(&[Read, Read, Write]),
+        ("cl", "LIMIT", [lo, hi, input, dest])
+            if matches!(lo.as_str(), "A16s" | "A32s" | "A16u" | "A32u")
+                && lo == hi
+                && lo == input
+                && lo == dest =>
+        {
+            Some(&[Read, Read, Read, Write])
+        }
         ("cl", "END" | "RET" | "NOP", []) => Some(&[]),
         _ => None,
     }
@@ -1159,6 +1168,43 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn limit_reads_three_operands_and_writes_only_the_result() {
+        for (op, ty, kind) in [("LIMIT", "A16s", Kind::Int), ("DLIMIT", "A32s", Kind::Dint)] {
+            let mut ir = sample_ir();
+            let addresses = ["D100", "D110", "D120", "D130"];
+            let operands = addresses.map(|address| (address, ty));
+            push_ld(&mut ir, "LIMIT", op, "limit", &operands);
+            for (index, address) in addresses.iter().enumerate() {
+                for direction in [Direction::ToPlc, Direction::FromPlc] {
+                    let finding = &one_signal(&ir, address, kind, direction)["findings"][0];
+                    let expected = (index < 3) == (direction == Direction::ToPlc);
+                    assert_eq!(
+                        finding["status"],
+                        if expected {
+                            "confirmed"
+                        } else {
+                            "direction_conflict"
+                        },
+                        "{op} operand {index}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_limit_requires_four_matching_integer_operands() {
+        let types = ["A32s"; 4].map(String::from);
+        assert!(matches!(
+            mixed_access("cl", "LIMIT", &types),
+            Some([Access::Read, Access::Read, Access::Read, Access::Write])
+        ));
+        assert!(mixed_access("cl", "LIMIT", &types[..3]).is_none());
+        let mixed = ["A32s", "A16s", "A32s", "A32s"].map(String::from);
+        assert!(mixed_access("cl", "LIMIT", &mixed).is_none());
     }
 
     fn monitor_signal(
