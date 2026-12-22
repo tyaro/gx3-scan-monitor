@@ -31,13 +31,13 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 
 [`samples/st-operation-order.gx3`](samples/st-operation-order.gx3)（同じく R08EN）は、書いた順と違う順に変換される条件式の見本です。`NOT b AND 配列[i] <> 0` や `a < b OR (a = b AND c < d)`、`AND`・`OR`・`XOR` で 3 つ以上つないだ式（GX Works3 が、かっこをまたいで組み直します）のほか、比較と四則の中の `WORD_TO_INT`・`INT_TO_WORD` を、[`tools/check_st_operation_order.mjs`](tools/check_st_operation_order.mjs) で同じように確かめています。
 
-[`samples/st-fb-index.gx3`](samples/st-fb-index.gx3)（同じく R08EN）は、FB と計算した添字の見本です。FB の本文の `配列[Pos + 1 + Cnt]`・`STORE[No + 1].COUNT`・`STORE[No].SLOT[3 - Cnt]` と、FB の呼出しの入力・出力の引数に書いた `配列[Base + 1]`・`STORE[Base + 1].ID` を、[`tools/check_st_index.mjs`](tools/check_st_index.mjs) で確かめています。出力の引数の計算した添字は、保存された回路のとおり、FB を呼ぶ前の値を使います。
+[`samples/st-fb-index.gx3`](samples/st-fb-index.gx3)（同じく R08EN）は、FB と計算した添字の見本です。FB の本文の `配列[Pos + 1 + Cnt]`・`STORE[No + 1].COUNT`・`STORE[No].SLOT[3 - Cnt]` と、FB の呼出しの入力・出力・入出力（`VAR_IN_OUT`）の引数に書いた `配列[Base + 1]`・`STORE[Base + 1].ID`、文字列の配列の要素へ出す引数を、[`tools/check_st_index.mjs`](tools/check_st_index.mjs) で確かめています。出力と入出力の引数の計算した添字は、保存された回路のとおり、FB を呼ぶ前の値を使います。計算の無い添字（`配列[Base]`）は、FB の本文で変わると、書戻しの先も変わります。1 回の呼出しで 2 つの入出力引数に同じ変数を渡したときの値は、GX Works3 の CPU シミュレータと違うことがあります。
 
 [`samples/st-long-index.gx3`](samples/st-long-index.gx3)（同じく R08EN、ZR は 64K 点）は、32 ビットの添字の見本です。ロングインデックスレジスタ（`LZ0`）とその修飾（`ZR16LZ0`・`ZR0LZ1:D`・`M20LZ0`）、DINT のラベルと計算の添字、32767 を超える添字（要素数 50000 の配列）、これらを使う `BMOV`・`FMOV` を、同じ `check_st_index.mjs` で確かめています。`LZ0` そのものの監視には未対応です。
 
 CPU再起動では、ラッチ範囲のデバイスと、停電保持のグローバルラベル（`VAR_GLOBAL_RETAIN`。構造体・配列を含む）の値が残ります。GX Works3 の CPU シミュレータで STOP → RESET した後の値に合わせています。ラッチ範囲を設定していない（既定のままの）GX3 では使えません。ローカルラベル・FB の中の保持（`VAR_RETAIN`）と、ラベルのタイマ・カウンタの現在値は引き継ぎません。
 
-DWORD（符号なし 32 ビット）の演算、32 ビットの要素の上位側のビット、多次元配列、配列の定数ラベル、配列の要素を添字にした書き方、ファンクションの中の構造体配列の参照、入出力引数（`VAR_IN_OUT`）に計算した添字を書く形には未対応です。これらを使う回路は、ブロックか FB の名前・行・理由を出して止まります。
+DWORD（符号なし 32 ビット）の演算、32 ビットの要素の上位側のビット、多次元配列、配列の定数ラベル、配列の要素を添字にした書き方、ファンクションの中の構造体配列の参照、文字列の入出力引数（`VAR_IN_OUT`）には未対応です。これらを使う回路は、ブロックか FB の名前・行・理由を出して止まります。
 
 ![単局試走の初期画面。GX3と試走条件を入力でき、設備シミュレーション欄は折りたたまれている](docs/images/windows-open-gx3.jpg)
 

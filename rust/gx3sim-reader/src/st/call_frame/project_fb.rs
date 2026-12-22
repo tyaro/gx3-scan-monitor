@@ -180,10 +180,15 @@ pub(super) fn bind(
                 let formal_id = format!("_lid/{table}/{}", formal.row);
                 capacity = Some(
                     if output {
-                        let label = symbols
-                            .declaration(actual)
+                        // An element of an array holds what its array declares.
+                        let label = actual
+                            .strip_prefix("A{a=l{id=")
+                            .and_then(|element| element.split_once('}'))
+                            .map_or(actual.as_str(), |(array, _)| array);
+                        let declaration = symbols
+                            .declaration(label)
                             .ok_or("ST FB STRING output is not a label")?;
-                        symbols.scalar_string_capacity(actual, label)
+                        symbols.scalar_string_capacity(label, declaration)
                     } else {
                         symbols.scalar_string_capacity(&formal_id, formal)
                     }

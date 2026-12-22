@@ -59,9 +59,17 @@ enum Transfer {
         from: Expression,
         to: Address,
     },
+    /// The way back of a VAR_IN_OUT: its element is the one the input was copied from. The saved MIL
+    /// calculates that index once, so this port only refers to the input's (counted in `before`).
+    Back {
+        from: Address,
+        to: Address,
+        input: usize,
+    },
 }
 
 /// What `Transfer` calculates before the frame.
+#[derive(Clone)]
 enum Prepared {
     Element {
         from: Vec<Option<i64>>,
@@ -73,7 +81,8 @@ enum Prepared {
 }
 
 impl Calculated {
-    fn prepare(&self, mem: &mut impl StMemory) -> Result<Prepared> {
+    /// `inputs` are the calculations of the ports on the other side of the call.
+    fn prepare(&self, mem: &mut impl StMemory, inputs: &[Prepared]) -> Result<Prepared> {
         let calculate = || match &self.transfer {
             Transfer::Element { from, to, .. } => {
                 let mem = mem.shared_memory()?;
@@ -85,6 +94,14 @@ impl Calculated {
             Transfer::Value { from, to } => {
                 Ok(Prepared::Value(from.assignment_value(mem, Some(to))?))
             }
+            Transfer::Back { input, .. } => match inputs.get(*input) {
+                Some(Prepared::Element { from, to }) => Ok(Prepared::Element {
+                    from: to.clone(),
+                    to: from.clone(),
+                }),
+                Some(Prepared::Skipped) => Ok(Prepared::Skipped),
+                _ => Err("ST FB IN_OUT input was not prepared".into()),
+            },
         };
         let result: Result<Prepared> = fc_trace::statement(Some(self.span), calculate);
         match result {
@@ -103,6 +120,12 @@ impl Calculated {
                     Some(capacity) => mem.copy_text(&from, &to, *capacity),
                     None => mem.copy_value(&from, &to),
                 }
+            }
+            (Transfer::Back { from, to, .. }, Prepared::Element { from: i, to: j }) => {
+                let memory = mem.shared_memory()?;
+                let from = Address::Shared(from.element_with(memory, &i)?);
+                let to = Address::Shared(to.element_with(memory, &j)?);
+                mem.copy_value(&from, &to)
             }
             (Transfer::Value { to, .. }, Prepared::Value(value)) => mem.store_transfer(to, value),
             (_, Prepared::Skipped) => Ok(()),
@@ -129,9 +152,9 @@ impl Ports {
         Self(steps)
     }
 
-    fn prepare(&self, mem: &mut impl StMemory) -> Result<Vec<Prepared>> {
+    fn prepare(&self, mem: &mut impl StMemory, inputs: &[Prepared]) -> Result<Vec<Prepared>> {
         let ports = self.0.iter().filter_map(|(_, port)| port.as_ref());
-        ports.map(|port| port.prepare(mem)).collect()
+        ports.map(|port| port.prepare(mem, inputs)).collect()
     }
 
     fn run(
@@ -206,6 +229,7 @@ impl Call {
         let mut after = BTreeMap::new();
         let mut early = BTreeMap::new();
         let mut late = BTreeMap::new();
+        let mut backs = Vec::new();
         for (syntax, port) in syntax.iter().zip(&binding.arguments) {
             let ([node], [code, dest_code]) =
                 (syntax.children.as_slice(), port.move_types.as_slice())
@@ -302,6 +326,17 @@ impl Call {
                 let formal = Address::Shared(Arg::parse(&member, code, false)?);
                 (transfer_out(actual, formal)?, None)
             } else {
+                if inout && code == "Ass" {
+                    return Err("ST FB STRING IN_OUT is unsupported".into());
+                }
+                if let Some(position) = port.post_move_position.filter(|_| chained::has_calculated_index(node)) {
+                    // Both ways name the one saved index calculation, which a lookup takes away.
+                    let (operators, calls) = (scope.operators.clone(), scope.calls.clone());
+                    let to = scope.reference(node, code, true)?;
+                    (scope.operators, scope.calls) = (operators, calls);
+                    let from = Address::Shared(Arg::parse(&member, code, false)?);
+                    backs.push((port.move_position, position, (port.start, port.end), from, to));
+                }
                 let source = match &port.actual_source {
                     ActualSource::Empty(_)
                         if matches!(
@@ -311,7 +346,7 @@ impl Call {
                     {
                         // The reader has matched a calculated index with the saved temporary, whose
                         // name is all that `actual_operand` would say about it.
-                        Expression::Address(if !inout && chained::has_calculated_index(node) {
+                        Expression::Address(if chained::has_calculated_index(node) {
                             scope.reference(node, code, false)?
                         } else {
                             scope
@@ -330,7 +365,7 @@ impl Call {
                 let formal = Arg::parse(&member, code, true)?;
                 let element = chained::has_calculated_index(node);
                 let written = matches!(&port.actual_source, ActualSource::Writer(_));
-                if !inout && (element || written && code != "Ass") {
+                if element || written && code != "Ass" {
                     let to = Address::Shared(formal);
                     let transfer = match source {
                         Expression::Address(from) if element => Transfer::Element {
@@ -357,9 +392,6 @@ impl Call {
                     Statement::Move(Address::Shared(formal), source)
                 };
                 let reverse = if inout {
-                    if code == "Ass" {
-                        return Err("ST FB STRING IN_OUT is unsupported".into());
-                    }
                     let actual = scope
                         .address(node, code, true, Some(&port.actual_operand))?
                         .0;
@@ -386,6 +418,16 @@ impl Call {
                 }
             }
         }
+        for (input, position, span, from, to) in backs {
+            let input = early.range(..input).count();
+            let transfer = Transfer::Back { from, to, input };
+            if position <= binding.funcall_position
+                || position >= binding.frame_end
+                || late.insert(position, Calculated { span, transfer }).is_some()
+            {
+                return Err("invalid ST nested FB writeback position".into());
+            }
+        }
         let mut compiler = Compiler::new(&body, scope.labels, scope.functions, scope.call_stack)?;
         compiler.instance = Some((&instance, &body.table));
         compiler.fb_depth = scope.fb_depth + 1;
@@ -400,8 +442,8 @@ impl Call {
     }
 
     pub(super) fn run(&self, mem: &mut impl StMemory, edges: &mut [bool]) -> Result<()> {
-        let inputs = self.before.prepare(mem)?;
-        let outputs = self.after.prepare(mem)?;
+        let inputs = self.before.prepare(mem, &[])?;
+        let outputs = self.after.prepare(mem, &inputs)?;
         self.before.run(inputs, mem, edges)?;
         self.body.run(mem, edges)?;
         self.after.run(outputs, mem, edges)
@@ -464,7 +506,7 @@ mod tests {
                 (3, port(Transfer::Value { from: next("D0"), to: device("D3") })),
             ]),
         );
-        let prepared = ports.prepare(&mut memory).unwrap();
+        let prepared = ports.prepare(&mut memory, &[]).unwrap();
         ports.run(prepared, &mut memory, &mut []).unwrap();
         let shown = ["D0", "D2", "D3"].map(|name| memory.load(&device(name)).unwrap());
         assert_eq!(shown, [5, 103, 3].map(Scalar::Int));
@@ -484,12 +526,36 @@ mod tests {
         )]);
         let transfer = Transfer::Element { from: device("D1"), to: element(next("D0")), text: None };
         let ports = Ports::new(moves, BTreeMap::from([(1, Calculated { span: SPAN, transfer })]));
-        let prepared = ports.prepare(&mut memory).unwrap();
+        let prepared = ports.prepare(&mut memory, &[]).unwrap();
         set(&mut memory, &device("D0"), 7);
         ports.run(prepared, &mut memory, &mut []).unwrap();
         let shown = [5, 7].map(|i| {
             memory.load(&element(Expression::Literal(Scalar::Int(i)))).unwrap()
         });
         assert_eq!(shown, [11, 22].map(Scalar::Int));
+    }
+
+    /// `Inst(IO := LIST[D0 + 1])` where the body changes D0 from 4 to 7: LIST[5] goes in and comes back.
+    #[test]
+    fn a_calculated_in_out_index_names_one_element_both_ways() {
+        let mut memory = Memory::default();
+        for i in 0..10 {
+            set(&mut memory, &element(Expression::Literal(Scalar::Int(i))), 100 + i);
+        }
+        set(&mut memory, &device("D0"), 4);
+        let ports = |position, transfer| {
+            Ports::new(BTreeMap::new(), BTreeMap::from([(position, Calculated { span: SPAN, transfer })]))
+        };
+        let before = ports(1, Transfer::Element { from: element(next("D0")), to: device("D1"), text: None });
+        let after = ports(2, Transfer::Back { from: device("D1"), to: element(next("D0")), input: 0 });
+        let inputs = before.prepare(&mut memory, &[]).unwrap();
+        let outputs = after.prepare(&mut memory, &inputs).unwrap();
+        before.run(inputs, &mut memory, &mut []).unwrap();
+        assert_eq!(memory.load(&device("D1")).unwrap(), Scalar::Int(105));
+        set(&mut memory, &device("D0"), 7);
+        set(&mut memory, &device("D1"), 33);
+        after.run(outputs, &mut memory, &mut []).unwrap();
+        let shown = [5, 8].map(|i| memory.load(&element(Expression::Literal(Scalar::Int(i)))).unwrap());
+        assert_eq!(shown, [33, 108].map(Scalar::Int));
     }
 }
