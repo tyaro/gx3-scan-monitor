@@ -196,7 +196,8 @@ impl InOuts {
             let element = match input.map(|input| inputs.get(input)) {
                 None => address.shared(memory)?.into_owned(),
                 Some(Some(Prepared::Element { from, .. })) => address.element_with(memory, from)?,
-                Some(Some(Prepared::Skipped)) => return Ok(()),
+                // This port copies nothing; the others still do.
+                Some(Some(Prepared::Skipped)) => continue,
                 Some(_) => return Err("ST FB IN_OUT input was not prepared".into()),
             };
             let same = |(calculated, other): &(bool, Arg)| {
@@ -616,6 +617,20 @@ mod tests {
         assert!(check(6, Some(5), vec![]).unwrap_err().starts_with("fb_in_out_overlap"));
         assert!(check(6, None, vec!["l{id=_lid/1/10}".into()]).is_ok());
         assert!(check(6, None, vec![format!("l{{id={LIST}}}")]).is_err());
+    }
+
+    /// A calculated index that failed and was skipped leaves the later ports to be compared.
+    #[test]
+    fn a_skipped_in_out_argument_does_not_end_the_overlap_check() {
+        let mut memory = Memory::default();
+        let mut check = |second: i64, third: i64| {
+            let index = |i| Prepared::Element { from: vec![Some(i)], to: vec![] };
+            let inputs = [Prepared::Skipped, index(second), index(third)];
+            let elements = (0..3).map(|input| (Some(input), element(next("D0")))).collect();
+            InOuts { elements, arrays: vec![] }.check(&mut memory, &inputs)
+        };
+        assert!(check(5, 6).is_ok());
+        assert!(check(5, 5).unwrap_err().starts_with("fb_in_out_overlap"));
     }
 
     /// `Inst(IO := LIST[D0 + 1])` where the body changes D0 from 4 to 7: LIST[5] goes in and comes back.
