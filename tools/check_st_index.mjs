@@ -46,6 +46,11 @@ for (const [sample, words] of Object.entries(samples)) {
     for (const [first, on] of relays[sample] ?? []) {
       await checkDevices(read, 'auto', 'M', first, Array.from({ length: 10 }, (_, i) => on.includes(i)));
     }
+    if (sample.includes('long')) {
+      // The last LZ0 := 40100 (MOVE_LZ) and LZ1 := LZ1 + 2 (LZ_DINT, which D8 shows too).
+      assert.deepEqual(await read(['LZ0', 'LZ1'], 'auto'), [40100, 40202], 'LZ0, LZ1');
+      assert.deepEqual(await read(['LZ1'], 'signed_dword'), [40202], 'LZ1 as a signed 32-bit value');
+    }
   });
 }
 console.log('ST array indexes passed: every checked value matches the CPU simulator of GX Works3.');
