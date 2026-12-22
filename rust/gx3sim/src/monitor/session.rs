@@ -26,6 +26,9 @@ impl Point {
         let (base, suffix) = raw
             .split_once(':')
             .map_or((raw.as_str(), None), |(base, suffix)| (base, Some(suffix)));
+        if let Some(point) = Self::long_register(base, suffix) {
+            return point.ok_or_else(|| format!("監視点の型が未対応です: {raw}"));
+        }
         let device = gx3sim_reader::device::parse(base)
             .ok_or_else(|| format!("監視番地が不正です: {raw}"))?;
         let (kind, points, unit) = match (device.bit, suffix) {
@@ -51,6 +54,21 @@ impl Point {
                 unit,
             },
         })
+    }
+
+    /// `LZ0`, always a signed 32-bit value: `None` for another device, `Some(None)` for a type or
+    /// number a long index register does not have.
+    fn long_register(base: &str, suffix: Option<&str>) -> Option<Option<Self>> {
+        let digits = base.strip_prefix("LZ")?;
+        if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+            return None;
+        }
+        let point = || {
+            let number = digits.parse().ok().filter(|_| matches!(suffix, None | Some("D")))?;
+            let range = DeviceRange::long_register(number)?;
+            Some(Self { name: format!("LZ{number}"), kind: "i32", range })
+        };
+        Some(point())
     }
 
     /// `ZR0-ZR10239`: one contiguous word range, inclusive, for SLMP write permission.
@@ -1310,6 +1328,28 @@ mod checkpoint_tests {
         for (name, value_) in expected {
             assert_eq!(value(&session, name), value_, "{name}");
         }
+    }
+
+    #[test]
+    fn long_index_registers_are_watched_as_signed_32_bit_values() {
+        let point = Point::parse("lz1").unwrap();
+        assert_eq!((point.name.as_str(), point.kind, point.range.start, point.range.points), ("LZ1", "i32", 2, 2));
+        assert_eq!(Point::parse("LZ01:D").unwrap().name, "LZ1");
+        assert_eq!(point.value(Ok(vec![0xff9c, 0xffff]))["value"], json!(-100));
+        for bad in ["LZ0:S", "LZ0:UD", "LZ0:E", "LZ", "LZA", "LZ4294967295"] {
+            assert!(Point::parse(bad).is_err(), "{bad}");
+        }
+        // Watched only: neither the trial inputs nor SLMP write it.
+        assert!(point.validate_input().is_err() && point.validate_slmp_write().is_err());
+
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/st-long-index.gx3");
+        let options = ["--watch", "LZ0", "--watch", "LZ1", "--scan-ms", "200"].into_iter().map(std::ffi::OsString::from);
+        let mut session = prepare(Config::parse(path, options).unwrap(), "st-long-index.gx3", None)
+            .unwrap()
+            .session;
+        session.step().unwrap();
+        let points = &session.view.frame.as_ref().unwrap().points;
+        assert_eq!((&points[0]["value"], &points[1]["value"]), (&json!(40100), &json!(40202)));
     }
 
     #[test]
