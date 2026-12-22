@@ -83,8 +83,13 @@ impl Point {
         })
     }
 
+    /// SM and SB stand for states the trial has no source for (a self-diagnosis error, a low
+    /// battery, a link error). The clock relays (SM210-SM213) and the relays the simulator
+    /// drives itself (SM400-SM413) are not inputs.
     pub fn validate_input(&self) -> Result<(), String> {
-        if matches!(self.range.area.as_str(), "X" | "M" | "B" | "D" | "W" | "ZR" | "SW")
+        let driven = self.range.area == "SM" && matches!(self.range.start, 210..=213 | 400..=413);
+        if !driven
+            && matches!(self.range.area.as_str(), "X" | "M" | "B" | "SB" | "SM" | "D" | "W" | "ZR" | "SW")
             && self
                 .range
                 .start
@@ -1304,6 +1309,36 @@ mod checkpoint_tests {
         session.step().unwrap();
         for (name, value_) in expected {
             assert_eq!(value(&session, name), value_, "{name}");
+        }
+    }
+
+    #[test]
+    fn special_relays_take_inputs_while_the_trial_runs() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/contact-coil.gx3");
+        let options = ["--watch", "SM52", "--watch", "SB49", "--manual-input", "SM52",
+            "--manual-input", "SB49", "--scan-ms", "200"]
+            .into_iter()
+            .map(std::ffi::OsString::from);
+        let mut session = prepare(Config::parse(path, options).unwrap(), "contact-coil.gx3", None)
+            .unwrap()
+            .session;
+        session.step().unwrap();
+        for on in [true, false] {
+            session.action(&Command {
+                generation: session.view.generation,
+                expected_cursor: session.view.cursor,
+                op_id: format!("relay-{on}"),
+                action: Action::Reserve,
+                inputs: vec![input("SM52", json!(on)), input("SB49", json!(on))],
+                trace_fc: None,
+                trace_addresses: false, feedback: None,
+            }).unwrap();
+            // The value stays until the next input changes it.
+            for _ in 0..2 {
+                session.step().unwrap();
+                let points = &session.view.frame.as_ref().unwrap().points;
+                assert_eq!((&points[0]["value"], &points[1]["value"]), (&json!(on), &json!(on)));
+            }
         }
     }
 

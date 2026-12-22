@@ -554,3 +554,34 @@ pub(crate) fn fbd_classes(archive: &Archive) -> Result<BTreeMap<String, Vec<(i64
     }
     Ok(classes)
 }
+
+#[cfg(test)]
+mod special_device_tests {
+    use super::*;
+
+    /// samples/label-device-alias.gx3 with ALIASW moved from D200 to `device` (four letters).
+    fn alias(device: &str, kind: i64) -> Option<(String, u32)> {
+        let utf16 = |text: &str| text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<_>>();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/label-device-alias.gx3");
+        let mut data = Archive::open(&path).unwrap().read("LabelData.db").unwrap();
+        let (from, to) = (utf16("D200"), utf16(device));
+        assert_eq!(from.len(), to.len());
+        let found: Vec<_> = (0..data.len() - from.len()).filter(|&at| data[at..].starts_with(&from)).collect();
+        assert!(!found.is_empty());
+        for at in found {
+            data[at..at + to.len()].copy_from_slice(&to);
+        }
+        let db = Database::open(data, "LabelData.db").unwrap();
+        let key = "_lid/669554587792821562/6";
+        let declarations = Shapes::from([(key.to_owned(), (Some(kind), Vec::new()))]);
+        device_aliases(&db, &declarations, &mut Vec::new()).unwrap().remove(key)
+    }
+
+    #[test]
+    fn labels_keep_their_special_device_assignments() {
+        assert_eq!(alias("D200", 4), Some(("D".into(), 200)));
+        assert_eq!(alias("SM52", 1), Some(("SM".into(), 52)));
+        assert_eq!(alias("SD20", 4), Some(("SD".into(), 20)));
+        assert_eq!(alias("SM52", 4), None);
+    }
+}

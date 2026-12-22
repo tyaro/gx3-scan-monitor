@@ -281,7 +281,7 @@ fn system_relay(area: &str, number: u32) -> Option<SystemRelay> {
     }
 }
 
-fn check_writable_bit_range(area: &str, cells: std::ops::RangeInclusive<u32>) -> Result<()> {
+pub(crate) fn check_writable_bit_range(area: &str, cells: std::ops::RangeInclusive<u32>) -> Result<()> {
     if area == "SM" {
         if let Some(number) =
             (400..=413).find(|&n| cells.contains(&n) && system_relay(area, n).is_some())
@@ -741,8 +741,8 @@ impl WordArray {
 /// there: a multi-word value occupies consecutive words, low word first. The
 /// areas match `gx3sim_ir::valid_scalar_device_alias`.
 fn alias_place(key: &str, device: &Device, code: Code, storage: Option<Code>) -> Result<Place> {
-    let bit_area = matches!(device.0.as_str(), "X" | "Y" | "M" | "L" | "F" | "V" | "B" | "SB");
-    let word_area = matches!(device.0.as_str(), "D" | "W" | "R" | "ZR" | "SW");
+    let bit_area = matches!(device.0.as_str(), "X" | "Y" | "M" | "L" | "F" | "V" | "B" | "SB" | "SM");
+    let word_area = matches!(device.0.as_str(), "D" | "W" | "R" | "ZR" | "SW" | "SD");
     match (code, storage) {
         (Code::Bool, None) if bit_area => Ok(Place::Bit(device.clone())),
         (Code::Word | Code::Signed16 | Code::Unsigned16, None | Some(Code::Word))
@@ -2462,7 +2462,7 @@ impl Memory {
             }
         };
         (matches!(storage, Some(Code::Double | Code::Signed32))
-            && matches!(device.0.as_str(), "D" | "W" | "R" | "ZR" | "SW"))
+            && matches!(device.0.as_str(), "D" | "W" | "R" | "ZR" | "SW" | "SD"))
         .then_some(device)
     }
 
@@ -4738,10 +4738,16 @@ mod tests {
 
     #[test]
     fn bit_selectors_on_an_assigned_dint_reach_its_low_and_high_words() {
-        // GX Works3 global label DINT -> D300, read and written as DINTLABEL.n.
+        for area in ["D", "SD"] {
+            check_bit_selectors_on_an_assigned_dint(area);
+        }
+    }
+
+    fn check_bit_selectors_on_an_assigned_dint(area: &str) {
+        // GX Works3 global label DINT -> D300 (SD300), read and written as DINTLABEL.n.
         let mut memory = Memory::default();
         let dint = "_lid/9/2";
-        memory.label_device_aliases = BTreeMap::from([(dint.into(), ("D".into(), 300))]);
+        memory.label_device_aliases = BTreeMap::from([(dint.into(), (area.into(), 300))]);
         memory.load_member_layout(&gx3sim_ir::LabelShapes {
             declarations: BTreeMap::from([(dint.into(), (Some(5), vec![]))]),
             fb_tables: vec![],
@@ -4753,18 +4759,18 @@ mod tests {
         for n in [0, 15, 16, 31] {
             memory.write(&bit(n), Scalar::Bool(true)).unwrap();
         }
-        assert_eq!(memory.device_snapshot().word(&("D".into(), 300)), Ok(0x8001));
-        assert_eq!(memory.device_snapshot().word(&("D".into(), 301)), Ok(0x8001));
+        assert_eq!(memory.device_snapshot().word(&(area.into(), 300)), Ok(0x8001));
+        assert_eq!(memory.device_snapshot().word(&(area.into(), 301)), Ok(0x8001));
         assert_eq!(memory.read(&arg(dint, "A32u")), Ok(Scalar::Int(0x8001_8001)));
-        memory.write(&arg("D301", "A16u"), Scalar::Int(4)).unwrap();
+        memory.write(&arg(&format!("{area}301"), "A16u"), Scalar::Int(4)).unwrap();
         assert_eq!(memory.read(&bit(18)), Ok(Scalar::Bool(true)));
         assert_eq!(memory.read(&bit(16)), Ok(Scalar::Bool(false)));
         assert_eq!(memory.read(&bit(0)), Ok(Scalar::Bool(true)));
 
         // A trial input on DINTLABEL.17 is held on D301 bit 1, and its slot names it so.
-        assert_eq!(memory.held_devices(&bit(17)), Some(("D".into(), 301, 301)));
-        assert_eq!(memory.input_slot(&bit(17), "DINTLABEL.17").unwrap(), "D301.1");
-        assert_eq!(memory.input_slot(&bit(3), "DINTLABEL.3").unwrap(), "D300.3");
+        assert_eq!(memory.held_devices(&bit(17)), Some((area.into(), 301, 301)));
+        assert_eq!(memory.input_slot(&bit(17), "DINTLABEL.17").unwrap(), format!("{area}301.1"));
+        assert_eq!(memory.input_slot(&bit(3), "DINTLABEL.3").unwrap(), format!("{area}300.3"));
     }
 
     #[test]
@@ -4869,21 +4875,43 @@ mod tests {
     }
 
     #[test]
+    fn labels_assigned_to_special_devices_are_those_devices() {
+        let mut memory = Memory::default();
+        memory.label_device_aliases = BTreeMap::from([
+            ("_lid/9/1".into(), ("SM".into(), 52)),
+            ("_lid/9/2".into(), ("SM".into(), 400)),
+            ("_lid/9/3".into(), ("SD".into(), 200)),
+        ]);
+        let arg = |raw: &str, code: &str| Arg::parse(raw, code, true).unwrap();
+        memory.write(&arg("SM52", "Abl"), Scalar::Bool(true)).unwrap();
+        memory.write(&arg("SD200", "A16"), Scalar::Int(77)).unwrap();
+        assert_eq!(memory.read(&arg("_lid/9/1", "Abl")), Ok(Scalar::Bool(true)));
+        assert_eq!(memory.read(&arg("_lid/9/2", "Abl")), Ok(Scalar::Bool(true)));
+        assert_eq!(memory.read(&arg("_lid/9/3", "A16")), Ok(Scalar::Int(77)));
+        memory.write(&arg("_lid/9/1", "Abl"), Scalar::Bool(false)).unwrap();
+        assert_eq!(memory.read(&arg("SM52", "Abl")), Ok(Scalar::Bool(false)));
+        // The relays the CPU drives stay read-only under their label name too.
+        let refused = memory.write(&arg("_lid/9/2", "Abl"), Scalar::Bool(false));
+        assert!(refused.unwrap_err().contains("special_relay_write"));
+    }
+
+    #[test]
     fn assigned_scalar_outside_supported_areas_is_refused() {
         let mut memory = Memory::default();
         memory.label_device_aliases = BTreeMap::from([
-            ("_lid/9/1".into(), ("SD".into(), 210)),
-            ("_lid/9/2".into(), ("SM".into(), 400)),
-            ("_lid/9/3".into(), ("Z".into(), 0)),
+            ("_lid/9/1".into(), ("DX".into(), 0)),
+            ("_lid/9/2".into(), ("Z".into(), 0)),
         ]);
-        for (id, code) in [("_lid/9/1", "A16"), ("_lid/9/2", "Abl"), ("_lid/9/3", "A16")] {
+        for (id, code) in [("_lid/9/1", "Abl"), ("_lid/9/2", "A16")] {
             assert!(memory.read(&Arg::parse(id, code, true).unwrap()).is_err());
         }
         assert!(gx3sim_ir::valid_scalar_device_alias("ZR", Some(5), 10));
         assert!(gx3sim_ir::valid_scalar_device_alias("X", Some(1), 0x10));
         assert!(!gx3sim_ir::valid_scalar_device_alias("D", Some(1), 0));
         assert!(!gx3sim_ir::valid_scalar_device_alias("M", Some(4), 0));
-        assert!(!gx3sim_ir::valid_scalar_device_alias("SD", Some(4), 0));
+        assert!(!gx3sim_ir::valid_scalar_device_alias("Z", Some(4), 0));
+        assert!(!gx3sim_ir::valid_scalar_device_alias("SD", Some(1), 0));
+        assert!(!gx3sim_ir::valid_scalar_device_alias("SM", Some(4), 0));
         assert!(!gx3sim_ir::valid_scalar_device_alias("D", Some(7), u32::MAX - 2));
         assert!(gx3sim_ir::valid_scalar_device_alias("D", Some(7), u32::MAX - 3));
     }
