@@ -1,7 +1,7 @@
 //! Offline scan and END boundary for external device access.
 
 use crate::memory::external::{area_is_bit, DeviceSnapshot, ExternalCell, RefreshRange};
-use crate::memory::{check_writable_bit_range, Arg, Memory, Scalar};
+use crate::memory::{check_writable_bit_range, Arg, Memory, Scalar, LONG_REGISTERS};
 use crate::{CpuState, Engine, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -37,6 +37,21 @@ pub struct DeviceRange {
 }
 
 impl DeviceRange {
+    /// The 32-bit value of the long index register LZn, for reading a committed END.
+    /// It is not a device external clients can read or write by words.
+    pub fn long_register(number: u32) -> Option<Self> {
+        let start = number.checked_mul(2)?;
+        Some(Self { area: LONG_REGISTERS.into(), start, points: 2, unit: AccessUnit::Word })
+    }
+
+    fn committed_span(&self) -> Result<bool> {
+        let register = self.area == LONG_REGISTERS
+            && self.unit == AccessUnit::Word
+            && self.points == 2
+            && self.start.is_multiple_of(2);
+        if register { Ok(false) } else { span(&self.area, self.start, self.unit, self.points) }
+    }
+
     fn read_values(
         &self,
         is_bit: bool,
@@ -736,7 +751,7 @@ impl ScanRunner {
         ranges
             .iter()
             .map(|range| {
-                let is_bit = span(&range.area, range.start, range.unit, range.points)?;
+                let is_bit = range.committed_span()?;
                 range.read_values(is_bit, |key, bit| {
                     self.engine.state.memory.link_value(key, bit)
                 })
