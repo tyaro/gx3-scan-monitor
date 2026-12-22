@@ -36,18 +36,19 @@ pub fn alias_stride(kind: Option<i64>) -> u32 {
 
 /// A scalar global label directly assigned to a plain device is that device.
 /// Kind codes: 1 BOOL, 2 WORD, 3 DWORD, 4 INT, 5 DINT, 6 REAL, 7 LREAL.
-/// Bits go to ordinary bit areas and words to ordinary word areas; system
-/// areas (SM, SD), index registers (Z) and direct I/O (DX, DY) stay apart.
+/// Bits go to bit areas and words to word areas, special relays (SM) and
+/// special registers (SD) included; index registers (Z) and direct I/O (DX, DY)
+/// stay apart.
 /// A multi-word value must fit below the end of the address space.
 pub fn valid_scalar_device_alias(area: &str, kind: Option<i64>, address: u32) -> bool {
     let words = match kind {
-        Some(1) => return matches!(area, "X" | "Y" | "M" | "L" | "F" | "V" | "B" | "SB"),
+        Some(1) => return matches!(area, "X" | "Y" | "M" | "L" | "F" | "V" | "B" | "SB" | "SM"),
         Some(2 | 4) => 1,
         Some(3 | 5 | 6) => 2,
         Some(7) => 4,
         _ => return false,
     };
-    matches!(area, "D" | "W" | "R" | "ZR" | "SW") && address.checked_add(words - 1).is_some()
+    matches!(area, "D" | "W" | "R" | "ZR" | "SW" | "SD") && address.checked_add(words - 1).is_some()
 }
 
 #[cfg(test)]

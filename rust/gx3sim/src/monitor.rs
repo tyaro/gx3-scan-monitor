@@ -1732,9 +1732,12 @@ mod tests {
         for bad in ["SD209-SD216", "SD210-SD217", "SD0", "SM211", "SM400", "SM210-SM213"] {
             assert!(parse(&["--slmp", "0", "--slmp-write", bad]).is_err(), "{bad}");
         }
-        assert!(parse(&["--manual-input", "SD210"]).is_err(), "manual inputs stay plain devices");
+        assert!(parse(&["--manual-input", "SD210"]).is_err(), "the clock set data is written over SLMP only");
         assert!(parse(&["--manual-input", "SW0B0", "--slmp", "0", "--slmp-write", "SW0B1"]).is_ok());
-        assert!(parse(&["--manual-input", "SB0"]).is_err());
+        assert!(parse(&["--manual-input", "SB49", "--manual-input", "SM1", "--manual-input", "SM52"]).is_ok());
+        for driven in ["SM210", "SM213", "SM400", "SM402", "SM413"] {
+            assert!(parse(&["--manual-input", driven]).is_err(), "{driven}");
+        }
         let config = parse(&["--slmp", "0", "--slmp-label-write", "store[0]", "--slmp-label-write", "WVAL"]).unwrap();
         assert_eq!(config.slmp_label_writes, ["STORE[0]", "WVAL"]);
         assert!(parse(&["--slmp-label-write", "WVAL"]).is_err(), "label writes need --slmp");
