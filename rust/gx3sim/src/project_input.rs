@@ -302,6 +302,34 @@ pub(crate) fn write_ir(path: &Path, doc: &Value) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// `samples/st-fb-index.gx3` with one constant changed so that an index leaves its array.
+    #[test]
+    fn an_index_out_of_range_in_a_scan_names_the_st_body_and_line() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/st-fb-index.gx3");
+        let (sample, _) = convert(&path, Options::default()).unwrap();
+        let stop = |change: &dyn Fn(&mut Value)| {
+            let mut doc = sample.clone();
+            change(&mut doc["st"]);
+            let mut engine = gx3sim_engine::Engine::new(&gx3sim_reader::decode(&doc).unwrap()).unwrap();
+            engine.scan().err().unwrap()
+        };
+        // FOR Num := 0 TO 29 BY 1 DO / SourceList[Num] := 100 + Num;
+        let program = stop(&|st| {
+            assert_eq!(st[0]["body"]["name"], "ST_SETUP");
+            st[0]["body"]["statements"][0]["children"][2]["value"] = json!("29");
+        });
+        assert!(program.starts_with("ST_SETUP 2行目: index_out_of_range: "), "{program}");
+        // Store1(No := 5, ...); the third line of its body uses STORE[No + 1].
+        let nested = stop(&|st| {
+            let body = &mut st[2]["body"];
+            assert_eq!(body["name"], "ST_STORE");
+            body["statements"][0]["children"][0]["children"][1]["children"][0]["value"] = json!("5");
+            let input = &mut body["calls"]["calls"][0]["arguments"][0]["actual_operand"];
+            *input = json!(input.as_str().unwrap().replace("v=2", "v=5"));
+        });
+        assert!(nested.starts_with("ST_STORE 1行目: FB_STORE 3行目: index_out_of_range: "), "{nested}");
+    }
+
     #[test]
     fn derived_cpu_model_preserves_the_checkpoint_profile() {
         let mut original = json!({"source": {"name": "test.gx3", "sha256": "original"}});

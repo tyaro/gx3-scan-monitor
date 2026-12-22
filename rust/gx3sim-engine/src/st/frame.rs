@@ -506,6 +506,7 @@ mod tests {
                 program: StProgram {
                     positions: vec![],
                     block_span: None,
+                    source: None,
                     statements: vec![Statement::TextMove(
                         Address::Row(-1, Code::Text),
                         Expression::Address(Address::Row(1, Code::Text)),
@@ -541,6 +542,7 @@ mod tests {
                 program: StProgram {
                     positions: vec![],
                     block_span: None,
+                    source: None,
                     statements: vec![Statement::Move(
                         Address::Row(-1, Code::Word),
                         Expression::Literal(Scalar::Int(7)),
@@ -584,12 +586,14 @@ mod tests {
                 program: StProgram {
                     positions: Vec::new(),
                     block_span: None,
+                    source: None,
                     statements: vec![Statement::If {
                         branches: vec![(
                             Expression::Address(Address::Row(1, Code::Bool)),
                             StProgram {
                                 positions: Vec::new(),
                                 block_span: None,
+                                source: None,
                                 statements: vec![Statement::Move(
                                     Address::Row(-1, Code::Word),
                                     Expression::Literal(Scalar::Int(65535)),
@@ -670,6 +674,7 @@ mod tests {
         let assign = |span| StProgram {
             positions: vec![span],
             block_span: Some(span),
+            source: None,
             statements: vec![Statement::Move(
                 Address::Row(2, Code::Signed16),
                 Expression::Address(Address::Row(1, Code::Signed16)),
@@ -694,6 +699,7 @@ mod tests {
                 program: StProgram {
                     positions: vec![(0, 11), (12, 90), (91, 108)],
                     block_span: None,
+                    source: None,
                     statements: vec![
                         Statement::Move(
                             Address::Row(2, Code::Signed16),
@@ -770,6 +776,7 @@ mod tests {
         let program = StProgram {
             positions: Vec::new(),
             block_span: None,
+            source: None,
             statements: vec![Statement::Move(
                 Address::Shared(output.clone()),
                 Expression::Address(Address::Shared(source)),
