@@ -33,6 +33,8 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 
 [`samples/st-fb-index.gx3`](samples/st-fb-index.gx3)（同じく R08EN）は、FB と計算した添字の見本です。FB の本文の `配列[Pos + 1 + Cnt]`・`STORE[No + 1].COUNT`・`STORE[No].SLOT[3 - Cnt]` と、FB の呼出しの入力・出力・入出力（`VAR_IN_OUT`）の引数に書いた `配列[Base + 1]`・`STORE[Base + 1].ID`、文字列の配列の要素へ出す引数を、[`tools/check_st_index.mjs`](tools/check_st_index.mjs) で確かめています。出力と入出力の引数の計算した添字は、保存された回路のとおり、FB を呼ぶ前の値を使います。計算の無い添字（`配列[Base]`）は、FB の本文で変わると、書戻しの先も変わります。1 回の呼出しで、計算した添字の入出力引数とほかの入出力引数が同じ要素を指すと、GX Works3 の CPU シミュレータと値が合わないため、`fb_in_out_overlap` を出して止まります。計算の無い書き方どうし（ただのラベルや定数の添字）では止まらず、値が違うことがあります。
 
+試走中に ST の添字が配列の範囲を外れるなどして止まったときは、エラーの前に、止まった文の POU 名と行を付けます。FB の中なら `ST_STORE 1行目: FB_STORE 3行目: index_out_of_range: …` のように、呼んだ側、FB の順です。何行かに分けて書いた文は、最初の行を示します。
+
 [`samples/st-long-index.gx3`](samples/st-long-index.gx3)（同じく R08EN、ZR は 64K 点）は、32 ビットの添字の見本です。ロングインデックスレジスタ（`LZ0`）とその修飾（`ZR16LZ0`・`ZR0LZ1:D`・`M20LZ0`）、DINT のラベルと計算の添字、32767 を超える添字（要素数 50000 の配列）、これらを使う `BMOV`・`FMOV` を、同じ `check_st_index.mjs` で確かめています。`LZ0` そのものも監視でき、32 ビットの符号付きの値を表示します（監視だけで、試走の入力や SLMP では書けません。連続番地を見る **デバイスモニタ** タブには出せません）。
 
 CPU再起動では、ラッチ範囲のデバイスと、停電保持のグローバルラベル（`VAR_GLOBAL_RETAIN`。構造体・配列を含む）の値が残ります。GX Works3 の CPU シミュレータで STOP → RESET した後の値に合わせています。ラッチ範囲を設定していない（既定のままの）GX3 では使えません。ローカルラベル・FB の中の保持（`VAR_RETAIN`）と、ラベルのタイマ・カウンタの現在値は引き継ぎません。

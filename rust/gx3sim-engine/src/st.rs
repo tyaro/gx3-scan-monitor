@@ -111,6 +111,37 @@ pub(crate) struct StProgram {
     statements: Vec<Statement>,
     positions: Vec<Span>,
     block_span: Option<Span>,
+    /// Set on the whole body of a POU, to name the line where a scan stops.
+    source: Option<Source>,
+}
+
+/// The POU name and the character offset of each of its lines.
+struct Source {
+    name: String,
+    lines: Vec<i64>,
+}
+
+thread_local! {
+    /// The start of the innermost statement whose error is on its way out of its POU. It is only
+    /// touched when a statement fails, so a scan without errors pays nothing for it.
+    static FAILED: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Remember where an error happened, unless a statement inside this one already did.
+fn failed_at(span: Option<Span>) {
+    if FAILED.get().is_none() {
+        FAILED.set(span.map(|(start, _)| start));
+    }
+}
+
+impl Source {
+    /// `MAIN 3行目: reason`. In a nested call the caller's own line comes first.
+    fn locate(&self, reason: String) -> String {
+        match FAILED.take().and_then(|offset| gx3sim_ir::st::line_at(&self.lines, offset)) {
+            Some(line) => format!("{} {line}行目: {reason}", self.name),
+            None => reason,
+        }
+    }
 }
 
 pub(crate) enum ProjectCalls<'a, 'ir> {
@@ -252,7 +283,14 @@ impl StProgram {
         edges: &mut [bool],
         trace: Option<usize>,
     ) -> Result<()> {
-        match fc_trace::with_call(trace, || self.run_block(mem, edges))? {
+        let flow = fc_trace::with_call(trace, || self.run_block(mem, edges)).map_err(|reason| {
+            match &self.source {
+                Some(source) => source.locate(reason),
+                // The ports of an FB call, whose statements lie in the calling POU.
+                None => reason,
+            }
+        });
+        match flow? {
             Flow::Next | Flow::Return => Ok(()),
             Flow::Exit => Err("EXIT outside ST loop".into()),
         }
@@ -376,7 +414,10 @@ impl StProgram {
                         let mut chosen = otherwise;
                         let mut taken = false;
                         for (arm, (condition, branch)) in branches.iter().enumerate() {
-                            let matched = condition.read(mem)?.bit()?;
+                            let matched = condition
+                                .read(mem)
+                                .and_then(|value| value.bit())
+                                .inspect_err(|_| failed_at(branch.block_span))?;
                             fc_trace::statement(branch.block_span, || {
                                 fc_trace::branch(
                                     "IF",
@@ -422,8 +463,14 @@ impl StProgram {
             };
             let flow = match fc_trace::statement(self.positions.get(index).copied(), &mut execute) {
                 Ok(flow) => flow,
-                Err(error) if mem.skip_operation_error(&error, index + 1) => continue,
-                Err(error) => return Err(error),
+                Err(error) if mem.skip_operation_error(&error, index + 1) => {
+                    FAILED.set(None);
+                    continue;
+                }
+                Err(error) => {
+                    failed_at(self.positions.get(index).copied());
+                    return Err(error);
+                }
             };
             if flow != Flow::Next {
                 return Ok(flow);
@@ -472,7 +519,7 @@ fn run_loop(
 
 impl Compiler<'_> {
     fn compile_body(&mut self, body: &StBody) -> Result<StProgram> {
-        let result = self.statements(&body.statements).map_err(|reason| {
+        let mut result = self.statements(&body.statements).map_err(|reason| {
             match self.failed.and_then(|offset| body.line(offset)) {
                 Some(line) => format!("{} {line}行目: {reason}", body.name),
                 None => format!("{}: {reason}", body.name),
@@ -487,6 +534,7 @@ impl Compiler<'_> {
         {
             return Err(format!("{}: unused ST binding", body.name));
         }
+        result.source = Some(Source { name: body.name.clone(), lines: body.lines.clone() });
         Ok(result)
     }
 }
@@ -659,6 +707,7 @@ impl<'a> Compiler<'a> {
             statements,
             positions,
             block_span: None,
+            source: None,
         })
     }
 
@@ -1456,6 +1505,7 @@ mod tests {
         let program = StProgram {
             positions: Vec::new(),
             block_span: None,
+            source: None,
             statements: vec![
                 Statement::Move(
                     Address::Shared(target.clone()),
@@ -1506,6 +1556,81 @@ mod tests {
     }
 
     #[test]
+    fn a_statement_that_fails_in_a_scan_is_reported_with_its_pou_and_line() {
+        let flag = |on| Expression::Literal(Scalar::Bool(on));
+        let target = || Address::Shared(Arg::parse("D1", "A16s", true).unwrap());
+        // A BOOL condition that is a number fails as soon as it is read.
+        let broken = || Expression::Literal(Scalar::Int(2));
+        let fails = || Statement::Convert { source: broken(), target: target(), conversion: Transfer::Narrow };
+        let block = |start, statements: Vec<Statement>| StProgram {
+            positions: (0..statements.len() as i64).map(|i| (start + 10 * i, start + 10 * i + 5)).collect(),
+            block_span: Some((start, start + 5)),
+            source: None,
+            statements,
+        };
+        let run = |statement, lines: &[i64], memory: &mut Memory| {
+            let mut program = block(0, vec![Statement::Move(target(), Expression::Literal(Scalar::Int(1))), statement]);
+            program.source = Some(Source { name: "MAIN".into(), lines: lines.to_vec() });
+            program.run(memory, &mut []).err().unwrap()
+        };
+        let lines: Vec<i64> = (0..10).map(|line| line * 10).collect();
+        let mut memory = Memory::default();
+        let reason = run(fails(), &[], &mut memory);
+        assert!(!reason.contains("行目"), "{reason}");
+        assert_eq!(run(fails(), &lines, &mut memory), format!("MAIN 2行目: {reason}"));
+        // Inside nested blocks the innermost statement counts.
+        let nested = Statement::If {
+            branches: vec![(flag(true), block(30, vec![Statement::Elided, Statement::Repeat {
+                condition: flag(true),
+                body: block(60, vec![fails()]),
+            }]))],
+            otherwise: StProgram::default(),
+        };
+        assert_eq!(run(nested, &lines, &mut memory), format!("MAIN 7行目: {reason}"));
+        // A condition of ELSIF is on its own line, not on that of IF.
+        let elsif = Statement::If {
+            branches: vec![(flag(false), block(20, vec![])), (broken(), block(50, vec![]))],
+            otherwise: StProgram::default(),
+        };
+        let error = run(elsif, &lines, &mut memory);
+        assert!(error.starts_with("MAIN 6行目: "), "{error}");
+        assert_eq!(FAILED.get(), None);
+    }
+
+    #[test]
+    fn a_skipped_operation_error_does_not_name_the_line_of_a_later_one() {
+        let mut memory = Memory::default();
+        memory.skip_operation_errors = true;
+        let target = || Address::Shared(Arg::parse("D1", "A16s", true).unwrap());
+        let zero = || Expression::Literal(Scalar::Int(0));
+        let real = |value| Box::new(Expression::Literal(Scalar::Float(Real32::new(value).unwrap())));
+        let divide = Statement::Move(
+            Address::Shared(Arg::parse("D2", "Ar32", true).unwrap()),
+            Expression::Binary(crate::st_expression::BinaryOp::RealDivide, real(5.0), real(0.0)),
+        );
+        let program = StProgram {
+            positions: vec![(0, 5), (10, 15)],
+            block_span: None,
+            source: Some(Source { name: "MAIN".into(), lines: vec![0, 10] }),
+            statements: vec![
+                Statement::If {
+                    branches: vec![(Expression::Literal(Scalar::Bool(true)), StProgram {
+                        positions: vec![(3, 5)],
+                        block_span: None,
+                        source: None,
+                        statements: vec![divide],
+                    })],
+                    otherwise: StProgram::default(),
+                },
+                Statement::Convert { source: zero(), target: target(), conversion: Transfer::Narrow },
+            ],
+        };
+        let error = program.run(&mut memory, &mut []).err().unwrap();
+        assert!(error.starts_with("MAIN 2行目: "), "{error}");
+        assert_eq!(memory.operation_warnings.count, 1);
+    }
+
+    #[test]
     fn exit_leaves_nearest_loop_and_return_leaves_the_whole_program() {
         let mut memory = Memory::default();
         let flag = Arg::parse("M1", "Abl", true).unwrap();
@@ -1518,18 +1643,21 @@ mod tests {
         let program = StProgram {
             positions: Vec::new(),
             block_span: None,
+            source: None,
             statements: vec![
                 Statement::Repeat {
                     condition: Expression::Literal(Scalar::Bool(false)),
                     body: StProgram {
                         positions: Vec::new(),
                         block_span: None,
+                        source: None,
                         statements: vec![
                             Statement::While {
                                 condition: Expression::Literal(Scalar::Bool(true)),
                                 body: StProgram {
                                     positions: Vec::new(),
                                     block_span: None,
+                                    source: None,
                                     statements: vec![Statement::Exit, set("M1")],
                                 },
                             },

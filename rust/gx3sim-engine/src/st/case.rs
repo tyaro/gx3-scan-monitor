@@ -164,6 +164,7 @@ mod tests {
         let store = |value| StProgram {
             positions: Vec::new(),
             block_span: None,
+            source: None,
             statements: vec![Statement::Move(
                 Address::Shared(output.clone()),
                 Expression::Literal(Scalar::Int(value)),
