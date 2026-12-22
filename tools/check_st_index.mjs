@@ -12,6 +12,10 @@ const [, , executable] = process.argv;
 assert.ok(executable, 'Usage: node tools/check_st_index.mjs <gx3sim>');
 
 // First device number and the words from there.
+const relays = {
+  // A BOOL VAR_IN_OUT, then the elements the STRING outputs went to: 'AB12' and 'XYZ789'.
+  'samples/st-fb-index.gx3': [[500, [3]], [520, [2, 8]], [530, [0, 5]]],
+};
 const samples = {
   'samples/st-fb-index.gx3': [
     [200, [0, 0, 104, 0, 0, 106, 5, 108, 0, 207, 103, 100, 101, 102, 0, 0, 0, 0, 0, 0]],
@@ -24,6 +28,9 @@ const samples = {
     [360, [1, 1, 2]],
     // ST_ORDER: calculated indexes and inputs use the values before the call, a plain index the one after it.
     [400, [0, 0, 0, 0, 0, 109, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 110, 0, 0, 80, 7]],
+    // VAR_IN_OUT: a calculated index names one element both ways, a plain one is read again after the call.
+    [500, [200, 201, 1202, 203, 204, 205, 2205, 207, 1208, 2209, 210, 211, 212, 213, 2214, 215, 1216, 217, 218, 219]],
+    [580, [3062, 63]],
   ],
   'samples/st-long-index.gx3': [
     [0, [11, 12, 13, 14, 14, 15, 57920, 1, 40202, 0, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]],
@@ -36,6 +43,9 @@ for (const [sample, words] of Object.entries(samples)) {
     await command('step');
     await command('step');
     for (const [first, values] of words) await checkDevices(read, 'word', 'D', first, values);
+    for (const [first, on] of relays[sample] ?? []) {
+      await checkDevices(read, 'auto', 'M', first, Array.from({ length: 10 }, (_, i) => on.includes(i)));
+    }
     if (sample.includes('long')) {
       // The last LZ0 := 40100 (MOVE_LZ) and LZ1 := LZ1 + 2 (LZ_DINT, which D8 shows too).
       assert.deepEqual(await read(['LZ0', 'LZ1'], 'auto'), [40100, 40202], 'LZ0, LZ1');

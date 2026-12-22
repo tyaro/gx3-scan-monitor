@@ -59,9 +59,17 @@ enum Transfer {
         from: Expression,
         to: Address,
     },
+    /// The way back of a VAR_IN_OUT: its element is the one the input was copied from. The saved MIL
+    /// calculates that index once, so this port only refers to the input's (counted in `before`).
+    Back {
+        from: Address,
+        to: Address,
+        input: usize,
+    },
 }
 
 /// What `Transfer` calculates before the frame.
+#[derive(Clone)]
 enum Prepared {
     Element {
         from: Vec<Option<i64>>,
@@ -73,7 +81,8 @@ enum Prepared {
 }
 
 impl Calculated {
-    fn prepare(&self, mem: &mut impl StMemory) -> Result<Prepared> {
+    /// `inputs` are the calculations of the ports on the other side of the call.
+    fn prepare(&self, mem: &mut impl StMemory, inputs: &[Prepared]) -> Result<Prepared> {
         let calculate = || match &self.transfer {
             Transfer::Element { from, to, .. } => {
                 let mem = mem.shared_memory()?;
@@ -85,6 +94,14 @@ impl Calculated {
             Transfer::Value { from, to } => {
                 Ok(Prepared::Value(from.assignment_value(mem, Some(to))?))
             }
+            Transfer::Back { input, .. } => match inputs.get(*input) {
+                Some(Prepared::Element { from, to }) => Ok(Prepared::Element {
+                    from: to.clone(),
+                    to: from.clone(),
+                }),
+                Some(Prepared::Skipped) => Ok(Prepared::Skipped),
+                _ => Err("ST FB IN_OUT input was not prepared".into()),
+            },
         };
         let result: Result<Prepared> = fc_trace::statement(Some(self.span), calculate);
         match result {
@@ -103,6 +120,12 @@ impl Calculated {
                     Some(capacity) => mem.copy_text(&from, &to, *capacity),
                     None => mem.copy_value(&from, &to),
                 }
+            }
+            (Transfer::Back { from, to, .. }, Prepared::Element { from: i, to: j }) => {
+                let memory = mem.shared_memory()?;
+                let from = Address::Shared(from.element_with(memory, &i)?);
+                let to = Address::Shared(to.element_with(memory, &j)?);
+                mem.copy_value(&from, &to)
             }
             (Transfer::Value { to, .. }, Prepared::Value(value)) => mem.store_transfer(to, value),
             (_, Prepared::Skipped) => Ok(()),
@@ -129,9 +152,9 @@ impl Ports {
         Self(steps)
     }
 
-    fn prepare(&self, mem: &mut impl StMemory) -> Result<Vec<Prepared>> {
+    fn prepare(&self, mem: &mut impl StMemory, inputs: &[Prepared]) -> Result<Vec<Prepared>> {
         let ports = self.0.iter().filter_map(|(_, port)| port.as_ref());
-        ports.map(|port| port.prepare(mem)).collect()
+        ports.map(|port| port.prepare(mem, inputs)).collect()
     }
 
     fn run(
@@ -151,7 +174,55 @@ impl Ports {
     }
 }
 
+/// The actuals of the VAR_IN_OUT ports. Two of them naming one element is refused when a calculated
+/// index is involved: the saved MIL copies each port in and out, so the last write-back would win,
+/// while GX Works3 runs the body on the element itself and keeps both changes.
+#[derive(Default)]
+struct InOuts {
+    /// With the port in `before` that prepares the index, if it is calculated.
+    elements: Vec<(Option<usize>, Address)>,
+    /// Whole arrays, by their saved keys.
+    arrays: Vec<String>,
+}
+
+impl InOuts {
+    fn check(&self, mem: &mut impl StMemory, inputs: &[Prepared]) -> Result<()> {
+        if self.elements.len() + self.arrays.len() < 2 || self.elements.iter().all(|(input, _)| input.is_none()) {
+            return Ok(());
+        }
+        let memory = mem.shared_memory()?;
+        let mut seen: Vec<(bool, Arg)> = Vec::with_capacity(self.elements.len());
+        for (input, address) in &self.elements {
+            let element = match input.map(|input| inputs.get(input)) {
+                None => address.shared(memory)?.into_owned(),
+                Some(Some(Prepared::Element { from, .. })) => address.element_with(memory, from)?,
+                // This port copies nothing; the others still do.
+                Some(Some(Prepared::Skipped)) => continue,
+                Some(_) => return Err("ST FB IN_OUT input was not prepared".into()),
+            };
+            let same = |(calculated, other): &(bool, Arg)| {
+                (*calculated || input.is_some())
+                    && match (memory.referenced_devices(&element), memory.referenced_devices(other)) {
+                        (Some((area, first, last)), Some((other, start, end))) => {
+                            area == other && first <= end && start <= last
+                        }
+                        _ => element.label_name().is_some_and(|name| other.label_name() == Some(name)),
+                    }
+            };
+            let whole = input.is_some()
+                && element.label_name().is_some_and(|name| self.arrays.iter().any(|array| name.contains(array)));
+            if whole || seen.iter().any(same) {
+                let name = element.label_name().unwrap_or_default();
+                return Err(format!("fb_in_out_overlap: two VAR_IN_OUT arguments name {name}"));
+            }
+            seen.push((input.is_some(), element));
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Call {
+    in_outs: InOuts,
     before: Ports,
     body: StProgram,
     after: Ports,
@@ -207,6 +278,8 @@ impl Call {
         let mut after = BTreeMap::new();
         let mut early = BTreeMap::new();
         let mut late = BTreeMap::new();
+        let mut backs = Vec::new();
+        let mut in_outs = InOuts::default();
         for (syntax, port) in syntax.iter().zip(&binding.arguments) {
             let ([node], [code, dest_code]) =
                 (syntax.children.as_slice(), port.move_types.as_slice())
@@ -275,6 +348,10 @@ impl Call {
                             .map(|mov| Statement::Aggregate(Box::new(mov)))
                     }
                 };
+                if inout {
+                    let array = &actual;
+                    in_outs.arrays.push(if array.contains('{') { array.to_string() } else { format!("l{{id={array}}}") });
+                }
                 let reverse = if output || inout {
                     Some(transfer(&member, &actual)?)
                 } else {
@@ -303,6 +380,19 @@ impl Call {
                 let formal = Address::Shared(Arg::parse(&member, code, false)?);
                 (transfer_out(actual, formal)?, None)
             } else {
+                if inout && code == "Ass" {
+                    return Err("ST FB STRING IN_OUT is unsupported".into());
+                }
+                if let Some(position) = port.post_move_position.filter(|_| chained::has_calculated_index(node)) {
+                    // Both ways name the one saved index calculation, which a lookup takes away.
+                    let (operators, calls) = (scope.operators.clone(), scope.calls.clone());
+                    let to = scope.reference(node, code, true)?;
+                    (scope.operators, scope.calls) = (operators.clone(), calls.clone());
+                    let actual = scope.reference(node, code, true)?;
+                    (scope.operators, scope.calls) = (operators, calls);
+                    let from = Address::Shared(Arg::parse(&member, code, false)?);
+                    backs.push((port.move_position, position, (port.start, port.end), from, to, actual));
+                }
                 let source = match &port.actual_source {
                     ActualSource::Empty(_)
                         if matches!(
@@ -312,7 +402,7 @@ impl Call {
                     {
                         // The reader has matched a calculated index with the saved temporary, whose
                         // name is all that `actual_operand` would say about it.
-                        Expression::Address(if !inout && chained::has_calculated_index(node) {
+                        Expression::Address(if chained::has_calculated_index(node) {
                             scope.reference(node, code, false)?
                         } else {
                             scope
@@ -331,7 +421,7 @@ impl Call {
                 let formal = Arg::parse(&member, code, true)?;
                 let element = chained::has_calculated_index(node);
                 let written = matches!(&port.actual_source, ActualSource::Writer(_));
-                if !inout && (element || written && code != "Ass") {
+                if element || written && code != "Ass" {
                     let to = Address::Shared(formal);
                     let transfer = match source {
                         Expression::Address(from) if element => Transfer::Element {
@@ -358,12 +448,9 @@ impl Call {
                     Statement::Move(Address::Shared(formal), source)
                 };
                 let reverse = if inout {
-                    if code == "Ass" {
-                        return Err("ST FB STRING IN_OUT is unsupported".into());
-                    }
-                    let actual = scope
-                        .address(node, code, true, Some(&port.actual_operand))?
-                        .0;
+                    let actual = || scope.address(node, code, true, Some(&port.actual_operand));
+                    in_outs.elements.push((None, actual()?.0));
+                    let actual = actual()?.0;
                     Some(transfer_out(
                         actual,
                         Address::Shared(Arg::parse(&member, code, false)?),
@@ -387,6 +474,17 @@ impl Call {
                 }
             }
         }
+        for (input, position, span, from, to, actual) in backs {
+            let input = early.range(..input).count();
+            in_outs.elements.push((Some(input), actual));
+            let transfer = Transfer::Back { from, to, input };
+            if position <= binding.funcall_position
+                || position >= binding.frame_end
+                || late.insert(position, Calculated { span, transfer }).is_some()
+            {
+                return Err("invalid ST nested FB writeback position".into());
+            }
+        }
         let mut compiler = Compiler::new(&body, scope.labels, scope.functions, scope.call_stack)?;
         compiler.instance = Some((&instance, &body.table));
         compiler.fb_depth = scope.fb_depth + 1;
@@ -394,6 +492,7 @@ impl Call {
         let prepared = compiler.compile_body(&body)?;
         scope.next_edge = compiler.next_edge;
         Ok(Self {
+            in_outs,
             before: Ports::new(before, early),
             body: prepared,
             after: Ports::new(after, late),
@@ -401,8 +500,9 @@ impl Call {
     }
 
     pub(super) fn run(&self, mem: &mut impl StMemory, edges: &mut [bool]) -> Result<()> {
-        let inputs = self.before.prepare(mem)?;
-        let outputs = self.after.prepare(mem)?;
+        let inputs = self.before.prepare(mem, &[])?;
+        self.in_outs.check(mem, &inputs)?;
+        let outputs = self.after.prepare(mem, &inputs)?;
         self.before.run(inputs, mem, edges)?;
         self.body.run(mem, edges)?;
         self.after.run(outputs, mem, edges)
@@ -465,7 +565,7 @@ mod tests {
                 (3, port(Transfer::Value { from: next("D0"), to: device("D3") })),
             ]),
         );
-        let prepared = ports.prepare(&mut memory).unwrap();
+        let prepared = ports.prepare(&mut memory, &[]).unwrap();
         ports.run(prepared, &mut memory, &mut []).unwrap();
         let shown = ["D0", "D2", "D3"].map(|name| memory.load(&device(name)).unwrap());
         assert_eq!(shown, [5, 103, 3].map(Scalar::Int));
@@ -485,12 +585,75 @@ mod tests {
         )]);
         let transfer = Transfer::Element { from: device("D1"), to: element(next("D0")), text: None };
         let ports = Ports::new(moves, BTreeMap::from([(1, Calculated { span: SPAN, transfer })]));
-        let prepared = ports.prepare(&mut memory).unwrap();
+        let prepared = ports.prepare(&mut memory, &[]).unwrap();
         set(&mut memory, &device("D0"), 7);
         ports.run(prepared, &mut memory, &mut []).unwrap();
         let shown = [5, 7].map(|i| {
             memory.load(&element(Expression::Literal(Scalar::Int(i)))).unwrap()
         });
         assert_eq!(shown, [11, 22].map(Scalar::Int));
+    }
+
+    /// `Inst(A := LIST[D0 + 1], B := LIST[D1 + 1])`, `Inst(A := LIST[D0 + 1], B := LIST[5])` and the like.
+    #[test]
+    fn in_out_arguments_with_a_calculated_index_must_not_overlap() {
+        let mut memory = Memory::default();
+        let calculated = |name| Transfer::Element { from: element(next(name)), to: device("D9"), text: None };
+        let mut check = |second: i64, other: Option<i64>, arrays: Vec<String>| {
+            set(&mut memory, &device("D0"), 4);
+            set(&mut memory, &device("D1"), second);
+            let ports = BTreeMap::from([
+                (1, Calculated { span: SPAN, transfer: calculated("D0") }),
+                (2, Calculated { span: SPAN, transfer: calculated("D1") }),
+            ]);
+            let inputs = Ports::new(BTreeMap::new(), ports).prepare(&mut memory, &[]).unwrap();
+            let mut elements = vec![(Some(0), element(next("D0"))), (Some(1), element(next("D1")))];
+            elements.extend(other.map(|i| (None, element(Expression::Literal(Scalar::Int(i))))));
+            InOuts { elements, arrays }.check(&mut memory, &inputs)
+        };
+        assert!(check(6, None, vec![]).is_ok());
+        assert!(check(4, None, vec![]).unwrap_err().starts_with("fb_in_out_overlap"));
+        assert!(check(6, Some(8), vec![]).is_ok());
+        assert!(check(6, Some(5), vec![]).unwrap_err().starts_with("fb_in_out_overlap"));
+        assert!(check(6, None, vec!["l{id=_lid/1/10}".into()]).is_ok());
+        assert!(check(6, None, vec![format!("l{{id={LIST}}}")]).is_err());
+    }
+
+    /// A calculated index that failed and was skipped leaves the later ports to be compared.
+    #[test]
+    fn a_skipped_in_out_argument_does_not_end_the_overlap_check() {
+        let mut memory = Memory::default();
+        let mut check = |second: i64, third: i64| {
+            let index = |i| Prepared::Element { from: vec![Some(i)], to: vec![] };
+            let inputs = [Prepared::Skipped, index(second), index(third)];
+            let elements = (0..3).map(|input| (Some(input), element(next("D0")))).collect();
+            InOuts { elements, arrays: vec![] }.check(&mut memory, &inputs)
+        };
+        assert!(check(5, 6).is_ok());
+        assert!(check(5, 5).unwrap_err().starts_with("fb_in_out_overlap"));
+    }
+
+    /// `Inst(IO := LIST[D0 + 1])` where the body changes D0 from 4 to 7: LIST[5] goes in and comes back.
+    #[test]
+    fn a_calculated_in_out_index_names_one_element_both_ways() {
+        let mut memory = Memory::default();
+        for i in 0..10 {
+            set(&mut memory, &element(Expression::Literal(Scalar::Int(i))), 100 + i);
+        }
+        set(&mut memory, &device("D0"), 4);
+        let ports = |position, transfer| {
+            Ports::new(BTreeMap::new(), BTreeMap::from([(position, Calculated { span: SPAN, transfer })]))
+        };
+        let before = ports(1, Transfer::Element { from: element(next("D0")), to: device("D1"), text: None });
+        let after = ports(2, Transfer::Back { from: device("D1"), to: element(next("D0")), input: 0 });
+        let inputs = before.prepare(&mut memory, &[]).unwrap();
+        let outputs = after.prepare(&mut memory, &inputs).unwrap();
+        before.run(inputs, &mut memory, &mut []).unwrap();
+        assert_eq!(memory.load(&device("D1")).unwrap(), Scalar::Int(105));
+        set(&mut memory, &device("D0"), 7);
+        set(&mut memory, &device("D1"), 33);
+        after.run(outputs, &mut memory, &mut []).unwrap();
+        let shown = [5, 8].map(|i| memory.load(&element(Expression::Literal(Scalar::Int(i)))).unwrap());
+        assert_eq!(shown, [33, 108].map(Scalar::Int));
     }
 }

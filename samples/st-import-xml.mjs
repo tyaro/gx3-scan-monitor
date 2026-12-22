@@ -10,13 +10,13 @@ const variable = ([name, type, init, at], line, tag, order) => `<${tag} name="${
 const mainBody = (text) => `<MainBody><AddData>${data('BodyProperties', '<BodyProperties orderWithinBodyProperties="1" workSheetName="STSheet" executeOrder="1"/>')}</AddData><BodyContent xsi:type="ST"><ST>${esc(text)}</ST></BodyContent></MainBody>`;
 const locals = (vars = [], start = 1) => vars.length
   ? `<Vars constant="false" retain="false" accessSpecifier="private">${vars.map((v, i) => variable(v, start + i, 'Variable')).join('\n')}</Vars>` : '';
-// マクロ型の FB。{ name, inputs, outputs, locals, text }
-function functionBlock({ name, inputs, outputs = [], locals: own, text }) {
+// マクロ型の FB。{ name, inouts, inputs, outputs, locals, text }
+function functionBlock({ name, inouts = [], inputs = [], outputs = [], locals: own, text }) {
   const ports = (tag, vars, start) => vars.length
     ? `<${tag}>${vars.map((v, i) => variable(v, start + i, 'Variable', true)).join('\n')}</${tag}>` : '';
   return `<FunctionBlock name="${name}"><AddData>${data('FbPouFile', '<FbPouFile name="FBFILE"/>')}</AddData>`
-    + `<Parameters>${ports('InputVars', inputs, 1)}${ports('OutputVars', outputs, inputs.length + 1)}</Parameters>`
-    + `${locals(own, inputs.length + outputs.length + 1)}${mainBody(text)}</FunctionBlock>`;
+    + `<Parameters>${ports('InoutVars', inouts, 1)}${ports('InputVars', inputs, inouts.length + 1)}${ports('OutputVars', outputs, inouts.length + inputs.length + 1)}</Parameters>`
+    + `${locals(own, inouts.length + inputs.length + outputs.length + 1)}${mainBody(text)}</FunctionBlock>`;
 }
 
 /** programs は { 名前: 本文 } か { 名前: { locals, text } }。 */
