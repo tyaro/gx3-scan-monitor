@@ -281,7 +281,7 @@ fn system_relay(area: &str, number: u32) -> Option<SystemRelay> {
     }
 }
 
-fn check_writable_bit_range(area: &str, cells: std::ops::RangeInclusive<u32>) -> Result<()> {
+pub(crate) fn check_writable_bit_range(area: &str, cells: std::ops::RangeInclusive<u32>) -> Result<()> {
     if area == "SM" {
         if let Some(number) =
             (400..=413).find(|&n| cells.contains(&n) && system_relay(area, n).is_some())
@@ -2462,7 +2462,7 @@ impl Memory {
             }
         };
         (matches!(storage, Some(Code::Double | Code::Signed32))
-            && matches!(device.0.as_str(), "D" | "W" | "R" | "ZR" | "SW"))
+            && matches!(device.0.as_str(), "D" | "W" | "R" | "ZR" | "SW" | "SD"))
         .then_some(device)
     }
 
@@ -4738,10 +4738,16 @@ mod tests {
 
     #[test]
     fn bit_selectors_on_an_assigned_dint_reach_its_low_and_high_words() {
-        // GX Works3 global label DINT -> D300, read and written as DINTLABEL.n.
+        for area in ["D", "SD"] {
+            check_bit_selectors_on_an_assigned_dint(area);
+        }
+    }
+
+    fn check_bit_selectors_on_an_assigned_dint(area: &str) {
+        // GX Works3 global label DINT -> D300 (SD300), read and written as DINTLABEL.n.
         let mut memory = Memory::default();
         let dint = "_lid/9/2";
-        memory.label_device_aliases = BTreeMap::from([(dint.into(), ("D".into(), 300))]);
+        memory.label_device_aliases = BTreeMap::from([(dint.into(), (area.into(), 300))]);
         memory.load_member_layout(&gx3sim_ir::LabelShapes {
             declarations: BTreeMap::from([(dint.into(), (Some(5), vec![]))]),
             fb_tables: vec![],
@@ -4753,18 +4759,18 @@ mod tests {
         for n in [0, 15, 16, 31] {
             memory.write(&bit(n), Scalar::Bool(true)).unwrap();
         }
-        assert_eq!(memory.device_snapshot().word(&("D".into(), 300)), Ok(0x8001));
-        assert_eq!(memory.device_snapshot().word(&("D".into(), 301)), Ok(0x8001));
+        assert_eq!(memory.device_snapshot().word(&(area.into(), 300)), Ok(0x8001));
+        assert_eq!(memory.device_snapshot().word(&(area.into(), 301)), Ok(0x8001));
         assert_eq!(memory.read(&arg(dint, "A32u")), Ok(Scalar::Int(0x8001_8001)));
-        memory.write(&arg("D301", "A16u"), Scalar::Int(4)).unwrap();
+        memory.write(&arg(&format!("{area}301"), "A16u"), Scalar::Int(4)).unwrap();
         assert_eq!(memory.read(&bit(18)), Ok(Scalar::Bool(true)));
         assert_eq!(memory.read(&bit(16)), Ok(Scalar::Bool(false)));
         assert_eq!(memory.read(&bit(0)), Ok(Scalar::Bool(true)));
 
         // A trial input on DINTLABEL.17 is held on D301 bit 1, and its slot names it so.
-        assert_eq!(memory.held_devices(&bit(17)), Some(("D".into(), 301, 301)));
-        assert_eq!(memory.input_slot(&bit(17), "DINTLABEL.17").unwrap(), "D301.1");
-        assert_eq!(memory.input_slot(&bit(3), "DINTLABEL.3").unwrap(), "D300.3");
+        assert_eq!(memory.held_devices(&bit(17)), Some((area.into(), 301, 301)));
+        assert_eq!(memory.input_slot(&bit(17), "DINTLABEL.17").unwrap(), format!("{area}301.1"));
+        assert_eq!(memory.input_slot(&bit(3), "DINTLABEL.3").unwrap(), format!("{area}300.3"));
     }
 
     #[test]

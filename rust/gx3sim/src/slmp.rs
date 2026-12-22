@@ -262,6 +262,9 @@ fn labels(
         }) {
             return Err(DEVICE);
         }
+        // The same code as a device write to such a relay.
+        let indexes: Vec<_> = found.iter().map(|(index, _)| *index).collect();
+        io.check_label_writes(&indexes).map_err(|_| DEVICE)?;
         let writes: Vec<_> = found
             .iter()
             .zip(&items)
@@ -835,6 +838,45 @@ mod tests {
 
         // Plain SLMP mode has no label allowlist.
         assert_eq!(query(&io, 0x141b, 0, &label_request(&[("UWORD", Some(&[0x34, 0x12]))])), (0, vec![]));
+    }
+
+    #[test]
+    fn a_label_on_a_relay_the_cpu_drives_refuses_the_whole_write() {
+        let mut ir: gx3sim_ir::TrialIr = serde_json::from_str(include_str!(
+            "../../gx3sim-engine/tests/fixtures/relay.json"
+        ))
+        .unwrap();
+        for (id, kind, device) in [("_lid/9/1", 1, ("SM", 400)), ("_lid/9/2", 4, ("D", 200))] {
+            ir.labels.declarations.insert(id.into(), (Some(kind), vec![]));
+            ir.label_device_aliases.insert(id.into(), (device.0.into(), device.1));
+        }
+        let mut runner = ScanRunner::new(Engine::new(&ir).unwrap());
+        let skipped = runner
+            .set_labels(vec![
+                ("ALWAYS".into(), "_lid/9/1".into(), "Abl"),
+                ("PLAIN".into(), "_lid/9/2".into(), "A16s"),
+            ])
+            .unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let io = runner.io();
+        let allowed = ["ALWAYS".to_owned(), "PLAIN".to_owned()];
+        let read = label_request(&[("ALWAYS", None), ("PLAIN", None)]);
+        let unchanged = [&[2, 0][..], &[1, 0, 2, 0, 1, 0], &[4, 0, 2, 0, 0, 0]].concat();
+        // Answered at once in both modes: a refused request has no END to wait for.
+        for reply_after_end in [false, true] {
+            let exchange = |opcode, data: &[u8]| {
+                let request = request(&[0x50, 0], opcode, 0, data);
+                let reply = handle_with_policy(Some(&io), &request, Some(&[]), Some(&allowed), None, reply_after_end).unwrap();
+                (word(&reply[9..]), reply[11..].to_vec())
+            };
+            let (off, seven) = (("ALWAYS", Some(&[0, 0][..])), ("PLAIN", Some(&[7, 0][..])));
+            for names in [&[off][..], &[seven, off], &[off, seven]] {
+                assert_eq!(exchange(0x141b, &label_request(names)).0, DEVICE);
+                assert_eq!(exchange(0x041c, &read), (0, unchanged.clone()));
+            }
+        }
+        assert_eq!(runner.scan().unwrap().applied_through, 0);
+        assert_eq!(query(&io, 0x041c, 0, &read), (0, unchanged));
     }
 
     #[test]

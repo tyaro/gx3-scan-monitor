@@ -1,7 +1,7 @@
 //! Offline scan and END boundary for external device access.
 
 use crate::memory::external::{area_is_bit, DeviceSnapshot, ExternalCell, RefreshRange};
-use crate::memory::{Arg, Memory, Scalar};
+use crate::memory::{check_writable_bit_range, Arg, Memory, Scalar};
 use crate::{CpuState, Engine, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -109,6 +109,15 @@ struct LabelTable {
     /// The devices a label assigned to devices occupies (area, first, last), so a
     /// label write releases trial inputs held on them as a device write would.
     held: Vec<Option<(String, u32, u32)>>,
+}
+
+impl LabelTable {
+    fn check_writable(&self, index: usize) -> Result<()> {
+        match self.held.get(index) {
+            Some(Some((area, first, last))) => check_writable_bit_range(area, *first..=*last),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Why [`ScanIo::lookup_label`] found or did not find a label.
@@ -353,8 +362,16 @@ impl ScanIo {
             .collect()
     }
 
+    /// Refuse labels assigned to relays the CPU drives, such as SM400: like the devices
+    /// themselves they can only be read.
+    pub fn check_label_writes(&self, indexes: &[usize]) -> Result<()> {
+        let state = self.lock()?;
+        indexes.iter().try_for_each(|&index| state.labels.check_writable(index))
+    }
+
     /// Validate and accept one whole label write request, in the same sequence as
-    /// [`Self::accept`]. Nothing is accepted if any value does not fit its label.
+    /// [`Self::accept`]. Nothing is accepted if any value does not fit its label, or if
+    /// any label is assigned to a relay the CPU drives (see [`Self::check_label_writes`]).
     pub fn accept_labels(&self, writes: &[(usize, Vec<u8>)]) -> Result<u64> {
         if writes.is_empty() {
             return Err("empty external write request".into());
@@ -371,6 +388,7 @@ impl ScanIo {
                     .cells
                     .get(*index)
                     .ok_or_else(|| format!("unknown label index {index}"))?;
+                state.labels.check_writable(*index)?;
                 Ok((*index, decode_label(code, bytes)?))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1063,6 +1081,39 @@ mod tests {
         io.accept(&[write]).unwrap();
         cpu.scan().unwrap();
         assert_eq!(io.read_labels(&[0]).unwrap(), [5i16.to_le_bytes().to_vec()]);
+    }
+
+    #[test]
+    fn a_label_on_a_relay_the_cpu_drives_is_read_only_and_refuses_the_whole_request() {
+        let mut cpu = runner("relay.json");
+        cpu.engine.state.memory.label_device_aliases = BTreeMap::from([
+            ("_lid/9/1".into(), ("SM".into(), 400)),
+            ("_lid/9/2".into(), ("D".into(), 200)),
+            ("_lid/9/3".into(), ("SM".into(), 52)),
+        ]);
+        let skipped = cpu
+            .set_labels(vec![
+                ("ALWAYS".into(), "_lid/9/1".into(), "Abl"),
+                ("PLAIN".into(), "_lid/9/2".into(), "A16s"),
+                ("BATTERY".into(), "_lid/9/3".into(), "Abl"),
+            ])
+            .unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let io = cpu.io();
+        let (off, on, seven) = (vec![0, 0], vec![1, 0], 7i16.to_le_bytes().to_vec());
+        for request in [vec![(0, off.clone())], vec![(1, seven.clone()), (0, off.clone())], vec![(0, on.clone()), (1, seven.clone())]] {
+            assert!(io.accept_labels(&request).unwrap_err().contains("special_relay_write"));
+            let state = io.lock().unwrap();
+            assert_eq!((state.sequence, state.pending.len()), (0, 0));
+            assert!(state.released.is_empty());
+        }
+        assert_eq!(io.read_labels(&[0, 1]).unwrap(), [on.clone(), vec![0, 0]]);
+        assert_eq!(cpu.scan().unwrap().applied_through, 0);
+        assert_eq!(io.read_labels(&[0, 1]).unwrap(), [on.clone(), vec![0, 0]]);
+        // Other special relays take label writes.
+        io.accept_labels(&[(1, seven.clone()), (2, on.clone())]).unwrap();
+        cpu.scan().unwrap();
+        assert_eq!(io.read_labels(&[1, 2]).unwrap(), [seven, on]);
     }
 
     fn named_labels(names: &[&str]) -> ScanIo {
