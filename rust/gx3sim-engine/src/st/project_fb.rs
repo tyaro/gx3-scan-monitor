@@ -163,6 +163,7 @@ fn program(moves: BTreeMap<i64, (Span, Statement)>) -> StProgram {
         positions,
         statements,
         block_span: None,
+        source: None,
     }
 }
 

@@ -376,13 +376,18 @@ impl StNode {
     }
 }
 
+/// The one-based line of a character offset, given the offset where each line starts.
+pub fn line_at(lines: &[i64], offset: i64) -> Option<usize> {
+    match lines.partition_point(|start| *start <= offset) {
+        0 => None,
+        line => Some(line),
+    }
+}
+
 impl StBody {
     /// The one-based line of a character offset, when the reader recorded the lines.
     pub fn line(&self, offset: i64) -> Option<usize> {
-        match self.lines.partition_point(|start| *start <= offset) {
-            0 => None,
-            line => Some(line),
-        }
+        line_at(&self.lines, offset)
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
