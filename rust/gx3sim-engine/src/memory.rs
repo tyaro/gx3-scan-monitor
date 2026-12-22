@@ -240,7 +240,7 @@ const AREAS: &[&str] = &[
 
 /// The long index registers LZn, kept as two words each: the low word at 2n and the high word after
 /// it. They are outside `AREAS` because one register is one 32-bit value, not a word.
-const LONG_REGISTERS: &str = "LZ";
+pub(crate) const LONG_REGISTERS: &str = "LZ";
 
 fn long_register(register: u32) -> Option<u32> {
     register.checked_mul(2)
