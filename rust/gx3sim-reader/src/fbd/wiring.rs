@@ -193,32 +193,35 @@ fn label_path<'a>(
     let d = s.declaration(member)?;
     (base.target_table.as_deref() == Some(&d.table)).then(|| (format!("{name}.{}", d.name), d))
 }
+/// A device modified by an index register, such as `D20Z1:D`, `ZR16LZ0` or `M40LZ1`.
+fn indexed_device(raw: &str) -> Option<String> {
+    let (base, index) = raw.strip_prefix("M{b=d{s=")?.strip_suffix(":vt=nn}}")?.split_once("}:m=d{s=")?;
+    let (register, number) = index.split_once("s:a=").filter(|(register, _)| matches!(*register, "Z" | "LZ"))?;
+    let number = number.parse::<u8>().ok()?;
+    let (area, base) = base.split_once(":a=")?;
+    let (address, vt) = base.split_once(":vt=")?;
+    // The address is saved in decimal, but written in hexadecimal for such as W and B.
+    let first = format!("{area}0");
+    let device = crate::device::parse(&first).filter(|device| device.area == area && area != "Z")?;
+    let suffix = match vt {
+        "nn" => "",
+        "ud" if !device.bit => ":UD",
+        "d" if !device.bit => ":D",
+        "r" if !device.bit => ":E",
+        _ => return None,
+    };
+    Some(format!("{}{register}{number}{suffix}", device.name_at(address.parse().ok()?)))
+}
 pub(super) fn actual(raw: &str, s: &Symbols, scope: &str) -> Result<String> {
     if let Some(z) = crate::device::parse(raw).filter(|v| v.area == "Z") {
         return Ok(z.name());
     }
-    if let Some(parts) = raw
-        .strip_prefix("M{b=d{s=D:a=")
-        .and_then(|text| text.strip_suffix(":vt=nn}}"))
-    {
-        if let Some(((address, vt), index)) = parts
-            .split_once("}:m=d{s=Zs:a=")
-            .and_then(|(base, index)| Some((base.split_once(":vt=")?, index)))
-        {
-            if let (Ok(address), Ok(index), Some(suffix)) = (
-                address.parse::<u32>(),
-                index.parse::<u8>(),
-                match vt {
-                    "nn" => Some(""),
-                    "ud" => Some(":UD"),
-                    "d" => Some(":D"),
-                    "r" => Some(":E"),
-                    _ => None,
-                },
-            ) {
-                return Ok(format!("D{address}Z{index}{suffix}"));
-            }
-        }
+    if let Some(name) = indexed_device(raw) {
+        return Ok(name);
+    }
+    // A long index register is one 32-bit value.
+    if let Some(number) = raw.strip_prefix("d{s=LZ:a=").and_then(|s| s.strip_suffix(":vt=nn}")) {
+        return number.parse::<u8>().map(|number| format!("LZ{number}")).map_err(|_| format!("invalid FBD device {raw}"));
     }
     for (prefix, width) in [("c{s=K_1:v=", 16), ("c{s=K_2:v=", 32)] {
         if let Some(body) = raw
@@ -241,13 +244,6 @@ pub(super) fn actual(raw: &str, s: &Symbols, scope: &str) -> Result<String> {
                     .filter(|w| (1..=8).contains(w))
                 {
                     return Ok(format!("K{width}B{addr:X}"));
-                }
-                if let Some(index) = suffix
-                    .strip_prefix("d{s=Zs:a=")
-                    .and_then(|s| s.strip_suffix(":vt=nn}}"))
-                    .and_then(|s| s.parse::<u32>().ok())
-                {
-                    return Ok(format!("B{addr:X}Z{index}"));
                 }
             }
         }
@@ -1484,6 +1480,28 @@ mod tests {
             "D2002:UD"
         );
         assert_eq!(actual("D2002", &symbols, "").unwrap(), "D2002");
+    }
+
+    #[test]
+    fn index_registers_modify_every_device_area() {
+        for (saved, written) in [
+            ("d{s=LZ:a=1:vt=nn}", "LZ1"),
+            ("M{b=d{s=ZR:a=17:vt=nn}:m=d{s=LZs:a=0:vt=nn}}", "ZR17LZ0"),
+            ("M{b=d{s=M:a=46:vt=nn}:m=d{s=LZs:a=1:vt=nn}}", "M46LZ1"),
+            ("M{b=d{s=W:a=32:vt=nn}:m=d{s=Zs:a=2:vt=nn}}", "W20Z2"),
+            ("M{b=d{s=B:a=255:vt=nn}:m=d{s=Zs:a=0:vt=nn}}", "BFFZ0"),
+            ("M{b=d{s=D:a=20:vt=ud}:m=d{s=Zs:a=1:vt=nn}}", "D20Z1:UD"),
+        ] {
+            assert_eq!(actual(saved, &Symbols::default(), "").as_deref(), Ok(written));
+            assert_eq!(canonical(written), written);
+        }
+        for saved in [
+            "M{b=d{s=M:a=46:vt=d}:m=d{s=LZs:a=1:vt=nn}}",
+            "M{b=d{s=Z:a=1:vt=nn}:m=d{s=Zs:a=1:vt=nn}}",
+            "M{b=d{s=D:a=1:vt=nn}:m=d{s=Z:a=1:vt=nn}}",
+        ] {
+            assert!(actual(saved, &Symbols::default(), "").is_err(), "{saved}");
+        }
     }
 
     #[test]
