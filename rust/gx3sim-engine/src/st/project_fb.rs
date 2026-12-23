@@ -183,9 +183,35 @@ struct InOuts {
     elements: Vec<(Option<usize>, Address)>,
     /// Whole arrays, by their saved keys.
     arrays: Vec<String>,
+    /// The actuals with an element as an index (`LIST[ORDER[2]]`). When the body changes that index,
+    /// GX Works3 may already use the new element inside the body, which copying in and out does not.
+    nested: Vec<Address>,
 }
 
 impl InOuts {
+    /// An index out of range is `None`: the port that copies the element reports it.
+    fn nested_elements(&self, mem: &mut impl StMemory) -> Result<Vec<Option<Arg>>> {
+        if self.nested.is_empty() {
+            return Ok(Vec::new());
+        }
+        let memory = mem.shared_memory()?;
+        Ok(self.nested.iter().map(|address| address.shared(memory).ok().map(|element| element.into_owned())).collect())
+    }
+
+    /// Refuses to write back when the body changed an element used as an index.
+    fn check_unmoved(&self, mem: &mut impl StMemory, before: &[Option<Arg>]) -> Result<()> {
+        let after = self.nested_elements(mem)?;
+        let elements = before.iter().zip(&after).filter_map(|(before, after)| before.as_ref().zip(after.as_ref()));
+        match { elements }.find(|(before, after)| before.label_name() != after.label_name()) {
+            Some((before, after)) => Err(format!(
+                "fb_in_out_moved: the FB changed the index of a VAR_IN_OUT argument from {} to {}",
+                before.label_name().unwrap_or_default(),
+                after.label_name().unwrap_or_default()
+            )),
+            None => Ok(()),
+        }
+    }
+
     fn check(&self, mem: &mut impl StMemory, inputs: &[Prepared]) -> Result<()> {
         if self.elements.len() + self.arrays.len() < 2 || self.elements.iter().all(|(input, _)| input.is_none()) {
             return Ok(());
@@ -313,6 +339,12 @@ impl Call {
                 || output != (port.move_position > binding.funcall_position)
             {
                 return Err("invalid ST nested FB port direction or position".into());
+            }
+            // The CPU simulator of GX Works3 takes another element here, even when the body changes no index.
+            if (output || inout) && chained::has_calculated_element_index(node) {
+                return Err(format!(
+                    "ST FB {class} argument whose index is an element with a calculated index is unsupported"
+                ));
             }
             let text_capacity = || match (code.as_str(), port.string_capacity) {
                 ("Ass", None) => Err("ST FB STRING capacity missing".to_owned()),
@@ -450,6 +482,9 @@ impl Call {
                 let reverse = if inout {
                     let actual = || scope.address(node, code, true, Some(&port.actual_operand));
                     in_outs.elements.push((None, actual()?.0));
+                    if chained::has_element_index(node) {
+                        in_outs.nested.push(actual()?.0);
+                    }
                     let actual = actual()?.0;
                     Some(transfer_out(
                         actual,
@@ -503,8 +538,10 @@ impl Call {
         let inputs = self.before.prepare(mem, &[])?;
         self.in_outs.check(mem, &inputs)?;
         let outputs = self.after.prepare(mem, &inputs)?;
+        let nested = self.in_outs.nested_elements(mem)?;
         self.before.run(inputs, mem, edges)?;
         self.body.run(mem, edges)?;
+        self.in_outs.check_unmoved(mem, &nested)?;
         self.after.run(outputs, mem, edges)
     }
 }
@@ -632,7 +669,7 @@ mod tests {
             let inputs = Ports::new(BTreeMap::new(), ports).prepare(&mut memory, &[]).unwrap();
             let mut elements = vec![(Some(0), element(next("D0"))), (Some(1), element(next("D1")))];
             elements.extend(other.map(|i| (None, element(Expression::Literal(Scalar::Int(i))))));
-            InOuts { elements, arrays }.check(&mut memory, &inputs)
+            InOuts { elements, arrays, nested: vec![] }.check(&mut memory, &inputs)
         };
         assert!(check(6, None, vec![]).is_ok());
         assert!(check(4, None, vec![]).unwrap_err().starts_with("fb_in_out_overlap"));
@@ -640,6 +677,23 @@ mod tests {
         assert!(check(6, Some(5), vec![]).unwrap_err().starts_with("fb_in_out_overlap"));
         assert!(check(6, None, vec!["l{id=_lid/1/10}".into()]).is_ok());
         assert!(check(6, None, vec![format!("l{{id={LIST}}}")]).is_err());
+    }
+
+    /// `Inst(IO := LIST[LIST[2]])` where the body changes LIST[2] from 3 to 4 (or not).
+    #[test]
+    fn an_in_out_argument_must_not_move_with_an_element_used_as_its_index() {
+        let mut memory = Memory::default();
+        let at = |i| element(Expression::Literal(Scalar::Int(i)));
+        let nested = vec![element(Expression::Address(at(2)))];
+        let in_outs = InOuts { nested, ..InOuts::default() };
+        set(&mut memory, &at(2), 3);
+        let before = in_outs.nested_elements(&mut memory).unwrap();
+        set(&mut memory, &at(3), 140);
+        assert!(in_outs.check_unmoved(&mut memory, &before).is_ok());
+        set(&mut memory, &at(2), 4);
+        assert!(in_outs.check_unmoved(&mut memory, &before).unwrap_err().starts_with("fb_in_out_moved"));
+        set(&mut memory, &at(2), 10);
+        assert!(in_outs.check_unmoved(&mut memory, &before).is_ok());
     }
 
     /// A calculated index that failed and was skipped leaves the later ports to be compared.
@@ -650,7 +704,7 @@ mod tests {
             let index = |i| Prepared::Element { from: vec![chained::Held::Value(i)], to: vec![] };
             let inputs = [Prepared::Skipped, index(second), index(third)];
             let elements = (0..3).map(|input| (Some(input), element(next("D0")))).collect();
-            InOuts { elements, arrays: vec![] }.check(&mut memory, &inputs)
+            InOuts { elements, arrays: vec![], nested: vec![] }.check(&mut memory, &inputs)
         };
         assert!(check(5, 6).is_ok());
         assert!(check(5, 5).unwrap_err().starts_with("fb_in_out_overlap"));

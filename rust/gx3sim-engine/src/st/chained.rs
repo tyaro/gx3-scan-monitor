@@ -169,6 +169,26 @@ pub(super) fn has_calculated_index(node: &StNode) -> bool {
     }
 }
 
+/// Whether the reference has an index that is itself an element or a member.
+pub(super) fn has_element_index(node: &StNode) -> bool {
+    match (node.kind.as_str(), node.children.as_slice()) {
+        ("member", [base]) => has_element_index(base),
+        ("index", [base, index]) => is_reference(index) || has_element_index(base),
+        _ => false,
+    }
+}
+
+/// Whether such an index has a calculated index of its own, as in `LIST[ORDER[Pos + 1]]`.
+pub(super) fn has_calculated_element_index(node: &StNode) -> bool {
+    match (node.kind.as_str(), node.children.as_slice()) {
+        ("member", [base]) => has_calculated_element_index(base),
+        ("index", [base, index]) => {
+            is_reference(index) && has_calculated_index(index) || has_calculated_element_index(base)
+        }
+        _ => false,
+    }
+}
+
 impl Compiler<'_> {
     pub(crate) fn chained_address(
         &self,
