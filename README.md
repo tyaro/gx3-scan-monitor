@@ -24,7 +24,7 @@ Windows x64とMicrosoft Edge WebView2 Runtimeを使います。アプリの起�
 ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)（GX Works3 で作成、R08EN）も入っています。次の書き方を 1 つのブロックずつにまとめ、結果が GX Works3 の CPU シミュレータの値と一致することを [`tools/check_st_data_access.mjs`](tools/check_st_data_access.mjs) で確かめています。
 
 - 定数のグローバルラベル（どの初期化方式でも、宣言した値で始まります）
-- W・ZR・D・R・M などに割り付けた 1 次元の配列ラベル（デバイスと同じ値を共有します）
+- W・ZR・D・R・M などに割り付けた配列ラベル（多次元は最後の添字が先に進む順で並びます。デバイスと同じ値を共有します）
 - `ITEMS[i].ID`・`ITEMS[i].SLOT[j]`・`ITEMS[i].ID.3` の読み書き（添字は定数・ラベル・計算式）
 - WORD（符号なし）の四則・`MOD`・比較、WORD 同士の `AND`・`OR`・`XOR`・`NOT`、配列の要素のビット（`Arr[2].0`）
 - `BMOV`・`FMOV`（デバイスと配列の要素）
@@ -33,13 +33,15 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 
 [`samples/st-fb-index.gx3`](samples/st-fb-index.gx3)（同じく R08EN）は、FB と計算した添字の見本です。FB の本文の `配列[Pos + 1 + Cnt]`・`STORE[No + 1].COUNT`・`STORE[No].SLOT[3 - Cnt]` と、FB の呼出しの入力・出力・入出力（`VAR_IN_OUT`）の引数に書いた `配列[Base + 1]`・`STORE[Base + 1].ID`、文字列の配列の要素へ出す引数を、[`tools/check_st_index.mjs`](tools/check_st_index.mjs) で確かめています。出力と入出力の引数の計算した添字は、保存された回路のとおり、FB を呼ぶ前の値を使います。計算の無い添字（`配列[Base]`）は、FB の本文で変わると、書戻しの先も変わります。1 回の呼出しで、計算した添字の入出力引数とほかの入出力引数が同じ要素を指すと、GX Works3 の CPU シミュレータと値が合わないため、`fb_in_out_overlap` を出して止まります。計算の無い書き方どうし（ただのラベルや定数の添字）では止まらず、値が違うことがあります。
 
+[`samples/st-multi-dim.gx3`](samples/st-multi-dim.gx3)（同じく R08EN）は、多次元配列の見本です。`Grid[Row, Col]`・`Grid[Row + 1, Col - 1]`・`Cube[Row, Col, 0]`・`Grid[0, 0].4` の読み書きと、FB の引数、行をまたぐ `BMOV`・`FMOV` を、同じ `check_st_index.mjs` で確かめています。添字は次元ごとに範囲を確かめ、外れると止まります。**ウォッチリスト** には `Grid[1,2]` のように登録できます。LD・FBD の多次元配列、ファンクションの中の多次元配列、多次元配列の全体の代入、多次元配列のメンバーの監視、SLMP のラベル名での読み書きには未対応です。
+
 試走中に ST の添字が配列の範囲を外れるなどして止まったときは、エラーの前に、止まった文の POU 名と行を付けます。FB の中なら `ST_STORE 1行目: FB_STORE 3行目: index_out_of_range: …` のように、呼んだ側、FB の順です。何行かに分けて書いた文は、最初の行を示します。
 
 [`samples/st-long-index.gx3`](samples/st-long-index.gx3)（同じく R08EN、ZR は 64K 点）は、32 ビットの添字の見本です。ロングインデックスレジスタ（`LZ0`）とその修飾（`ZR16LZ0`・`ZR0LZ1:D`・`M20LZ0`）、DINT のラベルと計算の添字、32767 を超える添字（要素数 50000 の配列）、これらを使う `BMOV`・`FMOV` を、同じ `check_st_index.mjs` で確かめています。`LZ0` そのものも監視でき、32 ビットの符号付きの値を表示します（監視だけで、試走の入力や SLMP では書けません。連続番地を見る **デバイスモニタ** タブには出せません）。[`samples/far-index.gx3`](samples/far-index.gx3)（ZR は 384K 点）では、FB と `BMOV` の引数に書いた 32767 を超える定数の添字、要素数 70000 の配列、`ZR320016` や `ZR393215` のような大きな番地になる `LZ` 修飾、LD と FBD に書いた `LZ0` と `LZ` 修飾、同じ項や変換の呼出しを何度も含む `AND`・`OR`・`XOR` を、同じツールで確かめています。[`samples/st-nested-index.gx3`](samples/st-nested-index.gx3) は、配列の要素や構造体のメンバーを添字にした書き方（`Table[Order[Pos]]`・`Table[Order[Pos + 1]]`・`STORE[Order[Pos]].COUNT`）の見本です。代入・条件・`BMOV`・FB の引数で使えます。ただし、FB の出力と入出力（`VAR_IN_OUT`）の引数では、GX Works3 の CPU シミュレータが保存された命令の順と違う要素を使うことがあるため、次の 2 つは止まります。計算を含む入れ子（`Table[Order[Pos + 1]]`）は未対応として止まり、計算の無い入れ子（`Table[Order[Pos]]`）は、入出力なら FB の呼出しの間に、出力なら書き出した後に、FB の本文やほかの引数の書戻しで添字が変わって別の要素を指すと、`fb_argument_moved` を出して止まります。確かめるのは、入出力は呼出し前と書戻しの直前、入出力と出力は書戻しがすべて済んだ後です。FB の本文の途中だけ添字が変わって元に戻るときは止まらず、GX Works3 と値が違うことがあります。止まったときも、先に済んだ書戻しは元に戻りません。
 
 CPU再起動では、ラッチ範囲のデバイスと、停電保持のグローバルラベル（`VAR_GLOBAL_RETAIN`。構造体・配列を含む）の値が残ります。GX Works3 の CPU シミュレータで STOP → RESET した後の値に合わせています。ラッチ範囲を設定していない（既定のままの）GX3 では使えません。ローカルラベル・FB の中の保持（`VAR_RETAIN`）と、ラベルのタイマ・カウンタの現在値は引き継ぎません。
 
-DWORD（符号なし 32 ビット）の演算、多次元配列、配列の定数ラベル、ファンクションの中の構造体配列の参照、文字列の入出力引数（`VAR_IN_OUT`）には未対応です。これらを使う回路は、ブロックか FB の名前・行・理由を出して止まります。
+DWORD（符号なし 32 ビット）の演算、配列の定数ラベル、ファンクションの中の構造体配列の参照、文字列の入出力引数（`VAR_IN_OUT`）には未対応です。これらを使う回路は、ブロックか FB の名前・行・理由を出して止まります。
 
 ![単局試走の初期画面。GX3と試走条件を入力でき、設備シミュレーション欄は折りたたまれている](docs/images/windows-open-gx3.jpg)
 

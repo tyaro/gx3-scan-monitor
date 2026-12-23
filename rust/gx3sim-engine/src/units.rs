@@ -74,8 +74,13 @@ pub(crate) fn fields<'a>(raw: &'a str, tag: &str) -> Option<BTreeMap<&'a str, &'
     let mut parts = BTreeMap::new();
     let mut depth = 0usize;
     let mut start = 0;
+    // The indexes of an array, `i=[x:y]`, are one field.
+    let mut listed = false;
     for (index, ch) in body.bytes().chain(*b":").enumerate() {
         match ch {
+            b'[' if depth == 0 && tag == "A" => listed = true,
+            b']' if depth == 0 => listed = false,
+            b':' if listed => {}
             b'{' => depth += 1,
             b'}' => depth = depth.checked_sub(1)?,
             b':' if depth == 0 => {

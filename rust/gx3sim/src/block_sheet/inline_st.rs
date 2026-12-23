@@ -145,9 +145,11 @@ impl St<'_, '_> {
     }
 
     fn indexes(&mut self, node: &StNode, used: &mut Used) {
-        if let ("index", [base, index]) = (node.kind.as_str(), node.children.as_slice()) {
+        if let ("index", [base, indexes @ ..]) = (node.kind.as_str(), node.children.as_slice()) {
             self.indexes(base, used);
-            self.text(index, Access::Read, used);
+            for index in indexes {
+                self.text(index, Access::Read, used);
+            }
         } else {
             node.children
                 .iter()

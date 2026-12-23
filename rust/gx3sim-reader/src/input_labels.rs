@@ -34,6 +34,10 @@ impl InputLabels {
     /// Resolve a global label for an external device (SLMP label access). A label without
     /// "Access from External Device" is answered as if it did not exist, as a CPU does.
     pub fn resolve_external(&self, name: &str) -> Result<(String, &'static str), String> {
+        // How a CPU answers `GRID[1,2]` has not been seen.
+        if name.contains(',') {
+            return Err(format!("多次元配列のラベルの外部機器からのアクセスは未対応です {name}"));
+        }
         match self.resolve_global(name)? {
             (operand, code, true) => Ok((operand, code)),
             _ => Err(format!("外部機器からのアクセスが許可されていないラベルです {name}")),
@@ -105,8 +109,8 @@ impl InputLabels {
         }
     }
 
-    /// `A.B`, `A[1].B`, `A[1]` or `A[1].B[2]`: a global label, then structure members. Array
-    /// indexes are constants within the declared one-dimensional range. The flag is the global label's
+    /// `A.B`, `A[1].B`, `A[1]`, `A[1,2]` or `A[1].B[2]`: a global label, then structure members. Array
+    /// indexes are constants within the declared range. The flag is the global label's
     /// "Access from External Device".
     fn resolve_global(&self, name: &str) -> Result<(String, &'static str, bool), String> {
         let mut operand = String::new();
@@ -114,7 +118,7 @@ impl InputLabels {
         let mut leaf = None;
         let mut external = false;
         for part in name.split('.') {
-            let (label, index) = split_index(part)
+            let (label, indexes) = split_indexes(part)
                 .ok_or_else(|| format!("試走入力のラベルの添字を読めません {name} ({part})"))?;
             let mut matches = self.0.declarations().filter(|(_, d)| {
                 d.row > 0
@@ -134,9 +138,9 @@ impl InputLabels {
             if operand.is_empty() {
                 external = declaration.external;
             }
-            match (index, declaration.array) {
+            match (&indexes, declaration.array) {
                 (None, false) => {}
-                (Some(index), true) => {
+                (Some(indexes), true) => {
                     // A member array only as the scalar array member of a structure array
                     // element, as in STORE[1].ARR[2].
                     if !operand.is_empty()
@@ -144,8 +148,12 @@ impl InputLabels {
                     {
                         return Err(format!("構造体メンバーの配列は未対応です {name} ({part})"));
                     }
-                    let in_range = matches!(self.0.array_dimensions(key), Some([(first, count)])
-                        if (0..*count).contains(&(i64::from(index) - first)));
+                    let dims = self.0.array_dimensions(key).unwrap_or_default();
+                    if indexes.len() != dims.len() || (dims.len() > 1 && !operand.is_empty()) {
+                        return Err(format!("試走入力のラベルの添字の数が違います {name} ({part})"));
+                    }
+                    let in_range = dims.iter().zip(indexes)
+                        .all(|((first, count), index)| (0..*count).contains(&(i64::from(*index) - first)));
                     if !in_range {
                         return Err(format!("試走入力のラベルの添字が範囲外です {name} ({part})"));
                     }
@@ -168,8 +176,11 @@ impl InputLabels {
                 };
                 format!("I{{b={base}:m=pl{{id={key}}}}}")
             };
-            operand = match index {
-                Some(index) => format!("A{{a={access}:i=[c{{s=K_1:v={index}:t={index}:si=s}}]}}"),
+            operand = match indexes {
+                Some(indexes) => {
+                    let saved = indexes.iter().map(|index| format!("c{{s=K_1:v={index}:t={index}:si=s}}"));
+                    format!("A{{a={access}:i=[{}]}}", saved.collect::<Vec<_>>().join(":"))
+                }
                 None => access
                     .strip_prefix("l{id=")
                     .and_then(|c| c.strip_suffix('}'))
@@ -186,14 +197,15 @@ impl InputLabels {
     }
 }
 
-/// `NAME` or `NAME[index]` with a decimal, possibly negative, index.
-fn split_index(part: &str) -> Option<(&str, Option<i16>)> {
+/// `NAME`, `NAME[index]` or `NAME[index,index]` with decimal, possibly negative, indexes.
+fn split_indexes(part: &str) -> Option<(&str, Option<Vec<i16>>)> {
     let Some(open) = part.find('[') else {
         return (!part.is_empty() && !part.contains(']')).then_some((part, None));
     };
-    let index = part[open + 1..].strip_suffix(']')?;
+    let indexes = part[open + 1..].strip_suffix(']')?;
     (open > 0).then_some(())?;
-    Some((&part[..open], Some(index.trim().parse().ok()?)))
+    let indexes = indexes.split(',').map(|index| index.trim().parse().ok()).collect::<Option<_>>()?;
+    Some((&part[..open], Some(indexes)))
 }
 
 fn scalar_type(name: &str, type_id: Option<i64>) -> Result<&'static str, String> {

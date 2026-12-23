@@ -48,7 +48,45 @@ fn last_index(raw: &str) -> Option<(&str, &str)> {
     Some((&inner[..open], &inner[open + 1..]))
 }
 
-/// Every outermost written index, left to right, with the character offset just after its bracket.
+/// The indexes of one pair of brackets, `Row, Col + 1`, with the character offset of each.
+fn written_indexes(text: &str) -> Vec<(usize, &str)> {
+    let mut found = Vec::new();
+    let (mut depth, mut start) = (0, 0);
+    for (at, ch) in text.char_indices() {
+        match ch {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                found.push((text[..start].chars().count(), &text[start..at]));
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    found.push((text[..start].chars().count(), &text[start..]));
+    found
+}
+
+/// The saved operands of the indexes of one pair of brackets, `l{id=...}:c{...}`.
+fn saved_indexes(saved: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let (mut depth, mut start) = (0, 0);
+    for (at, byte) in saved.bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            b':' if depth == 0 => {
+                found.push(&saved[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    found.push(&saved[start..]);
+    found
+}
+
+/// Every outermost written index, left to right, with the character offset where it starts.
 pub(super) fn indexes(raw: &str) -> Vec<(usize, &str)> {
     if raw.starts_with(['\'', '"']) {
         return Vec::new();
@@ -64,7 +102,9 @@ pub(super) fn indexes(raw: &str) -> Vec<(usize, &str)> {
         } else if ch == ']' {
             depth -= 1;
             if depth == 0 {
-                found.push((raw[..open].chars().count(), &raw[open..at]));
+                let before = raw[..open].chars().count();
+                let indexes = written_indexes(&raw[open..at]).into_iter();
+                found.extend(indexes.map(|(start, text)| (before + start, text)));
             }
         }
     }
@@ -91,7 +131,7 @@ pub(super) fn is_chained(saved: &str) -> bool {
 }
 
 impl Span<'_> {
-    /// The index written after a bracket at `start`, checked against its saved operand.
+    /// The index written after a bracket or a comma at `start`, checked against its saved operand.
     pub(super) fn bind_index(
         start: usize,
         text: &str,
@@ -184,16 +224,17 @@ impl Span<'_> {
             let (value, declared, indexed) = Span::new(self.start, name).walk(base, bindings)?;
             let id = format!("_lid/{}/{}", declared.table, declared.row);
             let dims = symbols.array_dimensions(&id).ok_or("missing ST array bounds")?;
-            let [bounds] = dims else {
-                return Err("unsupported multidimensional ST array".into());
-            };
-            if !declared.array || indexed {
+            let (written, saved) = (written_indexes(text), saved_indexes(index));
+            if !declared.array || indexed || [written.len(), saved.len()] != [dims.len(); 2] {
                 return Err(mismatch());
             }
             let open = self.start + name.chars().count() + 1;
-            let index = Self::bind_index(open, text, index, *bounds, bindings)?;
+            let mut nodes = vec![value];
+            for (((start, text), saved), bounds) in written.into_iter().zip(saved).zip(dims) {
+                nodes.push(Self::bind_index(open + start, text, saved, *bounds, bindings)?);
+            }
             return Ok((
-                node("index", self.start, self.end(), "", vec![value, index]),
+                node("index", self.start, self.end(), "", nodes),
                 declared,
                 true,
             ));
@@ -241,5 +282,26 @@ impl Span<'_> {
             declared,
             false,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{indexes, saved_indexes};
+
+    #[test]
+    fn the_indexes_of_a_multidimensional_array_are_split_at_their_own_commas() {
+        let raw = "GRID[Row, MAX(a, b)].ARR[ORDER[1, 2],3]";
+        let found = indexes(raw);
+        assert_eq!(
+            found.iter().map(|(_, text)| *text).collect::<Vec<_>>(),
+            ["Row", " MAX(a, b)", "ORDER[1, 2]", "3"]
+        );
+        for (start, text) in found {
+            assert!(raw[start..].starts_with(text));
+        }
+        let element = "A{a=l{id=_lid/1/1}:i=[l{id=_lid/1/2}:c{s=K_1:v=2:si=s}]}";
+        let saved = format!("{element}:c{{s=K_1:v=3:t=3:si=s}}");
+        assert_eq!(saved_indexes(&saved), [element, "c{s=K_1:v=3:t=3:si=s}"]);
     }
 }

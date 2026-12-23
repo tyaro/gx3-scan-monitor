@@ -6,6 +6,7 @@
 //                              elements, LZ offsets up to the end of 384K words of ZR, LZ0 and ZR16LZ0 in LD and FBD,
 //                              and AND, OR and XOR with a repeated term or several terms that start with a call
 //   samples/st-nested-index.gx3  elements and members used as indexes (Table[Order[Pos]], also twice and in FB calls)
+//   samples/st-multi-dim.gx3   arrays of two and three dimensions, with calculated indexes, in FB calls and BMOV
 // The expected values were read from the CPU simulator of GX Works3 running these projects.
 // samples/<name>/build.mjs writes the import XML the programs come from.
 // Usage: node tools/check_st_index.mjs <gx3sim>
@@ -21,6 +22,8 @@ const relays = {
   'samples/st-fb-index.gx3': [[500, [3]], [520, [2, 8]], [530, [0, 5]]],
   // M40LZ1 (M45) and M46LZ1 (M51) in FBD.
   'samples/far-index.gx3': [[50, [0, 1]]],
+  // Marks[1, 2] and Marks[1, 3].
+  'samples/st-multi-dim.gx3': [[600, [6, 7]]],
 };
 const samples = {
   'samples/st-fb-index.gx3': [
@@ -59,6 +62,18 @@ const samples = {
     [120, [11, 12, 112, 14, 101, 1]],
     [600, [12, 14, 112, 13, 77]],
   ],
+  'samples/st-multi-dim.gx3': [
+    [120, [23, 12, 21, 99, 6, 123, 6, 1, 34465, 1]],
+    // BMOV from Grid[1, 3] goes on to Grid[2, 0].
+    [130, [13, 20]],
+    // Grid[0..2, 0..3], the last index moving fastest. FMOV filled the last two.
+    [600, [16, 1, 102, 13, 10, 99, 12, 13, 20, 21, 7, 7]],
+    [620, [1, 0, 3, 4, 0, 6]],
+    // Cube[1, 2, 0] and Cube[1, 2, 3], then LongGrid[1, 2], a DINT of 100000.
+    [660, [120]],
+    [663, [123]],
+    [680, [34464, 1]],
+  ],
 };
 
 for (const [sample, words] of Object.entries(samples)) {
@@ -68,6 +83,10 @@ for (const [sample, words] of Object.entries(samples)) {
     for (const [first, values] of words) await checkDevices(read, 'word', 'D', first, values);
     for (const [first, on] of relays[sample] ?? []) {
       await checkDevices(read, 'auto', 'M', first, Array.from({ length: 10 }, (_, i) => on.includes(i)));
+    }
+    if (sample.includes('multi-dim')) {
+      const names = ['Grid[1,3]', 'grid[2, 0]', 'Shifted[2,7]', 'Cube[1,2,3]', 'Marks[1,2]', 'LongGrid[1,2]'];
+      assert.deepEqual(await read(names, 'auto'), [13, 20, 6, 123, true, 100000], names.join(' '));
     }
     if (sample.includes('long')) {
       // The last LZ0 := 40100 (MOVE_LZ) and LZ1 := LZ1 + 2 (LZ_DINT, which D8 shows too).

@@ -344,6 +344,39 @@ fn array_element(raw: &str) -> Option<(&str, i32)> {
     Some((base, constant_array_index(index)?))
 }
 
+/// An element whose indexes are all constants, of an array of any rank.
+fn constant_element(raw: &str) -> Option<(&str, Vec<i32>)> {
+    let (base, indexes) = array_fields(raw)?;
+    let base = base.strip_prefix("l{id=")?.strip_suffix('}')?;
+    Some((base, constant_array_indexes(indexes)?))
+}
+
+/// Whether an array of the operand has several indexes, `i=[c{...}:l{...}]`. Every other colon
+/// after a brace is followed by a field name: `}:m=`, `}:i=`.
+fn has_index_list(raw: &str) -> bool {
+    raw.contains("A{a=")
+        && raw.split("}:").skip(1).any(|next| {
+            next.find('{').is_some_and(|brace| !next[..brace].contains('='))
+        })
+}
+
+fn constant_array_indexes(indexes: &str) -> Option<Vec<i32>> {
+    // A constant has no braces of its own.
+    indexes.split_inclusive('}').map(|index| constant_array_index(index.strip_prefix(':').unwrap_or(index))).collect()
+}
+
+/// How many elements come before this one, the last index moving fastest.
+fn element_offset(dims: &[(i64, i64)], indexes: &[i32]) -> Option<u32> {
+    if dims.is_empty() || dims.len() != indexes.len() {
+        return None;
+    }
+    let offset = dims.iter().zip(indexes).try_fold(0_i64, |offset, ((first, count), index)| {
+        let index = i64::from(*index).checked_sub(*first).filter(|n| (0..*count).contains(n))?;
+        offset.checked_mul(*count)?.checked_add(index)
+    })?;
+    u32::try_from(offset).ok()
+}
+
 fn constant_array_index(index: &str) -> Option<i32> {
     let index = node_fields(index, "c").filter(|index| index.len() == 4)?;
     let value = index.get("v")?.parse::<i32>().ok()?;
@@ -635,7 +668,7 @@ pub(crate) fn structure_member(mut raw: &str) -> Option<&str> {
         }
     }
     // A member of a constant element of a structure array: STORE[1].ID.
-    let id = match array_element(raw) {
+    let id = match constant_element(raw) {
         Some((base, _)) => base,
         None => raw.strip_prefix("l{id=")?.strip_suffix('}')?,
     };
@@ -779,7 +812,7 @@ fn assigned_device<'a>(aliases: &'a BTreeMap<String, Device>, id: &str) -> Optio
 
 /// Bounds and element storage of an array that can be assigned to devices.
 /// Words and bits have no separate storage: the device cell is the element.
-type AliasArray = (WordArray, Option<Code>);
+type AliasArray = (Vec<(i64, i64)>, Option<Code>);
 
 fn alias_array(shape: &gx3sim_ir::LabelShape) -> Option<AliasArray> {
     let storage = match shape.0 {
@@ -790,19 +823,18 @@ fn alias_array(shape: &gx3sim_ir::LabelShape) -> Option<AliasArray> {
         Some(7) => Some(Code::Real64),
         _ => return None,
     };
-    Some((WordArray::from_dimensions(&shape.1)?, storage))
+    let bounded = |(first, count): &(i64, i64)| i32::try_from(*first).is_ok() && u32::try_from(*count).is_ok();
+    (!shape.1.is_empty() && shape.1.iter().all(bounded)).then(|| (shape.1.clone(), storage))
 }
 
 fn assigned_element(
     aliases: &BTreeMap<String, Device>,
     key: &str,
-    shape: impl FnOnce(&str) -> Option<AliasArray>,
+    locate: impl FnOnce(&str, &[i32]) -> Option<(u32, Option<Code>)>,
 ) -> Option<(Device, Option<Code>)> {
-    let (base, index) = array_element(key)?;
+    let (base, indexes) = constant_element(key)?;
     let (area, start) = aliases.get(base)?;
-    let (array, storage) = shape(base)?;
-    let offset = u32::try_from(i32::from(index) - i32::from(array.first)).ok()?;
-    if offset >= array.length { return None; }
+    let (offset, storage) = locate(base, &indexes)?;
     let width = match storage {
         None => 1,
         Some(Code::Real64) => 4,
@@ -810,6 +842,35 @@ fn assigned_element(
     };
     let device = (area.clone(), start.checked_add(offset.checked_mul(width)?)?);
     Some((device, storage))
+}
+
+#[cfg(test)]
+#[test]
+fn an_element_of_a_multidimensional_array_is_its_device_in_st_and_refused_in_ld() {
+    let base = "_lid/10/3";
+    let element = |row: i32, col: i32| {
+        let index = |n: i32| format!("c{{s=K_1:v={n}:t={n}:si=s}}");
+        format!("A{{a=l{{id={base}}}:i=[{}:{}]}}", index(row), index(col))
+    };
+    for (kind, code, stride) in [(4, "A16s", 1), (5, "A32s", 2)] {
+        let shape = (Some(kind), vec![(1, 2), (-1, 3)]);
+        let labels: gx3sim_ir::LabelShapes = serde_json::from_value(serde_json::json!({
+            "declarations": {base: shape}, "member_locations": [], "member_at": [], "fb_tables": []
+        }))
+        .unwrap();
+        let mut memory = Memory::default();
+        memory.label_device_aliases.insert(base.into(), ("D".into(), 1100));
+        memory.alias_arrays.insert(base.into(), alias_array(&shape).unwrap());
+        // [2, 0] comes after the three elements of the first row and [2, -1].
+        memory.write(&Arg::parse(&element(2, 0), code, true).unwrap(), Scalar::Int(-7)).unwrap();
+        let device = Arg::parse(&format!("D{}", 1100 + 4 * stride), code, false).unwrap();
+        assert_eq!(memory.read(&device), Ok(Scalar::Int(-7)));
+        let refused = Arg::for_ld(&element(2, 0), code, false, &labels);
+        assert!(refused.unwrap_err().starts_with("unsupported LD label shape"));
+    }
+    assert!(!has_index_list(
+        "A{a=I{b=A{a=l{id=_lid/1/1}:i=[c{s=K_1:v=1:t=1:si=s}]}:m=pl{id=_lid/2/5}}:i=[d{s=Z:a=1:vt=nn}]}"
+    ));
 }
 
 #[cfg(test)]
@@ -914,8 +975,9 @@ impl Arg {
                     .strip_prefix("l{id=")
                     .and_then(|v| v.strip_suffix('}'))
                     .unwrap_or(key);
-                if let Some((device, storage)) = assigned_element(&doc.label_device_aliases, id, |base| {
-                    alias_array(doc.labels.declarations.get(base)?)
+                if let Some((device, storage)) = assigned_element(&doc.label_device_aliases, id, |base, indexes| {
+                    let (dims, storage) = alias_array(doc.labels.declarations.get(base)?)?;
+                    Some((element_offset(&dims, indexes)?, storage))
                 }) {
                     key.binding = Some(Arc::new(LabelBinding::Alias { device, storage }));
                     return;
@@ -1103,6 +1165,10 @@ impl Arg {
         target: bool,
         labels: &gx3sim_ir::LabelShapes,
     ) -> Result<Self> {
+        // `GRID[1, 2]` of LD and FBD has not been compared with GX Works3.
+        if has_index_list(raw) {
+            return Err(format!("unsupported LD label shape: {raw}"));
+        }
         if raw.starts_with("I{b=A{") {
             if let Some(place) = indexed_member_place(raw, labels) {
                 return Ok(Self {
@@ -1203,7 +1269,7 @@ impl Arg {
             raw.strip_prefix("l{id=_lid/")
                 .and_then(|s| s.strip_suffix('}'))
         });
-        if code == Code::Text && label.is_none() && member_fields(raw).is_none() && array_element(raw).is_none() {
+        if code == Code::Text && label.is_none() && member_fields(raw).is_none() && constant_element(raw).is_none() {
             return Err(invalid());
         }
         let direct_word = || {
@@ -1218,7 +1284,7 @@ impl Arg {
         // STORE[1].ARR[2]: a constant element of an array member is one label cell.
         let constant_member_array = || {
             member_array_fields(raw).is_some_and(|(_, outer, _, inner)| {
-                constant_array_index(outer).is_some() && constant_array_index(inner).is_some()
+                constant_array_indexes(outer).is_some() && constant_array_indexes(inner).is_some()
             })
         };
         if code == Code::Real64
@@ -1236,12 +1302,12 @@ impl Arg {
             structure_member(raw).ok_or_else(invalid)?;
             Place::Label(raw.into())
         } else if member_array_fields(raw).is_some_and(|(_, outer, _, inner)| {
-            constant_array_index(outer).is_some() && constant_array_index(inner).is_some()
+            constant_array_indexes(outer).is_some() && constant_array_indexes(inner).is_some()
         }) {
             // STORE[1].ARR[2]: one label cell, as STORE[1].ID.
             Place::Label(raw.into())
         } else if raw.starts_with("A{") {
-            let (base, _) = array_element(raw).ok_or_else(invalid)?;
+            let (base, _) = constant_element(raw).ok_or_else(invalid)?;
             if !base.starts_with("_lid/") && member_fields(base).is_none() {
                 return Err(invalid());
             }
@@ -2423,9 +2489,13 @@ impl Memory {
             .strip_prefix("l{id=")
             .and_then(|key| key.strip_suffix('}'))
             .unwrap_or(raw);
-        if let Some((device, storage)) = assigned_element(&self.label_device_aliases, key, |base| {
-            let words = self.declared_word_arrays.get(base).map(|array| (*array, None));
-            words.or_else(|| self.alias_arrays.get(base).copied())
+        if let Some((device, storage)) = assigned_element(&self.label_device_aliases, key, |base, indexes| {
+            if let Some(array) = self.declared_word_arrays.get(base) {
+                let dims = [(i64::from(array.first), i64::from(array.length))];
+                return Some((element_offset(&dims, indexes)?, None));
+            }
+            let (dims, storage) = self.alias_arrays.get(base)?;
+            Some((element_offset(dims, indexes)?, *storage))
         }) {
             return Ok(Some(Arg { place: alias_place(key, &device, arg.code, storage)?, code: arg.code }));
         }
