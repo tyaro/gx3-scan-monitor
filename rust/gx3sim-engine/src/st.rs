@@ -8,6 +8,7 @@ mod for_loop;
 pub(crate) mod frame;
 mod native_fb;
 mod project_fb;
+mod timer_coil;
 pub(crate) mod whole;
 use crate::fb::bind_operand;
 use crate::fc_trace;
@@ -59,6 +60,7 @@ enum Statement {
     BitArray(Box<bit_array::Call>),
     BlockTransfer(Box<chained::BlockTransfer>),
     ClockRead(Box<clock::ClockRead>),
+    TimerCoil(Box<timer_coil::TimerCoil>),
     TextMove(Address, Expression, usize),
     Library(Box<native_fb::Call>),
     Exit,
@@ -324,6 +326,10 @@ impl StProgram {
                         Flow::Next
                     }
                     Statement::BlockTransfer(call) => {
+                        call.run(mem)?;
+                        Flow::Next
+                    }
+                    Statement::TimerCoil(call) => {
                         call.run(mem)?;
                         Flow::Next
                     }
@@ -900,6 +906,7 @@ impl<'a> Compiler<'a> {
             "BMOV" | "FMOV" => Ok(Statement::BlockTransfer(Box::new(
                 self.block_transfer(call, binding)?,
             ))),
+            "OUT_T" | "OUT_C" => Ok(Statement::TimerCoil(Box::new(self.timer_coil(call, binding)?))),
             "DATERD" => Ok(Statement::ClockRead(Box::new(self.clock_read(call, binding)?))),
             _ => self.conversion(call, binding),
         }
@@ -1257,7 +1264,12 @@ impl<'a> Compiler<'a> {
             }
         }
         let bound = self.bound_label(raw)?;
-        Ok((Address::Shared(Arg::parse(&bound, code, target)?), "label"))
+        let arg = match Arg::timer_member(&bound, code, self.labels)? {
+            Some(_) if target => return Err(format!("unsupported write to a timer or counter member: {raw}")),
+            Some(arg) => arg,
+            None => Arg::parse(&bound, code, target)?,
+        };
+        Ok((Address::Shared(arg), "label"))
     }
 
     pub(crate) fn address(
@@ -1288,6 +1300,7 @@ impl<'a> Compiler<'a> {
         }
         if let Some(indexes) = chained::index_nodes(node) {
             let raw = self.name_binding(node)?.0;
+            Arg::timer_member(raw, code, self.labels)?;
             if expected.is_some_and(|operand| operand != raw) {
                 return Err("ST call operand differs".into());
             }

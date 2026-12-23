@@ -115,7 +115,7 @@ pub struct TrialIr {
     pub initial_state: Option<InitialState>,
     pub latch_ranges: Option<Vec<LatchRange>>,
     /// Labels that keep their values over a CPU restart (VAR_GLOBAL_RETAIN, VAR_RETAIN,
-    /// VAR_OUTPUT_RETAIN). A label of a function block is kept in every instance.
+    /// VAR_OUTPUT_RETAIN, VAR_PUBLIC_RETAIN). A label of a function block is kept in every instance.
     #[serde(default)]
     pub retained_labels: Vec<LabelKey>,
     // Mixed-language MIL and syntax are retained for versioned consumers.

@@ -716,6 +716,57 @@ mod first_scan_tests {
             assert_eq!(values, kept.clone().map(Ok));
         }
     }
+
+    /// The sample (samples/retain-timer/build.mjs) runs a retained and a plain label of each timer
+    /// and counter type to its setting, and others only part of the way. The values after the
+    /// restart are those of the CPU simulator of GX Works3 after STOP and RESET.
+    #[test]
+    fn retained_timers_counters_and_public_variables_survive_a_restart() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/retain-timer.gx3");
+        let options = crate::Options { initial: "latch".into(), scan_ms: 10.0, ..Default::default() };
+        let (decoded, _) = crate::convert(&path, &options).unwrap();
+        let doc = crate::decode(&decoded).unwrap();
+        let word = |start, points| DeviceRange { area: "D".into(), start, points, unit: AccessUnit::Word };
+        let ranges = [
+            word(150, 9),
+            // The current value and the contact of each label before it runs in the first scan.
+            word(200, 24),
+            DeviceRange { area: "M".into(), start: 200, points: 12, unit: AccessUnit::Bit },
+            // TIMER, RETENTIVETIMER and COUNTER with a far setting: before and after they run in
+            // the first scan, and in every scan.
+            word(240, 3),
+            word(250, 3),
+            word(260, 3),
+        ];
+        let mut runner = ScanRunner::new(Engine::new(&doc).unwrap());
+        let mut values = Vec::new();
+        // The counters count the 1 s clock up to 5.
+        for _ in 0..600 {
+            values = runner.scan_observed(&ranges).unwrap().1;
+        }
+        let part = values[5].clone().unwrap();
+        assert_eq!(values[0], Ok(vec![701, 703, 704, 703, 0, 801, 803, 804, 803]));
+        assert_eq!(values[1..5], [Ok(vec![0; 24]), Ok(vec![0; 12]), Ok(vec![0; 3]), Ok(vec![0, 0, 1])]);
+        assert!(part[0] > 50 && part[0] == part[1] && part[2] == 1, "{part:?}");
+
+        let mut runner = runner.restart(&doc).unwrap();
+        let (_, values) = runner.scan_observed(&ranges).unwrap();
+        // The order is a retained and a plain label of each type.
+        let currents: Vec<_> = (0..24).map(|at| if at % 4 == 0 { 5 } else { 0 }).collect();
+        let contacts: Vec<_> = (0..12).map(|at| (at + 1) % 2).collect();
+        assert_eq!(values[0], Ok(vec![0, 703, 0, 703, 0, 0, 803, 0, 803]));
+        assert_eq!(values[1], Ok(currents));
+        assert_eq!(values[2], Ok(contacts));
+        // The input of the counter is still ON, so it does not count again.
+        assert_eq!(values[3..], [Ok(part.clone()), Ok(part.clone()), Ok(part.clone())]);
+        for _ in 0..100 {
+            runner.scan_observed(&ranges).unwrap();
+        }
+        // The timers go on from the kept value, 1 s later.
+        let (_, values) = runner.scan_observed(&ranges).unwrap();
+        assert_eq!(values[5], Ok(vec![part[0] + 10, part[1] + 10, 1]));
+    }
 }
 
 
