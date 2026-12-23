@@ -369,3 +369,5 @@ samples/far-index.gx3
 samples/far-index/build.mjs
 samples/st-nested-index.gx3
 samples/st-nested-index/build.mjs
+samples/st-multi-dim.gx3
+samples/st-multi-dim/build.mjs

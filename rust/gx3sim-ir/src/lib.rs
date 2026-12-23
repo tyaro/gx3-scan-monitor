@@ -25,6 +25,21 @@ pub fn valid_array_device_alias(area: &str, kind: Option<i64>, (first, count): (
             .is_some_and(|last| valid_scalar_device_alias(area, kind, last))
 }
 
+/// An array of any rank takes its elements in order, the last index moving fastest.
+pub fn valid_dimensions_device_alias(area: &str, kind: Option<i64>, dims: &[(i64, i64)], address: u32) -> bool {
+    match dims {
+        [] => valid_scalar_device_alias(area, kind, address),
+        [bounds] => valid_array_device_alias(area, kind, *bounds, address),
+        _ => {
+            dims.iter().all(|bounds| valid_word_array_device_alias(*bounds, 0))
+                && dims
+                    .iter()
+                    .try_fold(1_i64, |total, (_, count)| total.checked_mul(*count))
+                    .is_some_and(|total| valid_array_device_alias(area, kind, (0, total), address))
+        }
+    }
+}
+
 /// Devices one element of an assigned label takes, by declared kind.
 pub fn alias_stride(kind: Option<i64>) -> u32 {
     match kind {
@@ -57,6 +72,9 @@ fn array_assignments_must_fit_the_device_area() {
     assert!(valid_array_device_alias("ZR", Some(4), (0, 8), 40));
     assert!(valid_array_device_alias("M", Some(1), (0, 8), 100));
     assert!(!valid_array_device_alias("M", Some(4), (0, 8), 100));
+    assert!(valid_dimensions_device_alias("D", Some(5), &[(0, 2), (-1, 3)], u32::MAX - 11));
+    assert!(!valid_dimensions_device_alias("D", Some(5), &[(0, 2), (-1, 3)], u32::MAX - 10));
+    assert!(!valid_dimensions_device_alias("D", Some(4), &[(0, 2), (0, 0)], 0));
     assert!(!valid_array_device_alias("D", Some(1), (0, 8), 100));
     assert!(!valid_array_device_alias("D", Some(6), (1, 2), u32::MAX - 2));
 }

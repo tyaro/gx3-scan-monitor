@@ -78,7 +78,7 @@ impl St<'_, '_> {
         let children = node.children.as_slice();
         if let Some(operand) = self.bound.get(&place(node)).copied() {
             // Only an index inside the name is a value of its own.
-            children.iter().for_each(|child| self.indexes(child, used));
+            self.indexes(node, used);
             let code = self.types.get(&place(node)).cloned();
             return self.touch(operand, code.as_deref(), None, access, used);
         }
@@ -145,9 +145,11 @@ impl St<'_, '_> {
     }
 
     fn indexes(&mut self, node: &StNode, used: &mut Used) {
-        if let ("index", [base, index]) = (node.kind.as_str(), node.children.as_slice()) {
+        if let ("index", [base, indexes @ ..]) = (node.kind.as_str(), node.children.as_slice()) {
             self.indexes(base, used);
-            self.text(index, Access::Read, used);
+            for index in indexes {
+                self.text(index, Access::Read, used);
+            }
         } else {
             node.children
                 .iter()
@@ -606,6 +608,20 @@ mod tests {
         );
         // Without the size nothing says that the index is inside.
         assert_eq!(found(json!({}))[0], line("b[4] := a", "a", "b?"));
+    }
+
+    /// `b[a, D30]` is saved as one operand, whose indexes are read all the same.
+    #[test]
+    fn sheets_inline_st_multidimensional_array() {
+        let element = node("index", 40, "", &[name(2), name(1), name(12)]);
+        let found = lines(json!([assign(60, element, name(11))]), |body| {
+            body["members"] = json!([[40, 41,
+                "A{a=l{id=_lid/1/2}:i=[l{id=_lid/1/1}:d{s=D:a=30:vt=nn}]}"]]);
+        });
+        let [(_, reads, writes)] = found.as_slice() else {
+            panic!("{found:?}");
+        };
+        assert_eq!((reads.as_str(), writes.as_str()), ("D20〜D21 a D30", "b[a,D30]"));
     }
 
     #[test]

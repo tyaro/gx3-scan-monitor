@@ -196,11 +196,7 @@ impl TrialIr {
                 .declarations
                 .get(key)
                 .is_some_and(|(kind, dims)| {
-                    match dims.as_slice() {
-                        [] => crate::valid_scalar_device_alias(area, *kind, *address),
-                        [bounds] => crate::valid_array_device_alias(area, *kind, *bounds, *address),
-                        _ => false,
-                    }
+                    crate::valid_dimensions_device_alias(area, *kind, dims, *address)
                 });
             let valid_member = area == "D"
                 && *address < u32::MAX
