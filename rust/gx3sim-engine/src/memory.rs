@@ -1206,10 +1206,12 @@ impl Arg {
 
     /// `Label.S` (contact) and `Label.N` (current value) of a timer or counter label. GX Works3
     /// saves them as members of a structure, whose rows are S, C and N. Other paths through such
-    /// a label have no cell here, so they are refused instead of being read as 0.
+    /// a label have no cell here, so they are refused instead of being read as 0. A write is refused
+    /// too: it has not been compared with GX Works3, and it is not the reset of the timer itself.
     pub(crate) fn timer_member(
         raw: &str,
         code: &str,
+        target: bool,
         labels: &gx3sim_ir::LabelShapes,
     ) -> Result<Option<Self>> {
         if !raw.contains(":m=pl{") {
@@ -1226,6 +1228,9 @@ impl Arg {
         };
         if !label_ids(raw).any(|(table, row)| kind(&format!("_lid/{table}/{row}")).is_some()) {
             return Ok(None);
+        }
+        if target {
+            return Err(format!("unsupported write to a timer or counter member: {raw}"));
         }
         let unsupported = || format!("unsupported timer or counter member: {raw}");
         let (owner, member) = raw
@@ -1253,7 +1258,7 @@ impl Arg {
         target: bool,
         labels: &gx3sim_ir::LabelShapes,
     ) -> Result<Self> {
-        if let Some(member) = Self::timer_member(raw, code, labels)? {
+        if let Some(member) = Self::timer_member(raw, code, target, labels)? {
             return Ok(member);
         }
         // `GRID[1, 2]` of LD and FBD has not been compared with GX Works3.
@@ -5214,6 +5219,10 @@ mod tests {
         assert_eq!(read(&member(timer, 3), "A16"), Scalar::Int(7));
         assert_eq!(read(&member(timer, 1), "Abl"), Scalar::Bool(true));
         assert_eq!(read(&member("l{id=_lid/1/2}", 3), "A32"), Scalar::Int(70000));
+        // A write to a member, while the label itself still takes OUT and RST.
+        assert!(Arg::for_ld(&member(timer, 1), "Abl", true, &labels).is_err());
+        assert!(Arg::for_ld(&member(timer, 3), "A16", true, &labels).is_err());
+        assert!(Arg::for_ld("_lid/1/1", "Abl", true, &labels).unwrap().timer().is_some());
         // The coil, a width that differs, and an element of an array of timers.
         assert!(parse(&member(timer, 2), "Abl").is_err());
         assert!(parse(&member(timer, 3), "A32").is_err());

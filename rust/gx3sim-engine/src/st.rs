@@ -1264,8 +1264,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let bound = self.bound_label(raw)?;
-        let arg = match Arg::timer_member(&bound, code, self.labels)? {
-            Some(_) if target => return Err(format!("unsupported write to a timer or counter member: {raw}")),
+        let arg = match Arg::timer_member(&bound, code, target, self.labels)? {
             Some(arg) => arg,
             None => Arg::parse(&bound, code, target)?,
         };
@@ -1300,7 +1299,7 @@ impl<'a> Compiler<'a> {
         }
         if let Some(indexes) = chained::index_nodes(node) {
             let raw = self.name_binding(node)?.0;
-            Arg::timer_member(raw, code, self.labels)?;
+            Arg::timer_member(raw, code, target, self.labels)?;
             if expected.is_some_and(|operand| operand != raw) {
                 return Err("ST call operand differs".into());
             }
