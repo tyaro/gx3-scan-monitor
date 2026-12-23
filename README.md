@@ -26,8 +26,10 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 - 定数のグローバルラベル（どの初期化方式でも、宣言した値で始まります）
 - W・ZR・D・R・M などに割り付けた配列ラベル（多次元は最後の添字が先に進む順で並びます。デバイスと同じ値を共有します）
 - `ITEMS[i].ID`・`ITEMS[i].SLOT[j]`・`ITEMS[i].ID.3` の読み書き（添字は定数・ラベル・計算式）
-- WORD（符号なし）の四則・`MOD`・比較、WORD 同士の `AND`・`OR`・`XOR`・`NOT`、配列の要素のビット（`Arr[2].0`）
+- WORD と DWORD（符号なし）の四則・`MOD`・比較・`AND`・`OR`・`XOR`・`NOT`、配列の要素のビット（`Arr[2].0`）
 - `BMOV`・`FMOV`（デバイスと配列の要素）
+
+[`samples/st-dword.gx3`](samples/st-dword.gx3)（同じく R08EN）は、DWORD の演算の見本です。ラベル・配列の要素・構造体のメンバー・`DWORD#16#…` の定数・`D156:UD` の演算と比較を、桁あふれと 0 を下回る引き算、型変換の結果を使う式、FB の入力に書いた式も含めて、[`tools/check_st_dword.mjs`](tools/check_st_dword.mjs) で GX Works3 の CPU シミュレータの値と比べています。
 
 [`samples/st-operation-order.gx3`](samples/st-operation-order.gx3)（同じく R08EN）は、書いた順と違う順に変換される条件式の見本です。`NOT b AND 配列[i] <> 0` や `a < b OR (a = b AND c < d)`、`AND`・`OR`・`XOR` で 3 つ以上つないだ式（GX Works3 が、かっこをまたいで組み直します）のほか、比較と四則の中の `WORD_TO_INT`・`INT_TO_WORD` を、[`tools/check_st_operation_order.mjs`](tools/check_st_operation_order.mjs) で同じように確かめています。
 
@@ -41,7 +43,7 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 
 CPU再起動では、ラッチ範囲のデバイスと、停電保持のグローバルラベル（`VAR_GLOBAL_RETAIN`。構造体・配列を含む）の値が残ります。GX Works3 の CPU シミュレータで STOP → RESET した後の値に合わせています。ラッチ範囲を設定していない（既定のままの）GX3 では使えません。ローカルラベル・FB の中の保持（`VAR_RETAIN`）と、ラベルのタイマ・カウンタの現在値は引き継ぎません。
 
-DWORD（符号なし 32 ビット）の演算、配列の定数ラベル、ファンクションの中の構造体配列の参照、文字列の入出力引数（`VAR_IN_OUT`）には未対応です。これらを使う回路は、ブロックか FB の名前・行・理由を出して止まります。
+配列の定数ラベル、ファンクションの中の構造体配列の参照、文字列の入出力引数（`VAR_IN_OUT`）には未対応です。これらを使う回路は、ブロックか FB の名前・行・理由を出して止まります。
 
 ![単局試走の初期画面。GX3と試走条件を入力でき、設備シミュレーション欄は折りたたまれている](docs/images/windows-open-gx3.jpg)
 

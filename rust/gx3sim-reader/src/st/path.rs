@@ -10,7 +10,7 @@ pub(super) fn value_matches(kind: i64, code: &str) -> bool {
         (1, "Abl")
             | (2, "A16" | "A16u")
             | (4, "A16" | "A16s")
-            | (3, "A32")
+            | (3, "A32" | "A32u")
             | (5, "A32" | "A32s")
             | (6, "Ar32")
             | (7, "Ar64")

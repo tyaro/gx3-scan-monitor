@@ -33,6 +33,7 @@ fn array_element_code(declaration: Option<i64>, code: &str) -> Option<&'static s
         (Some(2 | 4), "A16") => Some("A16"),
         (Some(2), "A16u") => Some("A16u"),
         (Some(3), "A32") => Some("A32"),
+        (Some(3), "A32u") => Some("A32u"),
         (Some(7), "Ar64") => Some("Ar64"),
         (Some(4), "A16s") => Some("A16s"),
         (Some(5), "A32s") => Some("A32s"),
@@ -1262,7 +1263,7 @@ impl<'a> Compiler<'a> {
                     | ("E", "Ar32")
                     | ("D", "A32" | "A32s")
                     | ("U", "A16")
-                    | ("UD", "A32")
+                    | ("UD", "A32" | "A32u")
             ) || name.kind != "name"
                 || self.name_binding(node)? != self.name_binding(name)?
                 || self.name_binding(node)?.1 != "device"

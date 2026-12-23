@@ -200,7 +200,7 @@ pub(super) fn bind(
                 let same_type = &result.code == code
                     || matches!(
                         (result.code.as_str(), code.as_str()),
-                        ("A16s" | "A16u", "A16") | ("A32s", "A32")
+                        ("A16s" | "A16u", "A16") | ("A32s" | "A32u", "A32")
                     );
                 if inout || !same_type || &result.operand != actual {
                     return Err("ST FB input expression differs from its saved MOV".into());

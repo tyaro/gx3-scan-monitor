@@ -106,7 +106,9 @@ pub(crate) enum BinaryOp {
     Or,
     Xor,
     IntGreaterEqual,
-    Unsigned(UnsignedWord),
+    /// WORD operands, and DWORD ones.
+    UnsignedWord(Unsigned),
+    UnsignedDouble(Unsigned),
     And,
     BoolEqual,
     TextEqual,
@@ -121,7 +123,7 @@ pub(crate) enum TimeArithmetic {
     Divide,
 }
 
-pub(crate) enum UnsignedWord {
+pub(crate) enum Unsigned {
     Add,
     Subtract,
     Multiply,
@@ -155,21 +157,37 @@ pub(crate) enum Shift {
     RotateLeft,
 }
 
+impl Unsigned {
+    /// The low bits are right for narrower operands too, once the result is cut to their width.
+    fn evaluate(&self, a: u32, b: u32) -> Result<u32> {
+        Ok(match self {
+            Self::Add => a.wrapping_add(b),
+            Self::Subtract => a.wrapping_sub(b),
+            Self::Multiply => a.wrapping_mul(b),
+            Self::Divide => a.checked_div(b).ok_or("division_by_zero: StDivOp")?,
+            Self::Remainder => a.checked_rem(b).ok_or("division_by_zero: StModOp")?,
+            Self::And => a & b,
+            Self::Or => a | b,
+            Self::Xor => a ^ b,
+        })
+    }
+}
+
 impl BinaryOp {
     fn bound(binding: &StOperatorBinding) -> Result<Self> {
         if let [left, right, out] = binding.operand_types.as_slice() {
             if left == right {
                 let operation = match (binding.result.as_str(), binding.operation.as_str()) {
                     ("condition", "GT")
-                        if matches!(left.as_str(), "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") =>
+                        if matches!(left.as_str(), "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s" | "A32u") =>
                     {
                         "StGtOp"
                     }
-                    ("condition", "LE") if matches!(left.as_str(), "Ar32" | "A16s" | "A16u" | "A32s") => "StLeOp",
-                    ("condition", "LT") if matches!(left.as_str(), "Ar32" | "A16s" | "A16u" | "A32s") => "StLtOp",
-                    ("condition", "GE") if matches!(left.as_str(), "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s") => "StGeOp",
-                    ("condition", "EQ") if matches!(left.as_str(), "Ar32" | "A16s" | "A16u" | "A32s") => "StEqOp",
-                    ("condition", "NE") if matches!(left.as_str(), "Ar32" | "A16s" | "A16u" | "A32s") => "StNeOp",
+                    ("condition", "LE") if matches!(left.as_str(), "Ar32" | "A16s" | "A16u" | "A32s" | "A32u") => "StLeOp",
+                    ("condition", "LT") if matches!(left.as_str(), "Ar32" | "A16s" | "A16u" | "A32s" | "A32u") => "StLtOp",
+                    ("condition", "GE") if matches!(left.as_str(), "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s" | "A32u") => "StGeOp",
+                    ("condition", "EQ") if matches!(left.as_str(), "Ar32" | "A16s" | "A16u" | "A32s" | "A32u") => "StEqOp",
+                    ("condition", "NE") if matches!(left.as_str(), "Ar32" | "A16s" | "A16u" | "A32s" | "A32u") => "StNeOp",
                     ("condition", "AND_CONTACTS") if left == "Abl" => "BitAndOp",
                     ("condition", "OR_CONTACTS") if left == "Abl" => "BitOrOp",
                     (_, operation) => operation,
@@ -210,20 +228,28 @@ impl BinaryOp {
                     ("A16s", "A16s", "*", "StMulOp") => return Ok(Self::IntMultiply),
                     ("A16s", "A16s", "/", "StDivOp") => return Ok(Self::IntDivide),
                     ("A16s", "A16s", "MOD", "StModOp") => return Ok(Self::IntRemainder),
-                    ("A16u", "A16u", "+", "StAddOp") => return Ok(Self::Unsigned(UnsignedWord::Add)),
-                    ("A16u", "A16u", "-", "StSubOp") => return Ok(Self::Unsigned(UnsignedWord::Subtract)),
-                    ("A16u", "A16u", "*", "StMulOp") => return Ok(Self::Unsigned(UnsignedWord::Multiply)),
-                    ("A16u", "A16u", "/", "StDivOp") => return Ok(Self::Unsigned(UnsignedWord::Divide)),
-                    ("A16u", "A16u", "MOD", "StModOp") => return Ok(Self::Unsigned(UnsignedWord::Remainder)),
-                    ("A16u", "A16u", "AND" | "&", "BitAndOp") => return Ok(Self::Unsigned(UnsignedWord::And)),
-                    ("A16u", "A16u", "OR", "BitOrOp") => return Ok(Self::Unsigned(UnsignedWord::Or)),
-                    ("A16u", "A16u", "XOR", "BitXorOp") => return Ok(Self::Unsigned(UnsignedWord::Xor)),
-                    ("A16s" | "A16u" | "A32s", "Abl", ">", "StGtOp") => return Ok(Self::IntGreater),
-                    ("A16s" | "A16u" | "A32s", "Abl", "<", "StLtOp") => return Ok(Self::IntLess),
-                    ("A16s" | "A16u" | "A32s", "Abl", "<=", "StLeOp") => return Ok(Self::IntLessEqual),
-                    ("A16s" | "A16u" | "A32s", "Abl", "<>", "StNeOp") => return Ok(Self::IntNotEqual),
-                    ("A16s" | "A16u" | "A32s", "Abl", "=", "StEqOp") => return Ok(Self::IntEqual),
-                    ("A16s" | "A16u" | "A32s", "Abl", ">=", "StGeOp") => return Ok(Self::IntGreaterEqual),
+                    ("A16u", "A16u", "+", "StAddOp") => return Ok(Self::UnsignedWord(Unsigned::Add)),
+                    ("A16u", "A16u", "-", "StSubOp") => return Ok(Self::UnsignedWord(Unsigned::Subtract)),
+                    ("A16u", "A16u", "*", "StMulOp") => return Ok(Self::UnsignedWord(Unsigned::Multiply)),
+                    ("A16u", "A16u", "/", "StDivOp") => return Ok(Self::UnsignedWord(Unsigned::Divide)),
+                    ("A16u", "A16u", "MOD", "StModOp") => return Ok(Self::UnsignedWord(Unsigned::Remainder)),
+                    ("A16u", "A16u", "AND" | "&", "BitAndOp") => return Ok(Self::UnsignedWord(Unsigned::And)),
+                    ("A16u", "A16u", "OR", "BitOrOp") => return Ok(Self::UnsignedWord(Unsigned::Or)),
+                    ("A16u", "A16u", "XOR", "BitXorOp") => return Ok(Self::UnsignedWord(Unsigned::Xor)),
+                    ("A32u", "A32u", "+", "StAddOp") => return Ok(Self::UnsignedDouble(Unsigned::Add)),
+                    ("A32u", "A32u", "-", "StSubOp") => return Ok(Self::UnsignedDouble(Unsigned::Subtract)),
+                    ("A32u", "A32u", "*", "StMulOp") => return Ok(Self::UnsignedDouble(Unsigned::Multiply)),
+                    ("A32u", "A32u", "/", "StDivOp") => return Ok(Self::UnsignedDouble(Unsigned::Divide)),
+                    ("A32u", "A32u", "MOD", "StModOp") => return Ok(Self::UnsignedDouble(Unsigned::Remainder)),
+                    ("A32u", "A32u", "AND" | "&", "BitAndOp") => return Ok(Self::UnsignedDouble(Unsigned::And)),
+                    ("A32u", "A32u", "OR", "BitOrOp") => return Ok(Self::UnsignedDouble(Unsigned::Or)),
+                    ("A32u", "A32u", "XOR", "BitXorOp") => return Ok(Self::UnsignedDouble(Unsigned::Xor)),
+                    ("A16s" | "A16u" | "A32s" | "A32u", "Abl", ">", "StGtOp") => return Ok(Self::IntGreater),
+                    ("A16s" | "A16u" | "A32s" | "A32u", "Abl", "<", "StLtOp") => return Ok(Self::IntLess),
+                    ("A16s" | "A16u" | "A32s" | "A32u", "Abl", "<=", "StLeOp") => return Ok(Self::IntLessEqual),
+                    ("A16s" | "A16u" | "A32s" | "A32u", "Abl", "<>", "StNeOp") => return Ok(Self::IntNotEqual),
+                    ("A16s" | "A16u" | "A32s" | "A32u", "Abl", "=", "StEqOp") => return Ok(Self::IntEqual),
+                    ("A16s" | "A16u" | "A32s" | "A32u", "Abl", ">=", "StGeOp") => return Ok(Self::IntGreaterEqual),
                     ("Abl", "Abl", "OR", "BitOrOp") => return Ok(Self::Or),
                     ("Abl", "Abl", "XOR", "BitXorOp") => return Ok(Self::Xor),
                     ("Abl", "Abl", "<>", "StNeOp") => return Ok(Self::Xor),
@@ -334,22 +360,12 @@ impl BinaryOp {
                     },
                 )?)
             }
-            Self::Unsigned(op) => {
+            Self::UnsignedWord(op) => {
                 let (a, b) = (left.integer()? as u16, right.integer()? as u16);
-                Scalar::Int(i64::from(match op {
-                    UnsignedWord::Add => a.wrapping_add(b),
-                    UnsignedWord::Subtract => a.wrapping_sub(b),
-                    UnsignedWord::Multiply => a.wrapping_mul(b),
-                    UnsignedWord::Divide => {
-                        a.checked_div(b).ok_or("division_by_zero: StDivOp")?
-                    }
-                    UnsignedWord::Remainder => {
-                        a.checked_rem(b).ok_or("division_by_zero: StModOp")?
-                    }
-                    UnsignedWord::And => a & b,
-                    UnsignedWord::Or => a | b,
-                    UnsignedWord::Xor => a ^ b,
-                }))
+                Scalar::Int(i64::from(op.evaluate(a.into(), b.into())? as u16))
+            }
+            Self::UnsignedDouble(op) => {
+                Scalar::Int(i64::from(op.evaluate(left.integer()? as u32, right.integer()? as u32)?))
             }
             Self::IntGreaterEqual => Scalar::Bool(left.integer()? >= right.integer()?),
             Self::Or => Scalar::Bool(left.bit()? | right.bit()?),
@@ -465,6 +481,9 @@ pub(crate) enum UnaryCall {
     DintToInt(bool),
     Identity,
     NotWord,
+    NotDouble,
+    /// A 32-bit result of a call, as an operand of a signed or an unsigned operation.
+    AsDouble(Code),
     AbsWord,
     AbsLongReal,
     SignedToLreal(Code),
@@ -621,6 +640,8 @@ impl UnaryCall {
             }
             Self::Identity => source,
             Self::NotWord => Scalar::Int(i64::from(!(source.integer()? as u16))),
+            Self::AsDouble(code) => code.normalize(source)?,
+            Self::NotDouble => Scalar::Int(i64::from(!(source.integer()? as u32))),
             Self::AbsWord => Scalar::Int(i64::from((source.integer()? as i16).unsigned_abs())),
             Self::AbsLongReal => Scalar::LongReal(source.long_real()?.abs()),
             Self::DintToInt(signed_result) => {
@@ -751,6 +772,17 @@ impl Expression {
                 _ => Err("invalid folded ST literal type".into()),
             };
         }
+        // A MOV to an FB input or a function argument does not tell that the value is unsigned.
+        let code = match bindings.get(&(node.start, node.end)).and_then(|b| b.operand_types.last()) {
+            Some(ty) if node.kind == "unary" && node.value.eq_ignore_ascii_case("NOT") => {
+                match (code, ty.as_str()) {
+                    ("A16", "A16u") => "A16u",
+                    ("A32", "A32u") => "A32u",
+                    _ => code,
+                }
+            }
+            _ => code,
+        };
         let unary = match (node.kind.as_str(), node.value.as_str(), code, source_kind) {
             ("unary", "-", "Ar32", "temporary") => Some(UnaryCall::NegateReal),
             ("unary", "NOT", "Abl", "temporary" | "assignment_target" | "condition") => {
@@ -758,6 +790,9 @@ impl Expression {
             }
             ("unary", "NOT", "A16u", "temporary" | "assignment_target") => {
                 Some(UnaryCall::NotWord)
+            }
+            ("unary", "NOT", "A32u", "temporary" | "assignment_target") => {
+                Some(UnaryCall::NotDouble)
             }
             _ => None,
         };
@@ -791,7 +826,7 @@ impl Expression {
                 return Err("invalid ST negation operand".into());
             };
             if operand_kind != "label"
-                && !(matches!(unary, UnaryCall::NotBool | UnaryCall::NotWord)
+                && !(matches!(unary, UnaryCall::NotBool | UnaryCall::NotWord | UnaryCall::NotDouble)
                     && (matches!(operand_kind.as_str(), "device" | "temporary")
                         || source_kind == "condition"))
             {
@@ -818,7 +853,7 @@ impl Expression {
                 || !matches!(source_kind, "temporary" | "assignment_target" | "condition")
                 || binding.result != source_kind
                 || !binding.operand_types.last().is_some_and(|actual| actual == code
-                    || source_kind == "temporary" && matches!((actual.as_str(), code), ("A16s" | "A16u", "A16") | ("A32s", "A32")))
+                    || source_kind == "temporary" && matches!((actual.as_str(), code), ("A16s" | "A16u", "A16") | ("A32s" | "A32u", "A32")))
             {
                 return Err(format!(
                     "invalid ST operator binding at {}..{}",
@@ -886,7 +921,7 @@ impl Expression {
             ("number", "Abl", "bool_device") if matches!(node.value.as_str(), "0" | "1") => {
                 Ok(Self::Literal(Scalar::Bool(node.value == "1")))
             }
-            ("number" | "melsec_constant", "A16" | "A16s" | "A16u" | "A32s", "constant") => {
+            ("number" | "melsec_constant", "A16" | "A16s" | "A16u" | "A32s" | "A32u", "constant") => {
                 let raw = if node.kind == "melsec_constant" {
                     node.value
                         .strip_prefix(['K', 'k'])
@@ -902,6 +937,7 @@ impl Expression {
                     "A16" => -32768..=65535,
                     "A16s" => -32768..=32767,
                     "A16u" => 0..=65535,
+                    "A32u" => 0..=i64::from(u32::MAX),
                     _ => i64::from(i32::MIN)..=i64::from(i32::MAX),
                 };
                 if !limits.contains(&value) {
@@ -945,7 +981,7 @@ impl Expression {
             ("name", _, "label" | "device")
             | ("device_type", _, "device")
             | ("member", _, "label")
-            | ("index", "Abl" | "Ar32" | "Ar64" | "A32" | "A32s" | "A16" | "A16s" | "A16u" | "Ass", "label") => {
+            | ("index", "Abl" | "Ar32" | "Ar64" | "A32" | "A32s" | "A32u" | "A16" | "A16s" | "A16u" | "Ass", "label") => {
                 let (arg, kind) = scope.address(node, code, false, None)?;
                 if kind != source_kind {
                     return Err(format!(
@@ -971,6 +1007,10 @@ impl Expression {
         calls: &mut Calls<'_>,
         scope: &Compiler<'_>,
     ) -> Result<Self> {
+        if code == "A32u" {
+            let value = Self::call(node, "A32", source_kind, writer, bindings, calls, scope)?;
+            return Ok(Self::Unary(UnaryCall::AsDouble(Code::Unsigned32), Box::new(value)));
+        }
         let call = calls
             .remove(&(node.start, node.end))
             .ok_or("ST call_unbound")?;
@@ -1362,6 +1402,9 @@ impl Expression {
                 binary = Some(BinaryOp::Exponent);
                 (None, "Ar32", "Ar32", &["IN1", "IN2"])
             }
+            // The bits stay; an operation of DINT reads them signed.
+            "DWORD_TO_DINT" if code == "A32s" => (Some(UnaryCall::AsDouble(Code::Signed32)), "A32", "A32", &["IN"]),
+            "DWORD_TO_DINT" => (Some(UnaryCall::Identity), "A32", "A32", &["IN"]),
             "DINT_TO_INT" => (Some(UnaryCall::DintToInt(code == "A16s")), "A32", "A16", &["IN"]),
             "SQRT" => (Some(UnaryCall::SquareRoot), "Ar32", "Ar32", &["IN"]),
             "LIMIT" if code == "A16" => (None, "A16", "A16", &["MN", "IN", "MX"]),
@@ -1901,6 +1944,11 @@ impl Expression {
                         binding.operand_types.last().is_some_and(|ty| ty == "A16u")
                     }) {
                     "A16u"
+                } else if src == "A32"
+                    && bindings.get(&span).is_some_and(|binding| {
+                        binding.operand_types.last().is_some_and(|ty| ty == "A32u")
+                    }) {
+                    "A32u"
                 } else {
                     src
                 };
@@ -2206,6 +2254,21 @@ pub(crate) fn word_limit(low: u16, value: u16, high: u16) -> Result<Scalar> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsigned_operations_wrap_at_the_width_of_their_operands() {
+        let word = |op, a, b| BinaryOp::UnsignedWord(op).evaluate(Scalar::Int(a), Scalar::Int(b));
+        let double = |op, a, b| BinaryOp::UnsignedDouble(op).evaluate(Scalar::Int(a), Scalar::Int(b));
+        assert_eq!(word(Unsigned::Add, 0xFFFF, 2), Ok(Scalar::Int(1)));
+        assert_eq!(word(Unsigned::Subtract, 1, 2), Ok(Scalar::Int(0xFFFF)));
+        assert_eq!(word(Unsigned::Multiply, 0xFFFF, 0xFFFF), Ok(Scalar::Int(1)));
+        assert_eq!(double(Unsigned::Add, 0xFFFF, 2), Ok(Scalar::Int(0x1_0001)));
+        assert_eq!(double(Unsigned::Subtract, 1, 2), Ok(Scalar::Int(0xFFFF_FFFF)));
+        assert_eq!(double(Unsigned::Multiply, 0xFFFF_FFFF, 0xFFFF_FFFF), Ok(Scalar::Int(1)));
+        assert_eq!(double(Unsigned::Divide, 0xF000_0005, 3), Ok(Scalar::Int(0x5000_0001)));
+        assert_eq!(double(Unsigned::Divide, 1, 0), Err("division_by_zero: StDivOp".into()));
+        assert_eq!(double(Unsigned::Remainder, 1, 0), Err("division_by_zero: StModOp".into()));
+    }
 
     #[test]
     fn real_function_domain_and_underflow_match_the_captured_model() {
