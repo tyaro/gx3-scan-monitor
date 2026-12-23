@@ -667,6 +667,55 @@ mod first_scan_tests {
         assert_eq!(end.scan, 0);
         assert_eq!(values, [kept, cleared].concat());
     }
+
+    /// The sample (samples/retain-local/build.mjs) writes its values in the first scan only and
+    /// copies them out in every scan. Its latch ranges are the defaults of GX Works3: none.
+    /// The values after the restart are those of the CPU simulator of GX Works3 after STOP and RESET.
+    #[test]
+    fn retained_labels_of_programs_and_function_blocks_survive_a_restart() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/retain-local.gx3");
+        let options = crate::Options { initial: "latch".into(), ..Default::default() };
+        let (decoded, _) = crate::convert(&path, &options).unwrap();
+        let doc = crate::decode(&decoded).unwrap();
+        assert!(doc.latch_ranges.as_ref().is_some_and(Vec::is_empty));
+        let word = |start, points| DeviceRange { area: "D".into(), start, points, unit: AccessUnit::Word };
+        // A program, an instance of a program, a global instance, a nested instance, devices.
+        let ranges = [
+            word(100, 6),
+            word(110, 8),
+            word(120, 8),
+            word(130, 3),
+            word(160, 4),
+            // M500, L500, F500, B500, M8000, L8000
+            DeviceRange { area: "M".into(), start: 160, points: 6, unit: AccessUnit::Bit },
+        ];
+        let mut runner = ScanRunner::new(Engine::new(&doc).unwrap());
+        let (_, values) = runner.scan_observed(&ranges).unwrap();
+        let written = [
+            vec![11, 12, 13, 21, 22, 23],
+            (101..=108).collect(),
+            (301..=308).collect(),
+            vec![501, 504, 508],
+            vec![31, 32, 33, 34],
+            vec![1; 6],
+        ];
+        assert_eq!(values, written.map(Ok));
+        runner.scan_observed(&ranges).unwrap();
+        let mut runner = runner.restart(&doc).unwrap();
+        let kept = [
+            vec![11, 12, 13, 0, 0, 0],
+            vec![101, 102, 103, 0, 0, 0, 0, 108],
+            vec![301, 302, 303, 0, 0, 0, 0, 308],
+            vec![501, 0, 508],
+            vec![0; 4],
+            vec![0, 1, 0, 0, 0, 1],
+        ];
+        for _ in 0..2 {
+            let (_, values) = runner.scan_observed(&ranges).unwrap();
+            assert_eq!(values, kept.clone().map(Ok));
+        }
+    }
 }
 
 

@@ -355,7 +355,7 @@ impl Call {
                 "VAR_INPUT"
             };
             if (!output && !inout && port.direction != "input")
-                || port.formal_class != class
+                || !(port.formal_class == class || output && port.formal_class == "VAR_OUTPUT_RETAIN")
                 || !classes
                     .iter()
                     .any(|(row, class)| *row == port.formal_row && class == &port.formal_class)

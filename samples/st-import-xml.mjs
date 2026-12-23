@@ -8,15 +8,16 @@ const variable = ([name, type, init, at], line, tag, order) => `<${tag} name="${
   + `<Type><TypeName>${type}</TypeName></Type>${init ? `<InitialValue><SimpleValue value="${init}"/></InitialValue>` : ''}${at ? `<Address address="${at}"/>` : ''}</${tag}>`;
 
 const mainBody = (text) => `<MainBody><AddData>${data('BodyProperties', '<BodyProperties orderWithinBodyProperties="1" workSheetName="STSheet" executeOrder="1"/>')}</AddData><BodyContent xsi:type="ST"><ST>${esc(text)}</ST></BodyContent></MainBody>`;
-const locals = (vars = [], start = 1) => vars.length
-  ? `<Vars constant="false" retain="false" accessSpecifier="private">${vars.map((v, i) => variable(v, start + i, 'Variable')).join('\n')}</Vars>` : '';
-// マクロ型の FB。{ name, inouts, inputs, outputs, locals, text }
-function functionBlock({ name, inouts = [], inputs = [], outputs = [], locals: own, text }) {
-  const ports = (tag, vars, start) => vars.length
-    ? `<${tag}>${vars.map((v, i) => variable(v, start + i, 'Variable', true)).join('\n')}</${tag}>` : '';
+const locals = (vars = [], start = 1, retain = false) => vars.length
+  ? `<Vars constant="false" retain="${retain}" accessSpecifier="private">${vars.map((v, i) => variable(v, start + i, 'Variable')).join('\n')}</Vars>` : '';
+// マクロ型の FB。{ name, inouts, inputs, outputs, retainedOutputs, locals, retained, text }
+function functionBlock({ name, inouts = [], inputs = [], outputs = [], retainedOutputs = [], locals: own = [], retained = [], text }) {
+  const ports = (tag, vars, start, retain) => vars.length
+    ? `<${tag}${retain ? ' retain="true"' : ''}>${vars.map((v, i) => variable(v, start + i, 'Variable', true)).join('\n')}</${tag}>` : '';
+  const first = inouts.length + inputs.length + outputs.length + retainedOutputs.length + 1;
   return `<FunctionBlock name="${name}"><AddData>${data('FbPouFile', '<FbPouFile name="FBFILE"/>')}</AddData>`
-    + `<Parameters>${ports('InoutVars', inouts, 1)}${ports('InputVars', inputs, inouts.length + 1)}${ports('OutputVars', outputs, inouts.length + inputs.length + 1)}</Parameters>`
-    + `${locals(own, inouts.length + inputs.length + outputs.length + 1)}${mainBody(text)}</FunctionBlock>`;
+    + `<Parameters>${ports('InoutVars', inouts, 1)}${ports('InputVars', inputs, inouts.length + 1)}${ports('OutputVars', outputs, inouts.length + inputs.length + 1)}${ports('OutputVars', retainedOutputs, inouts.length + inputs.length + outputs.length + 1, true)}</Parameters>`
+    + `${locals(own, first)}${locals(retained, first + own.length, true)}${mainBody(text)}</FunctionBlock>`;
 }
 
 // ファンクション。{ name, result, inputs, locals, text }
@@ -27,7 +28,7 @@ function functionPou({ name, result, inputs = [], locals: own = [], text }) {
     + `${own.length ? `<TempVars constant="false" retain="false">${own.map((v, i) => variable(v, inputs.length + 1 + i, 'Variable')).join('\n')}</TempVars>` : ''}${mainBody(text)}</Function>`;
 }
 
-/** programs は { 名前: 本文 } か { 名前: { locals, text } }。 */
+/** programs は { 名前: 本文 } か { 名前: { locals, retained, text } }。 */
 export function writeProject({ name: project, resource, struct, globals, functionBlocks = [], functions = [], programs }) {
   const only = process.argv.slice(3);
   const chosen = Object.entries(programs).filter(([name]) => !only.length || only.includes(name));
@@ -38,7 +39,7 @@ export function writeProject({ name: project, resource, struct, globals, functio
 <Types><GlobalNamespace>${functionBlocks.length || functions.length ? `
 <AddData>${functionBlocks.length ? data('FbFiles', '<FbFiles><FbFile name="FBFILE" functionBlockType="macro"/></FbFiles>') : ''}${functions.length ? data('FunFiles', '<FunFiles><FunFile name="FUNFILE"/></FunFiles>') : ''}</AddData>` : ''}
 <DataTypeDecl name="${struct.name}"><UserDefinedTypeSpec xsi:type="StructTypeSpec">${struct.members.map((m, i) => variable(m, i + 1, 'Member')).join('\n')}</UserDefinedTypeSpec></DataTypeDecl>
-${[...functions.map(functionPou), ...functionBlocks.map(functionBlock), ...chosen.map(([name, program]) => `<Program name="${name}">${locals(program.locals)}${mainBody(program.text ?? program)}</Program>`)].join('\n')}
+${[...functions.map(functionPou), ...functionBlocks.map(functionBlock), ...chosen.map(([name, program]) => `<Program name="${name}">${locals(program.locals)}${locals(program.retained, (program.locals?.length ?? 0) + 1, true)}${mainBody(program.text ?? program)}</Program>`)].join('\n')}
 </GlobalNamespace></Types>
 <Instances><Configuration name="${project}"><Resource name="${resource}" resourceTypeName="prgFile">
 <AddData>${data('ResourceExecutionType', '<ResourceExecutionType type="scan"/>')}</AddData>
