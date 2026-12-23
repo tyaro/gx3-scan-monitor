@@ -338,6 +338,22 @@ pub(crate) fn array_fields(raw: &str) -> Option<(&str, &str)> {
     Some((base, index))
 }
 
+fn written_path(raw: &str) -> String {
+    if let Some((base, indexes)) = array_fields(raw) {
+        if let Some(indexes) = constant_array_indexes(indexes) {
+            let indexes: Vec<_> = indexes.iter().map(i32::to_string).collect();
+            return format!("{}[{}]", written_path(base), indexes.join(","));
+        }
+    }
+    if let Some(fields) = node_fields(raw, "I") {
+        if let (Some(base), Some(member)) = (fields.get("b"), fields.get("m")) {
+            let member = member.strip_prefix('p').unwrap_or(member);
+            return format!("{}.{}", written_path(base), written_path(member));
+        }
+    }
+    raw.strip_prefix("l{id=").and_then(|id| id.strip_suffix('}')).unwrap_or(raw).to_owned()
+}
+
 fn array_element(raw: &str) -> Option<(&str, i32)> {
     let (base, index) = array_fields(raw)?;
     let base = base.strip_prefix("l{id=")?.strip_suffix('}')?;
@@ -941,6 +957,14 @@ impl Arg {
         match &self.place {
             Place::WordBit(base, _) => base.stored_label(),
             _ => self.label_name(),
+        }
+    }
+
+    /// The label with its members and indexes as they are written: `_lid/10/2[1]._lid/20/6[0]`.
+    pub(crate) fn written_label(&self) -> Option<String> {
+        match &self.place {
+            Place::WordBit(base, bit) => base.written_label().map(|name| format!("{name}.{bit:X}")),
+            _ => self.label_name().map(written_path),
         }
     }
 

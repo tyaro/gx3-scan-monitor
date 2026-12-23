@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { diagramValue, fbdPinReplay, observedWires, replayAt } from '../src/fc-replay.js';
+import { diagramValue, fbdPinReplay, observedWires, replayAt, targetName } from '../src/fc-replay.js';
 
 const definition = { table: '10', names: { 1: 'Input' } };
 const bool = value => ({ code: 'Abl', value });
@@ -142,4 +142,12 @@ test('repeated calls at one FBD block keep distinct child records and observed p
   assert.equal(finished.invocations.get('4'), 25);
   assert.equal(finished.value(4, 'In', 'IN').value, false);
   assert.equal(finished.observed.get(output).value, false);
+});
+
+test('a written element shows the name of the label and marks the member of its structure', () => {
+  const name = row => ({ 2: 'Items', 3: 'Marks' })[row];
+  assert.equal(targetName('_lid/10/3[1]', '10', name), 'Marks[1]');
+  assert.equal(targetName('_lid/10/2[1]._lid/20/6[0]', '10', name), 'Items[1].メンバー（宣言行 6）[0]');
+  assert.equal(targetName('_lid/30/2', '10', name), '_lid/30/2');
+  assert.equal(targetName(undefined, '10', name), undefined);
 });

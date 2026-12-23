@@ -1127,7 +1127,7 @@ impl Expression {
                         Some(scope.chained_address(input, "A16", indexes)?)
                     };
                     let formal = format!("_lid/{}/{}", call.callee_table, arg.formal_row);
-                    wholes.push(scope.whole_argument(input, &arg.actual_operand, &formal, src, address)?);
+                    wholes.push((arg.formal_row, scope.whole_argument(input, &arg.actual_operand, &formal, src, address)?));
                     continue;
                 }
                 let source = Self::call_input(input, src, arg, bindings, calls, scope)?;

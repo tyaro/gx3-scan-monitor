@@ -31,7 +31,7 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 
 [`samples/st-dword.gx3`](samples/st-dword.gx3)（同じく R08EN）は、DWORD の演算の見本です。ラベル・配列の要素・構造体のメンバー・`DWORD#16#…` の定数・`D156:UD` の演算と比較を、桁あふれと 0 を下回る引き算、型変換の結果を使う式、FB の入力に書いた式も含めて、[`tools/check_st_dword.mjs`](tools/check_st_dword.mjs) で GX Works3 の CPU シミュレータの値と比べています。
 
-[`samples/st-function-struct.gx3`](samples/st-function-struct.gx3)（同じく R08EN）は、ST のファンクションの中で構造体と配列を使う見本です。ローカルラベルの構造体・構造体配列・配列の要素とメンバーの読み書き（`Items[Order[No + 1]].SLOT[Order[0]]` のような添字も含む）、構造体・構造体配列・配列を受ける入力、受けた値を別のファンクションへ渡す呼出し、`Copy := STORE[2];` のような構造体や配列をまるごと写す代入を、[`tools/check_st_function_struct.mjs`](tools/check_st_function_struct.mjs) で GX Works3 の CPU シミュレータの値と比べています。まだ何も書いていないローカルラベルを計算に使うと、値が決まらないので `function_local_unset` で止まります。
+[`samples/st-function-struct.gx3`](samples/st-function-struct.gx3)（同じく R08EN）は、ST のファンクションの中で構造体と配列を使う見本です。ローカルラベルの構造体・構造体配列・配列の要素とメンバーの読み書き（`Items[Order[No + 1]].SLOT[Order[0]]` のような添字も含む）、構造体・構造体配列・配列を受ける入力、受けた値を別のファンクションへ渡す呼出し、`Copy := STORE[2];` のような構造体や配列をまるごと写す代入を、[`tools/check_st_function_struct.mjs`](tools/check_st_function_struct.mjs) で GX Works3 の CPU シミュレータの値と比べています。まだ何も書いていないローカルラベルを計算に使うと、値が決まらないので `function_local_unset` で止まります。ファンクションの検算では、書き込んだ要素とその値を実行順に出します。構造体・配列の全体の値は、変数の表には出しません。
 
 [`samples/st-operation-order.gx3`](samples/st-operation-order.gx3)（同じく R08EN）は、書いた順と違う順に変換される条件式の見本です。`NOT b AND 配列[i] <> 0` や `a < b OR (a = b AND c < d)`、`AND`・`OR`・`XOR` で 3 つ以上つないだ式（GX Works3 が、かっこをまたいで組み直します）のほか、比較と四則の中の `WORD_TO_INT`・`INT_TO_WORD` を、[`tools/check_st_operation_order.mjs`](tools/check_st_operation_order.mjs) で同じように確かめています。
 

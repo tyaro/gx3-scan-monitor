@@ -34,7 +34,7 @@ async function stop(child, exited, ms) {
 }
 
 /**
- * Runs `check({ command, read })` on the paused sample, then shuts gx3sim down.
+ * Runs `check({ command, read, sheet, project })` on the paused sample, then shuts gx3sim down.
  * `executable` is a path, or a path followed by arguments that come before those of gx3sim.
  * `limits.start` covers everything from the start of the process until the sample is paused.
  */
@@ -76,18 +76,21 @@ export async function withMonitor(executable, sample, args, check, limits = {}) 
       }
     });
     assert.equal(run.state, 'paused', run.diagnostic ?? 'GX3 did not load');
-    const command = async (action, inputs = []) => {
+    const command = async (action, inputs = [], options = {}) => {
       run = await request(`${runPath}/commands`, {
-        generation: run.generation, expected_cursor: run.cursor, op_id: randomUUID(), action, inputs,
+        generation: run.generation, expected_cursor: run.cursor, op_id: randomUUID(), action, inputs, ...options,
       });
       assert.equal(run.diagnostic ?? null, null, `stopped after END ${run.cursor}`);
+      return run;
     };
+    const sheet = (id) => request(`/api/v1/projects/${run.project_id}/sheets/${encodeURIComponent(id)}`);
+    const project = () => request('/api/v1/projects/current');
     const read = async (names, kind) => {
       const { points } = await request(`/api/v1/projects/${run.project_id}/watch/${run.generation}`,
         names.map((name) => ({ name, kind })));
       return points.map(({ value, reason }) => value ?? reason);
     };
-    await check({ command, read });
+    await check({ command, read, sheet, project });
     assert.equal(await request('/api/v1/shutdown', {}), null);
     const ending = await within(shutdown, 'gx3sim shutdown timed out', () => exited);
     if (ending !== 0) throw new Error(`gx3sim ended with ${ending}`);

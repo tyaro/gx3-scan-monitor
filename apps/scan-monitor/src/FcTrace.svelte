@@ -1,4 +1,5 @@
 <script>
+  import { targetName } from './fc-replay.js';
   let { definition, sourceText, rungs, trace, frame, disabled, onstep,
     onlocate, onselectcall, onclear, onreturn, callPins, callOrder, replaying = false,
     selectedEvent, selected = $bindable(0) } = $props();
@@ -38,6 +39,7 @@
     if (!reading) return '—';
     if (reading.value === null) {
       if (reading.reason === 'temp_unwritten') return '未代入';
+      if (reading.reason === 'array_or_structure_not_shown') return '構造体・配列（値は表示できません）';
       if (reading.reason?.includes('function_local_unset')) return '未代入';
       if (reading.reason?.includes('indeterminate_value_used')) return '未代入・不定';
       return '読取不可';
@@ -56,8 +58,6 @@
     const drawing = definition.sheets?.find(sheet => sheet.body_member === circuit.body);
     return (rung?.title ?? drawing?.title ?? 'LD') + (circuit.cell ? ' · ' + circuit.cell : '');
   }
-  const targetName = target => target?.replace(/_lid\/(\d+)\/(-?\d+)/g,
-    (reference, table, row) => table === definition.table ? name(row) : reference);
   function writeTarget(event) {
     const circuit = event.circuit;
     if (circuit?.language === 'LD' && circuit.operation === 'コイル' && event.target?.startsWith('I{')) {
@@ -65,7 +65,7 @@
       const edge = rung?.edges?.find(item => item.cell === circuit.cell && item.operands?.length === 1);
       if (edge) return edge.operands[0];
     }
-    return targetName(event.target);
+    return targetName(event.target, definition.table, name);
   }
 </script>
 

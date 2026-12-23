@@ -342,8 +342,9 @@ impl StMemory for Frame {
             // The other bits of the word would stay unset.
             return Err(format!("function_local_unset: {label}"));
         }
-        fc_trace::observe_write(
+        fc_trace::observe_label_write(
             self,
+            || cell.written_label(),
             |frame| {
                 let before = frame.load_cell(cell).and_then(|value| value.scalar());
                 Reading::new(0, Some(cell.code), before)
@@ -355,8 +356,8 @@ impl StMemory for Frame {
 
 pub(crate) struct FunctionCall {
     pub inputs: Vec<(Address, Expression)>,
-    /// The inputs that are arrays or structures.
-    pub wholes: Vec<super::whole::WholeMove>,
+    /// The inputs that are arrays or structures, with the row of each.
+    pub wholes: Vec<(i64, super::whole::WholeMove)>,
     pub function: Arc<CompiledFunction>,
     pub result: Code,
     pub consumer: Code,
@@ -385,7 +386,7 @@ impl FunctionCall {
             wide_rows: HashMap::new(),
             labels: None,
         };
-        for whole in &self.wholes {
+        for (_, whole) in &self.wholes {
             fc_trace::with_call(None, || whole.pass(caller, &mut frame))?;
         }
         for (target, source) in &self.inputs {
@@ -416,7 +417,7 @@ impl FunctionCall {
                     .snapshot(self.inputs.iter().filter_map(|(target, _)| match target {
                         Address::Row(row, _) => Some(*row),
                         _ => None,
-                    }))
+                    }).chain(self.wholes.iter().map(|(row, _)| *row)), &self.function.whole_rows)
                     .0,
             );
         }
@@ -425,7 +426,7 @@ impl FunctionCall {
             .run_traced(&mut frame, &mut [], trace)?;
         let (result, reading) = result(&mut frame)?;
         if let Some(index) = trace {
-            let (values, omitted) = frame.snapshot(self.function.rows.iter().copied());
+            let (values, omitted) = frame.snapshot(self.function.rows.iter().copied(), &self.function.whole_rows);
             fc_trace::finish(
                 index,
                 values,
@@ -445,12 +446,21 @@ impl Frame {
         Some((label, written))
     }
 
-    fn snapshot(&self, rows: impl Iterator<Item = i64>) -> (Vec<Reading>, usize) {
+    fn snapshot(
+        &self,
+        rows: impl Iterator<Item = i64>,
+        wholes: &std::collections::BTreeSet<i64>,
+    ) -> (Vec<Reading>, usize) {
         let mut omitted = 0;
         let mut readings = Vec::new();
         for row in rows {
             if readings.len() == fc_trace::MAX_ROWS {
                 omitted += 1;
+                continue;
+            }
+            if wholes.contains(&row) {
+                // The monitor shows one value for each row. The writes to the elements are listed.
+                readings.push(Reading::new(row, None, Err("array_or_structure_not_shown".into())));
                 continue;
             }
             if let Some(bytes) = self.text_rows.get(&row) {
@@ -472,6 +482,8 @@ pub(crate) struct CompiledFunction {
     table: String,
     program: StProgram,
     rows: std::collections::BTreeSet<i64>,
+    /// The rows that are arrays or structures.
+    whole_rows: std::collections::BTreeSet<i64>,
     string_limits: HashMap<i64, usize>,
 }
 
@@ -529,7 +541,16 @@ impl<'a> Functions<'a> {
             .iter()
             .filter_map(|(_, _, label)| label.rsplit_once('/')?.1.parse().ok())
             .collect();
+        let whole_rows = body
+            .labels
+            .iter()
+            .filter(|(_, _, label)| {
+                labels.declarations.get(label).is_some_and(|(kind, dims)| *kind == Some(99) || !dims.is_empty())
+            })
+            .filter_map(|(_, _, label)| label.rsplit_once('/')?.1.parse().ok())
+            .collect();
         let function = Arc::new(CompiledFunction {
+            whole_rows,
             pou: pou.into(),
             program,
             table: body.table,
@@ -559,6 +580,7 @@ mod tests {
                 pou: "22".into(),
                 table: "10".into(),
                 rows: [-1, 1].into(),
+                whole_rows: Default::default(),
                 string_limits: [(1, 32)].into(),
                 program: StProgram {
                     positions: vec![],
@@ -596,6 +618,7 @@ mod tests {
                 pou: "22".into(),
                 table: "10".into(),
                 rows: [-1].into(),
+                whole_rows: Default::default(),
                 string_limits: HashMap::new(),
                 program: StProgram {
                     positions: vec![],
@@ -618,6 +641,7 @@ mod tests {
             pou: "22".into(),
             table: "10".into(),
             rows: [-1, 2].into(),
+            whole_rows: Default::default(),
             string_limits: HashMap::new(),
             program: StProgram::default(),
         });
@@ -641,6 +665,7 @@ mod tests {
                 pou: "123".into(),
                 table: "10".into(),
                 rows: [-1, 1].into(),
+                whole_rows: Default::default(),
                 string_limits: HashMap::new(),
                 program: StProgram {
                     positions: Vec::new(),
@@ -787,6 +812,7 @@ mod tests {
                 pou: "20".into(),
                 table: "10".into(),
                 rows: [-1, 1, 2, 3, 4].into(),
+                whole_rows: Default::default(),
                 string_limits: HashMap::new(),
                 program: StProgram {
                     positions: vec![(0, 11), (12, 90), (91, 108)],
