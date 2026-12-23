@@ -275,12 +275,8 @@ fn device_aliases(
         let assignment = crate::device::parse(&written)
             .filter(|device| {
                 row[3].integer() == Some(0)
-                    && match dims.as_slice() {
-                        [] => gx3sim_ir::valid_scalar_device_alias(device.area, *kind, device.address),
-                        [bounds] => row[4].integer() == Some(1)
-                            && gx3sim_ir::valid_array_device_alias(device.area, *kind, *bounds, device.address),
-                        _ => false,
-                    }
+                    && (dims.is_empty() || row[4].integer() == Some(1))
+                    && gx3sim_ir::valid_dimensions_device_alias(device.area, *kind, dims, device.address)
             })
             .map(|device| (device.area.to_owned(), device.address));
         // The trial would otherwise keep such an array apart from its devices.

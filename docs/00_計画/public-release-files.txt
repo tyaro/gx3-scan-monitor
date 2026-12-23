@@ -369,6 +369,8 @@ samples/far-index.gx3
 samples/far-index/build.mjs
 samples/st-nested-index.gx3
 samples/st-nested-index/build.mjs
+samples/st-multi-dim.gx3
+samples/st-multi-dim/build.mjs
 samples/st-dword.gx3
 samples/st-dword/build.mjs
 tools/check_st_dword.mjs

@@ -175,7 +175,7 @@ fn compound(head: &str, body: &str, names: &Names) -> Option<Operand> {
         "A" => {
             let mut base = parse(field(body, "a")?, names);
             let list = field(body, "i")?.strip_prefix('[')?.strip_suffix(']')?;
-            let indexes: Vec<_> = split(list, ',')
+            let indexes: Vec<_> = split(list, ':')
                 .into_iter()
                 .map(|item| parse(item, names))
                 .collect();

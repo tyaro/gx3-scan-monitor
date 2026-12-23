@@ -1,4 +1,4 @@
-//! References that chain members and indexes (`STORE[i].ARR[j].3`), and BMOV/FMOV on arrays.
+//! References with several indexes (`STORE[i].ARR[j].3`, `GRID[i, j]`), and BMOV/FMOV on arrays.
 use super::frame::{Address, StMemory};
 use super::{Compiler, Result};
 use crate::memory::{array_fields, Arg, Memory, Scalar};
@@ -13,11 +13,13 @@ pub(crate) struct Chained {
     /// The operand text around the indexes: one more part than `indexes`.
     parts: Vec<String>,
     indexes: Vec<(Expression, i64, i64)>,
+    /// How many of the indexes belong to the last array: more than one for `GRID[i, j]`.
+    rank: usize,
     code: String,
 }
 
 impl Chained {
-    /// The cell `offset` elements after the one the last index names.
+    /// The cell `offset` elements after the one the indexes of the last array name.
     pub(super) fn element(&self, memory: &mut Memory, offset: i64) -> Result<Arg> {
         self.element_with(memory, offset, &[])
     }
@@ -37,12 +39,15 @@ impl Chained {
         offset: i64,
         calculated: &[Held],
     ) -> Result<Arg> {
+        let mut values = Vec::with_capacity(self.indexes.len());
+        for (i, (index, ..)) in self.indexes.iter().enumerate() {
+            values.push(calculated.get(i).unwrap_or(&Held::Plain).index(index, memory)?);
+        }
+        if offset != 0 {
+            advance(&mut values, &self.indexes, self.rank, offset);
+        }
         let mut key = self.parts[0].clone();
-        for (i, (index, first, count)) in self.indexes.iter().enumerate() {
-            let mut value = calculated.get(i).unwrap_or(&Held::Plain).index(index, memory)?;
-            if i + 1 == self.indexes.len() {
-                value += offset;
-            }
+        for (i, (value, (_, first, count))) in values.into_iter().zip(&self.indexes).enumerate() {
             if !value
                 .checked_sub(*first)
                 .is_some_and(|offset| (0..*count).contains(&offset))
@@ -58,6 +63,23 @@ impl Chained {
     /// Whether the reference ends at an array element, so that the next one follows it.
     fn ends_at_element(&self) -> bool {
         self.parts.last().is_some_and(|tail| tail == "]}")
+    }
+}
+
+/// Move to a later element of the last array. The last index moves fastest and carries into the
+/// one before it, but the first is left to run out of its range.
+fn advance(values: &mut [i64], indexes: &[(Expression, i64, i64)], rank: usize, offset: i64) {
+    let mut carry = offset;
+    let outermost = values.len() - rank;
+    for i in (outermost..values.len()).rev() {
+        let (_, first, count) = &indexes[i];
+        let at = values[i] - first;
+        if i == outermost || !(0..*count).contains(&at) {
+            values[i] += carry;
+            break;
+        }
+        values[i] = first + (at + carry) % count;
+        carry = (at + carry) / count;
     }
 }
 
@@ -120,6 +142,22 @@ fn closing_bracket(text: &str) -> Option<(&str, &str)> {
     Some((&text[..close], &text[close + 1..]))
 }
 
+/// How many indexes are saved between one pair of brackets.
+fn saved_count(saved: &str) -> usize {
+    let mut depth = 0;
+    1 + saved
+        .bytes()
+        .filter(|byte| {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            *byte == b':' && depth == 0
+        })
+        .count()
+}
+
 /// The label a saved reference takes its type from: the array, or the last member.
 fn named(saved: &str) -> &str {
     if let Some((base, _)) = array_fields(saved) {
@@ -130,19 +168,20 @@ fn named(saved: &str) -> &str {
     name.strip_prefix("l{id=").and_then(|name| name.strip_suffix('}')).unwrap_or(name)
 }
 
-/// The index nodes of a chained reference, left to right. None for a plain `array[index]`,
-/// a name, or members without an index.
+/// The index nodes of a chained reference, `STORE[i].ID` or `GRID[i, j]`, left to right. None for a
+/// plain `array[index]`, a name, or members without an index.
 pub(crate) fn index_nodes(node: &StNode) -> Option<Vec<&StNode>> {
     let mut indexes = Vec::new();
-    let (mut base, mut members) = (node, 0);
+    let (mut base, mut chained) = (node, false);
     loop {
         match (base.kind.as_str(), base.children.as_slice()) {
             ("member", [child]) => {
-                members += 1;
+                chained = true;
                 base = child;
             }
-            ("index", [child, index]) => {
-                indexes.push(index);
+            ("index", [child, written @ ..]) => {
+                chained |= written.len() > 1;
+                indexes.extend(written.iter().rev());
                 base = child;
             }
             ("name", []) => break,
@@ -150,20 +189,20 @@ pub(crate) fn index_nodes(node: &StNode) -> Option<Vec<&StNode>> {
         }
     }
     indexes.reverse();
-    (members > 0 && !indexes.is_empty()).then_some(indexes)
+    (chained && !indexes.is_empty()).then_some(indexes)
 }
 
 /// Whether an index of the reference needs an operation of its own, as in `LIST[Base + 1]`.
 pub(super) fn has_calculated_index(node: &StNode) -> bool {
     match (node.kind.as_str(), node.children.as_slice()) {
         ("member", [base]) => has_calculated_index(base),
-        ("index", [base, index]) => {
-            let calculated = match index.kind.as_str() {
+        ("index", [base, indexes @ ..]) => {
+            let calculated = |index: &StNode| match index.kind.as_str() {
                 "number" | "name" => false,
                 _ if is_reference(index) => has_calculated_index(index),
                 _ => true,
             };
-            calculated || has_calculated_index(base)
+            indexes.iter().any(calculated) || has_calculated_index(base)
         }
         _ => false,
     }
@@ -173,17 +212,32 @@ pub(super) fn has_calculated_index(node: &StNode) -> bool {
 pub(super) fn has_element_index(node: &StNode) -> bool {
     match (node.kind.as_str(), node.children.as_slice()) {
         ("member", [base]) => has_element_index(base),
-        ("index", [base, index]) => is_reference(index) || has_element_index(base),
+        ("index", [base, indexes @ ..]) => indexes.iter().any(is_reference) || has_element_index(base),
         _ => false,
     }
+}
+
+/// Whether an FB argument must name the same element all through the call: how GX Works3 treats a
+/// change of its index has been compared for `LIST[No]` only. The others are `LIST[ORDER[Pos]]`, which
+/// differs from the saved MIL then, and `GRID[Row, Col]`.
+pub(super) fn must_stay(node: &StNode) -> bool {
+    has_element_index(node)
+        || match (node.kind.as_str(), node.children.as_slice()) {
+            ("member", [base]) => must_stay(base),
+            ("index", [base, indexes @ ..]) => {
+                indexes.len() > 1 && indexes.iter().any(|index| index.kind == "name") || must_stay(base)
+            }
+            _ => false,
+        }
 }
 
 /// Whether such an index has a calculated index of its own, as in `LIST[ORDER[Pos + 1]]`.
 pub(super) fn has_calculated_element_index(node: &StNode) -> bool {
     match (node.kind.as_str(), node.children.as_slice()) {
         ("member", [base]) => has_calculated_element_index(base),
-        ("index", [base, index]) => {
-            is_reference(index) && has_calculated_index(index) || has_calculated_element_index(base)
+        ("index", [base, indexes @ ..]) => {
+            indexes.iter().any(|index| is_reference(index) && has_calculated_index(index))
+                || has_calculated_element_index(base)
         }
         _ => false,
     }
@@ -203,9 +257,10 @@ impl Compiler<'_> {
         // Fix the indexes before binding an instance, which only renames labels outside them.
         let mut template = String::new();
         let mut bounds = Vec::new();
+        let mut rank = 0;
         let mut rest = raw;
         while let Some((before, after)) = rest.split_once(":i=[") {
-            let (_, after) = closing_bracket(after).ok_or("invalid ST array operand")?;
+            let (saved, after) = closing_bracket(after).ok_or("invalid ST array operand")?;
             let id = before
                 .rsplit_once("l{id=")
                 .map(|(_, id)| id.trim_end_matches('}'))
@@ -213,13 +268,14 @@ impl Compiler<'_> {
             let Some((_, dims)) = self.labels.declarations.get(id) else {
                 return Err(format!("array_shape_unmodelled: {id}"));
             };
-            let [bound] = dims.as_slice() else {
+            rank = dims.len();
+            if rank == 0 || saved_count(saved) != rank {
                 return Err(format!("array_shape_unmodelled: {id}"));
-            };
-            bounds.push(*bound);
+            }
+            bounds.extend(dims);
             template.push_str(before);
             template.push_str(":i=[");
-            template.push_str(PLACEHOLDER);
+            template.push_str(&vec![PLACEHOLDER; rank].join(":"));
             template.push(']');
             rest = after;
         }
@@ -236,6 +292,7 @@ impl Compiler<'_> {
                 .zip(bounds)
                 .map(|(index, (first, count))| (index, first, count))
                 .collect(),
+            rank,
             code: code.into(),
         };
         if chained
@@ -469,7 +526,73 @@ impl Compiler<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{closing_bracket, named};
+    use super::{advance, closing_bracket, has_calculated_index, must_stay, named, saved_count, Chained};
+    use gx3sim_ir::st::StNode;
+    use crate::memory::{Memory, Scalar};
+    use crate::st_expression::Expression;
+
+    fn constant(value: i64) -> Expression {
+        Expression::Literal(Scalar::Int(value))
+    }
+
+    #[test]
+    fn arguments_with_several_indexes_that_a_call_may_move_are_told_apart() {
+        let node = |kind: &str, children: &[serde_json::Value]| {
+            serde_json::json!({"kind": kind, "start": 0, "end": 0, "value": "", "children": children})
+        };
+        let (name, number) = (node("name", &[]), node("number", &[]));
+        let sum = node("binary", &[name.clone(), number.clone()]);
+        let element = node("index", &[name.clone(), name.clone()]);
+        let kinds = |indexes: &[&serde_json::Value]| {
+            let mut children = vec![name.clone()];
+            children.extend(indexes.iter().map(|index| (*index).clone()));
+            let node: StNode = serde_json::from_value(node("index", &children)).unwrap();
+            (has_calculated_index(&node), must_stay(&node))
+        };
+        assert_eq!(kinds(&[&number, &number]), (false, false));
+        assert_eq!(kinds(&[&name]), (false, false));
+        assert_eq!(kinds(&[&name, &number]), (false, true));
+        assert_eq!(kinds(&[&number, &element]), (false, true));
+        assert_eq!(kinds(&[&sum, &number]), (true, false));
+        // Refused as FB outputs and VAR_IN_OUT: only one of the indexes is kept from before the call.
+        assert_eq!(kinds(&[&sum, &element]), (true, true));
+        assert_eq!(kinds(&[&name, &sum]), (true, true));
+    }
+
+    #[test]
+    fn the_next_element_of_a_multidimensional_array_carries_into_the_index_before() {
+        // ARRAY[0..1, 5..7], after the index of another array.
+        let bounds = [(constant(0), 0, 9), (constant(0), 0, 2), (constant(0), 5, 3)];
+        let moved = |from: [i64; 3], offset| {
+            let mut values = from;
+            advance(&mut values, &bounds, 2, offset);
+            values
+        };
+        assert_eq!(moved([4, 0, 6], 1), [4, 0, 7]);
+        assert_eq!(moved([4, 0, 7], 1), [4, 1, 5]);
+        assert_eq!(moved([4, 0, 5], 5), [4, 1, 7]);
+        // Past the end, and an index that is out of range already: both are reported by the element.
+        assert_eq!(moved([4, 1, 7], 1), [4, 2, 5]);
+        assert_eq!(moved([4, 0, 8], 1), [4, 0, 9]);
+    }
+
+    #[test]
+    fn each_index_of_a_multidimensional_element_has_its_own_range() {
+        let element = |row, col| {
+            let chained = Chained {
+                parts: ["A{a=l{id=_lid/1/1}:i=[", ":", "]}"].map(str::to_owned).to_vec(),
+                indexes: vec![(constant(row), 0, 2), (constant(col), 1, 3)],
+                rank: 2,
+                code: "A16s".into(),
+            };
+            chained.element(&mut Memory::default(), 0)
+        };
+        assert!(element(1, 3).is_ok());
+        // The flat position of [0, 4] would still be inside the array.
+        assert!(element(0, 4).unwrap_err().starts_with("index_out_of_range"));
+        assert!(element(2, 1).unwrap_err().starts_with("index_out_of_range"));
+        assert_eq!(saved_count("l{id=_lid/1/2}:A{a=l{id=_lid/1/3}:i=[c{v=1}:c{v=2}]}"), 2);
+    }
 
     #[test]
     fn saved_references_with_an_element_as_an_index_are_split_at_their_own_bracket() {

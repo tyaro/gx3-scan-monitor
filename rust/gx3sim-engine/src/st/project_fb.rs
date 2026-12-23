@@ -372,6 +372,12 @@ impl Call {
                     "ST FB {class} argument whose index is an element with a calculated index is unsupported"
                 ));
             }
+            // Only the calculated index would be kept from before the call.
+            if (output || inout) && chained::has_calculated_index(node) && chained::must_stay(node) {
+                return Err(format!(
+                    "ST FB {class} argument with a calculated index and another that the call may change is unsupported"
+                ));
+            }
             let text_capacity = || match (code.as_str(), port.string_capacity) {
                 ("Ass", None) => Err("ST FB STRING capacity missing".to_owned()),
                 ("Ass", capacity) => Ok(capacity),
@@ -436,7 +442,7 @@ impl Call {
                     .address(node, code, true, Some(&port.actual_operand))?
                     .0;
                 let formal = Address::Shared(Arg::parse(&member, code, false)?);
-                if chained::has_element_index(node) {
+                if chained::must_stay(node) {
                     let transfer = Transfer::Nested { from: formal, to: actual, text: text_capacity()?, inout: false };
                     writebacks.push((port.move_position, Calculated { span: (port.start, port.end), transfer }));
                     continue;
@@ -516,7 +522,7 @@ impl Call {
                     let actual = actual()?.0;
                     let formal = Address::Shared(Arg::parse(&member, code, false)?);
                     match port.post_move_position {
-                        Some(position) if chained::has_element_index(node) => {
+                        Some(position) if chained::must_stay(node) => {
                             let transfer = Transfer::Nested { from: formal, to: actual, text: None, inout: true };
                             writebacks.push((position, Calculated { span: (port.start, port.end), transfer }));
                             None

@@ -55,7 +55,7 @@ impl Span<'_> {
             .array_dimensions(id)
             .ok_or("missing ST array bounds")?;
         let [bounds] = dims else {
-            return Err("unsupported multidimensional ST array".into());
+            return self.chained(saved, code, bindings);
         };
         if !bindings.resolves(name, array)
             || !array.array
