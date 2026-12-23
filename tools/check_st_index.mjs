@@ -1,7 +1,10 @@
-// GX Works3 projects (R08EN) whose programs are all ST, about array indexes:
+// GX Works3 projects (R08EN) about array indexes, whose programs are ST unless noted:
 //   samples/st-fb-index.gx3    calculated indexes in FB bodies (STORE[No + 1].COUNT) and in the arguments of
 //                              FB calls, and comparisons that follow one another with AND
 //   samples/st-long-index.gx3  LZ registers (ZR16LZ0), DINT indexes and arrays of more than 32767 elements
+//   samples/far-index.gx3      constant indexes over 32767 in the arguments of an FB and BMOV, an array of 70000
+//                              elements, LZ offsets up to the end of 384K words of ZR, LZ0 and ZR16LZ0 in LD and FBD,
+//                              and AND, OR and XOR with a repeated term or several terms that start with a call
 // The expected values were read from the CPU simulator of GX Works3 running these projects.
 // samples/<name>/build.mjs writes the import XML the programs come from.
 // Usage: node tools/check_st_index.mjs <gx3sim>
@@ -15,6 +18,8 @@ assert.ok(executable, 'Usage: node tools/check_st_index.mjs <gx3sim>');
 const relays = {
   // A BOOL VAR_IN_OUT, then the elements the STRING outputs went to: 'AB12' and 'XYZ789'.
   'samples/st-fb-index.gx3': [[500, [3]], [520, [2, 8]], [530, [0, 5]]],
+  // M40LZ1 (M45) and M46LZ1 (M51) in FBD.
+  'samples/far-index.gx3': [[50, [0, 1]]],
 };
 const samples = {
   'samples/st-fb-index.gx3': [
@@ -35,6 +40,16 @@ const samples = {
   'samples/st-long-index.gx3': [
     [0, [11, 12, 13, 14, 14, 15, 57920, 1, 40202, 0, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]],
     [20, [0, 0, 0, 0, 0, 14, 0, 0, 0, 0, 12, 0, 31, 21, 22, 22]],
+  ],
+  'samples/far-index.gx3': [
+    [0, [24, 105, 7, 8, 7, 8, 23, 23, 0, 0, 50, 51, 52, 53, 50, 51, 52, 50, 51, 53]],
+    [20, [41, 42, 41, 43, 54919, 18, 54919, 0, 0, 0]],
+    // LZ_LD, then LZ_FBD.
+    [30, [61, 61, 62, 63, 0, 65, 54919, 18, 0, 0]],
+    [40, [71, 71, 72, 0, 58056, 4, 9, 0, 58056, 4]],
+    // One bit for each combination of FlagA, FlagB and FlagC.
+    [50, [204, 204, 204, 136, 238, 204, 204, 136, 51, 60]],
+    [60, [128, 128, 128, 128, 128, 254, 150, 60, 204, 128, 136, 17, 150, 170, 0, 0, 8, 0]],
   ],
 };
 
