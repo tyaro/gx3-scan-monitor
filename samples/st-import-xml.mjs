@@ -19,18 +19,26 @@ function functionBlock({ name, inouts = [], inputs = [], outputs = [], locals: o
     + `${locals(own, inouts.length + inputs.length + outputs.length + 1)}${mainBody(text)}</FunctionBlock>`;
 }
 
+// ファンクション。{ name, result, inputs, locals, text }
+function functionPou({ name, result, inputs = [], locals: own = [], text }) {
+  return `<Function name="${name}"><AddData>${data('FunPouProperties', '<FunPouProperties isEnEno="false"/>')}${data('FunPouFile', '<FunPouFile name="FUNFILE"/>')}</AddData>`
+    + `<ResultType><TypeName>${result}</TypeName></ResultType>`
+    + `<Parameters><InputVars>${inputs.map((v, i) => variable(v, i + 1, 'Variable', true)).join('\n')}</InputVars></Parameters>`
+    + `${own.length ? `<TempVars constant="false" retain="false">${own.map((v, i) => variable(v, inputs.length + 1 + i, 'Variable')).join('\n')}</TempVars>` : ''}${mainBody(text)}</Function>`;
+}
+
 /** programs は { 名前: 本文 } か { 名前: { locals, text } }。 */
-export function writeProject({ name: project, resource, struct, globals, functionBlocks = [], programs }) {
+export function writeProject({ name: project, resource, struct, globals, functionBlocks = [], functions = [], programs }) {
   const only = process.argv.slice(3);
   const chosen = Object.entries(programs).filter(([name]) => !only.length || only.includes(name));
   writeFileSync(process.argv[2], `<?xml version="1.0" encoding="utf-8"?>
 <Project xmlns="www.iec.ch/public/TC65SC65BWG7TF10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" schemaVersion="1.000">
 <FileHeader companyName="GX3 Simulator" productName="GX Works3" productVersion="1.130"/>
 <ContentHeader name="${project}" creationDateTime="2026-12-17T00:00:00Z"/>
-<Types><GlobalNamespace>${functionBlocks.length ? `
-<AddData>${data('FbFiles', '<FbFiles><FbFile name="FBFILE" functionBlockType="macro"/></FbFiles>')}</AddData>` : ''}
+<Types><GlobalNamespace>${functionBlocks.length || functions.length ? `
+<AddData>${functionBlocks.length ? data('FbFiles', '<FbFiles><FbFile name="FBFILE" functionBlockType="macro"/></FbFiles>') : ''}${functions.length ? data('FunFiles', '<FunFiles><FunFile name="FUNFILE"/></FunFiles>') : ''}</AddData>` : ''}
 <DataTypeDecl name="${struct.name}"><UserDefinedTypeSpec xsi:type="StructTypeSpec">${struct.members.map((m, i) => variable(m, i + 1, 'Member')).join('\n')}</UserDefinedTypeSpec></DataTypeDecl>
-${[...functionBlocks.map(functionBlock), ...chosen.map(([name, program]) => `<Program name="${name}">${locals(program.locals)}${mainBody(program.text ?? program)}</Program>`)].join('\n')}
+${[...functions.map(functionPou), ...functionBlocks.map(functionBlock), ...chosen.map(([name, program]) => `<Program name="${name}">${locals(program.locals)}${mainBody(program.text ?? program)}</Program>`)].join('\n')}
 </GlobalNamespace></Types>
 <Instances><Configuration name="${project}"><Resource name="${resource}" resourceTypeName="prgFile">
 <AddData>${data('ResourceExecutionType', '<ResourceExecutionType type="scan"/>')}</AddData>

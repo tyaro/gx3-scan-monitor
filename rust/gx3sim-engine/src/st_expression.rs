@@ -698,6 +698,21 @@ impl Expression {
             }
             _ => return Ok(None),
         };
+        let mut indexes = Self::indexes(written, bindings, calls, scope)?;
+        if chained.is_some() {
+            return Ok(Some(scope.chained_address(node, code, indexes)?));
+        }
+        let index = indexes.pop().ok_or("missing ST index")?;
+        Ok(Some(scope.calculated_element(&node.children[0], code, index)?))
+    }
+
+    /// The values of the written indexes.
+    pub(crate) fn indexes(
+        written: Vec<&StNode>,
+        bindings: &mut Bindings<'_>,
+        calls: &mut Calls<'_>,
+        scope: &Compiler<'_>,
+    ) -> Result<Vec<Self>> {
         let mut indexes = Vec::with_capacity(written.len());
         for index in written {
             if crate::st::chained::is_reference(index) {
@@ -721,11 +736,7 @@ impl Expression {
                 }
             });
         }
-        if chained.is_some() {
-            return Ok(Some(scope.chained_address(node, code, indexes)?));
-        }
-        let index = indexes.pop().ok_or("missing ST index")?;
-        Ok(Some(scope.calculated_element(&node.children[0], code, index)?))
+        Ok(indexes)
     }
 
     pub fn compile(
@@ -1069,6 +1080,7 @@ impl Expression {
             let compiled = scope.compiled_function(&call.callee_pou);
             let mut compiled_inputs = Vec::new();
             let mut inputs = Vec::with_capacity(ordered.len());
+            let mut wholes = Vec::new();
             for (index, arg) in ordered {
                 let syntax = &arguments[index];
                 let ([input], [src, dest]) =
@@ -1076,7 +1088,8 @@ impl Expression {
                 else {
                     return Err("invalid ST project function argument".into());
                 };
-                let ty = if src == "Asd" { None } else { Some(Code::parse(src)?) };
+                let whole = crate::st::whole::is_whole(src);
+                let ty = if src == "Asd" || whole { None } else { Some(Code::parse(src)?) };
                 if arg.index != index as i64
                     || call.formal_rows[index] != arg.formal_row
                     || arg.formal_row <= 0
@@ -1101,6 +1114,22 @@ impl Expression {
                     return Err("invalid ST project function input binding".into());
                 }
                 previous_move = arg.move_position;
+                if whole {
+                    if compiled.is_some() {
+                        return Err("unsupported ST array argument of a function also called from FBD/LD".into());
+                    }
+                    let input = strip_parens(input)?;
+                    let written = crate::st::chained::all_index_nodes(input).ok_or("unsupported ST array argument")?;
+                    let address = if written.is_empty() {
+                        None
+                    } else {
+                        let indexes = Self::indexes(written, bindings, calls, scope)?;
+                        Some(scope.chained_address(input, "A16", indexes)?)
+                    };
+                    let formal = format!("_lid/{}/{}", call.callee_table, arg.formal_row);
+                    wholes.push(scope.whole_argument(input, &arg.actual_operand, &formal, src, address)?);
+                    continue;
+                }
                 let source = Self::call_input(input, src, arg, bindings, calls, scope)?;
                 if compiled.is_some() {
                     let target = format!("_lid/{}/{}", call.callee_table, arg.formal_row);
@@ -1124,6 +1153,7 @@ impl Expression {
             return Ok(Self::Project(Box::new(FunctionCall {
                 function: scope.project_function(call)?,
                 inputs,
+                wholes,
                 result: saved,
                 consumer,
                 site: format!("ST · 文字位置 {}", call.start + 1),
@@ -1585,7 +1615,7 @@ impl Expression {
             let source = Self::call_input(&source.children[0], "Asd", src, bindings, calls, scope)?;
             let length = Self::call_input(&length.children[0], "A16", len, bindings, calls, scope)?;
             let (target, _) = scope.address(&target.children[0], "A16", true, Some(&dest.actual_operand))?;
-            if !matches!(target, Address::WordElement { .. }) {
+            if !(scope.in_function() && matches!(target, Address::Indexed { code: "A16", .. })) {
                 return Err("ST WSTRING BMOV requires a private WORD array".into());
             }
             return Ok(Self::EnoCall(Box::new(enable), Box::new(EnoAction::WideWords { source, length, target })));

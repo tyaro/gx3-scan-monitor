@@ -20,12 +20,12 @@ pub(crate) struct Chained {
 
 impl Chained {
     /// The cell `offset` elements after the one the indexes of the last array name.
-    pub(super) fn element(&self, memory: &mut Memory, offset: i64) -> Result<Arg> {
+    pub(super) fn element(&self, memory: &mut impl StMemory, offset: i64) -> Result<Arg> {
         self.element_with(memory, offset, &[])
     }
 
     /// The values of the indexes that have an operation of their own.
-    pub(super) fn calculated(&self, memory: &mut Memory) -> Result<Vec<Held>> {
+    pub(super) fn calculated(&self, memory: &mut impl StMemory) -> Result<Vec<Held>> {
         self.indexes
             .iter()
             .map(|(index, ..)| calculated_index(index, memory))
@@ -35,7 +35,7 @@ impl Chained {
     /// `element` with the index values `calculated` gave earlier.
     pub(super) fn element_with(
         &self,
-        memory: &mut Memory,
+        memory: &mut impl StMemory,
         offset: i64,
         calculated: &[Held],
     ) -> Result<Arg> {
@@ -95,12 +95,12 @@ pub(super) enum Held {
 }
 
 impl Held {
-    pub(super) fn index(&self, index: &Expression, memory: &mut Memory) -> Result<i64> {
+    pub(super) fn index(&self, index: &Expression, memory: &mut impl StMemory) -> Result<i64> {
         match (self, index) {
             (Self::Value(value), _) => Ok(*value),
             (Self::Element(indexes), Expression::Address(address)) => {
                 let element = address.element_with(memory, indexes)?;
-                memory.read(&element)?.integer()
+                memory.load_cell(&element)?.scalar()?.integer()
             }
             _ => index.read(memory)?.integer(),
         }
@@ -108,7 +108,7 @@ impl Held {
 }
 
 /// The part of an index that the saved MIL calculates before the element is used.
-pub(super) fn calculated_index(index: &Expression, memory: &mut Memory) -> Result<Held> {
+pub(super) fn calculated_index(index: &Expression, memory: &mut impl StMemory) -> Result<Held> {
     match index {
         Expression::Literal(_) => Ok(Held::Plain),
         Expression::Address(address) => {
@@ -159,7 +159,7 @@ fn saved_count(saved: &str) -> usize {
 }
 
 /// The label a saved reference takes its type from: the array, or the last member.
-fn named(saved: &str) -> &str {
+pub(super) fn named(saved: &str) -> &str {
     if let Some((base, _)) = array_fields(saved) {
         return named(base);
     }
@@ -171,6 +171,16 @@ fn named(saved: &str) -> &str {
 /// The index nodes of a chained reference, `STORE[i].ID` or `GRID[i, j]`, left to right. None for a
 /// plain `array[index]`, a name, or members without an index.
 pub(crate) fn index_nodes(node: &StNode) -> Option<Vec<&StNode>> {
+    written_indexes(node).and_then(|(indexes, chained)| (chained && !indexes.is_empty()).then_some(indexes))
+}
+
+/// The index nodes of any reference, left to right.
+pub(crate) fn all_index_nodes(node: &StNode) -> Option<Vec<&StNode>> {
+    written_indexes(node).map(|(indexes, _)| indexes)
+}
+
+/// The index nodes, and whether there are members or several indexes between a pair of brackets.
+fn written_indexes(node: &StNode) -> Option<(Vec<&StNode>, bool)> {
     let mut indexes = Vec::new();
     let (mut base, mut chained) = (node, false);
     loop {
@@ -189,7 +199,7 @@ pub(crate) fn index_nodes(node: &StNode) -> Option<Vec<&StNode>> {
         }
     }
     indexes.reverse();
-    (chained && !indexes.is_empty()).then_some(indexes)
+    Some((indexes, chained))
 }
 
 /// Whether an index of the reference needs an operation of its own, as in `LIST[Base + 1]`.
@@ -251,7 +261,7 @@ impl Compiler<'_> {
         indexes: Vec<Expression>,
     ) -> Result<Address> {
         let (raw, kind) = self.name_binding(node)?;
-        if kind != "member" || !self.call_stack.is_empty() {
+        if kind != "member" {
             return Err(format!("unsupported ST reference {raw}"));
         }
         // Fix the indexes before binding an instance, which only renames labels outside them.
@@ -269,6 +279,9 @@ impl Compiler<'_> {
                 return Err(format!("array_shape_unmodelled: {id}"));
             };
             rank = dims.len();
+            if rank > 1 && self.in_function() {
+                return Err(format!("unsupported ST multidimensional array in a function: {id}"));
+            }
             if rank == 0 || saved_count(saved) != rank {
                 return Err(format!("array_shape_unmodelled: {id}"));
             }

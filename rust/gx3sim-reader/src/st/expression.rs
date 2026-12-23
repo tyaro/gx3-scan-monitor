@@ -378,6 +378,9 @@ impl Arithmetic {
             let (start, end) = arg.range();
             self.still_hold(&index)?;
             let (value, source) = match (arg, input) {
+                (Expr::Leaf(s), None) if !enabled_procedure && (formal.array || formal.type_id == 99) => {
+                    (s.moved(&ops[0], &types[0], bindings)?.0, json!([]))
+                }
                 (Expr::Leaf(s), None) => (s.source(&ops[0], &types[0], bindings)?.0, json!([])),
                 (_, Some(v))
                     if v.operand == ops[0]

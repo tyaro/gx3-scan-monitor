@@ -577,6 +577,16 @@ fn member_array_fields(raw: &str) -> Option<(&str, &str, &str, &str)> {
     (scalar_label_id(base) && scalar_label_id(member)).then_some((base, outer, member, inner))
 }
 
+/// Whether the operand is a constant element of an array member of a structure: `STORE[1].ARR[2]`, or
+/// `ITEM.ARR[2]` of a structure that is not in an array.
+fn is_member_element(raw: &str) -> bool {
+    array_fields(raw).is_some_and(|(path, index)| {
+        constant_array_indexes(index).is_some()
+            && node_fields(path, "I").is_some_and(|fields| fields.get("m").is_some_and(|m| m.starts_with("pl{")))
+            && structure_member(path).is_some()
+    })
+}
+
 /// A constant or index-register array index, read as INT.
 fn array_index_arg(index: &str) -> Option<Arg> {
     let place = match constant_array_index(index) {
@@ -926,6 +936,14 @@ impl Arg {
         }
     }
 
+    /// The label cell that holds this operand, which may be one of its bits.
+    pub(crate) fn stored_label(&self) -> Option<&str> {
+        match &self.place {
+            Place::WordBit(base, _) => base.stored_label(),
+            _ => self.label_name(),
+        }
+    }
+
     pub(crate) fn trace_target(&self) -> Option<String> {
         let device = |area: &str, address: u32| {
             if matches!(area, "X" | "Y" | "B" | "W" | "SB" | "SW" | "DX" | "DY") {
@@ -1193,6 +1211,10 @@ impl Arg {
                 });
             }
         }
+        // `ITEM.ARR[2]` in LD and FBD has not been compared with GX Works3.
+        if is_member_element(raw) {
+            return Err(format!("unsupported LD label shape: {raw}"));
+        }
         if code == "Ar64" {
             let label = raw
                 .strip_prefix("l{id=")
@@ -1281,17 +1303,11 @@ impl Arg {
                         })
                 })
         };
-        // STORE[1].ARR[2]: a constant element of an array member is one label cell.
-        let constant_member_array = || {
-            member_array_fields(raw).is_some_and(|(_, outer, _, inner)| {
-                constant_array_indexes(outer).is_some() && constant_array_indexes(inner).is_some()
-            })
-        };
         if code == Code::Real64
             && label.is_none()
             && member_fields(raw).is_none()
             && !direct_word()
-            && !constant_member_array()
+            && !is_member_element(raw)
         {
             return Err(invalid());
         }
@@ -1301,10 +1317,8 @@ impl Arg {
         } else if raw.starts_with("I{") {
             structure_member(raw).ok_or_else(invalid)?;
             Place::Label(raw.into())
-        } else if member_array_fields(raw).is_some_and(|(_, outer, _, inner)| {
-            constant_array_indexes(outer).is_some() && constant_array_indexes(inner).is_some()
-        }) {
-            // STORE[1].ARR[2]: one label cell, as STORE[1].ID.
+        } else if is_member_element(raw) {
+            // STORE[1].ARR[2] or ITEM.ARR[2]: one label cell, as STORE[1].ID.
             Place::Label(raw.into())
         } else if raw.starts_with("A{") {
             let (base, _) = constant_element(raw).ok_or_else(invalid)?;
@@ -2009,6 +2023,11 @@ struct Timer {
 }
 
 impl Memory {
+    /// Whether the label cell has been written.
+    pub(crate) fn has_label(&self, name: &str) -> bool {
+        self.labels.contains_key(name)
+    }
+
     pub(crate) fn checkpoint_ready(&self) -> bool {
         self.redundancy.is_none() && self.frame.is_empty() && self.functions.is_idle()
     }

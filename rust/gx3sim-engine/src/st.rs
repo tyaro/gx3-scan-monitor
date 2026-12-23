@@ -8,6 +8,7 @@ mod for_loop;
 pub(crate) mod frame;
 mod native_fb;
 mod project_fb;
+pub(crate) mod whole;
 use crate::fb::bind_operand;
 use crate::fc_trace;
 use crate::memory::{element_key, is_saved_element, Arg, Scalar};
@@ -54,6 +55,7 @@ enum Statement {
     ProjectFb(Box<project_fb::Call>),
     Aggregate(Box<crate::fbd_aggregate::AggregateMove>),
     TextArray(Box<project_fb::TextArrayMove>),
+    Whole(Box<whole::WholeMove>),
     BitArray(Box<bit_array::Call>),
     BlockTransfer(Box<chained::BlockTransfer>),
     ClockRead(Box<clock::ClockRead>),
@@ -311,6 +313,10 @@ impl StProgram {
                     }
                     Statement::TextArray(transfer) => {
                         transfer.run(mem.shared_memory()?)?;
+                        Flow::Next
+                    }
+                    Statement::Whole(transfer) => {
+                        transfer.run(mem)?;
                         Flow::Next
                     }
                     Statement::BitArray(call) => {
@@ -756,6 +762,13 @@ impl<'a> Compiler<'a> {
             return Ok(Statement::BitArray(Box::new(bit_array::Call::compile(
                 self, binding, node, target, source, call,
             )?)));
+        }
+        if let ("transfer", "MOV", [src, dest]) =
+            (binding.status.as_str(), binding.operation.as_str(), binding.operand_types.as_slice())
+        {
+            if whole::is_whole(src) && src == dest {
+                return Ok(Statement::Whole(Box::new(self.whole_assignment(target, source, src)?)));
+            }
         }
         let (code, source) = match (binding.status.as_str(), binding.operand_types.as_slice()) {
             ("elided", [])
@@ -1228,7 +1241,8 @@ impl<'a> Compiler<'a> {
         if kind != "member"
             || base.kind != "name"
             || !base.children.is_empty()
-            || !self.call_stack.is_empty()
+            // A bit of a function's own scalar word, which has no cell among its labels.
+            || self.in_function() && raw.starts_with("M{b=l{")
             || expected.is_some_and(|operand| operand != raw)
             || !(raw.starts_with("I{") || raw.starts_with("M{"))
         {
@@ -1413,14 +1427,6 @@ impl<'a> Compiler<'a> {
         count: i64,
         index: Expression,
     ) -> Result<Address> {
-        if !self.call_stack.is_empty() {
-            let row = raw.rsplit_once('/').and_then(|(_, row)| row.parse().ok())
-                .ok_or("invalid ST function array row")?;
-            if code != "A16" {
-                return Err("unsupported ST function array element type".into());
-            }
-            return Ok(Address::WordElement { row, first, count, index: Box::new(index) });
-        }
         Ok(Address::Indexed {
             base: self.bound_label(raw)?,
             code,
@@ -1437,7 +1443,7 @@ impl<'a> Compiler<'a> {
         index: Expression,
     ) -> Result<Address> {
         let (raw, kind) = self.name_binding(base)?;
-        if base.kind != "name" || kind != "label" || !self.call_stack.is_empty() {
+        if base.kind != "name" || kind != "label" {
             return Err("unsupported ST calculated index".into());
         }
         let Some((declaration, dimensions)) = self.arrays.get(raw) else {
@@ -1468,6 +1474,11 @@ impl<'a> Compiler<'a> {
             self.labels,
             self.call_stack,
         )
+    }
+
+    /// Whether the body runs on the private labels of an ST function.
+    pub(crate) fn in_function(&self) -> bool {
+        !self.call_stack.is_empty()
     }
 
     fn bound_label(&self, raw: &str) -> Result<String> {

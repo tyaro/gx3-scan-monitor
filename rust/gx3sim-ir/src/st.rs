@@ -70,6 +70,9 @@ struct StFunctionDefinition {
     version: String,
     verification: String,
     rows: Vec<(i64, i64, i64)>,
+    /// The members and the elements of the function's own structures.
+    #[serde(default)]
+    members: Vec<(i64, i64, String)>,
     statements: Vec<StNode>,
     operators: StOperatorBindings,
     calls: Option<StCallBindings>,
@@ -112,7 +115,7 @@ impl crate::fbd::StContext {
             operators: definition.operators,
             calls: definition.calls,
             labels,
-            members: vec![],
+            members: definition.members,
             devices: vec![],
             shapes: definition.shapes,
             string32_labels: Vec::new(),
