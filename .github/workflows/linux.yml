@@ -140,6 +140,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_operation_order.mjs rust/target/release/gx3sim
 
+      - name: Verify ST DWORD operations against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_st_dword.mjs rust/target/release/gx3sim
+
       - name: Verify SLMP label read and write
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_slmp_labels.mjs rust/target/release/gx3sim

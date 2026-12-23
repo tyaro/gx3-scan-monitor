@@ -313,7 +313,7 @@ impl Span<'_> {
             (Some("ED"), "Ar64") if index.is_none() && matches!(area, "D" | "W") => "lr",
             (Some("D"), "A32s" | "A32") if matches!(area, "D" | "W" | "ZR") => "d",
             (Some("U"), "A16") if matches!(area, "D" | "W") => "u",
-            (Some("UD"), "A32") if matches!(area, "D" | "W") => "ud",
+            (Some("UD"), "A32" | "A32u") if matches!(area, "D" | "W") => "ud",
             _ => return Err(format!("STデバイス {} とMIL型 {code} が不一致", self.raw)),
         };
         let canonical = device.name();
@@ -387,11 +387,11 @@ impl Span<'_> {
         let canonical = ordinary.to_ascii_uppercase();
         let typed = canonical.split_once('#').filter(|(ty, _)| {
             matches!((*ty, code), ("INT", "A16" | "A16s") | ("DINT", "A32" | "A32s")
-                | ("WORD", "A16" | "A16u") | ("DWORD", "A32") | ("REAL", "Ar32") | ("LREAL", "Ar64")
+                | ("WORD", "A16" | "A16u") | ("DWORD", "A32" | "A32u") | ("REAL", "Ar32") | ("LREAL", "Ar64")
                 | ("T" | "TIME", "A32" | "A32s"))
         });
         let digits_or_literal = typed.map_or(canonical.as_str(), |(_, value)| value);
-        if let Some(digits) = digits_or_literal.strip_prefix("16#").filter(|_| matches!(code, "A16" | "A16u" | "A32")) {
+        if let Some(digits) = digits_or_literal.strip_prefix("16#").filter(|_| matches!(code, "A16" | "A16u" | "A32" | "A32u")) {
             let value = u32::from_str_radix(digits, 16).map_err(|_| "invalid ST hexadecimal literal")?;
             let word = matches!(code, "A16" | "A16u");
             let tag = if word {
@@ -444,7 +444,7 @@ impl Span<'_> {
         let saved_kind = member("s=").ok_or("ST定数のMIL種別がない")?;
         let saved_value = member("v=").ok_or("ST定数のMIL値がない")?;
         let agrees = match code {
-            "A16" | "A16s" | "A16u" | "A32" | "A32s" if matches!(saved_kind, "K_1" | "K_2") => value
+            "A16" | "A16s" | "A16u" | "A32" | "A32s" | "A32u" if matches!(saved_kind, "K_1" | "K_2") => value
                 .parse::<i64>()
                 .ok()
                 .zip(saved_value.parse::<i64>().ok())

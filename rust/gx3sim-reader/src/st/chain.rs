@@ -88,7 +88,7 @@ impl Arithmetic {
                         if kind != "cl"
                             || condition != "a"
                             || !logic_type.is_empty()
-                            || !matches!(operand_types[0].as_str(), "Abl" | "A16u")
+                            || !matches!(operand_types[0].as_str(), "Abl" | "A16u" | "A32u")
                             || operand_types.iter().any(|ty| *ty != operand_types[0])
                         {
                             return Err(format!("ST位置{start}の {op} とMIL {expected} が不一致"));
@@ -138,7 +138,7 @@ impl Arithmetic {
             }
             let result = operands[2].clone();
             if left > 0 || result_kind == "temporary" {
-                let declared = if ty == "A16u" { "A16" } else { ty };
+                let declared = super::expression::declared_type(ty);
                 if !self.holds(&result, declared) {
                     return Err("ST temporary destination type mismatch".into());
                 }
@@ -209,7 +209,7 @@ impl Arithmetic {
             _ if except == Some(i) => false,
             Term::Value(value) => {
                 value.operand == operand
-                    && (value.code == ty || value.code == "A16" && ty == "A16u")
+                    && (value.code == ty || value.code == super::expression::declared_type(ty))
                     && self.written_at(operand, value.position)
             }
             Term::Leaf(_) => source.leaf().is_some_and(|leaf| leaf.source(operand, ty, bindings).is_ok()),

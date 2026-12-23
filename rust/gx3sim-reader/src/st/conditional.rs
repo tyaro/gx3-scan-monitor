@@ -517,12 +517,12 @@ impl Statements {
                 || operands.len() != 2
                 || !matches!(
                     (*op, operation.as_str(), a.as_str()),
-                    (">", "GT", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s")
-                        | ("<=", "LE", "Ar32" | "A16s" | "A16u" | "A32s")
-                        | ("<", "LT", "Ar32" | "A16s" | "A16u" | "A32s")
-                        | (">=", "GE", "Ar32" | "A16s" | "A16u" | "A32s")
-                        | ("=", "EQ", "A16s" | "A16u" | "Ar32" | "A32s")
-                        | ("<>", "NE", "A16s" | "A16u" | "Ar32" | "A32s")
+                    (">", "GT", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s" | "A32u")
+                        | ("<=", "LE", "Ar32" | "A16s" | "A16u" | "A32s" | "A32u")
+                        | ("<", "LT", "Ar32" | "A16s" | "A16u" | "A32s" | "A32u")
+                        | (">=", "GE", "Ar32" | "A16s" | "A16u" | "A32s" | "A32u")
+                        | ("=", "EQ", "A16s" | "A16u" | "Ar32" | "A32s" | "A32u")
+                        | ("<>", "NE", "A16s" | "A16u" | "Ar32" | "A32s" | "A32u")
                 )
             {
                 return Err(format!("ST comparison {op} differs from MIL {operation}"));

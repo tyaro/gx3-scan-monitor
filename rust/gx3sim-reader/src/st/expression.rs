@@ -3,6 +3,16 @@ use super::conditional::Entries;
 use super::*;
 use std::collections::BTreeMap;
 
+/// The declared type of a temporary with the result of an operation: WORD and DWORD ones do not
+/// tell that it is unsigned.
+pub(super) fn declared_type(code: &str) -> &str {
+    match code {
+        "A16u" => "A16",
+        "A32u" => "A32",
+        code => code,
+    }
+}
+
 pub(super) enum Expr<'a> {
     Leaf(Span<'a>),
     Call(Span<'a>, usize, Vec<Expr<'a>>),
@@ -373,7 +383,7 @@ impl Arithmetic {
                     if v.operand == ops[0]
                         && (v.code == types[0]
                             || matches!(v.code.as_str(), "A16s" | "A16u") && types[0] == "A16"
-                            || v.code == "A32s" && types[0] == "A32")
+                            || matches!(v.code.as_str(), "A32s" | "A32u") && types[0] == "A32")
                         && self.writers.get(&v.operand) == Some(&v.position) =>
                 {
                     let (writer_start, writer_end) = if let Expr::Call(name, _, _) = arg {
@@ -639,14 +649,14 @@ impl Arithmetic {
             .map(String::as_str)
             .unwrap_or_default();
         let out = match (*op, ty) {
-            ("+" | "-" | "*" | "/", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s")
+            ("+" | "-" | "*" | "/", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s" | "A32u")
             | ("**" | "negate", "Ar32")
-            | ("AND" | "&" | "OR" | "XOR" | "NOT", "Abl" | "A16u")
-            | ("MOD", "A16s" | "A16u" | "A32s") => ty,
-            ("=", "Ar32" | "A16s" | "A16u" | "A32s" | "Abl" | "Ass")
-            | ("<>", "Ar32" | "A16s" | "A16u" | "A32s" | "Abl")
-            | ("<" | ">", "Ar64" | "Ar32" | "A16s" | "A16u" | "A32s" | "Ass")
-            | ("<=" | ">=", "Ar64" | "Ar32" | "A16s" | "A16u" | "A32s") => "Abl",
+            | ("AND" | "&" | "OR" | "XOR" | "NOT", "Abl" | "A16u" | "A32u")
+            | ("MOD", "A16s" | "A16u" | "A32s" | "A32u") => ty,
+            ("=", "Ar32" | "A16s" | "A16u" | "A32s" | "A32u" | "Abl" | "Ass")
+            | ("<>", "Ar32" | "A16s" | "A16u" | "A32s" | "A32u" | "Abl")
+            | ("<" | ">", "Ar64" | "Ar32" | "A16s" | "A16u" | "A32s" | "A32u" | "Ass")
+            | ("<=" | ">=", "Ar64" | "Ar32" | "A16s" | "A16u" | "A32s" | "A32u") => "Abl",
             _ => return Err(format!("unsupported ST operator {op} ({ty})")),
         };
         let (mil_kind, mil_condition) = if logic {
@@ -687,7 +697,7 @@ impl Arithmetic {
                 }
                 (Some(v), _)
                     if (v.code == ty
-                        || v.code == "A32" && ty == "A32s"
+                        || v.code == "A32" && matches!(ty, "A32s" | "A32u")
                         || v.code == "A16" && matches!(ty, "A16s" | "A16u"))
                         && v.operand == operands[i]
                         && self.writers.get(&v.operand) == Some(&v.position) =>
@@ -702,8 +712,7 @@ impl Arithmetic {
         }
         let operand = operands[arity].clone();
         if result_kind == "temporary" {
-            // A WORD temporary holds the result of an unsigned operation.
-            let declared = if out == "A16u" { "A16" } else { out };
+            let declared = declared_type(out);
             if self.types.get(&operand).map(String::as_str) != Some(declared) {
                 return Err("ST temporary destination type mismatch".into());
             }
