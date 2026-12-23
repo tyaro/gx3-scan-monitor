@@ -407,11 +407,14 @@ fn constant_array_index(index: &str) -> Option<i32> {
     Some(value)
 }
 
-/// The outermost label of a cell name such as `I{b=A{a=l{id=_lid/1/7}:i=[...]}:m=pl{...}}`.
-fn root_label(name: &str) -> Option<(&str, i64)> {
-    let (table, row) = name.split_once("_lid/")?.1.split_once('/')?;
-    let digits = row.len() - row.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    Some((table, row[..digits].parse().ok()?))
+/// The outermost label of a cell name such as `I{b=A{a=l{id=_lid/1/7}:i=[...]}:m=pl{...}}`,
+/// then the members on the way to the cell.
+fn label_ids(name: &str) -> impl Iterator<Item = (&str, i64)> {
+    name.split("_lid/").skip(1).filter_map(|part| {
+        let (table, row) = part.split_once('/')?;
+        let digits = row.len() - row.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        Some((table, row[..digits].parse().ok()?))
+    })
 }
 
 pub(crate) fn element_key(base: &str, index: i32) -> String {
@@ -2941,7 +2944,8 @@ impl Memory {
         ranges: &[gx3sim_ir::LatchRange],
     ) {
         let retained = |area, address| {
-            ranges.iter().any(|range| {
+            // The latch relays need no range.
+            area == "L" || ranges.iter().any(|range| {
                 range.area == area && range.start <= address && u64::from(address) < range.end
             })
         };
@@ -2966,7 +2970,8 @@ impl Memory {
         let retained: BTreeSet<(&str, i64)> =
             labels.iter().map(|(table, row)| (table.as_str(), *row)).collect();
         for (name, cell) in previous.labels.ordered() {
-            if root_label(name).is_some_and(|root| retained.contains(&root)) {
+            // An instance itself has no such class: its members carry it, at any depth.
+            if label_ids(name).any(|id| retained.contains(&id)) {
                 self.labels.insert(&name.as_str().into(), cell.clone());
             }
         }

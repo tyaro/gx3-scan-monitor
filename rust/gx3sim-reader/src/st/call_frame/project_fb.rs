@@ -123,7 +123,9 @@ pub(super) fn bind(
             .find(|row| row.table == table && row.name.eq_ignore_ascii_case(name.raw))
             .ok_or_else(|| format!("unknown ST FB port {}.{}", pou.name, name.raw))?;
         let inout = formal.class == "VAR_IN_OUT";
-        if !(inout && !output || formal.class == if output { "VAR_OUTPUT" } else { "VAR_INPUT" }) {
+        let direction = if output { "VAR_OUTPUT" } else { "VAR_INPUT" };
+        let retained = output && formal.class == "VAR_OUTPUT_RETAIN";
+        if !(inout && !output || retained || formal.class == direction) {
             return Err(format!("ST FB port direction mismatch: {}", name.raw));
         }
         let (at, ops, types) = if output { &mut outputs } else { &mut inputs }

@@ -755,7 +755,8 @@ fn worksheet_body(
     let complex = has_temporaries
         || entries.iter().any(|entry| {
             matches!(entry,
-        MilEntry::Instruction{operation,..} if matches!(operation.as_str(),"StIf"|"StWhile"|"StCase"|"StFor"|"FBCALL"|"FUNCALL"|"OUT"|"StNotOp"))
+        MilEntry::Instruction{operation,..} if matches!(operation.as_str(),"StIf"|"StWhile"|"StCase"|"StFor"|"FBCALL"|"FUNCALL"|"OUT"|"StNotOp"
+            |"StEqOp"|"StNeOp"|"StLtOp"|"StLeOp"|"StGtOp"|"StGeOp"))
         });
     let conditional_count=entries.iter().filter(|e|matches!(e,MilEntry::Instruction{kind,condition,operation,..} if kind=="cl" && condition=="a" && operation!="END")).count();
     let ends = entries

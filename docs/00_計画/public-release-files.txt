@@ -378,3 +378,5 @@ samples/st-function-struct.gx3
 samples/st-function-struct/build.mjs
 tools/check_st_function_struct.mjs
 rust/gx3sim-engine/src/st/whole.rs
+rust/gx3sim-reader/tests/fixtures/retain-local.gx3
+samples/retain-local/build.mjs

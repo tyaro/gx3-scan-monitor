@@ -203,11 +203,13 @@ fn label_constants(
     Ok(constants)
 }
 
-/// Global labels that keep their values over a power cycle or reset of the CPU.
+/// Labels that keep their values over a power cycle or reset of the CPU: global ones, those of
+/// a program, and those of a function block, which every instance of it keeps.
 fn retained_labels(db: &Database) -> Result<Vec<(String, i64)>> {
     db.query(
         "SELECT LabelID,RowID FROM ColumnDataTbl
-         WHERE ColumnID=1 AND RowID>0 AND ColumnStrValue='VAR_GLOBAL_RETAIN'
+         WHERE ColumnID=1 AND RowID>0 AND ColumnStrValue IN
+         ('VAR_GLOBAL_RETAIN','VAR_RETAIN','VAR_OUTPUT_RETAIN','VAR_INPUT_RETAIN','VAR_PUBLIC_RETAIN')
          ORDER BY LabelID,RowID",
     )?
     .iter()
