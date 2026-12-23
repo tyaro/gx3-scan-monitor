@@ -849,8 +849,12 @@ fn worksheet_body(
                         && condition == "a"
                         && code == dest_code =>
                 {
-                    let (target, _) = target.address(saved_dest, dest_code, &mut bindings)?;
-                    let (value, source_kind) = first.source(saved_source, code, &mut bindings)?;
+                    let (target, _) = if path::is_whole(dest_code) {
+                        target.whole(saved_dest, dest_code, &mut bindings)?
+                    } else {
+                        target.address(saved_dest, dest_code, &mut bindings)?
+                    };
+                    let (value, source_kind) = first.moved(saved_source, code, &mut bindings)?;
                     (target, value, "transfer", source_kind)
                 }
                 (Some((symbol, expected, second)), [left, right, dest], [a, b, out])

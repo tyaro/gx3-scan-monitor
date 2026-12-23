@@ -67,6 +67,12 @@ export function replayAt(call, index, definition, circuit, aliases = {}) {
   return { values, cells, transfers, steps, event: selected, index };
 }
 
+/** The label written by an event, with the names of the function's own labels. */
+export function targetName(target, table, name) {
+  return target?.replace(/_lid\/(\d+)\/(-?\d+)/g, (reference, owner, row, at) =>
+    owner === table ? name(row) : target[at - 1] === '.' ? 'メンバー（宣言行 ' + row + '）' : reference);
+}
+
 const pinName = value => value?.toUpperCase();
 const pinKey = (node, direction, pin) => JSON.stringify([String(node), direction, pinName(pin)]);
 const invertedReading = (reading, invert) => invert && typeof reading.value === 'boolean'

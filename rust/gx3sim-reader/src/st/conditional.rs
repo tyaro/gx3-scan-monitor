@@ -234,9 +234,13 @@ impl Statements {
                             .arithmetic
                             .calculated_indexes(&source, entries, bindings)?;
                         let (position, operands, types) = super::call_frame::move_entry(entries)?;
-                        let (target, _) = target.address(&operands[1], &types[1], bindings)?;
+                        let (target, _) = if super::path::is_whole(&types[1]) {
+                            target.whole(&operands[1], &types[1], bindings)?
+                        } else {
+                            target.address(&operands[1], &types[1], bindings)?
+                        };
                         self.arithmetic.still_hold(&index)?;
-                        let (source, kind) = source.source(&operands[0], &types[0], bindings)?;
+                        let (source, kind) = source.moved(&operands[0], &types[0], bindings)?;
                         (
                             source,
                             target,

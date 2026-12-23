@@ -130,6 +130,11 @@ pub(super) fn is_chained(saved: &str) -> bool {
         }))
 }
 
+/// The saved types of a structure (or an array of them), a word array and a bit array.
+pub(super) fn is_whole(code: &str) -> bool {
+    matches!(code, "Ast" | "Awa" | "Aba")
+}
+
 impl Span<'_> {
     /// The index written after a bracket or a comma at `start`, checked against its saved operand.
     pub(super) fn bind_index(
@@ -205,6 +210,35 @@ impl Span<'_> {
             .members
             .insert((self.start, self.end(), saved.to_owned()));
         Ok((value, "label"))
+    }
+
+    /// A whole array or structure, which may itself be an element: `Copy := STORE[i];`.
+    pub(super) fn whole(&self, saved: &str, code: &str, bindings: &mut Bindings<'_>) -> Result<(Value, &'static str)> {
+        let label = format!("l{{id={saved}}}");
+        let nested = saved.contains('{');
+        let (value, declared, indexed) = self.walk(if nested { saved } else { &label }, bindings)?;
+        let array = declared.array && !indexed;
+        if !match code {
+            "Ast" => declared.type_id == 99,
+            "Aba" => array && declared.type_id == 1,
+            "Awa" => array && !matches!(declared.type_id, 1 | 99),
+            _ => false,
+        } {
+            return Err(format!("ST {} とMIL {saved} ({code}) が不一致", self.raw));
+        }
+        if nested {
+            bindings.members.insert((self.start, self.end(), saved.to_owned()));
+        }
+        Ok((value, "label"))
+    }
+
+    /// Either side of a MOV: a whole array or structure, or a scalar.
+    pub(super) fn moved(&self, saved: &str, code: &str, bindings: &mut Bindings<'_>) -> Result<(Value, &'static str)> {
+        if is_whole(code) {
+            self.whole(saved, code, bindings)
+        } else {
+            self.source(saved, code, bindings)
+        }
     }
 
     /// The source node, the declaration it ends at, and whether that array is already indexed.

@@ -351,6 +351,16 @@ pub(crate) fn observe_write<T>(
     read: impl Fn(&mut T) -> Reading,
     write: impl FnOnce(&mut T) -> Result<(), String>,
 ) -> Result<(), String> {
+    observe_label_write(memory, || None, read, write)
+}
+
+/// `observe_write` of a member or an element, which its row alone does not tell.
+pub(crate) fn observe_label_write<T>(
+    memory: &mut T,
+    target: impl FnOnce() -> Option<String>,
+    read: impl Fn(&mut T) -> Reading,
+    write: impl FnOnce(&mut T) -> Result<(), String>,
+) -> Result<(), String> {
     let Some(index) = event_slot() else {
         return write(memory);
     };
@@ -362,7 +372,7 @@ pub(crate) fn observe_write<T>(
         EventDetail::Write {
             before,
             after,
-            target: None,
+            target: target(),
             reads: Vec::new(),
             transfer: None,
         },

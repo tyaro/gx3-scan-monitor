@@ -205,7 +205,6 @@ impl LabelBank {
         })
     }
 
-    #[cfg(test)]
     pub fn contains_key(&self, key: &str) -> bool {
         self.get(&key.into()).is_some()
     }

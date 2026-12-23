@@ -1,0 +1,267 @@
+//! Moves of whole arrays and structures: `Copy := STORE[i];`, and the arguments of a function.
+use super::chained::{all_index_nodes, named};
+use super::frame::{Address, StMemory};
+use super::{Compiler, Result};
+use crate::memory::Arg;
+use crate::st_expression::Expression;
+use gx3sim_ir::fbd::Aggregates;
+use gx3sim_ir::st::StNode;
+
+/// The saved types of a structure (or an array of them), a word array and a bit array.
+pub(crate) fn is_whole(code: &str) -> bool {
+    matches!(code, "Ast" | "Awa" | "Aba")
+}
+
+/// One scalar of the array or structure: the operand text before and after that of the whole.
+struct Leaf {
+    before: String,
+    after: String,
+    code: &'static str,
+}
+
+enum Side {
+    Fixed(Vec<Arg>),
+    /// An element whose indexes are evaluated at each move.
+    Element(Address),
+}
+
+pub(crate) struct WholeMove {
+    source: Side,
+    target: Side,
+    leaves: Vec<Leaf>,
+}
+
+impl WholeMove {
+    pub(super) fn run(&self, memory: &mut impl StMemory) -> Result<()> {
+        let values = self.values(memory)?;
+        self.store(memory, values)
+    }
+
+    /// Copy an argument of the caller to the input of a function.
+    pub(super) fn pass(&self, caller: &mut impl StMemory, function: &mut impl StMemory) -> Result<()> {
+        let values = self.values(caller)?;
+        self.store(function, values)
+    }
+
+    /// Read everything first: the two sides may be the same label.
+    fn values(&self, memory: &mut impl StMemory) -> Result<Vec<crate::memory::TransferValue>> {
+        let cells = self.source.cells(&self.leaves, memory)?;
+        cells.iter().map(|cell| memory.load_cell(cell)).collect()
+    }
+
+    fn store(&self, memory: &mut impl StMemory, values: Vec<crate::memory::TransferValue>) -> Result<()> {
+        let cells = self.target.cells(&self.leaves, memory)?;
+        cells.iter().zip(values).try_for_each(|(cell, value)| memory.store_cell(cell, value))
+    }
+}
+
+impl Side {
+    fn cells(&self, leaves: &[Leaf], memory: &mut impl StMemory) -> Result<std::borrow::Cow<'_, [Arg]>> {
+        Ok(match self {
+            Self::Fixed(cells) => cells.into(),
+            Self::Element(address) => {
+                let element = address.cell(memory)?;
+                let name = element.label_name().ok_or("ST structure element is not a label")?;
+                let cells = leaves.iter().map(|leaf| leaf.of(name)).collect::<Result<Vec<_>>>()?;
+                cells.into()
+            }
+        })
+    }
+}
+
+impl Leaf {
+    fn of(&self, whole: &str) -> Result<Arg> {
+        Arg::parse(&format!("{}{whole}{}", self.before, self.after), self.code, false)
+    }
+}
+
+/// List the scalars of the declaration `key`, or of one of its elements when it is `indexed`.
+fn leaves(
+    key: &str,
+    indexed: bool,
+    before: String,
+    after: String,
+    shapes: &Aggregates,
+    depth: usize,
+    found: &mut Vec<Leaf>,
+) -> Result<()> {
+    let unknown = || format!("aggregate_shape_unresolved: {key}");
+    let (kind, dims, table) = shapes.declarations.get(key).ok_or_else(unknown)?;
+    if !indexed && !dims.is_empty() {
+        let [(first, count)] = dims.as_slice() else {
+            return Err(format!("aggregate_shape_unresolved: {key} has several indexes"));
+        };
+        for index in *first..first.saturating_add(*count) {
+            let before = format!("A{{a={before}");
+            let after = format!("{after}:i=[c{{s=K_1:v={index}:t={index}:si=s}}]}}");
+            leaves(key, true, before, after, shapes, depth, found)?;
+        }
+        return Ok(());
+    }
+    let code = match kind {
+        Some(1) => "Abl",
+        Some(2 | 4) => "A16",
+        Some(3 | 5) => "A32",
+        Some(6) => "Ar32",
+        Some(7) => "Ar64",
+        Some(99) => {
+            let table = table.as_deref().ok_or_else(unknown)?;
+            // A structure cannot contain itself. The limit is for a damaged file.
+            if depth == 0 {
+                return Err(unknown());
+            }
+            for member in shapes.structures.get(table).ok_or_else(unknown)? {
+                let member = format!("_lid/{table}/{member}");
+                let (before, after) = (format!("I{{b={before}"), format!("{after}:m=pl{{id={member}}}}}"));
+                leaves(&member, false, before, after, shapes, depth - 1, found)?;
+            }
+            return Ok(());
+        }
+        _ => return Err(format!("aggregate_member_type_unmodelled: {key}")),
+    };
+    found.push(Leaf { before, after, code });
+    Ok(())
+}
+
+impl<'a> Compiler<'a> {
+    fn aggregates(&self) -> Result<&'a Aggregates> {
+        self.functions
+            .section
+            .and_then(|section| section.aggregates.as_ref())
+            .ok_or_else(|| "aggregate_shape_unresolved".into())
+    }
+
+    /// The array or structure a saved operand names: its declaration, and whether it is an element.
+    fn whole_shape<'s>(&self, raw: &'s str) -> (&'s str, bool) {
+        (named(raw), raw.starts_with("A{"))
+    }
+
+    fn whole_side(&self, raw: &str, address: Option<Address>, leaves: &[Leaf]) -> Result<Side> {
+        if let Some(address) = address {
+            return Ok(Side::Element(address));
+        }
+        let whole = if raw.starts_with("_lid/") { format!("l{{id={raw}}}") } else { raw.to_owned() };
+        leaves
+            .iter()
+            .map(|leaf| {
+                let operand = self.bound_label(&format!("{}{whole}{}", leaf.before, leaf.after))?;
+                Arg::parse(&operand, leaf.code, false)
+            })
+            .collect::<Result<_>>()
+            .map(Side::Fixed)
+    }
+
+    /// The saved operand a node names and, with an index in it, the address of the element.
+    fn whole_operand(&mut self, node: &StNode) -> Result<(&'a str, Option<Address>)> {
+        let (raw, kind) = self.name_binding(node)?;
+        // A member of an FB instance is stored under another name.
+        if kind == "device" || raw.contains(":m=l{id=") {
+            return Err(format!("unsupported ST array or structure {raw}"));
+        }
+        let indexes = all_index_nodes(node).ok_or("unsupported ST array or structure")?;
+        if indexes.is_empty() {
+            return Ok((raw, None));
+        }
+        let mut operators = std::mem::take(&mut self.operators);
+        let mut calls = std::mem::take(&mut self.calls);
+        let indexes = Expression::indexes(indexes, &mut operators, &mut calls, self);
+        self.operators = operators;
+        self.calls = calls;
+        // The code only has to be one a label can have. The scalars have their own.
+        Ok((raw, Some(self.chained_address(node, "A16", indexes?)?)))
+    }
+
+    fn whole_move(
+        &self,
+        code: &str,
+        (from, from_address): (&str, Option<Address>),
+        (to, to_address): (&str, Option<Address>),
+    ) -> Result<WholeMove> {
+        let shapes = self.aggregates()?;
+        let shape = |raw: &str| {
+            let (key, indexed) = self.whole_shape(raw);
+            let (kind, dims, table) = shapes.declarations.get(key)
+                .ok_or_else(|| format!("aggregate_shape_unresolved: {key}"))?;
+            Ok::<_, String>((*kind, if indexed { &[][..] } else { dims.as_slice() }, table))
+        };
+        let (source, target) = (shape(from)?, shape(to)?);
+        let saved_as = match source.0 {
+            Some(99) => "Ast",
+            _ if source.1.is_empty() => "",
+            Some(1) => "Aba",
+            _ => "Awa",
+        };
+        if source != target || code != saved_as {
+            return Err(format!("aggregate_shape_mismatch: {from} {to} as {code}"));
+        }
+        let (key, indexed) = self.whole_shape(to);
+        let mut found = Vec::new();
+        leaves(key, indexed, String::new(), String::new(), shapes, 16, &mut found)?;
+        for leaf in &found {
+            // Refuse a type or a nesting that memory has no cell for before the trial starts.
+            leaf.of("l{id=_lid/1/1}")?;
+        }
+        Ok(WholeMove {
+            source: self.whole_side(from, from_address, &found)?,
+            target: self.whole_side(to, to_address, &found)?,
+            leaves: found,
+        })
+    }
+
+    pub(super) fn whole_assignment(&mut self, target: &StNode, source: &StNode, code: &str) -> Result<WholeMove> {
+        let from = self.whole_operand(source)?;
+        let to = self.whole_operand(target)?;
+        self.whole_move(code, from, to)
+    }
+
+    /// An array or a structure given to a function, whose input is the label `formal`.
+    pub(crate) fn whole_argument(
+        &self,
+        input: &StNode,
+        saved: &str,
+        formal: &str,
+        code: &str,
+        address: Option<Address>,
+    ) -> Result<WholeMove> {
+        let (raw, kind) = self.name_binding(input)?;
+        if raw != saved || kind == "device" || raw.contains(":m=l{id=") {
+            return Err(format!("unsupported ST array or structure {saved}"));
+        }
+        self.whole_move(code, (raw, address), (formal, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_structure_array_is_listed_down_to_the_elements_of_its_array_members() {
+        let shapes = Aggregates {
+            declarations: [
+                ("_lid/1/1".into(), (Some(99), vec![(1, 2)], Some("4".into()))),
+                ("_lid/4/1".into(), (Some(4), vec![], None)),
+                ("_lid/4/2".into(), (Some(1), vec![(5, 4)], None)),
+            ]
+            .into(),
+            structures: [("4".into(), vec![1, 2])].into(),
+        };
+        let mut found = Vec::new();
+        leaves("_lid/1/1", false, String::new(), String::new(), &shapes, 16, &mut found).unwrap();
+        // Two elements of ID and FLAG[5..8].
+        assert_eq!(found.len(), 10);
+        let index = |n: i32| format!("c{{s=K_1:v={n}:t={n}:si=s}}");
+        let cell = found[9].of("l{id=_lid/1/1}").unwrap();
+        assert_eq!(found[9].code, "Abl");
+        assert_eq!(
+            cell.label_name(),
+            Some(format!(
+                "A{{a=I{{b=A{{a=l{{id=_lid/1/1}}:i=[{}]}}:m=pl{{id=_lid/4/2}}}}:i=[{}]}}",
+                index(2), index(8)
+            ).as_str())
+        );
+        let mut one = Vec::new();
+        leaves("_lid/1/1", true, String::new(), String::new(), &shapes, 16, &mut one).unwrap();
+        assert_eq!(one.len(), 5);
+    }
+}
