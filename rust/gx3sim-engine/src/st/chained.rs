@@ -217,6 +217,20 @@ pub(super) fn has_element_index(node: &StNode) -> bool {
     }
 }
 
+/// Whether an FB argument must name the same element all through the call: how GX Works3 treats a
+/// change of its index has been compared for `LIST[No]` only. The others are `LIST[ORDER[Pos]]`, which
+/// differs from the saved MIL then, and `GRID[Row, Col]`.
+pub(super) fn must_stay(node: &StNode) -> bool {
+    has_element_index(node)
+        || match (node.kind.as_str(), node.children.as_slice()) {
+            ("member", [base]) => must_stay(base),
+            ("index", [base, indexes @ ..]) => {
+                indexes.len() > 1 && indexes.iter().any(|index| index.kind == "name") || must_stay(base)
+            }
+            _ => false,
+        }
+}
+
 /// Whether such an index has a calculated index of its own, as in `LIST[ORDER[Pos + 1]]`.
 pub(super) fn has_calculated_element_index(node: &StNode) -> bool {
     match (node.kind.as_str(), node.children.as_slice()) {
@@ -512,12 +526,37 @@ impl Compiler<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{advance, closing_bracket, named, saved_count, Chained};
+    use super::{advance, closing_bracket, has_calculated_index, must_stay, named, saved_count, Chained};
+    use gx3sim_ir::st::StNode;
     use crate::memory::{Memory, Scalar};
     use crate::st_expression::Expression;
 
     fn constant(value: i64) -> Expression {
         Expression::Literal(Scalar::Int(value))
+    }
+
+    #[test]
+    fn arguments_with_several_indexes_that_a_call_may_move_are_told_apart() {
+        let node = |kind: &str, children: &[serde_json::Value]| {
+            serde_json::json!({"kind": kind, "start": 0, "end": 0, "value": "", "children": children})
+        };
+        let (name, number) = (node("name", &[]), node("number", &[]));
+        let sum = node("binary", &[name.clone(), number.clone()]);
+        let element = node("index", &[name.clone(), name.clone()]);
+        let kinds = |indexes: &[&serde_json::Value]| {
+            let mut children = vec![name.clone()];
+            children.extend(indexes.iter().map(|index| (*index).clone()));
+            let node: StNode = serde_json::from_value(node("index", &children)).unwrap();
+            (has_calculated_index(&node), must_stay(&node))
+        };
+        assert_eq!(kinds(&[&number, &number]), (false, false));
+        assert_eq!(kinds(&[&name]), (false, false));
+        assert_eq!(kinds(&[&name, &number]), (false, true));
+        assert_eq!(kinds(&[&number, &element]), (false, true));
+        assert_eq!(kinds(&[&sum, &number]), (true, false));
+        // Refused as FB outputs and VAR_IN_OUT: only one of the indexes is kept from before the call.
+        assert_eq!(kinds(&[&sum, &element]), (true, true));
+        assert_eq!(kinds(&[&name, &sum]), (true, true));
     }
 
     #[test]

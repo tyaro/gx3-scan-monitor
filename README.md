@@ -33,7 +33,7 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 
 [`samples/st-fb-index.gx3`](samples/st-fb-index.gx3)（同じく R08EN）は、FB と計算した添字の見本です。FB の本文の `配列[Pos + 1 + Cnt]`・`STORE[No + 1].COUNT`・`STORE[No].SLOT[3 - Cnt]` と、FB の呼出しの入力・出力・入出力（`VAR_IN_OUT`）の引数に書いた `配列[Base + 1]`・`STORE[Base + 1].ID`、文字列の配列の要素へ出す引数を、[`tools/check_st_index.mjs`](tools/check_st_index.mjs) で確かめています。出力と入出力の引数の計算した添字は、保存された回路のとおり、FB を呼ぶ前の値を使います。計算の無い添字（`配列[Base]`）は、FB の本文で変わると、書戻しの先も変わります。1 回の呼出しで、計算した添字の入出力引数とほかの入出力引数が同じ要素を指すと、GX Works3 の CPU シミュレータと値が合わないため、`fb_in_out_overlap` を出して止まります。計算の無い書き方どうし（ただのラベルや定数の添字）では止まらず、値が違うことがあります。
 
-[`samples/st-multi-dim.gx3`](samples/st-multi-dim.gx3)（同じく R08EN）は、多次元配列の見本です。`Grid[Row, Col]`・`Grid[Row + 1, Col - 1]`・`Cube[Row, Col, 0]`・`Grid[0, 0].4` の読み書きと、FB の引数、行をまたぐ `BMOV`・`FMOV` を、同じ `check_st_index.mjs` で確かめています。添字は次元ごとに範囲を確かめ、外れると止まります。**ウォッチリスト** には `Grid[1,2]` のように登録できます。LD・FBD の多次元配列、ファンクションの中の多次元配列、多次元配列の全体の代入、多次元配列のメンバーの監視、SLMP のラベル名での読み書きには未対応です。
+[`samples/st-multi-dim.gx3`](samples/st-multi-dim.gx3)（同じく R08EN）は、多次元配列の見本です。`Grid[Row, Col]`・`Grid[Row + 1, Col - 1]`・`Cube[Row, Col, 0]`・`Grid[0, 0].4` の読み書きと、FB の引数、行をまたぐ `BMOV`・`FMOV` を、同じ `check_st_index.mjs` で確かめています。添字は次元ごとに範囲を確かめ、外れると止まります。FB の出力と入出力の引数では、変数の添字（`Grid[Row, Col]`）が呼出しの間に変わって別の要素を指すようになると、`fb_argument_moved` で止まります。計算した添字と、変数か要素の添字を一緒に書いた引数（`Grid[Row + 1, Col]`）は、読込みで止まります。**ウォッチリスト** には `Grid[1,2]` のように登録できます。LD・FBD の多次元配列、ファンクションの中の多次元配列、多次元配列の全体の代入、多次元配列のメンバーの監視、SLMP のラベル名での読み書きには未対応です。
 
 試走中に ST の添字が配列の範囲を外れるなどして止まったときは、エラーの前に、止まった文の POU 名と行を付けます。FB の中なら `ST_STORE 1行目: FB_STORE 3行目: index_out_of_range: …` のように、呼んだ側、FB の順です。何行かに分けて書いた文は、最初の行を示します。
 
