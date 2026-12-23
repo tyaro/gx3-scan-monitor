@@ -18,11 +18,18 @@ const words = [
   0, 0, 0, 0, 0, 0, 0, 0,
 ];
 const compared = [1, 1, 0, 1, 1, 1, 0, 1];
+const calls = [
+  3, -4095, 21843, 21845, 7, -4097, 1, 0, // results of calls as operands, from D180
+  -6, 4095, 8, -4096, 263, -4096, -5, -4096, 1, 0, // operations as FB inputs, from D188
+  241, 0, 249, -4096, // three operands of AND OR XOR, from D198
+  8, -4096, -6, 0, 1, -256, 1, // operations as inputs of conversions and DWORD_TO_DINT as a signed operand, from D202
+];
 
 await withMonitor(executable, 'samples/st-dword.gx3', [], async ({ command, read }) => {
   await command('step');
   await command('step');
   await checkDevices(read, 'signed_word', 'D', 130, words);
   await checkDevices(read, 'signed_word', 'D', 170, compared);
+  await checkDevices(read, 'signed_word', 'D', 180, calls);
 });
 console.log('ST DWORD operations passed: every checked value matches the CPU simulator of GX Works3.');

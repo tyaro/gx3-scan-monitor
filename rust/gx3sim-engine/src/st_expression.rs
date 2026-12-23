@@ -482,6 +482,8 @@ pub(crate) enum UnaryCall {
     Identity,
     NotWord,
     NotDouble,
+    /// A 32-bit result of a call, as an operand of a signed or an unsigned operation.
+    AsDouble(Code),
     AbsWord,
     AbsLongReal,
     SignedToLreal(Code),
@@ -638,6 +640,7 @@ impl UnaryCall {
             }
             Self::Identity => source,
             Self::NotWord => Scalar::Int(i64::from(!(source.integer()? as u16))),
+            Self::AsDouble(code) => code.normalize(source)?,
             Self::NotDouble => Scalar::Int(i64::from(!(source.integer()? as u32))),
             Self::AbsWord => Scalar::Int(i64::from((source.integer()? as i16).unsigned_abs())),
             Self::AbsLongReal => Scalar::LongReal(source.long_real()?.abs()),
@@ -769,6 +772,17 @@ impl Expression {
                 _ => Err("invalid folded ST literal type".into()),
             };
         }
+        // A MOV to an FB input or a function argument does not tell that the value is unsigned.
+        let code = match bindings.get(&(node.start, node.end)).and_then(|b| b.operand_types.last()) {
+            Some(ty) if node.kind == "unary" && node.value.eq_ignore_ascii_case("NOT") => {
+                match (code, ty.as_str()) {
+                    ("A16", "A16u") => "A16u",
+                    ("A32", "A32u") => "A32u",
+                    _ => code,
+                }
+            }
+            _ => code,
+        };
         let unary = match (node.kind.as_str(), node.value.as_str(), code, source_kind) {
             ("unary", "-", "Ar32", "temporary") => Some(UnaryCall::NegateReal),
             ("unary", "NOT", "Abl", "temporary" | "assignment_target" | "condition") => {
@@ -993,6 +1007,10 @@ impl Expression {
         calls: &mut Calls<'_>,
         scope: &Compiler<'_>,
     ) -> Result<Self> {
+        if code == "A32u" {
+            let value = Self::call(node, "A32", source_kind, writer, bindings, calls, scope)?;
+            return Ok(Self::Unary(UnaryCall::AsDouble(Code::Unsigned32), Box::new(value)));
+        }
         let call = calls
             .remove(&(node.start, node.end))
             .ok_or("ST call_unbound")?;
@@ -1384,6 +1402,9 @@ impl Expression {
                 binary = Some(BinaryOp::Exponent);
                 (None, "Ar32", "Ar32", &["IN1", "IN2"])
             }
+            // The bits stay; an operation of DINT reads them signed.
+            "DWORD_TO_DINT" if code == "A32s" => (Some(UnaryCall::AsDouble(Code::Signed32)), "A32", "A32", &["IN"]),
+            "DWORD_TO_DINT" => (Some(UnaryCall::Identity), "A32", "A32", &["IN"]),
             "DINT_TO_INT" => (Some(UnaryCall::DintToInt(code == "A16s")), "A32", "A16", &["IN"]),
             "SQRT" => (Some(UnaryCall::SquareRoot), "Ar32", "Ar32", &["IN"]),
             "LIMIT" if code == "A16" => (None, "A16", "A16", &["MN", "IN", "MX"]),
