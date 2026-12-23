@@ -544,7 +544,10 @@ impl Arithmetic {
             if !source.rest.is_empty() {
                 return Err("invalid array index expression".into());
             }
-            if inner.leaf().is_none() {
+            if let Some(leaf) = inner.leaf() {
+                // The index of an element used as an index, as in `LIST[ORDER[Pos + 1]]`.
+                calculated.extend(self.calculated_indexes(leaf, entries, bindings)?.0);
+            } else {
                 let value = self.bind(&inner, entries, bindings, "temporary")?;
                 if !matches!(value.code.as_str(), "A16s" | "A32s") {
                     return Err("invalid calculated index type".into());

@@ -1,5 +1,6 @@
 //! ST expressions call project functions on private typed rows. FBD FUNCALL
 //! and FB instances continue to use their bound addresses in device memory.
+use super::chained::Held;
 use super::{Compiler, Result, StProgram};
 use crate::fc_trace::{self, Reading};
 use crate::memory::{Arg, Code, Memory, Scalar, TransferValue};
@@ -42,7 +43,7 @@ impl Address {
     }
 
     /// The values of the calculated indexes, for an element written after a call that may change them.
-    pub(super) fn calculated_indexes(&self, memory: &mut Memory) -> Result<Vec<Option<i64>>> {
+    pub(super) fn calculated_indexes(&self, memory: &mut Memory) -> Result<Vec<Held>> {
         match self {
             Self::Indexed { index, .. } => {
                 Ok(vec![super::chained::calculated_index(index, memory)?])
@@ -56,10 +57,13 @@ impl Address {
     pub(super) fn element_with(
         &self,
         memory: &mut Memory,
-        calculated: &[Option<i64>],
+        calculated: &[Held],
     ) -> Result<Arg> {
         match (self, calculated) {
-            (Self::Indexed { .. }, [Some(index)]) => self.element_at(*index),
+            (Self::Indexed { index, .. }, [held]) => {
+                let index = held.index(index, memory)?;
+                self.element_at(index)
+            }
             (Self::Chained(chained), _) => chained.element_with(memory, 0, calculated),
             (Self::Shared(arg), _) => Ok(arg.clone()),
             _ => self.element(memory, 0),

@@ -679,6 +679,14 @@ impl Expression {
         };
         let mut indexes = Vec::with_capacity(written.len());
         for index in written {
+            if crate::st::chained::is_reference(index) {
+                let code = scope.index_code(index)?;
+                indexes.push(Self::Address(match Self::indexed(index, code, bindings, calls, scope)? {
+                    Some(address) => address,
+                    None => scope.address(index, code, false, None)?.0,
+                }));
+                continue;
+            }
             indexes.push(match scope.plain_index(index)? {
                 Some(index) => index,
                 None => {

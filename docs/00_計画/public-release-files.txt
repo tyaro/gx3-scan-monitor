@@ -367,3 +367,5 @@ rust/gx3sim-reader/tests/fixtures/unit-parameters.zip
 rust/gx3sim-engine/src/st/clock.rs
 samples/far-index.gx3
 samples/far-index/build.mjs
+samples/st-nested-index.gx3
+samples/st-nested-index/build.mjs

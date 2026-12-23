@@ -786,10 +786,9 @@ impl<'a> Compiler<'a> {
                             if self.name_binding(target)?.0 != operand {
                                 return Err("ST direct call result differs from assignment".into());
                             }
-                        } else if let ("index", [base, index]) = (target.kind.as_str(), target.children.as_slice()) {
+                        } else if let ("index", [_, index]) = (target.kind.as_str(), target.children.as_slice()) {
                             if !matches!(index.kind.as_str(), "number" | "name") {
-                                let (label, _) = self.name_binding(base)?;
-                                if !operand.starts_with(&format!("A{{a=l{{id={label}}}:i=[tl{{")) {
+                                if !self.is_saved_as(target, operand)? {
                                     return Err("ST direct call result array differs from assignment".into());
                                 }
                             } else {
@@ -1295,8 +1294,8 @@ impl<'a> Compiler<'a> {
             };
             if base.kind != "name"
                 || !base.children.is_empty()
-                || !matches!(index.kind.as_str(), "number" | "name")
-                || !index.children.is_empty()
+                || !(matches!(index.kind.as_str(), "number" | "name") && index.children.is_empty()
+                    || chained::is_reference(index))
             {
                 return Err("unsupported ST array reference".into());
             }
@@ -1312,11 +1311,11 @@ impl<'a> Compiler<'a> {
             if kind != "label" || !raw.starts_with("_lid/") {
                 return Err(format!("invalid ST array binding {raw}"));
             }
-            if index.kind == "name" {
-                let index_id = self.name_binding(index)?.0;
-                let saved = format!("A{{a=l{{id={raw}}}:i=[l{{id={index_id}}}]}}");
-                if expected.is_some_and(|value| value != saved) {
-                    return Err("unsupported ST indexed call operand".into());
+            if index.kind != "number" {
+                if let Some(saved) = expected {
+                    if !self.is_saved_as(node, saved)? {
+                        return Err("unsupported ST indexed call operand".into());
+                    }
                 }
                 let index = self.address(index, self.index_code(index)?, false, None)?.0;
                 return Ok((

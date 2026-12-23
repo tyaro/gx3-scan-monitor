@@ -66,16 +66,28 @@ enum Transfer {
         to: Address,
         input: usize,
     },
+    /// The way back to an actual with an element as a plain index (`LIST[ORDER[2]]`). GX Works3 may run
+    /// the body on the element itself, so when a body or a write-back changes that index, copying ends
+    /// in another element. An output (`inout` false) may still move until it is written.
+    Nested {
+        from: Address,
+        to: Address,
+        text: Option<usize>,
+        inout: bool,
+    },
 }
 
 /// What `Transfer` calculates before the frame.
 #[derive(Clone)]
 enum Prepared {
     Element {
-        from: Vec<Option<i64>>,
-        to: Vec<Option<i64>>,
+        from: Vec<chained::Held>,
+        to: Vec<chained::Held>,
     },
     Value(TransferValue),
+    /// The element a VAR_IN_OUT named before the call. An index out of range is `None`: the copy in
+    /// reports it.
+    Named(Option<Arg>),
     /// The calculation failed and the trial continues without this port.
     Skipped,
 }
@@ -94,6 +106,10 @@ impl Calculated {
             Transfer::Value { from, to } => {
                 Ok(Prepared::Value(from.assignment_value(mem, Some(to))?))
             }
+            Transfer::Nested { to, inout: true, .. } => {
+                Ok(Prepared::Named(to.shared(mem.shared_memory()?).ok().map(|element| element.into_owned())))
+            }
+            Transfer::Nested { .. } => Ok(Prepared::Named(None)),
             Transfer::Back { input, .. } => match inputs.get(*input) {
                 Some(Prepared::Element { from, to }) => Ok(Prepared::Element {
                     from: to.clone(),
@@ -110,7 +126,19 @@ impl Calculated {
         }
     }
 
-    fn run(&self, prepared: Prepared, mem: &mut impl StMemory) -> Result<()> {
+    /// Returns the element a `Transfer::Nested` port was written to.
+    fn run(&self, prepared: Prepared, mem: &mut impl StMemory) -> Result<Option<Arg>> {
+        if let (Transfer::Nested { from, to, text, .. }, Prepared::Named(before)) = (&self.transfer, &prepared) {
+            let element = self.unmoved(to, before.as_ref(), mem)?;
+            fc_trace::statement(Some(self.span), || {
+                let to = Address::Shared(element.clone());
+                match text {
+                    Some(capacity) => mem.copy_text(from, &to, *capacity),
+                    None => mem.copy_value(from, &to),
+                }
+            })?;
+            return Ok(Some(element));
+        }
         fc_trace::statement(Some(self.span), || match (&self.transfer, prepared) {
             (Transfer::Element { from, to, text }, Prepared::Element { from: i, to: j }) => {
                 let memory = mem.shared_memory()?;
@@ -130,6 +158,22 @@ impl Calculated {
             (Transfer::Value { to, .. }, Prepared::Value(value)) => mem.store_transfer(to, value),
             (_, Prepared::Skipped) => Ok(()),
             _ => Err("ST FB port was prepared differently".into()),
+        })?;
+        Ok(None)
+    }
+
+    /// The element an actual names now, which must be the one it named `before`.
+    fn unmoved(&self, actual: &Address, before: Option<&Arg>, mem: &mut impl StMemory) -> Result<Arg> {
+        fc_trace::statement(Some(self.span), || {
+            let after = actual.shared(mem.shared_memory()?)?.into_owned();
+            match before.filter(|before| before.label_name() != after.label_name()) {
+                Some(before) => Err(format!(
+                    "fb_argument_moved: the index of an FB argument changed during the call, from {} to {}",
+                    before.label_name().unwrap_or_default(),
+                    after.label_name().unwrap_or_default()
+                )),
+                None => Ok(after),
+            }
         })
     }
 }
@@ -164,10 +208,17 @@ impl Ports {
         edges: &mut [bool],
     ) -> Result<()> {
         let mut prepared = prepared.into_iter();
+        let mut written = Vec::new();
         for (moves, port) in &self.0 {
             moves.run(mem, edges)?;
             if let Some((port, prepared)) = port.as_ref().zip(prepared.next()) {
-                port.run(prepared, mem)?;
+                written.extend(port.run(prepared, mem)?.map(|element| (port, element)));
+            }
+        }
+        // A later port may still have changed the index of one written before it.
+        for (port, element) in written {
+            if let Transfer::Nested { to, .. } = &port.transfer {
+                port.unmoved(to, Some(&element), mem)?;
             }
         }
         Ok(())
@@ -279,6 +330,7 @@ impl Call {
         let mut early = BTreeMap::new();
         let mut late = BTreeMap::new();
         let mut backs = Vec::new();
+        let mut writebacks = Vec::new();
         let mut in_outs = InOuts::default();
         for (syntax, port) in syntax.iter().zip(&binding.arguments) {
             let ([node], [code, dest_code]) =
@@ -313,6 +365,12 @@ impl Call {
                 || output != (port.move_position > binding.funcall_position)
             {
                 return Err("invalid ST nested FB port direction or position".into());
+            }
+            // The CPU simulator of GX Works3 takes another element here, even when the body changes no index.
+            if (output || inout) && chained::has_calculated_element_index(node) {
+                return Err(format!(
+                    "ST FB {class} argument whose index is an element with a calculated index is unsupported"
+                ));
             }
             let text_capacity = || match (code.as_str(), port.string_capacity) {
                 ("Ass", None) => Err("ST FB STRING capacity missing".to_owned()),
@@ -378,6 +436,11 @@ impl Call {
                     .address(node, code, true, Some(&port.actual_operand))?
                     .0;
                 let formal = Address::Shared(Arg::parse(&member, code, false)?);
+                if chained::has_element_index(node) {
+                    let transfer = Transfer::Nested { from: formal, to: actual, text: text_capacity()?, inout: false };
+                    writebacks.push((port.move_position, Calculated { span: (port.start, port.end), transfer }));
+                    continue;
+                }
                 (transfer_out(actual, formal)?, None)
             } else {
                 if inout && code == "Ass" {
@@ -451,10 +514,15 @@ impl Call {
                     let actual = || scope.address(node, code, true, Some(&port.actual_operand));
                     in_outs.elements.push((None, actual()?.0));
                     let actual = actual()?.0;
-                    Some(transfer_out(
-                        actual,
-                        Address::Shared(Arg::parse(&member, code, false)?),
-                    )?)
+                    let formal = Address::Shared(Arg::parse(&member, code, false)?);
+                    match port.post_move_position {
+                        Some(position) if chained::has_element_index(node) => {
+                            let transfer = Transfer::Nested { from: formal, to: actual, text: None, inout: true };
+                            writebacks.push((position, Calculated { span: (port.start, port.end), transfer }));
+                            None
+                        }
+                        _ => Some(transfer_out(actual, formal)?),
+                    }
                 } else {
                     None
                 };
@@ -477,10 +545,12 @@ impl Call {
         for (input, position, span, from, to, actual) in backs {
             let input = early.range(..input).count();
             in_outs.elements.push((Some(input), actual));
-            let transfer = Transfer::Back { from, to, input };
+            writebacks.push((position, Calculated { span, transfer: Transfer::Back { from, to, input } }));
+        }
+        for (position, writeback) in writebacks {
             if position <= binding.funcall_position
                 || position >= binding.frame_end
-                || late.insert(position, Calculated { span, transfer }).is_some()
+                || late.insert(position, writeback).is_some()
             {
                 return Err("invalid ST nested FB writeback position".into());
             }
@@ -594,6 +664,29 @@ mod tests {
         assert_eq!(shown, [11, 22].map(Scalar::Int));
     }
 
+    /// `Inst(OutA => LIST[LIST[D0 + 1]], OutB => LIST[LIST[D0]])` where the body changes D0 from 4 to 7
+    /// and every element used as an index: only the operation is held from before the call.
+    #[test]
+    fn an_element_used_as_an_index_is_read_after_the_body_with_its_calculated_index_from_before() {
+        let mut memory = Memory::default();
+        set(&mut memory, &device("D0"), 4);
+        let nested = |index| element(Expression::Address(element(index)));
+        let calculated = nested(next("D0"));
+        let plain = nested(Expression::Address(device("D0")));
+        let held = calculated.calculated_indexes(&mut memory).unwrap();
+        assert_eq!(held, [chained::Held::Element(vec![chained::Held::Value(5)])]);
+        assert_eq!(plain.calculated_indexes(&mut memory).unwrap(), [chained::Held::Plain]);
+        set(&mut memory, &device("D0"), 7);
+        for (at, value) in [(5, 1), (7, 2), (8, 3)] {
+            set(&mut memory, &element(Expression::Literal(Scalar::Int(at))), value);
+        }
+        let name = |arg: Arg| arg.label_name().map(str::to_owned);
+        let after = calculated.element_with(&mut memory, &held).unwrap();
+        assert_eq!(name(after), Some(crate::memory::element_key(LIST, 1)));
+        let after = plain.element_with(&mut memory, &[chained::Held::Plain]).unwrap();
+        assert_eq!(name(after), Some(crate::memory::element_key(LIST, 2)));
+    }
+
     /// `Inst(A := LIST[D0 + 1], B := LIST[D1 + 1])`, `Inst(A := LIST[D0 + 1], B := LIST[5])` and the like.
     #[test]
     fn in_out_arguments_with_a_calculated_index_must_not_overlap() {
@@ -619,12 +712,46 @@ mod tests {
         assert!(check(6, None, vec![format!("l{{id={LIST}}}")]).is_err());
     }
 
+    /// `Inst(A => LIST[2], B => LIST[LIST[2]])` with LIST[2] = 3 and the ports at D1 and D2, B also as a
+    /// VAR_IN_OUT: the element of B must stay the same, for an output from the time it is written.
+    #[test]
+    fn an_argument_must_not_move_with_an_element_used_as_its_index() {
+        let at = |i| element(Expression::Literal(Scalar::Int(i)));
+        let run = |inout: bool, write_position: i64, body: i64, first: i64| {
+            let mut memory = Memory::default();
+            set(&mut memory, &at(2), 3);
+            let to = element(Expression::Address(at(2)));
+            let transfer = Transfer::Nested { from: device("D2"), to, text: None, inout };
+            let write = Statement::Move(at(2), Expression::Address(device("D1")));
+            let after = Ports::new(
+                BTreeMap::from([(write_position, (SPAN, write))]),
+                BTreeMap::from([(2, Calculated { span: SPAN, transfer })]),
+            );
+            let prepared = after.prepare(&mut memory, &[]).unwrap();
+            set(&mut memory, &at(2), body);
+            set(&mut memory, &device("D1"), first);
+            set(&mut memory, &device("D2"), 140);
+            after.run(prepared, &mut memory, &mut []).map(|()| [3, 4].map(|i| memory.load(&at(i)).unwrap()))
+        };
+        let moved = |result: Result<_>| result.unwrap_err().starts_with("fb_argument_moved");
+        for (inout, write_position) in [(true, 1), (true, 3), (false, 1), (false, 3)] {
+            assert_eq!(run(inout, write_position, 3, 3).unwrap(), [140, 0].map(Scalar::Int));
+            assert!(run(inout, write_position, 3, 10).unwrap_err().contains("index_out_of_range"));
+        }
+        assert!(moved(run(true, 1, 3, 4)) && moved(run(true, 3, 3, 4)));
+        assert!(moved(run(true, 1, 4, 4)) && moved(run(true, 3, 4, 4)));
+        // The body or an earlier output may change the index of an output, a later one may not.
+        assert_eq!(run(false, 1, 3, 4).unwrap(), [0, 140].map(Scalar::Int));
+        assert_eq!(run(false, 3, 4, 4).unwrap(), [0, 140].map(Scalar::Int));
+        assert!(moved(run(false, 3, 3, 4)));
+    }
+
     /// A calculated index that failed and was skipped leaves the later ports to be compared.
     #[test]
     fn a_skipped_in_out_argument_does_not_end_the_overlap_check() {
         let mut memory = Memory::default();
         let mut check = |second: i64, third: i64| {
-            let index = |i| Prepared::Element { from: vec![Some(i)], to: vec![] };
+            let index = |i| Prepared::Element { from: vec![chained::Held::Value(i)], to: vec![] };
             let inputs = [Prepared::Skipped, index(second), index(third)];
             let elements = (0..3).map(|input| (Some(input), element(next("D0")))).collect();
             InOuts { elements, arrays: vec![] }.check(&mut memory, &inputs)

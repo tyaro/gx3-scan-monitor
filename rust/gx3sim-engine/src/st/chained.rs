@@ -1,8 +1,9 @@
 //! References that chain members and indexes (`STORE[i].ARR[j].3`), and BMOV/FMOV on arrays.
 use super::frame::{Address, StMemory};
 use super::{Compiler, Result};
-use crate::memory::{Arg, Memory, Scalar};
+use crate::memory::{array_fields, Arg, Memory, Scalar};
 use crate::st_expression::Expression;
+use crate::units::fields as node_fields;
 use gx3sim_ir::st::{StCallBinding, StNode};
 
 const PLACEHOLDER: &str = "c{s=K_1:v=0:t=0:si=s}";
@@ -22,7 +23,7 @@ impl Chained {
     }
 
     /// The values of the indexes that have an operation of their own.
-    pub(super) fn calculated(&self, memory: &mut Memory) -> Result<Vec<Option<i64>>> {
+    pub(super) fn calculated(&self, memory: &mut Memory) -> Result<Vec<Held>> {
         self.indexes
             .iter()
             .map(|(index, ..)| calculated_index(index, memory))
@@ -34,14 +35,11 @@ impl Chained {
         &self,
         memory: &mut Memory,
         offset: i64,
-        calculated: &[Option<i64>],
+        calculated: &[Held],
     ) -> Result<Arg> {
         let mut key = self.parts[0].clone();
         for (i, (index, first, count)) in self.indexes.iter().enumerate() {
-            let mut value = match calculated.get(i) {
-                Some(Some(value)) => *value,
-                _ => index.read(memory)?.integer()?,
-            };
+            let mut value = calculated.get(i).unwrap_or(&Held::Plain).index(index, memory)?;
             if i + 1 == self.indexes.len() {
                 value += offset;
             }
@@ -63,13 +61,73 @@ impl Chained {
     }
 }
 
-/// The value of an index that has an operation of its own; None for a constant or a label, which
-/// the saved MIL reads together with the element.
-pub(super) fn calculated_index(index: &Expression, memory: &mut Memory) -> Result<Option<i64>> {
-    match index {
-        Expression::Literal(_) | Expression::Address(_) => Ok(None),
-        index => Ok(Some(index.read(memory)?.integer()?)),
+/// What is known of an index before its element is used.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Held {
+    /// A constant, a label or an element, which the saved MIL reads together with the element.
+    Plain,
+    /// The value of an index that has an operation of its own.
+    Value(i64),
+    /// An element used as an index, with an operation in its own indexes: `LIST[ORDER[Pos + 1]]`.
+    Element(Vec<Held>),
+}
+
+impl Held {
+    pub(super) fn index(&self, index: &Expression, memory: &mut Memory) -> Result<i64> {
+        match (self, index) {
+            (Self::Value(value), _) => Ok(*value),
+            (Self::Element(indexes), Expression::Address(address)) => {
+                let element = address.element_with(memory, indexes)?;
+                memory.read(&element)?.integer()
+            }
+            _ => index.read(memory)?.integer(),
+        }
     }
+}
+
+/// The part of an index that the saved MIL calculates before the element is used.
+pub(super) fn calculated_index(index: &Expression, memory: &mut Memory) -> Result<Held> {
+    match index {
+        Expression::Literal(_) => Ok(Held::Plain),
+        Expression::Address(address) => {
+            let indexes = address.calculated_indexes(memory)?;
+            Ok(if indexes.iter().all(|index| *index == Held::Plain) {
+                Held::Plain
+            } else {
+                Held::Element(indexes)
+            })
+        }
+        index => Ok(Held::Value(index.read(memory)?.integer()?)),
+    }
+}
+
+/// Whether an index is itself an element or a member, as in `LIST[ORDER[Pos]]`.
+pub(crate) fn is_reference(index: &StNode) -> bool {
+    matches!(index.kind.as_str(), "index" | "member")
+}
+
+/// The text up to the bracket that closes an index, and the text after it.
+fn closing_bracket(text: &str) -> Option<(&str, &str)> {
+    let mut depth = 0;
+    let close = text.bytes().position(|byte| {
+        match byte {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        depth < 0
+    })?;
+    Some((&text[..close], &text[close + 1..]))
+}
+
+/// The label a saved reference takes its type from: the array, or the last member.
+fn named(saved: &str) -> &str {
+    if let Some((base, _)) = array_fields(saved) {
+        return named(base);
+    }
+    let name = node_fields(saved, "I").and_then(|fields| fields.get("m").copied()).unwrap_or(saved);
+    let name = name.strip_prefix('p').unwrap_or(name);
+    name.strip_prefix("l{id=").and_then(|name| name.strip_suffix('}')).unwrap_or(name)
 }
 
 /// The index nodes of a chained reference, left to right. None for a plain `array[index]`,
@@ -100,7 +158,32 @@ pub(super) fn has_calculated_index(node: &StNode) -> bool {
     match (node.kind.as_str(), node.children.as_slice()) {
         ("member", [base]) => has_calculated_index(base),
         ("index", [base, index]) => {
-            !matches!(index.kind.as_str(), "number" | "name") || has_calculated_index(base)
+            let calculated = match index.kind.as_str() {
+                "number" | "name" => false,
+                _ if is_reference(index) => has_calculated_index(index),
+                _ => true,
+            };
+            calculated || has_calculated_index(base)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the reference has an index that is itself an element or a member.
+pub(super) fn has_element_index(node: &StNode) -> bool {
+    match (node.kind.as_str(), node.children.as_slice()) {
+        ("member", [base]) => has_element_index(base),
+        ("index", [base, index]) => is_reference(index) || has_element_index(base),
+        _ => false,
+    }
+}
+
+/// Whether such an index has a calculated index of its own, as in `LIST[ORDER[Pos + 1]]`.
+pub(super) fn has_calculated_element_index(node: &StNode) -> bool {
+    match (node.kind.as_str(), node.children.as_slice()) {
+        ("member", [base]) => has_calculated_element_index(base),
+        ("index", [base, index]) => {
+            is_reference(index) && has_calculated_index(index) || has_calculated_element_index(base)
         }
         _ => false,
     }
@@ -122,7 +205,7 @@ impl Compiler<'_> {
         let mut bounds = Vec::new();
         let mut rest = raw;
         while let Some((before, after)) = rest.split_once(":i=[") {
-            let (_, after) = after.split_once(']').ok_or("invalid ST array operand")?;
+            let (_, after) = closing_bracket(after).ok_or("invalid ST array operand")?;
             let id = before
                 .rsplit_once("l{id=")
                 .map(|(_, id)| id.trim_end_matches('}'))
@@ -166,13 +249,43 @@ impl Compiler<'_> {
         Ok(Address::Chained(Box::new(chained)))
     }
 
-    /// The type of a label used as an index: DINT, or INT.
-    pub(super) fn index_code(&self, index: &StNode) -> Result<&'static str> {
-        let (label, _) = self.name_binding(index)?;
-        Ok(match self.labels.declarations.get(label) {
+    /// The type of a label or an element used as an index: DINT, or INT.
+    pub(crate) fn index_code(&self, index: &StNode) -> Result<&'static str> {
+        let named_by = match (index.kind.as_str(), index.children.as_slice()) {
+            // Only a chained element has a saved name of its own.
+            ("index", [base, _]) if index_nodes(index).is_none() => base,
+            _ => index,
+        };
+        let (label, _) = self.name_binding(named_by)?;
+        Ok(match self.labels.declarations.get(named(label)) {
             Some((Some(5), _)) => "A32s",
             _ => "A16s",
         })
+    }
+
+    /// Whether the saved operand names what this reference says. Of an index with an operation of its
+    /// own only the temporary is known, which the reader has matched.
+    pub(super) fn is_saved_as(&self, node: &StNode, saved: &str) -> Result<bool> {
+        let [base, index] = node.children.as_slice() else {
+            return Ok(self.name_binding(node)?.0 == saved);
+        };
+        if node.kind != "index" || index_nodes(node).is_some() {
+            return Ok(self.name_binding(node)?.0 == saved);
+        }
+        let label = self.name_binding(base)?.0;
+        let Some((array, saved_index)) = array_fields(saved) else {
+            return Ok(false);
+        };
+        Ok(array == format!("l{{id={label}}}")
+            && match index.kind.as_str() {
+                "number" => {
+                    let index = index.value.parse().map_err(|_| "invalid ST array index")?;
+                    crate::memory::is_saved_element(saved, label, index)
+                }
+                "name" => saved_index == format!("l{{id={}}}", self.name_binding(index)?.0),
+                _ if is_reference(index) => self.is_saved_as(index, saved_index)?,
+                _ => saved_index.starts_with("tl{"),
+            })
     }
 
     /// An index whose value needs no operation of its own.
@@ -185,7 +298,7 @@ impl Compiler<'_> {
                     .map_err(|_| "invalid ST array index")?;
                 Some(Expression::Literal(Scalar::Int(i64::from(value))))
             }
-            "name" => Some(Expression::Address(
+            "name" | "index" | "member" => Some(Expression::Address(
                 self.address(index, self.index_code(index)?, false, None)?.0,
             )),
             _ => None,
@@ -351,5 +464,24 @@ impl Compiler<'_> {
             _ => return Err(format!("unsupported ST block operand {saved}")),
         }
         Ok(Block::Elements(address))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{closing_bracket, named};
+
+    #[test]
+    fn saved_references_with_an_element_as_an_index_are_split_at_their_own_bracket() {
+        let inner = "A{a=l{id=_lid/1/2}:i=[l{id=_lid/1/3}]}";
+        let outer = format!("A{{a=l{{id=_lid/1/1}}:i=[{inner}]}}");
+        let (_, index) = outer.split_once(":i=[").unwrap();
+        assert_eq!(closing_bracket(index), Some((inner, "}")));
+        assert_eq!(closing_bracket("no bracket"), None);
+        assert_eq!(named(&outer), "_lid/1/1");
+        assert_eq!(named("l{id=_lid/1/3}"), "_lid/1/3");
+        // STORE[Pos].SLOT[2] takes its type from SLOT.
+        let slot = format!("A{{a=I{{b={outer}:m=pl{{id=_lid/4/6}}}}:i=[c{{s=K_1:v=2:si=s}}]}}");
+        assert_eq!(named(&slot), "_lid/4/6");
     }
 }

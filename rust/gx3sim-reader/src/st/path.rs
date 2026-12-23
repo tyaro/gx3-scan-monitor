@@ -48,7 +48,7 @@ fn last_index(raw: &str) -> Option<(&str, &str)> {
     Some((&inner[..open], &inner[open + 1..]))
 }
 
-/// Every written index, left to right, with the character offset just after its bracket.
+/// Every outermost written index, left to right, with the character offset just after its bracket.
 pub(super) fn indexes(raw: &str) -> Vec<(usize, &str)> {
     if raw.starts_with(['\'', '"']) {
         return Vec::new();
@@ -69,6 +69,16 @@ pub(super) fn indexes(raw: &str) -> Vec<(usize, &str)> {
         }
     }
     found
+}
+
+/// The declaration of the value a saved reference names: its label, or its last member.
+fn named<'b>(saved: &str, symbols: &'b crate::symbols::Symbols) -> Option<&'b Declaration> {
+    if let Some((base, _)) = saved_pair(saved, "A", "i=") {
+        return named(base, symbols);
+    }
+    let name = saved_pair(saved, "I", "m=").map_or(saved, |(_, member)| member);
+    let name = name.strip_prefix('p').unwrap_or(name);
+    symbols.declaration(name.strip_prefix("l{id=")?.strip_suffix('}')?)
 }
 
 /// Whether the saved operand needs this module rather than the single-level bindings.
@@ -111,13 +121,15 @@ impl Span<'_> {
             }
             return Ok(node("number", span.start, span.end(), inner, vec![]));
         }
-        let raw = saved
-            .strip_prefix("l{id=")
-            .and_then(|s| s.strip_suffix('}'))
-            .ok_or("unsupported dynamic ST array index")?;
+        // A label, or an element or a member such as `ORDER[Pos]`, which is saved in the same place.
+        let raw = match saved.strip_prefix("l{id=").and_then(|s| s.strip_suffix('}')) {
+            Some(label) => label,
+            None if ["A{", "I{"].iter().any(|kind| saved.starts_with(kind)) => saved,
+            None => return Err("unsupported dynamic ST array index".into()),
+        };
         let long = bindings
             .symbols
-            .and_then(|symbols| symbols.declaration(raw))
+            .and_then(|symbols| named(saved, symbols))
             .is_some_and(|label| label.type_id == 5);
         Ok(span.address(raw, if long { "A32s" } else { "A16s" }, bindings)?.0)
     }
