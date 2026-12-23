@@ -5,6 +5,7 @@
 //   samples/far-index.gx3      constant indexes over 32767 in the arguments of an FB and BMOV, an array of 70000
 //                              elements, LZ offsets up to the end of 384K words of ZR, LZ0 and ZR16LZ0 in LD and FBD,
 //                              and AND, OR and XOR with a repeated term or several terms that start with a call
+//   samples/st-nested-index.gx3  elements and members used as indexes (Table[Order[Pos]], also twice and in FB calls)
 // The expected values were read from the CPU simulator of GX Works3 running these projects.
 // samples/<name>/build.mjs writes the import XML the programs come from.
 // Usage: node tools/check_st_index.mjs <gx3sim>
@@ -50,6 +51,13 @@ const samples = {
     // One bit for each combination of FlagA, FlagB and FlagC.
     [50, [204, 204, 204, 136, 238, 204, 204, 136, 51, 60]],
     [60, [128, 128, 128, 128, 128, 254, 150, 60, 204, 128, 136, 17, 150, 170, 0, 0, 8, 0]],
+  ],
+  'samples/st-nested-index.gx3': [
+    // The last word is STORE[3].COUNT (23) with bit F set.
+    [100, [13, 14, 12, 13, 77, 12, 24, 55, 12, 13, 1, 11, 11, 0, 32791]],
+    // NEST_CALL: BMOV, then what the VAR_IN_OUT and the output left in Table.
+    [120, [11, 12, 112, 14, 101, 1]],
+    [600, [12, 14, 112, 13, 77]],
   ],
 };
 

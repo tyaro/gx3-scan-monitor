@@ -331,7 +331,7 @@ fn device_bit(
     }
 }
 
-fn array_fields(raw: &str) -> Option<(&str, &str)> {
+pub(crate) fn array_fields(raw: &str) -> Option<(&str, &str)> {
     let node = node_fields(raw, "A").filter(|node| node.len() == 2)?;
     let base = *node.get("a")?;
     let index = node.get("i")?.strip_prefix('[')?.strip_suffix(']')?;

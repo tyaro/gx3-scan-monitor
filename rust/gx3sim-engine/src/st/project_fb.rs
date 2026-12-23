@@ -72,8 +72,8 @@ enum Transfer {
 #[derive(Clone)]
 enum Prepared {
     Element {
-        from: Vec<Option<i64>>,
-        to: Vec<Option<i64>>,
+        from: Vec<chained::Held>,
+        to: Vec<chained::Held>,
     },
     Value(TransferValue),
     /// The calculation failed and the trial continues without this port.
@@ -594,6 +594,29 @@ mod tests {
         assert_eq!(shown, [11, 22].map(Scalar::Int));
     }
 
+    /// `Inst(OutA => LIST[LIST[D0 + 1]], OutB => LIST[LIST[D0]])` where the body changes D0 from 4 to 7
+    /// and every element used as an index: only the operation is held from before the call.
+    #[test]
+    fn an_element_used_as_an_index_is_read_after_the_body_with_its_calculated_index_from_before() {
+        let mut memory = Memory::default();
+        set(&mut memory, &device("D0"), 4);
+        let nested = |index| element(Expression::Address(element(index)));
+        let calculated = nested(next("D0"));
+        let plain = nested(Expression::Address(device("D0")));
+        let held = calculated.calculated_indexes(&mut memory).unwrap();
+        assert_eq!(held, [chained::Held::Element(vec![chained::Held::Value(5)])]);
+        assert_eq!(plain.calculated_indexes(&mut memory).unwrap(), [chained::Held::Plain]);
+        set(&mut memory, &device("D0"), 7);
+        for (at, value) in [(5, 1), (7, 2), (8, 3)] {
+            set(&mut memory, &element(Expression::Literal(Scalar::Int(at))), value);
+        }
+        let name = |arg: Arg| arg.label_name().map(str::to_owned);
+        let after = calculated.element_with(&mut memory, &held).unwrap();
+        assert_eq!(name(after), Some(crate::memory::element_key(LIST, 1)));
+        let after = plain.element_with(&mut memory, &[chained::Held::Plain]).unwrap();
+        assert_eq!(name(after), Some(crate::memory::element_key(LIST, 2)));
+    }
+
     /// `Inst(A := LIST[D0 + 1], B := LIST[D1 + 1])`, `Inst(A := LIST[D0 + 1], B := LIST[5])` and the like.
     #[test]
     fn in_out_arguments_with_a_calculated_index_must_not_overlap() {
@@ -624,7 +647,7 @@ mod tests {
     fn a_skipped_in_out_argument_does_not_end_the_overlap_check() {
         let mut memory = Memory::default();
         let mut check = |second: i64, third: i64| {
-            let index = |i| Prepared::Element { from: vec![Some(i)], to: vec![] };
+            let index = |i| Prepared::Element { from: vec![chained::Held::Value(i)], to: vec![] };
             let inputs = [Prepared::Skipped, index(second), index(third)];
             let elements = (0..3).map(|input| (Some(input), element(next("D0")))).collect();
             InOuts { elements, arrays: vec![] }.check(&mut memory, &inputs)
