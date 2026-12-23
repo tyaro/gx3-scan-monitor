@@ -220,7 +220,7 @@ impl TimedDevice {
             Self::LongTimer | Self::LongRetentive | Self::LongCounter
         )
     }
-    fn counter(self) -> bool {
+    pub(crate) fn counter(self) -> bool {
         matches!(self, Self::Counter | Self::LongCounter)
     }
     fn retained(self) -> bool {
@@ -1204,12 +1204,63 @@ impl Arg {
         })
     }
 
+    /// `Label.S` (contact) and `Label.N` (current value) of a timer or counter label. GX Works3
+    /// saves them as members of a structure, whose rows are S, C and N. Other paths through such
+    /// a label have no cell here, so they are refused instead of being read as 0. A write is refused
+    /// too: it has not been compared with GX Works3, and it is not the reset of the timer itself.
+    pub(crate) fn timer_member(
+        raw: &str,
+        code: &str,
+        target: bool,
+        labels: &gx3sim_ir::LabelShapes,
+    ) -> Result<Option<Self>> {
+        if !raw.contains(":m=pl{") {
+            return Ok(None);
+        }
+        let kind = |id: &str| match labels.declarations.get(id) {
+            Some((Some(12), _)) => Some(TimedDevice::Timer),
+            Some((Some(13), _)) => Some(TimedDevice::Counter),
+            Some((Some(14), _)) => Some(TimedDevice::LongCounter),
+            Some((Some(15), _)) => Some(TimedDevice::Retentive),
+            Some((Some(16), _)) => Some(TimedDevice::LongRetentive),
+            Some((Some(17), _)) => Some(TimedDevice::LongTimer),
+            _ => None,
+        };
+        if !label_ids(raw).any(|(table, row)| kind(&format!("_lid/{table}/{row}")).is_some()) {
+            return Ok(None);
+        }
+        if target {
+            return Err(format!("unsupported write to a timer or counter member: {raw}"));
+        }
+        let unsupported = || format!("unsupported timer or counter member: {raw}");
+        let (owner, member) = raw
+            .strip_prefix("I{b=l{id=")
+            .and_then(|path| path.strip_suffix("}}"))
+            .and_then(|path| path.rsplit_once("}:m=pl{id="))
+            .ok_or_else(unsupported)?;
+        let leaf = member_fields(owner).map_or(owner, |(_, leaf)| leaf);
+        let kind = kind(leaf)
+            .filter(|_| labels.declarations[leaf].1.is_empty())
+            .ok_or_else(unsupported)?;
+        let code = Code::parse(code)?;
+        match (member.rsplit_once('/').map(|(_, row)| row), code) {
+            (Some("1"), Code::Bool) => {}
+            (Some("3"), Code::Word | Code::Unsigned16 | Code::Signed16) if !kind.long() => {}
+            (Some("3"), Code::Double | Code::Unsigned32 | Code::Signed32) if kind.long() => {}
+            _ => return Err(unsupported()),
+        }
+        Ok(Some(Self { place: Place::Timer(owner.into(), kind), code }))
+    }
+
     pub fn for_ld(
         raw: &str,
         code: &str,
         target: bool,
         labels: &gx3sim_ir::LabelShapes,
     ) -> Result<Self> {
+        if let Some(member) = Self::timer_member(raw, code, target, labels)? {
+            return Ok(member);
+        }
         // `GRID[1, 2]` of LD and FBD has not been compared with GX Works3.
         if has_index_list(raw) {
             return Err(format!("unsupported LD label shape: {raw}"));
@@ -1287,6 +1338,8 @@ impl Arg {
                 (Some(13), []) => Some(TimedDevice::Counter),
                 (Some(15), []) => Some(TimedDevice::Retentive),
                 (Some(17), []) => Some(TimedDevice::LongTimer),
+                (Some(16), []) => Some(TimedDevice::LongRetentive),
+                (Some(14), []) => Some(TimedDevice::LongCounter),
                 _ => timed,
             };
         }
@@ -2973,6 +3026,22 @@ impl Memory {
             // An instance itself has no such class: its members carry it, at any depth.
             if label_ids(name).any(|id| retained.contains(&id)) {
                 self.labels.insert(&name.as_str().into(), cell.clone());
+            }
+        }
+        for (name, state) in &previous.timers {
+            if label_ids(name).any(|id| retained.contains(&id)) {
+                // The coil state stays too: a counter whose input is still ON does not count
+                // again, and a timer goes on from its current value.
+                self.timers.insert(
+                    name.clone(),
+                    Timer {
+                        current: state.current,
+                        contact: state.contact,
+                        counter_on: state.counter_on,
+                        preset: true,
+                        ..Timer::default()
+                    },
+                );
             }
         }
     }
@@ -5125,5 +5194,38 @@ mod tests {
         memory.write(&arg("LZ1", "A32s"), Scalar::Int(-17)).unwrap();
         assert_eq!(memory.read(&moved), Err("device_out_of_range".into()));
         assert!(Arg::parse("LZ0", "A16", true).is_err());
+    }
+
+    #[test]
+    fn members_of_timer_labels_are_read_from_the_timer_or_refused() {
+        let labels = gx3sim_ir::LabelShapes {
+            declarations: [
+                ("_lid/1/1".to_owned(), (Some(12), vec![])),
+                ("_lid/1/2".to_owned(), (Some(14), vec![])),
+                ("_lid/1/3".to_owned(), (Some(12), vec![(0, 4)])),
+            ]
+            .into(),
+            fb_tables: vec![],
+            member_locations: vec![],
+            member_at: vec![],
+        };
+        let member = |owner: &str, row: i64| format!("I{{b={owner}:m=pl{{id=_lid/9/{row}}}}}");
+        let parse = |raw: &str, code: &str| Arg::for_ld(raw, code, false, &labels);
+        let timer = "l{id=_lid/1/1}";
+        let mut memory = Memory::default();
+        memory.set_timing_image("_lid/1/1", 7, true, true);
+        memory.set_timing_image("_lid/1/2", 70000, false, true);
+        let read = |raw: &str, code: &str| memory.read(&parse(raw, code).unwrap()).unwrap();
+        assert_eq!(read(&member(timer, 3), "A16"), Scalar::Int(7));
+        assert_eq!(read(&member(timer, 1), "Abl"), Scalar::Bool(true));
+        assert_eq!(read(&member("l{id=_lid/1/2}", 3), "A32"), Scalar::Int(70000));
+        // A write to a member, while the label itself still takes OUT and RST.
+        assert!(Arg::for_ld(&member(timer, 1), "Abl", true, &labels).is_err());
+        assert!(Arg::for_ld(&member(timer, 3), "A16", true, &labels).is_err());
+        assert!(Arg::for_ld("_lid/1/1", "Abl", true, &labels).unwrap().timer().is_some());
+        // The coil, a width that differs, and an element of an array of timers.
+        assert!(parse(&member(timer, 2), "Abl").is_err());
+        assert!(parse(&member(timer, 3), "A32").is_err());
+        assert!(parse(&member("A{a=l{id=_lid/1/3}:i=[c{s=K_1:v=1:si=s}]}", 3), "A16").is_err());
     }
 }

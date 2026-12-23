@@ -8,16 +8,23 @@ const variable = ([name, type, init, at], line, tag, order) => `<${tag} name="${
   + `<Type><TypeName>${type}</TypeName></Type>${init ? `<InitialValue><SimpleValue value="${init}"/></InitialValue>` : ''}${at ? `<Address address="${at}"/>` : ''}</${tag}>`;
 
 const mainBody = (text) => `<MainBody><AddData>${data('BodyProperties', '<BodyProperties orderWithinBodyProperties="1" workSheetName="STSheet" executeOrder="1"/>')}</AddData><BodyContent xsi:type="ST"><ST>${esc(text)}</ST></BodyContent></MainBody>`;
-const locals = (vars = [], start = 1, retain = false) => vars.length
-  ? `<Vars constant="false" retain="${retain}" accessSpecifier="private">${vars.map((v, i) => variable(v, start + i, 'Variable')).join('\n')}</Vars>` : '';
-// マクロ型の FB。{ name, inouts, inputs, outputs, retainedOutputs, locals, retained, text }
-function functionBlock({ name, inouts = [], inputs = [], outputs = [], retainedOutputs = [], locals: own = [], retained = [], text }) {
-  const ports = (tag, vars, start, retain) => vars.length
-    ? `<${tag}${retain ? ' retain="true"' : ''}>${vars.map((v, i) => variable(v, start + i, 'Variable', true)).join('\n')}</${tag}>` : '';
-  const first = inouts.length + inputs.length + outputs.length + retainedOutputs.length + 1;
+const locals = (vars = [], start = 1, retain = false, access = 'private') => vars.length
+  ? `<Vars constant="false" retain="${retain}" accessSpecifier="${access}">${vars.map((v, i) => variable(v, start + i, 'Variable')).join('\n')}</Vars>` : '';
+// マクロ型の FB。{ name, inouts, inputs, outputs, retainedOutputs, locals, retained, publics, retainedPublics, text }
+function functionBlock({ name, text, ...own }) {
+  let line = 1;
+  const next = (key, make) => {
+    const vars = own[key] ?? [];
+    const start = line;
+    line += vars.length;
+    return vars.length ? make(vars, start) : '';
+  };
+  const ports = (key, tag, retain) => next(key, (vars, start) =>
+    `<${tag}${retain ? ' retain="true"' : ''}>${vars.map((v, i) => variable(v, start + i, 'Variable', true)).join('\n')}</${tag}>`);
+  const inner = (key, retain, access) => next(key, (vars, start) => locals(vars, start, retain, access));
   return `<FunctionBlock name="${name}"><AddData>${data('FbPouFile', '<FbPouFile name="FBFILE"/>')}</AddData>`
-    + `<Parameters>${ports('InoutVars', inouts, 1)}${ports('InputVars', inputs, inouts.length + 1)}${ports('OutputVars', outputs, inouts.length + inputs.length + 1)}${ports('OutputVars', retainedOutputs, inouts.length + inputs.length + outputs.length + 1, true)}</Parameters>`
-    + `${locals(own, first)}${locals(retained, first + own.length, true)}${mainBody(text)}</FunctionBlock>`;
+    + `<Parameters>${ports('inouts', 'InoutVars')}${ports('inputs', 'InputVars')}${ports('outputs', 'OutputVars')}${ports('retainedOutputs', 'OutputVars', true)}</Parameters>`
+    + `${inner('locals')}${inner('retained', true)}${inner('publics', false, 'public')}${inner('retainedPublics', true, 'public')}${mainBody(text)}</FunctionBlock>`;
 }
 
 // ファンクション。{ name, result, inputs, locals, text }

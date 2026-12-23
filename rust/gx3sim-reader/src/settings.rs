@@ -209,7 +209,7 @@ fn retained_labels(db: &Database) -> Result<Vec<(String, i64)>> {
     db.query(
         "SELECT LabelID,RowID FROM ColumnDataTbl
          WHERE ColumnID=1 AND RowID>0 AND ColumnStrValue IN
-         ('VAR_GLOBAL_RETAIN','VAR_RETAIN','VAR_OUTPUT_RETAIN','VAR_INPUT_RETAIN','VAR_PUBLIC_RETAIN')
+         ('VAR_GLOBAL_RETAIN','VAR_RETAIN','VAR_OUTPUT_RETAIN','VAR_PUBLIC_RETAIN')
          ORDER BY LabelID,RowID",
     )?
     .iter()
