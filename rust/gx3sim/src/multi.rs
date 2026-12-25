@@ -4,7 +4,7 @@ mod power;
 
 use crate::{project_input, slmp};
 use gx3sim_engine::{
-    multi::{Endpoint, LinkArea, MultiPlc, Network, Route, StationOutage},
+    multi::{Endpoint, LinkArea, Member, MultiPlc, Network, Route, StationOutage},
     scan_boundary::{AccessUnit, DeviceRange},
     Engine,
 };
@@ -32,6 +32,40 @@ struct NetworkConfig {
     number: u16,
     cycle_ms: u64,
     routes: Vec<RouteConfig>,
+    #[serde(default)]
+    members: Vec<MemberConfig>,
+}
+
+/// A station that reads the link status in SB and SW.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberConfig {
+    station: String,
+    number: u16,
+    #[serde(default = "sb0")]
+    sb: String,
+    #[serde(default = "sw0")]
+    sw: String,
+}
+
+fn sb0() -> String {
+    "SB0".into()
+}
+
+fn sw0() -> String {
+    "SW0".into()
+}
+
+impl MemberConfig {
+    fn resolve(self, names: &HashMap<&str, usize>) -> Result<Member, String> {
+        let first = |device| {
+            let endpoint = EndpointConfig { station: self.station.clone(), device }.resolve(names)?;
+            Ok::<_, String>((endpoint.station, (endpoint.area, endpoint.start)))
+        };
+        let (station, relays) = first(self.sb.clone())?;
+        let (_, registers) = first(self.sw.clone())?;
+        Ok(Member { station, number: self.number, relays, registers })
+    }
 }
 
 #[derive(Deserialize)]
@@ -94,7 +128,14 @@ impl NetworkConfig {
             })
             .collect::<Result<_, String>>()
             .map_err(|e| format!("ネットワーク No.{}: {e}", self.number))?;
+        let members = self
+            .members
+            .into_iter()
+            .map(|member| member.resolve(names))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("ネットワーク No.{}: {e}", self.number))?;
         Ok(Network {
+            members,
             number: self.number,
             period: Duration::from_millis(self.cycle_ms),
             routes,

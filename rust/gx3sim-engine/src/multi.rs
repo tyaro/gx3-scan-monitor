@@ -6,7 +6,7 @@ use crate::memory::external::RefreshRange;
 use crate::memory::Memory;
 use crate::scan_boundary::{DeviceRange, ScanEnd, ScanIo, ScanRunner};
 use crate::Engine;
-pub use link::{Endpoint, LinkArea, Network, Route, Transfer};
+pub use link::{Endpoint, LinkArea, Member, Network, Route, Transfer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::thread;
@@ -130,6 +130,50 @@ impl MultiPlc {
             station.outages.push((outage.start, outage.end));
         }
         Ok(self)
+    }
+
+    /// Stop the scans and transmissions of one station after the current boundary, until `resume`.
+    pub fn suspend(&mut self, station: usize) -> Result<(), String> {
+        let now = self.after_boundary();
+        let plc = self.station_mut(station)?;
+        if plc.starting() {
+            return Err("電源を入れ直している途中です".into());
+        }
+        match plc.outages.last() {
+            Some(&(_, Duration::MAX)) => return Err("すでに止まっています".into()),
+            Some(&(_, end)) if end > now => {
+                return Err("局停止の設定が残っている間は、止められません".into())
+            }
+            _ => plc.outages.push((now, Duration::MAX)),
+        }
+        Ok(())
+    }
+
+    /// Let a suspended station go on. It scans at the next time of its original phase.
+    pub fn resume(&mut self, station: usize) -> Result<(), String> {
+        let now = self.after_boundary();
+        let plc = self.station_mut(station)?;
+        match plc.outages.last_mut() {
+            Some((start, end)) if *end == Duration::MAX => {
+                *end = now;
+                if *start == now {
+                    plc.outages.pop();
+                }
+                Ok(())
+            }
+            _ => Err("止めた局ではありません".into()),
+        }
+    }
+
+    /// The scans of the current boundary are done, so an outage begins or ends just after it.
+    fn after_boundary(&self) -> Duration {
+        self.last_time.map_or(Duration::ZERO, |now| now + Duration::from_nanos(1))
+    }
+
+    fn station_mut(&mut self, station: usize) -> Result<&mut Station, String> {
+        self.stations
+            .get_mut(station)
+            .ok_or_else(|| format!("PLC番号 {station} が未登録です"))
     }
 
     /// Cut the power of one station at the current boundary and return it at `on`; the others go on.

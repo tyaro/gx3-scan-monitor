@@ -615,6 +615,7 @@ mod tests {
             start,
         };
         vec![Network {
+            members: Vec::new(),
             number: 1,
             period: Duration::from_millis(period_ms),
             routes: vec![Route {

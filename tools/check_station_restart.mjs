@@ -1,4 +1,4 @@
-// Two linked stations of one synthetic GX3: one loses its power, the other goes on.
+// Two linked stations of one synthetic GX3: one loses its power or stops, the other goes on and sees it in SW.
 // Usage: node tools/check_station_restart.mjs <gx3sim>
 // retain-labels.gx3 (samples/retain-labels/build.mjs) latches D500 and W100, not D600 and W200.
 import assert from 'node:assert/strict';
@@ -26,7 +26,8 @@ const config = (extra) => {
   });
   writeFileSync(path, JSON.stringify({
     stations: [station('A'), station('B')],
-    networks: [{ number: 1, cycle_ms: 100, routes: [route('LW0', 'A', 'B'), route('LW10', 'B', 'A')] }],
+    networks: [{ number: 1, cycle_ms: 100, routes: [route('LW0', 'A', 'B'), route('LW10', 'B', 'A')],
+      members: [{ station: 'A', number: 1 }, { station: 'B', number: 2 }] }],
   }));
   return path;
 };
@@ -92,6 +93,7 @@ async function commanded() {
     });
   });
   const word = async (port, number) => (await request(port, 0x0401, 0, [number & 0xff, number >> 8, 0, 0xa8, 1, 0]))?.readUInt16LE(0);
+  const sw = async (port, number) => (await request(port, 0x0401, 0, [number, 0, 0, 0xb5, 1, 0]))?.readUInt16LE(0);
   // This mode has no remote operation, and says so while the PLC has power.
   const stop = (port) => request(port, 0x1002, 0, [1, 0], 0xc059);
   const m0 = (port, on) => request(port, 0x1401, 1, [0, 0, 0, 0x90, 1, 0, on ? 0x10 : 0]);
@@ -119,11 +121,24 @@ async function commanded() {
     assert.equal(await stop(a), null, 'nor to an operation it refuses');
     assert.ok(await stop(b));
     assert.equal(await word(b, 700), 21, 'B goes on with the last value of A');
+    await eventually(() => sw(b, 0xb0), 1, 'station 1 off the link');
     await until(/^POWER A ON /);
     assert.ok(await stop(a));
     assert.deepEqual([await word(a, 500), await word(a, 600)], [21, 0], 'only the latched D500 stays');
     await m0(a, true);
     await eventually(() => word(a, 600), 22, 'A takes writes again');
+
+    // Stopped and let go while running. The last value of A stays in B, and its state is told in SW.
+    await eventually(() => sw(b, 0xb0), 0, 'station 1 back on the link');
+    assert.deepEqual([await sw(b, 0x40), await sw(b, 0x42)], [1, 2]);
+    child.stdin.write('resume A\nstop A\n');
+    await until(/resume A: .*止めた局/);
+    await until(/^STATION A STOP \d+$/);
+    await eventually(() => sw(b, 0xb0), 1, 'station 1 stopped');
+    assert.equal(await word(b, 700), 21);
+    child.stdin.write('resume A\n');
+    await until(/^STATION A RESUME \d+$/);
+    await eventually(() => sw(b, 0xb0), 0, 'station 1 goes on');
 
     // The end of the commands does not end the trial.
     child.stdin.end();
@@ -142,4 +157,4 @@ try {
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
-console.log('Station restart passed: one station lost its power and kept its latched values while the other went on.');
+console.log('Station restart passed: one station lost its power, kept its latched values and stopped on command while the other went on.');

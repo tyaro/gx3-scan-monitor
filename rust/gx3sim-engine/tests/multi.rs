@@ -1,4 +1,4 @@
-use gx3sim_engine::multi::{Endpoint, LinkArea, MultiPlc, Network, Route, Step};
+use gx3sim_engine::multi::{Endpoint, LinkArea, Member, MultiPlc, Network, Route, Step};
 use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, DeviceWrite, ScanRunner};
 use gx3sim_engine::Engine;
 use std::time::Duration;
@@ -101,6 +101,7 @@ fn route(area: LinkArea, cpu_area: &str, address: u32) -> Route {
 
 fn network(number: u16, period_ms: u64, routes: Vec<Route>) -> Network {
     Network {
+        members: Vec::new(),
         number,
         period: Duration::from_millis(period_ms),
         routes,
@@ -696,4 +697,136 @@ fn one_station_loses_its_power_while_the_others_go_on() {
 
     // Without a pause the next scan in its phase is the first one.
     assert_eq!(plc.cycle_power(0, &docs[0], plc.last_time().unwrap()), Ok(ms(2_800)));
+}
+
+#[test]
+fn members_see_which_stations_are_off_the_link() {
+    let mut doc: gx3sim_ir::TrialIr = serde_json::from_str(include_str!("fixtures/relay.json")).unwrap();
+    doc.trial.scan_ms = 100.0;
+    doc.trial.timed_inputs.clear();
+    doc.latch_ranges = Some(Vec::new());
+    let docs = [&doc, &doc, &doc];
+    let ms = Duration::from_millis;
+    let member = |station, number| Member {
+        station,
+        number,
+        relays: ("SB".into(), 0),
+        registers: ("SW".into(), 0),
+    };
+    let mut other = route(LinkArea::Lw, "D", 110);
+    other.start = 0x1200;
+    (other.source.station, other.receivers[0].station) = (2, 0);
+    let mut net = network(7, 100, vec![route(LinkArea::Lw, "D", 110), other]);
+    // The third station carries data but is no member, so nobody sees its state.
+    net.members = vec![member(0, 1), member(1, 18)];
+    let create = |net: Network| {
+        MultiPlc::new(docs.iter().map(|doc| Engine::new(doc).unwrap()).collect())
+            .unwrap()
+            .with_networks(vec![net])
+    };
+    // SB47, SB49, SBA0, SBB0; SW40, SW42, SWA0, SWA1, SWB0, SWB1
+    let status = |plc: &MultiPlc, station| {
+        let one = |area: &str, start| {
+            let unit = if area == "SB" { AccessUnit::Bit } else { AccessUnit::Word };
+            let range = DeviceRange { area: area.into(), start, points: 1, unit };
+            plc.observe_end(station, &[range]).unwrap()[0].as_ref().unwrap()[0]
+        };
+        (
+            [0x47, 0x49, 0xa0, 0xb0].map(|start| one("SB", start)),
+            [0x40, 0x42, 0xa0, 0xa1, 0xb0, 0xb1].map(|start| one("SW", start)),
+        )
+    };
+    let until = |plc: &mut MultiPlc, end| {
+        while plc.next_time().unwrap() <= ms(end) {
+            plc.step().unwrap();
+        }
+    };
+    let normal = |number| ([0; 4], [7, number, 0, 0, 0, 0]);
+    let without_18 = ([0, 0, 1, 1], [7, 1, 0, 2, 0, 2]);
+
+    let mut plc = create(net.clone()).unwrap();
+    until(&mut plc, 0);
+    assert_eq!(status(&plc, 0), ([0; 4], [0; 6]), "nothing is read in the first scan");
+    until(&mut plc, 200);
+    assert_eq!([status(&plc, 0), status(&plc, 1)], [normal(1), normal(18)]);
+    assert_eq!(status(&plc, 2), ([0; 4], [0; 6]));
+
+    assert!(plc.resume(1).unwrap_err().contains("止めた局"));
+    plc.suspend(1).unwrap();
+    assert!(plc.suspend(1).unwrap_err().contains("すでに"));
+    assert!(plc.suspend(3).is_err());
+    plc.suspend(2).unwrap();
+    // The link sees it in the next cycle, the CPU in the scan after that.
+    until(&mut plc, 300);
+    assert_eq!(status(&plc, 0), normal(1));
+    until(&mut plc, 400);
+    assert_eq!(status(&plc, 0), without_18);
+    assert_eq!((plc.scan_number(0), plc.scan_number(1)), (5, 3));
+
+    // A saved state carries the stop and what is still to be refreshed.
+    let saved = plc.checkpoint().unwrap();
+    let mut changed = net.clone();
+    changed.members[1].number = 19;
+    assert!(MultiPlc::from_checkpoint(&docs, &[changed], &saved).is_err());
+    let restored = MultiPlc::from_checkpoint(&docs, &[net.clone()], &saved).unwrap();
+    for mut plc in [plc, restored] {
+        until(&mut plc, 500);
+        assert_eq!(status(&plc, 0), without_18);
+        plc.resume(1).unwrap();
+        plc.resume(2).unwrap();
+        // The first scan still finds the own station off the link, and the others as they were.
+        until(&mut plc, 600);
+        assert_eq!((plc.scan_number(1), status(&plc, 1)), (4, ([1, 1, 0, 0], [7, 18, 0, 0, 0, 0])));
+        assert_eq!(status(&plc, 0), without_18);
+        until(&mut plc, 700);
+        assert_eq!([status(&plc, 0), status(&plc, 1)], [normal(1), normal(18)]);
+
+        // Stopped and let go at one boundary: nothing happens.
+        plc.suspend(1).unwrap();
+        plc.resume(1).unwrap();
+        until(&mut plc, 900);
+        assert_eq!((plc.scan_number(1), status(&plc, 0)), (7, normal(1)));
+
+        // A station without power is off the link too, and starts again with nothing read.
+        plc.cycle_power(1, &doc, ms(1_150)).unwrap();
+        assert!(plc.suspend(1).unwrap_err().contains("電源"));
+        until(&mut plc, 1_100);
+        assert_eq!(status(&plc, 0), without_18);
+        until(&mut plc, 1_200);
+        assert_eq!(status(&plc, 1), ([0; 4], [0; 6]));
+        until(&mut plc, 1_300);
+        assert_eq!([status(&plc, 0), status(&plc, 1)], [normal(1), normal(18)]);
+    }
+
+    let refused = |change: fn(&mut Network), part: &str| {
+        let mut net = net.clone();
+        change(&mut net);
+        let error = create(net).err().unwrap();
+        assert!(error.contains(part), "{error}");
+    };
+    refused(|net| net.members[0].number = 0, "局番");
+    refused(|net| net.members[0].number = 121, "局番");
+    refused(|net| net.members[0].number = 18, "重複");
+    refused(|net| net.members[0].station = 3, "未登録");
+    refused(|net| net.members[0].station = 1, "重複");
+    refused(|net| net.members[0].relays.0 = "W".into(), "ビット");
+}
+
+#[test]
+fn a_running_stop_does_not_mix_with_a_planned_one() {
+    let mut plc = linked_pair()
+        .with_outages(vec![gx3sim_engine::multi::StationOutage {
+            station: 0,
+            start: Duration::from_secs(1),
+            end: Duration::from_secs(2),
+        }])
+        .unwrap();
+    assert!(plc.suspend(0).unwrap_err().contains("設定"));
+    // Before the first scan the other one can be stopped from the start.
+    plc.suspend(1).unwrap();
+    while plc.next_time().unwrap() < Duration::from_secs(3) {
+        assert!(plc.step().unwrap().ends.iter().all(|(station, _)| *station == 0));
+    }
+    assert!(plc.resume(0).is_err());
+    plc.suspend(0).unwrap();
 }
