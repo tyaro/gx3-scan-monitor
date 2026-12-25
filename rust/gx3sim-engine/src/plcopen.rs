@@ -72,7 +72,7 @@ impl Element {
             }
             row += offset * index.stride;
         }
-        Arg::parse(&format!("{}/{row}", self.table), self.code, target)
+        Arg::parse(&plcopen::row_name(&self.table, row), self.code, target)
     }
 }
 

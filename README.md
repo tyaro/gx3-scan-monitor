@@ -138,14 +138,15 @@ STでは、`IF` のほかに `FOR`・`CASE` を使えます。
 
 グローバルラベルと定数も使えます。
 
-- グローバルラベルの型は `BOOL`・`INT`・`DINT`・`REAL` と、それらの配列、構造体です。番地の割付、停電保持、定数でないラベルの初期値、FBのインスタンスは未対応です。
+- グローバルラベルの型は `BOOL`・`INT`・`DINT`・`REAL` と、それらの配列、構造体です。停電保持、定数でないラベルの初期値、FBのインスタンスは未対応です。
+- グローバルラベルには番地（`D500`・`M100`・`W1E` など）を割り付けられます。1つの値か1次元の配列だけで、`DINT`・`REAL` は1つで2ワード使います。構造体への割付、ワードのビット（`D10.5`）、桁指定（`K4M0`）、`Z`・`V`・`DX`・`DY` は未対応です。CPUのデバイス点数を超えていないかは確かめません。
 - 定数は、グローバルでもローカル（`VAR CONSTANT`）でも、`BOOL`・`INT`・`DINT`・`REAL` の1つの値です。`INT` の定数は、`FOR` の範囲と `BY`、`CASE` の値、配列の添字にも書けます。配列の宣言の範囲には書けません。
 - グローバルラベルと同じ名前のローカルラベルがあると止めます。
 - FUNの中では、グローバルラベルもグローバルの定数も使えません（GX Works3も変換エラーにします）。引数で渡します。
-- `VAR_IN_OUT` に渡したグローバルラベルを、そのFB（中のFBも含む）の本文でも直に使う呼出しは止めます。書いた値がどちらになるかを、GX Works3とまだ比べていないためです。
+- `VAR_IN_OUT` に渡したグローバルラベルやデバイスを、そのFB（中のFBや、呼ぶFUNも含む）の本文でも直に使う呼出しと、同じ場所を2つの `VAR_IN_OUT` に渡す呼出しは止めます。名前が違っても、番地が重なれば止めます。書いた値がどちらになるかを、GX Works3とまだ比べていないためです。
 - これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
-見本は [`samples/iec-globals/build.mjs`](samples/iec-globals/build.mjs) で作れます。それをGX Works3に取り込んで全変換した [`samples/iec-globals.gx3`](samples/iec-globals.gx3) もあり、[`tools/check_iec_globals.mjs`](tools/check_iec_globals.mjs) が両方を同じ期待値と比べます。`FOR`・`CASE` の3つのプログラムは、GX Works3のCPUシミュレータで値を確かめた見本（`st-case-label`）と同じ値になります。ほかの値は手で決めたもので、CPUシミュレータの値とはまだ比べていません。
+見本は [`samples/iec-globals/build.mjs`](samples/iec-globals/build.mjs) で作れます。それをGX Works3に取り込んで全変換した [`samples/iec-globals.gx3`](samples/iec-globals.gx3) もあり、[`tools/check_iec_globals.mjs`](tools/check_iec_globals.mjs) が両方を同じ期待値と比べます。`FOR`・`CASE` の3つのプログラムは、GX Works3のCPUシミュレータで値を確かめた見本（`st-case-label`）と同じ値になります。ほかの値は手で決めたもので、CPUシミュレータの値とはまだ比べていません。番地の割付の見本は [`samples/iec-addresses/build.mjs`](samples/iec-addresses/build.mjs) で、それをGX Works3に取り込んで全変換した [`samples/iec-addresses.gx3`](samples/iec-addresses.gx3)（R08EN）と両方を、[`tools/check_iec_addresses.mjs`](tools/check_iec_addresses.mjs) が同じ期待値と比べます。`TYPES` と `SHOW` のほかは、CPUシミュレータで値を確かめた見本（`st-case-label`・`st-fb-index`）の本文と割付です。
 
 GX3の試走でも、STのFBの引数に構造体を渡せます（添字は定数だけ）。同じ構造体や重なる部分を2つの `VAR_IN_OUT` に渡すと、GX Works3の値と比べていないため止めます。LD・FBDでの、構造体の中の構造体の配列（`Lanes[1].TRACK[2].PX`）は未対応です。
 

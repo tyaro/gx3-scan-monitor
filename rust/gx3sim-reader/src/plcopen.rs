@@ -380,9 +380,9 @@ fn parse_pou(
         (true, _) => diagram::parse(content, language, declarations.iter().chain(&visible.declarations), &own_constants)?,
     };
     if kind == Kind::Function {
-        let mut named = BTreeSet::new();
-        syntax::labels(&body, &mut named);
-        if let Some(name) = named.iter().find(|name| globals.contains(name)) {
+        let mut named = syntax::Named::default();
+        syntax::named(&body, &mut named);
+        if let Some(name) = named.labels.iter().find(|name| globals.contains(name)) {
             return Err(format!("ファンクションの中では、グローバルラベル {name} は使えません"));
         }
     }
@@ -477,6 +477,11 @@ fn array_type(
 
 fn declaration(node: &Node, class: Class, structs: &Structs) -> Result<Decl> {
     node.elements("Type")?;
+    declared(node, class, structs)
+}
+
+/// Like `declaration`, when the caller has checked the elements.
+fn declared(node: &Node, class: Class, structs: &Structs) -> Result<Decl> {
     if node.attrs.contains_key("address") || node.flag("retain")? {
         return Err("変数の絶対割付・RETAIN は未対応です".into());
     }
