@@ -1,8 +1,8 @@
 // Retained variables of an IEC XML keep their values over a CPU restart; the others and the devices start from 0.
 // samples/iec-retain/build.mjs writes the XML. P_LOCAL and P_FB are the programs of samples/retain-local with
 // INT for WORD: retain-local.gx3, whose values after STOP and RESET were read from the CPU simulator of
-// GX Works3, has to give the same values at the same devices. The values of P_TYPES and P_DEVICE were worked
-// out by hand before the first run.
+// GX Works3, has to give the same values at the same devices. samples/iec-retain.gx3 is the XML imported into
+// GX Works3 and converted; its values before and after STOP and RESET were read from the CPU simulator too.
 // Usage: node tools/check_iec_retain.mjs <gx3sim>
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -70,8 +70,9 @@ try {
   execFileSync(process.execPath, [file('../samples/iec-retain/build.mjs'), xml]);
   await check(xml, 'latch', true);
   await check(xml, 'zero', true);
+  await check(file('../samples/iec-retain.gx3'), 'latch', true);
   await check(file('../rust/gx3sim-reader/tests/fixtures/retain-local.gx3'), 'latch', false);
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
-console.log('IEC retained variables passed: the XML keeps them over a CPU restart like retain-local.gx3.');
+console.log('IEC retained variables passed: the XML keeps them over a CPU restart like the converted GX3 and retain-local.gx3.');

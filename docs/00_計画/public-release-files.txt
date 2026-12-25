@@ -416,3 +416,7 @@ samples/st-for-limit/build.mjs
 tools/check_st_for_limit.mjs
 samples/iec-retain/build.mjs
 tools/check_iec_retain.mjs
+samples/iec-execution/build.mjs
+tools/check_iec_execution.mjs
+samples/iec-execution.gx3
+samples/iec-retain.gx3
