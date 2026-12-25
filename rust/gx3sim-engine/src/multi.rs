@@ -142,9 +142,7 @@ impl MultiPlc {
         doc: &gx3sim_ir::TrialIr,
         on: Duration,
     ) -> Result<Duration, String> {
-        if self.last_time.is_none() {
-            return Err("電源を入れ直せる確定時刻がありません".into());
-        }
+        let now = self.last_time.ok_or("電源を入れ直せる確定時刻がありません")?;
         let plc = self
             .stations
             .get_mut(station)
@@ -169,6 +167,10 @@ impl MultiPlc {
                 .map(Duration::from_nanos)
                 .ok_or("電源を入れる時刻が範囲を超えています")?,
         );
+        // An outage freezes the clock and would move the first scan again.
+        if plc.outages.iter().any(|&(start, end)| start <= first && now < end) {
+            return Err("局停止の設定と重なる時間には、電源を入れ直せません".into());
+        }
         let mut runner = plc.runner.restart(doc)?;
         // The first scan reads the clock as it stands, without adding a period of its own.
         runner.pass_time(first - last)?;

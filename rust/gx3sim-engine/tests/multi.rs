@@ -678,6 +678,22 @@ fn one_station_loses_its_power_while_the_others_go_on() {
     assert_eq!(returned, [[21, 0, 0], [21, 0, 33], [21, 0, 33]]);
     assert_eq!(plc.scan_number(1), 19);
 
+    // An outage of the same station must not overlap the pause; before or after it is fine.
+    for (start, end, on, accepted) in [
+        (150, 350, 210, false),
+        (300, 350, 290, false),
+        (350, 500, 290, true),
+        (110, 210, 290, true),
+    ] {
+        let outage = gx3sim_engine::multi::StationOutage { station: 0, start: ms(start), end: ms(end) };
+        let mut plc = create().with_outages(vec![outage]).unwrap();
+        while plc.next_time().unwrap() <= ms(210) {
+            plc.step().unwrap();
+        }
+        let result = plc.cycle_power(0, &docs[0], ms(on));
+        assert_eq!(result.is_ok(), accepted, "{start}..{end}: {result:?}");
+    }
+
     // Without a pause the next scan in its phase is the first one.
     assert_eq!(plc.cycle_power(0, &docs[0], plc.last_time().unwrap()), Ok(ms(2_800)));
 }

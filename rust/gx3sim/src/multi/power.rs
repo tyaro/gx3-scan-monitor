@@ -110,10 +110,7 @@ impl Power {
             .as_ref()
             .filter(|document| document.latch_ranges.is_some())
             .ok_or(NEEDS_LATCH)?;
-        let first = plc.cycle_power(station, document, on)?;
-        if let Some(io) = &outlet.io {
-            io.send_replace(None);
-        }
+        let first = without_power(outlet.io.as_ref(), || plc.cycle_power(station, document, on))?;
         outlet.starting = true;
         let cut = plc.last_time().unwrap_or_default();
         println!("POWER {name} OFF {} {}", cut.as_nanos(), first.as_nanos());
@@ -130,6 +127,20 @@ impl Power {
             println!("POWER {name} ON {}", now.as_nanos());
         }
     }
+}
+
+/// Stop answering before the new CPU is built, which takes a while for a large program.
+/// When the restart is refused the station has not stopped, and answers as before.
+fn without_power<I, T>(
+    io: Option<&watch::Sender<Option<I>>>,
+    restart: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let before = io.and_then(|io| io.send_replace(None));
+    let result = restart();
+    if let (Some(io), Err(_)) = (io, &result) {
+        io.send_replace(before);
+    }
+    result
 }
 
 const NEEDS_LATCH: &str = "電源を入れ直す局には、試走設定の initial に latch か latch+labels を指定してください";
@@ -153,6 +164,25 @@ fn parse(line: &str, stations: &[Station]) -> Result<(usize, Duration), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_station_stops_answering_before_its_new_cpu_is_built() {
+        let (io, served) = watch::channel(Some("old"));
+        let (_other, other_served) = watch::channel(Some("other"));
+        let restart = |result: Result<(), String>| {
+            without_power(Some(&io), || {
+                assert_eq!((*served.borrow(), *other_served.borrow()), (None, Some("other")));
+                result
+            })
+        };
+        // A refused restart leaves it as it was, with power or without.
+        assert!(restart(Err("refused".into())).is_err());
+        assert_eq!(*served.borrow(), Some("old"));
+        assert!(restart(Ok(())).is_ok());
+        assert_eq!(*served.borrow(), None);
+        assert!(restart(Err("refused".into())).is_err());
+        assert_eq!(*served.borrow(), None);
+    }
 
     #[test]
     fn commands_name_a_station_and_an_optional_pause() {
