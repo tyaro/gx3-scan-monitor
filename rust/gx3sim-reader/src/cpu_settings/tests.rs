@@ -158,6 +158,28 @@ fn a_written_project_is_marked_until_gx_works3_saves_it() {
 }
 
 #[test]
+fn a_project_saved_without_conversion_is_refused() {
+    // GX Works3 renewed 3409h in CPU.PRM, but the converted programs keep the old one.
+    let source = Archive::open(&sample()).unwrap();
+    let cpu = source.read("CPU.PRM").unwrap();
+    let saved = replace_records(&cpu, &BTreeMap::from([(0x3409, vec![0x5a; 8])])).unwrap();
+    let bytes = source.replace_template_member("CPU.PRM", &saved).unwrap();
+    let saved = Archive::from_bytes(bytes).unwrap();
+    assert!(saved.require_converted().unwrap_err().contains("全変換"));
+}
+
+#[test]
+fn existing_m_latches_limit_the_m_points() {
+    let mut stored = Stored::load(&Archive::open(&sample()).unwrap()).unwrap();
+    let latch = LatchRange { device: latch_name(0x01), start: 11000, points: 1024, latch: 1 };
+    stored.settings.latch_ranges = vec![latch.clone()];
+    let error = stored.plan(&request(r#"{"device_points": {"M": 11264}}"#)).unwrap_err();
+    assert!(error.contains("点数を超えます"), "{error}");
+    let kept = stored.plan(&request(r#"{"device_points": {"M": 16384}, "latch_ranges": []}"#)).unwrap();
+    assert_eq!(kept.latch_ranges, [latch]);
+}
+
+#[test]
 fn writes_only_to_the_verified_cpu() {
     let mut other = Archive::open(&sample()).unwrap();
     other.unit_id = "4097".into();

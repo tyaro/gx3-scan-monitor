@@ -58,6 +58,17 @@ pub(crate) fn next_cpu_record<'a>(records: &mut &'a [u8]) -> Result<Option<(u16,
     Ok(Some((key, &record[8..])))
 }
 
+/// The eight bytes GX Works3 derives from the memory and device settings.
+pub(crate) fn memory_setting_id(cpu: &[u8]) -> Result<Option<[u8; 8]>, String> {
+    let mut records = cpu_records(cpu)?;
+    while let Some((key, value)) = next_cpu_record(&mut records)? {
+        if key == 0x3409 {
+            return value.try_into().map(Some).map_err(|_| "CPU.PRM 0x3409 の長さが未対応です".into());
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Serialize)]
 pub(crate) struct FileRegisterCapacity {
     pub(crate) words: u32,

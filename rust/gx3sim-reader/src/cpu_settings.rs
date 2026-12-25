@@ -2,9 +2,9 @@
 //! CPU.PRM (sent to the PLC) and the W3PA items (shown by GX Works3).
 //!
 //! CPU.PRM record 3409h follows the memory and device settings one to one and is
-//! also embedded in converted programs. How GX Works3 derives it is unknown, so it
-//! is left as it was: a written project always needs a full conversion, and is marked
-//! so that a trial run refuses it until GX Works3 has saved it again.
+//! also embedded in converted programs. How GX Works3 derives it is unknown, so it is
+//! left as it was. GX Works3 renews it when it saves, and copies it into the programs
+//! when it converts them, so `Archive::require_converted` can tell the two apart.
 use crate::archive::Archive;
 use crate::project::parameters::{cpu_records, next_cpu_record, take, u16le, u32le, utf16};
 use crate::Result;
@@ -23,7 +23,7 @@ const USE_COMMON_FILE: u16 = 2;
 const WRITABLE: [(&str, u16, u32); 4] =
     [("M", 0x01, 2002), ("B", 0x14, 2009), ("D", 0x20, 2011), ("W", 0x30, 2012)];
 /// Areas whose latch ranges can be written. ZR follows the file register instead.
-const LATCHED: [(&str, u16); 3] = [("B", 0x14), ("D", 0x20), ("W", 0x30)];
+const LATCHED: [&str; 3] = ["B", "D", "W"];
 const ZR: u16 = 0x28;
 const LATCH_ITEM: u32 = 2045;
 const MEMORY_ITEMS: [u32; 4] = [1002, 1003, 1004, 1006];
@@ -365,7 +365,7 @@ impl Stored {
         }
         if let Some(ranges) = &request.latch_ranges {
             if let Some(range) =
-                ranges.iter().find(|range| !LATCHED.iter().any(|(name, _)| *name == range.device))
+                ranges.iter().find(|range| !LATCHED.contains(&range.device.as_str()))
             {
                 return Err(format!("{}のラッチ範囲の書込みは未対応です。GX Works3の画面で設定してください", range.device));
             }
@@ -374,7 +374,7 @@ impl Stored {
             }
             let mut written = ranges.clone();
             written.sort_by_key(latch_key);
-            after.latch_ranges.retain(|range| !LATCHED.iter().any(|(name, _)| *name == range.device));
+            after.latch_ranges.retain(|range| !LATCHED.contains(&range.device.as_str()));
             written.append(&mut after.latch_ranges);
             after.latch_ranges = written;
         }
@@ -504,17 +504,17 @@ impl Stored {
 }
 
 fn latch_name(code: u16) -> String {
-    match LATCHED.iter().find(|(_, latched)| *latched == code) {
-        Some((name, _)) => (*name).to_owned(),
+    match WRITABLE.iter().find(|(_, latched, _)| *latched == code) {
+        Some((name, ..)) => (*name).to_owned(),
         None if code == ZR => "ZR".to_owned(),
         None => format!("0x{code:02X}"),
     }
 }
 
 fn latch_code(device: &str) -> Result<u16> {
-    LATCHED
+    WRITABLE
         .iter()
-        .find_map(|(name, code)| (*name == device).then_some(*code))
+        .find_map(|(name, code, _)| (*name == device).then_some(*code))
         .or_else(|| (device == "ZR").then_some(ZR))
         .or_else(|| u16::from_str_radix(device.strip_prefix("0x")?, 16).ok())
         .ok_or_else(|| format!("ラッチ範囲のデバイス {device} が未対応です"))
