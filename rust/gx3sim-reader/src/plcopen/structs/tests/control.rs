@@ -48,6 +48,7 @@ fn unsupported_loops_cases_and_indexes_are_refused() {
         ("FOR Count := 0 TO Long DO END_FOR;", "範囲には INT"),
         ("FOR Count := 0 TO 3 BY Count + 1 DO END_FOR;", "BY"),
         ("FOR Count := 0 TO 3 BY List[Count] DO END_FOR;", "BY"),
+        ("FOR Count := 0 TO 3 BY Lanes[0].ID DO END_FOR;", "BY"),
         ("FOR Count := 0 TO 3 DO Count := 1;", "END_FOR"),
         ("CASE Long OF 1: Count := 1; END_CASE;", "INT が必要"),
         ("CASE Count OF 3..1: Count := 1; END_CASE;", "逆"),

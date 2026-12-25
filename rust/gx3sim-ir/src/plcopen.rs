@@ -107,12 +107,14 @@ pub enum Step {
         target: Element,
         value: Value,
     },
-    /// `last` and `step` are read again for every pass.
+    /// `last` and `step` are read again for every pass. `step_kept`: the increment uses the step read
+    /// before the body, not the one the body left.
     For {
         control: Place,
         first: Value,
         last: Value,
         step: Value,
+        step_kept: bool,
         body: Vec<Step>,
     },
     /// The first arm with a range that holds the selector runs. Both ends are included.

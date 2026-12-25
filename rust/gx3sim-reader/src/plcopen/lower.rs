@@ -237,8 +237,13 @@ impl<'a> Lower<'a> {
                     if contains_call(last) {
                         return Err("FOR の終わりの値に書いた関数の呼出しは未対応です".into());
                     }
-                    if !matches!(step, Expr::Int(_) | Expr::Name(_)) {
-                        return Err("FOR の BY には、定数・変数・添字が定数の要素を書いてください".into());
+                    // GX Works3 copies an array element to a temporary before the body, and reads a
+                    // plain variable again after it. A member has not been compared.
+                    let step_kept = matches!(step, Expr::Name(name) if name.contains('['));
+                    if !matches!(step, Expr::Int(_) | Expr::Name(_))
+                        || matches!(step, Expr::Name(name) if name.contains('.'))
+                    {
+                        return Err("FOR の BY には、定数・変数・添字が定数の配列の要素を書いてください".into());
                     }
                     let mut int = |source, steps: &mut _| {
                         let value = self.value(source, frame, steps)?;
@@ -250,7 +255,7 @@ impl<'a> Lower<'a> {
                     let (first, last, step) = (int(first, steps)?, int(last, steps)?, int(step, steps)?);
                     let mut inner = Vec::new();
                     self.statements(body, frame, &mut inner)?;
-                    steps.push(Step::For { control: target, first, last, step, body: inner });
+                    steps.push(Step::For { control: target, first, last, step, step_kept, body: inner });
                 }
                 Statement::Case(selector, arms, otherwise) => {
                     let selector = self.value(selector, frame, steps)?;

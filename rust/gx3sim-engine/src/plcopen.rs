@@ -155,29 +155,37 @@ enum Operation {
     Case(Expr, Vec<(Vec<(i16, i16)>, Program)>, Program),
 }
 
+/// Passes of an outermost FOR and all the loops inside it.
+const NEST_LIMIT: usize = 1_000_000;
+
 struct Loop {
     control: Arg,
     first: Expr,
     last: Expr,
     step: Expr,
+    step_kept: bool,
     body: Program,
 }
 
 impl Loop {
     /// As the FOR of a GX3 (`st/for_loop.rs`), which was compared with GX Works3.
-    fn run(&self, memory: &mut Memory) -> Result<()> {
+    fn run(&self, memory: &mut Memory, passes: &mut usize) -> Result<()> {
         let first = self.first.read(memory)?;
         memory.write(&self.control, first)?;
         for _ in 0..LOOP_LIMIT {
             let control = memory.read(&self.control)?.integer()?;
             let last = self.last.read(memory)?.integer()?;
-            let upward = self.step.read(memory)?.integer()? > 0;
-            if if upward { control > last } else { control < last } {
+            let compared = self.step.read(memory)?;
+            if if compared.integer()? > 0 { control > last } else { control < last } {
                 return Ok(());
             }
-            self.body.run(memory)?;
+            *passes = passes
+                .checked_sub(1)
+                .ok_or_else(|| format!("loop_limit: 入れ子の FOR 合計 {NEST_LIMIT}"))?;
+            self.body.run_nested(memory, Some(passes))?;
             let control = memory.read(&self.control)?.integer()? as i16;
-            let step = self.step.read(memory)?.integer()? as i16;
+            let step = if self.step_kept { compared } else { self.step.read(memory)? };
+            let step = step.integer()? as i16;
             memory.write(&self.control, Scalar::Int(control.wrapping_add(step).into()))?;
         }
         Err(format!("loop_limit: FOR {LOOP_LIMIT}"))
@@ -205,7 +213,7 @@ impl Program {
                     Step::AssignElement { target, value } if target.ty == value.ty()? => {
                         Operation::AssignElement(Element::compile(target)?, Expr::compile(value)?)
                     }
-                    Step::For { control, first, last, step, body }
+                    Step::For { control, first, last, step, step_kept, body }
                         if control.ty == Type::Int
                             && first.ty()? == Type::Int
                             && last.ty()? == Type::Int
@@ -216,6 +224,7 @@ impl Program {
                             first: Expr::compile(first)?,
                             last: Expr::compile(last)?,
                             step: Expr::compile(step)?,
+                            step_kept: *step_kept,
                             body: Self::compile(body)?,
                         }))
                     }
@@ -236,6 +245,11 @@ impl Program {
     }
 
     pub fn run(&self, memory: &mut Memory) -> Result<()> {
+        self.run_nested(memory, None)
+    }
+
+    /// `passes`: what is left for the loop this program is in.
+    fn run_nested(&self, memory: &mut Memory, mut passes: Option<&mut usize>) -> Result<()> {
         for (index, operation) in self.0.iter().enumerate() {
             let result = match operation {
                 Operation::Assign(target, value) => value
@@ -245,7 +259,10 @@ impl Program {
                     let target = target.resolve(memory, true)?;
                     memory.write(&target, value)
                 }),
-                Operation::For(source) => source.run(memory),
+                Operation::For(source) => match passes.as_deref_mut() {
+                    Some(passes) => source.run(memory, passes),
+                    None => source.run(memory, &mut { NEST_LIMIT }),
+                },
                 Operation::Case(selector, arms, otherwise) => {
                     match selector.read(memory).and_then(Scalar::integer) {
                         Ok(word) => arms
@@ -254,14 +271,14 @@ impl Program {
                                 ranges.iter().any(|(low, high)| (i64::from(*low)..=i64::from(*high)).contains(&word))
                             })
                             .map_or(otherwise, |(_, body)| body)
-                            .run(memory),
+                            .run_nested(memory, passes.as_deref_mut()),
                         Err(error) => Err(error),
                     }
                 }
                 Operation::If(condition, yes, no) => {
                     match condition.read(memory).and_then(Scalar::bit) {
-                        Ok(true) => yes.run(memory),
-                        Ok(false) => no.run(memory),
+                        Ok(true) => yes.run_nested(memory, passes.as_deref_mut()),
+                        Ok(false) => no.run_nested(memory, passes.as_deref_mut()),
                         Err(error) => Err(error),
                     }
                 }
@@ -312,10 +329,32 @@ mod tests {
             first: Value::Int(32760),
             last: Value::Int(i16::MAX),
             step: Value::Int(1),
+            step_kept: false,
             body: vec![],
         };
         let error = Program::compile(&[endless]).unwrap().run(&mut Memory::default()).unwrap_err();
         assert!(error.starts_with("loop_limit"), "{error}");
+    }
+
+    #[test]
+    fn nested_loops_share_one_limit() {
+        let place = |row: i32| Place { name: format!("_lid/1/{row}"), ty: Type::Int };
+        let count = |control: i32, last: i16, body: Vec<Step>| Step::For {
+            control: place(control),
+            first: Value::Int(1),
+            last: Value::Int(last),
+            step: Value::Int(1),
+            step_kept: false,
+            body,
+        };
+        // The inner loop is in an IF: 3 outer and 3 * 4 inner passes.
+        let inner = Step::If { condition: Value::Bool(true), yes: vec![count(2, 4, vec![])], no: vec![] };
+        let program = Program::compile(&[count(1, 3, vec![inner])]).unwrap();
+        for (mut passes, enough) in [(15, true), (14, false)] {
+            let result = program.run_nested(&mut Memory::default(), Some(&mut passes));
+            assert_eq!(result.is_ok(), enough, "{result:?}");
+            assert_eq!(passes, 0);
+        }
     }
 
     #[test]

@@ -57,6 +57,8 @@ const programs = {
       loop(156, '1 TO 9 BY Pos', '\n    Pos := Pos + 1;'),
       'Pos := -3;',
       loop(158, '9 TO 1 BY Pos'),
+      // 配列の要素の刻みは、本文で変えても、その回は本文の前に読んだ値で進む
+      `List[1] := 1;\n${loop(160, '1 TO 9 BY List[1]', '\n    List[1] := List[1] + 1;')}`,
     ].join('\n'),
   },
   CASE_LABEL: {

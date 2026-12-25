@@ -3,7 +3,8 @@
 // values were read from the CPU simulator of GX Works3 (check_st_for_range.mjs, check_st_case_label.mjs,
 // check_st_index.mjs), and the same values are expected here.
 // Not from GX Works3, but worked out by hand before the first run: MoreList, which takes the second
-// VAR_IN_OUT of FB_PAIR because two variable elements of one array are refused, and COPY_INDEX.
+// VAR_IN_OUT of FB_PAIR because two variable elements of one array are refused, D160 and D161, where the
+// body changes an array element used as BY, and COPY_INDEX.
 // Usage: node tools/check_iec_st_control.mjs <gx3sim>
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -21,6 +22,7 @@ const words = [
   // FOR_RANGE: the numbers each loop went through, one digit each, and the control variable after it.
   [100, [345, 6, 3456, 7, 0, 3, -988, 3, 234, 5, 1234, 5, 123, 4, 3456, 7, 456, 7, 2345, 6, 345, 6, 5432, 1, 234, 5, 2345, 6]],
   [140, [1357, 9, 357, 9, 7531, -1, 64, 2, 0, 1, 147, 10, 12345, 6, 357, 9, 15, 10, 963, 0]],
+  [160, [1247, 11]],
   // CASE_LABEL
   [170, [9, 9, 3, 1, 9, 9, 2, 9, 2]],
   [180, [1, 1, 9, 2, 2, 9, 3, 3, 3]],
