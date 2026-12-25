@@ -1,6 +1,7 @@
 //! Native GX Works3 standard-save reader and portable trial conversion.
 pub mod archive;
 mod callees;
+pub mod cpu_settings;
 mod database;
 pub mod device;
 pub mod device_comments;

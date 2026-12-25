@@ -110,6 +110,25 @@ pwsh -File tools/build_scan_monitor_windows.ps1
 
 短いSTをCLIでLD・FBDに変換し、同じ入力で試走できます。[使い方と合成サンプル](samples/st-diagrams/README.md)
 
+## CPUパラメータの一部をGX3に書き込む試作
+
+標準保存のGX3から、デバイス点数（M・B・D・W）、メモリの配分、ファイルレジスタの設定を読み、変えた値を別名のGX3に書き込めます。元のGX3は変えません。
+
+```powershell
+.\gx3sim.exe --show-cpu-settings .\project.gx3
+.\gx3sim.exe --write-cpu-settings .\settings.json .\project.gx3 .\output.gx3
+```
+
+```json
+{
+  "device_points": { "D": 22528 },
+  "memory_words": { "device": 102400, "label": 102400, "latch_label": 4096, "file_storage": 69632 },
+  "file_register": { "file_name": "FILEREG", "words": 65536 }
+}
+```
+
+点数と容量は1024単位で指定し、書かなかった設定は元のままです。書き込んだGX3は、GX Works3で開いて設定を確かめ、全変換してから使ってください。
+
 ## SCADA向けの読取り割付を検証する
 
 配布ZIPの `gx3sim.exe` で、標準GX3と同じ版のFADBまたは展開済みの `TAGMAP.csv` を照合できます。SWM・2PIDHの割付、型、CPU設定のZR容量を確認し、すべて有効な場合に読取り専用タグをJSONで返します。REALは下位ワードから2ワードを使い、両方がZRの設定範囲に収まることを確認します。

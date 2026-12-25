@@ -3,17 +3,17 @@ use crate::archive::Archive;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 
-fn take<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
+pub(crate) fn take<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
     let (value, rest) = data
         .split_at_checked(n)
         .ok_or("truncated parameter record")?;
     *data = rest;
     Ok(value)
 }
-fn u16le(data: &mut &[u8]) -> Result<u16, String> {
+pub(crate) fn u16le(data: &mut &[u8]) -> Result<u16, String> {
     Ok(u16::from_le_bytes(take(data, 2)?.try_into().unwrap()))
 }
-fn u32le(data: &mut &[u8]) -> Result<u32, String> {
+pub(crate) fn u32le(data: &mut &[u8]) -> Result<u32, String> {
     Ok(u32::from_le_bytes(take(data, 4)?.try_into().unwrap()))
 }
 pub(crate) fn utf16(data: &[u8]) -> Result<String, String> {
@@ -28,7 +28,7 @@ pub(crate) fn utf16(data: &[u8]) -> Result<String, String> {
         .collect();
     String::from_utf16(&units).map_err(|e| e.to_string())
 }
-fn cpu_records(data: &[u8]) -> Result<&[u8], String> {
+pub(crate) fn cpu_records(data: &[u8]) -> Result<&[u8], String> {
     let mut h = data;
     if u16le(&mut h)? != 128 {
         return Err("unsupported CPU.PRM header".into());
@@ -41,7 +41,7 @@ fn cpu_records(data: &[u8]) -> Result<&[u8], String> {
         .ok_or_else(|| "CPU.PRM record offset".into())
 }
 
-fn next_cpu_record<'a>(records: &mut &'a [u8]) -> Result<Option<(u16, &'a [u8])>, String> {
+pub(crate) fn next_cpu_record<'a>(records: &mut &'a [u8]) -> Result<Option<(u16, &'a [u8])>, String> {
     if *records == [255; 4] {
         return Ok(None);
     }
