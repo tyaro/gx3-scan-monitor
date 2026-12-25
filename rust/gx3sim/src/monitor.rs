@@ -399,7 +399,7 @@ fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Pre
         .filter(|(_, _, mode)| {
             !matches!(
                 mode.as_str(),
-                "standby" | "standby (unsupported executable body)" | "fixed_scan" | "event"
+                "standby" | "standby (unsupported executable body)" | "no_execution_type" | "fixed_scan" | "event"
             )
         })
         .map(|(position, name, mode)| {

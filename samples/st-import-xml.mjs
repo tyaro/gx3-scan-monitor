@@ -35,10 +35,16 @@ function functionPou({ name, result, inputs = [], locals: own = [], text }) {
     + `${own.length ? `<TempVars constant="false" retain="false">${own.map((v, i) => variable(v, inputs.length + 1 + i, 'Variable')).join('\n')}</TempVars>` : ''}${mainBody(text)}</Function>`;
 }
 
-/** struct は 1 つか、使う順の配列。programs は { 名前: 本文 } か { 名前: { locals, retained, constants, text } }。 */
+/** struct は 1 つか、使う順の配列。programs は { 名前: 本文 } か { 名前: { locals, retained, constants, text } }。
+ * 別のプログラムファイルに置くものには file と execution（initial・scan・standby・noExecution）も書く。省くと resource の scan。 */
 export function writeProject({ name: project, resource, struct, globals = [], functionBlocks = [], functions = [], programs }) {
   const only = process.argv.slice(3);
   const chosen = Object.entries(programs).filter(([name]) => !only.length || only.includes(name));
+  const files = new Map([[resource, { type: 'scan', names: [] }]]);
+  for (const [name, { file = resource, execution = 'scan' }] of chosen) {
+    if (!files.has(file)) files.set(file, { type: execution, names: [] });
+    files.get(file).names.push(name);
+  }
   writeFileSync(process.argv[2], `<?xml version="1.0" encoding="utf-8"?>
 <Project xmlns="www.iec.ch/public/TC65SC65BWG7TF10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" schemaVersion="1.000">
 <FileHeader companyName="GX3 Simulator" productName="GX Works3" productVersion="1.130"/>
@@ -48,10 +54,10 @@ export function writeProject({ name: project, resource, struct, globals = [], fu
 ${[struct].flat().map(({ name, members }) => `<DataTypeDecl name="${name}"><UserDefinedTypeSpec xsi:type="StructTypeSpec">${members.map((m, i) => variable(m, i + 1, 'Member')).join('\n')}</UserDefinedTypeSpec></DataTypeDecl>`).join('\n')}
 ${[...functions.map(functionPou), ...functionBlocks.map(functionBlock), ...chosen.map(([name, program]) => `<Program name="${name}">${locals(program.locals)}${locals(program.retained, (program.locals?.length ?? 0) + 1, true)}${locals(program.constants, (program.locals?.length ?? 0) + (program.retained?.length ?? 0) + 1, false, 'private', true)}${mainBody(program.text ?? program)}</Program>`)].join('\n')}
 </GlobalNamespace></Types>
-<Instances><Configuration name="${project}"><Resource name="${resource}" resourceTypeName="prgFile">
-<AddData>${data('ResourceExecutionType', '<ResourceExecutionType type="scan"/>')}</AddData>
-${chosen.map(([name], i) => `<ProgramInstance name="${name}" typeName="pou" evaluationOrder="${i + 1}"/>`).join('\n')}
-</Resource>
+<Instances><Configuration name="${project}">${[...files].map(([file, { type, names }]) => `<Resource name="${file}" resourceTypeName="prgFile">
+<AddData>${data('ResourceExecutionType', `<ResourceExecutionType type="${type}"/>`)}</AddData>
+${names.map((name, i) => `<ProgramInstance name="${name}" typeName="pou" evaluationOrder="${i + 1}"/>`).join('\n')}
+</Resource>`).join('\n')}
 ${globals.map((g) => `<GlobalVars constant="${!!g.constant}" retain="${!!g.retain}"><AddData>${data('GlobalVarsProperties', `<GlobalVarsProperties name="${g.name}"/>`)}</AddData>${g.vars.map((v, i) => variable(v, i + 1, 'Variable')).join('\n')}</GlobalVars>`).join('\n')}
 </Configuration></Instances>
 </Project>

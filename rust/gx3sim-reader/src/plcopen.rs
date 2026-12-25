@@ -519,7 +519,35 @@ fn declared(node: &Node, class: Class, structs: &Structs) -> Result<Decl> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Execution {
+    Initial,
+    Scan,
+    Standby,
+    None,
+}
+
+struct Scheduled<'a> {
+    file: &'a str,
+    program: String,
+    execution: Execution,
+}
+
+/// The programs of the scan, for the GX3 side, which has no other type yet.
 fn schedule(root: &Node) -> Result<Vec<(&str, String)>> {
+    executions(root)?
+        .into_iter()
+        .map(|own| {
+            if own.execution != Execution::Scan {
+                return Err(format!("{}: スキャン以外の実行種別は、GX3への書込みと照合に未対応です", own.file));
+            }
+            Ok((own.file, own.program))
+        })
+        .collect()
+}
+
+/// Every program instance in the order of the XML.
+fn executions(root: &Node) -> Result<Vec<Scheduled<'_>>> {
     let instances = root.required("Instances")?;
     instances.elements("Configuration")?;
     let configuration = instances.required("Configuration")?;
@@ -539,11 +567,17 @@ fn schedule(root: &Node) -> Result<Vec<(&str, String)>> {
             })
             .collect::<Vec<_>>();
         let [setting] = settings.as_slice() else {
-            return Err(format!("{name}: スキャン実行設定が必要です"));
+            return Err(format!("{name}: 実行種別の設定が必要です"));
         };
-        if setting.required("ResourceExecutionType")?.attr("type")? != "scan" {
-            return Err(format!("{name}: スキャン以外の実行種別は未対応です"));
-        }
+        let execution = match setting.required("ResourceExecutionType")?.attr("type")? {
+            "initial" => Execution::Initial,
+            "scan" => Execution::Scan,
+            "standby" => Execution::Standby,
+            "noExecution" => Execution::None,
+            "fixedScan" => return Err(format!("{name}: 定周期実行は未対応です（XMLに周期がありません）")),
+            "event" => return Err(format!("{name}: イベント実行は未対応です（XMLに起動の条件がありません）")),
+            other => return Err(format!("{name}: 実行種別 {other} は未対応です")),
+        };
         let mut programs = resource
             .elements("ProgramInstance")?
             .into_iter()
@@ -562,9 +596,9 @@ fn schedule(root: &Node) -> Result<Vec<(&str, String)>> {
         if programs.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return Err(format!("{name}: プログラムの実行順が重複しています"));
         }
-        result.extend(programs.into_iter().map(|(_, program)| (name, program)));
+        result.extend(programs.into_iter().map(|(_, program)| Scheduled { file: name, program, execution }));
     }
-    if result.is_empty() {
+    if !result.iter().any(|own| own.execution == Execution::Scan) {
         return Err("PLCopen XMLにスキャン実行する ProgramInstance がありません".into());
     }
     Ok(result)
@@ -667,11 +701,28 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
     let mut lower = lower::Lower::new(&pous, &globals)?;
     let mut plan = Vec::new();
     let mut sheets = Vec::new();
-    for (index, (resource, name)) in schedule(&root)?.into_iter().enumerate() {
+    let mut initial = BTreeSet::new();
+    let mut skipped = Vec::new();
+    for (index, Scheduled { file: resource, program: name, execution }) in executions(&root)?.into_iter().enumerate() {
         let pou = pous
             .get(&name)
             .filter(|pou| pou.kind == Kind::Program)
-            .ok_or_else(|| format!("スキャン対象プログラム {name} がありません"))?;
+            .ok_or_else(|| format!("実行するプログラム {name} がありません"))?;
+        match execution {
+            Execution::Scan => {}
+            Execution::Initial => {
+                initial.insert(resource);
+            }
+            // No instruction of the trial can start these.
+            Execution::Standby => {
+                skipped.push((index + 1, resource, "standby"));
+                continue;
+            }
+            Execution::None => {
+                skipped.push((index + 1, resource, "no_execution_type"));
+                continue;
+            }
+        }
         let key = (resource.to_owned(), (index + 1).to_string());
         plan.push(
             json!({"program_position":index + 1,"block_position":0,"program_name":resource,
@@ -689,7 +740,7 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
         "trial": {"initial":options.initial,"control_system":false,"clock":[2026,11,26,12,0,0,4],
                   "indeterminate":"stop","operation_error":options.operation_error,"scans":options.scans,
                   "scan_ms":options.scan_ms,"inputs":options.inputs,"timed_inputs":options.timed_inputs},
-        "plan": {"sheets":plan,"not_run":[],"other_languages":{},"skipped_programs":[]},
+        "plan": {"sheets":plan,"not_run":[],"other_languages":{},"skipped_programs":skipped,"initial":initial},
         "labels":{"declarations":{},"fb_tables":[],"member_at":[],"member_locations":[]},
         "initial_state":{"words":[],"bits":[],"labels":null,"timers":[]},
         "rows":[], "plcopen":sheets

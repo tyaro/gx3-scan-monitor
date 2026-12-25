@@ -187,6 +187,9 @@ pub enum InputValue {
 pub struct Plan {
     #[serde(default)]
     pub standby_ld: Vec<String>,
+    /// Programs that run in the first scan only, alone: the others start with the scan after it.
+    #[serde(default)]
+    pub initial: Vec<String>,
     pub sheets: Vec<Sheet>,
     pub not_run: Vec<(Key, String)>,
     pub other_languages: BTreeMap<String, u64>,
