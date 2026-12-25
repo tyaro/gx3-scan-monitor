@@ -597,7 +597,8 @@ impl ScanRunner {
     }
 
     /// Restart the same trial at scan zero, carrying forward only latched devices
-    /// and retained labels from the last successful END. Pending writes belong to the old runner.
+    /// and retained labels from the last successful END. The CPU clock goes on from that END:
+    /// a real CPU keeps it running while it restarts. Pending writes belong to the old runner.
     pub fn restart(&self, doc: &gx3sim_ir::TrialIr) -> Result<Self> {
         let ranges = doc
             .latch_ranges
@@ -610,7 +611,14 @@ impl ScanRunner {
         let mut engine = Engine::new(doc)?;
         engine.state.memory.retain_latched_devices(previous, ranges);
         engine.state.memory.retain_labels(previous, &doc.retained_labels);
-        Ok(Self::new(engine))
+        let mut runner = Self::new(engine);
+        runner.keep_clock(self);
+        Ok(runner)
+    }
+
+    /// Go on from the CPU clock of `previous`, for an initialization that leaves the clock alone.
+    pub fn keep_clock(&mut self, previous: &Self) {
+        self.engine.state.memory.retain_clock(&previous.engine.state.memory);
     }
 
     pub fn io(&self) -> ScanIo {
@@ -1318,6 +1326,44 @@ mod tests {
                 assert_eq!(cpu.io().read(&ranges).unwrap(), expected);
             }
         }
+    }
+
+    #[test]
+    fn restart_goes_on_from_the_clock_of_the_last_end() {
+        let mut doc = fixture("relay.json");
+        doc.trial.scan_ms = 700.0;
+        doc.latch_ranges = Some(Vec::new());
+        let clock = |cpu: &ScanRunner| {
+            let memory = cpu.memory_at_end().unwrap();
+            (memory.clock_fields().unwrap(), memory.clock_milliseconds().unwrap())
+        };
+        let mut cpu = ScanRunner::new(Engine::new(&doc).unwrap());
+        assert_eq!(clock(&cpu), ([2026, 11, 26, 12, 0, 0, 4], 0));
+        let set = [2027, 1, 2, 3, 4, 5, 6].map(|value| value as u16);
+        cpu.io()
+            .accept(&[
+                DeviceWrite { area: "SD".into(), start: 210, values: set.to_vec(), unit: AccessUnit::Word },
+                DeviceWrite { area: "SM".into(), start: 210, values: vec![1], unit: AccessUnit::Bit },
+            ])
+            .unwrap();
+        for _ in 0..3 {
+            cpu.scan().unwrap();
+        }
+        // Set at the first END, then two scans of 700 ms.
+        assert_eq!(clock(&cpu), ([2027, 1, 2, 3, 4, 6, 6], 400));
+
+        // The first scan reads the clock of the last END, and it advances from there.
+        cpu = cpu.restart(&doc).unwrap();
+        assert_eq!(cpu.scan_number(), 0);
+        assert_eq!(clock(&cpu), ([2027, 1, 2, 3, 4, 6, 6], 400));
+        cpu.scan().unwrap();
+        assert_eq!(clock(&cpu), ([2027, 1, 2, 3, 4, 6, 6], 400));
+        cpu.scan().unwrap();
+        assert_eq!(clock(&cpu), ([2027, 1, 2, 3, 4, 7, 6], 100));
+
+        // A new trial starts from the date of the document again.
+        cpu = ScanRunner::new(Engine::new(&doc).unwrap());
+        assert_eq!(clock(&cpu), ([2026, 11, 26, 12, 0, 0, 4], 0));
     }
 
     #[test]

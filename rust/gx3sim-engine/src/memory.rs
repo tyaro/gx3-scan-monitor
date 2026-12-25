@@ -3041,6 +3041,11 @@ impl Memory {
         self.has_stored_address |= previous.has_stored_address;
     }
 
+    /// Go on from the previous clock, the carry below one second included.
+    pub(crate) fn retain_clock(&mut self, previous: &Self) {
+        self.clock.clone_from(&previous.clock);
+    }
+
     /// Carry forward every cell of these labels, their elements and members included.
     pub(crate) fn retain_labels(&mut self, previous: &Self, labels: &[gx3sim_ir::LabelKey]) {
         if labels.is_empty() {
