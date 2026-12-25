@@ -2,6 +2,7 @@ use super::*;
 use crate::memory::TransferValue;
 use crate::fbd_aggregate::AggregateMove;
 use gx3sim_ir::st::ActualSource;
+use std::collections::BTreeSet;
 
 pub(super) struct TextArrayMove {
     ports: Vec<(Arg, Arg)>,
@@ -234,9 +235,51 @@ struct InOuts {
     elements: Vec<(Option<usize>, Address)>,
     /// Whole arrays, by their saved keys.
     arrays: Vec<String>,
+    structures: Vec<whole::WholeCells>,
 }
 
 impl InOuts {
+    /// Each structure is copied back whole, so an argument that names a part of it would lose what
+    /// the body wrote, or undo it. That has not been compared with GX Works3.
+    fn check_structures(&self, mem: &mut impl StMemory, inputs: &[Prepared]) -> Result<()> {
+        if self.structures.is_empty() || self.structures.len() + self.elements.len() < 2 {
+            return Ok(());
+        }
+        let mut names = BTreeSet::new();
+        let mut devices: Vec<(String, u32, u32)> = Vec::new();
+        let structures = self.structures.iter().map(|structure| structure.cells(mem)).collect::<Result<Vec<_>>>()?;
+        let memory = mem.shared_memory()?;
+        let mut arguments = structures;
+        for (input, address) in &self.elements {
+            let element = match input.map(|input| inputs.get(input)) {
+                None => address.shared(memory)?.into_owned(),
+                Some(Some(Prepared::Element { from, .. })) => address.element_with(memory, from)?,
+                Some(Some(Prepared::Skipped)) => continue,
+                Some(_) => return Err("ST FB IN_OUT input was not prepared".into()),
+            };
+            arguments.push(vec![element]);
+        }
+        for (index, cells) in arguments.iter().enumerate() {
+            // Two scalars may name one cell, as before. Only the structures come first.
+            let structure = index < self.structures.len();
+            let overlap = |cell: &Arg| {
+                cell.stored_label().is_some_and(|name| names.contains(name))
+                    || memory.referenced_devices(cell).is_some_and(|(area, first, last)| {
+                        devices.iter().any(|(other, start, end)| area == *other && first <= *end && *start <= last)
+                    })
+            };
+            if let Some(cell) = cells.iter().find(|cell| overlap(cell)) {
+                let name = cell.stored_label().unwrap_or_default();
+                return Err(format!("fb_in_out_overlap: two VAR_IN_OUT arguments name {name}"));
+            }
+            if structure {
+                names.extend(cells.iter().filter_map(|cell| cell.stored_label().map(str::to_owned)));
+                devices.extend(cells.iter().filter_map(|cell| memory.referenced_devices(cell)));
+            }
+        }
+        Ok(())
+    }
+
     fn check(&self, mem: &mut impl StMemory, inputs: &[Prepared]) -> Result<()> {
         if self.elements.len() + self.arrays.len() < 2 || self.elements.iter().all(|(input, _)| input.is_none()) {
             return Ok(());
@@ -289,6 +332,11 @@ fn program(moves: BTreeMap<i64, (Span, Statement)>) -> StProgram {
     }
 }
 
+/// Whether the body may change what this index reads before the argument is copied back.
+fn moves(index: &StNode) -> bool {
+    matches!(index.kind.as_str(), "name" | "index" | "member")
+}
+
 impl Call {
     pub(super) fn compile(
         scope: &mut Compiler<'_>,
@@ -332,6 +380,9 @@ impl Call {
         let mut backs = Vec::new();
         let mut writebacks = Vec::new();
         let mut in_outs = InOuts::default();
+        let mut structures = BTreeSet::new();
+        // Elements whose place the body may change before they are copied back.
+        let mut moving = BTreeSet::new();
         for (syntax, port) in syntax.iter().zip(&binding.arguments) {
             let ([node], [code, dest_code]) =
                 (syntax.children.as_slice(), port.move_types.as_slice())
@@ -377,6 +428,10 @@ impl Call {
                 return Err(format!(
                     "ST FB {class} argument with a calculated index and another that the call may change is unsupported"
                 ));
+            }
+            // A calculated index keeps its value from before the call, a variable does not.
+            if inout && chained::all_index_nodes(node).is_some_and(|indexes| indexes.iter().any(|index| moves(index))) {
+                moving.insert(whole::root(&port.actual_operand));
             }
             let text_capacity = || match (code.as_str(), port.string_capacity) {
                 ("Ass", None) => Err("ST FB STRING capacity missing".to_owned()),
@@ -434,9 +489,10 @@ impl Call {
                 }
                 let mut callee = Compiler::new(&body, scope.labels, scope.functions, scope.call_stack)?;
                 callee.instance = Some((&instance, &body.table));
-                let (inward, outward) = scope.whole_port(&callee, node, port, &body.table)?;
+                let (inward, outward, cells) = scope.whole_port(&callee, node, port, &body.table)?;
                 if inout {
-                    in_outs.arrays.push(format!("l{{id={}}}", scope.bound_label(whole::root(&port.actual_operand))?));
+                    in_outs.structures.push(cells);
+                    structures.insert(whole::root(&port.actual_operand));
                 }
                 if output {
                     (Statement::Whole(Box::new(outward)), None)
@@ -565,6 +621,11 @@ impl Call {
                 }
             }
         }
+        if let Some(label) = moving.intersection(&structures).next() {
+            return Err(format!(
+                "ST FB VAR_IN_OUT arguments with a structure and a variable index into the same label are unsupported: {label}"
+            ));
+        }
         for (input, position, span, from, to, actual) in backs {
             let input = early.range(..input).count();
             in_outs.elements.push((Some(input), actual));
@@ -595,6 +656,7 @@ impl Call {
     pub(super) fn run(&self, mem: &mut impl StMemory, edges: &mut [bool]) -> Result<()> {
         let inputs = self.before.prepare(mem, &[])?;
         self.in_outs.check(mem, &inputs)?;
+        self.in_outs.check_structures(mem, &inputs)?;
         let outputs = self.after.prepare(mem, &inputs)?;
         self.before.run(inputs, mem, edges)?;
         self.body.run(mem, edges)?;
@@ -725,7 +787,7 @@ mod tests {
             let inputs = Ports::new(BTreeMap::new(), ports).prepare(&mut memory, &[]).unwrap();
             let mut elements = vec![(Some(0), element(next("D0"))), (Some(1), element(next("D1")))];
             elements.extend(other.map(|i| (None, element(Expression::Literal(Scalar::Int(i))))));
-            InOuts { elements, arrays }.check(&mut memory, &inputs)
+            InOuts { elements, arrays, ..InOuts::default() }.check(&mut memory, &inputs)
         };
         assert!(check(6, None, vec![]).is_ok());
         assert!(check(4, None, vec![]).unwrap_err().starts_with("fb_in_out_overlap"));
@@ -733,6 +795,53 @@ mod tests {
         assert!(check(6, Some(5), vec![]).unwrap_err().starts_with("fb_in_out_overlap"));
         assert!(check(6, None, vec!["l{id=_lid/1/10}".into()]).is_ok());
         assert!(check(6, None, vec![format!("l{{id={LIST}}}")]).is_err());
+    }
+
+    /// `Inst(A := STORE[1], B := STORE[2])`, `Inst(A := STORE[1], B := STORE[1].ID)` and the like.
+    #[test]
+    fn a_structure_and_another_in_out_argument_must_not_overlap() {
+        let member = |i: i32, row: i32| {
+            Arg::parse(&format!("I{{b=A{{a=l{{id=_lid/2/1}}:i=[c{{s=K_1:v={i}:t={i}:si=s}}]}}:m=pl{{id=_lid/3/{row}}}}}"), "A16", true).unwrap()
+        };
+        let bit = |i: i32, row: i32| {
+            Arg::parse(&format!("M{{b=I{{b=A{{a=l{{id=_lid/2/1}}:i=[c{{s=K_1:v={i}:t={i}:si=s}}]}}:m=pl{{id=_lid/3/{row}}}}}:m=c{{s=Dots:v=3}}}}"), "Abl", true).unwrap()
+        };
+        let whole = |i: i32| whole::WholeCells::fixed(vec![member(i, 1), member(i, 2)]);
+        let check = |structures: Vec<whole::WholeCells>, scalars: Vec<Arg>| {
+            let elements = scalars.into_iter().map(|cell| (None, Address::Shared(cell))).collect();
+            InOuts { elements, structures, ..InOuts::default() }.check_structures(&mut Memory::default(), &[])
+        };
+        assert!(check(vec![whole(1), whole(2)], vec![]).is_ok());
+        assert!(check(vec![whole(1)], vec![member(2, 1), member(2, 1)]).is_ok());
+        // `Inst(A := STORE[1], B := STORE[D0 + 1].ID)`: the element is the one before the call.
+        let calculated = |i| {
+            let from = Address::Shared(member(i, 1));
+            let port = Calculated { span: SPAN, transfer: Transfer::Element { from, to: device("D9"), text: None } };
+            let mut memory = Memory::default();
+            set(&mut memory, &Address::Shared(member(i, 1)), 7);
+            let inputs = Ports::new(BTreeMap::new(), BTreeMap::from([(1, port)])).prepare(&mut memory, &[]).unwrap();
+            let in_outs = InOuts {
+                elements: vec![(Some(0), Address::Shared(member(i, 1)))],
+                structures: vec![whole(1)],
+                ..InOuts::default()
+            };
+            in_outs.check(&mut memory, &inputs).and_then(|()| in_outs.check_structures(&mut memory, &inputs))
+        };
+        assert!(calculated(2).is_ok());
+        assert!(calculated(1).unwrap_err().starts_with("fb_in_out_overlap"));
+        // A variable index may name another element after the body has run.
+        let index = |kind: &str| StNode { kind: kind.into(), start: 0, end: 1, value: "Pos".into(), children: vec![] };
+        assert!(moves(&index("name")) && moves(&index("member")));
+        assert!(!moves(&index("number")) && !moves(&index("binary")));
+        for overlapping in [
+            check(vec![whole(1), whole(1)], vec![]),
+            check(vec![whole(1), whole(2)], vec![member(2, 2)]),
+            check(vec![whole(1)], vec![bit(1, 2)]),
+            // A part of the other structure.
+            check(vec![whole(1), whole::WholeCells::fixed(vec![member(1, 2)])], vec![]),
+        ] {
+            assert!(overlapping.unwrap_err().starts_with("fb_in_out_overlap"));
+        }
     }
 
     /// `Inst(A => LIST[2], B => LIST[LIST[2]])` with LIST[2] = 3 and the ports at D1 and D2, B also as a
@@ -777,7 +886,7 @@ mod tests {
             let index = |i| Prepared::Element { from: vec![chained::Held::Value(i)], to: vec![] };
             let inputs = [Prepared::Skipped, index(second), index(third)];
             let elements = (0..3).map(|input| (Some(input), element(next("D0")))).collect();
-            InOuts { elements, arrays: vec![] }.check(&mut memory, &inputs)
+            InOuts { elements, ..InOuts::default() }.check(&mut memory, &inputs)
         };
         assert!(check(5, 6).is_ok());
         assert!(check(5, 5).unwrap_err().starts_with("fb_in_out_overlap"));

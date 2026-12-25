@@ -31,6 +31,23 @@ pub(crate) struct WholeMove {
     leaves: Vec<Leaf>,
 }
 
+/// The scalars of a structure given to an FB, to compare with its other arguments.
+pub(super) struct WholeCells {
+    side: Side,
+    leaves: Vec<Leaf>,
+}
+
+impl WholeCells {
+    pub(super) fn cells(&self, memory: &mut impl StMemory) -> Result<Vec<Arg>> {
+        Ok(self.side.cells(&self.leaves, memory)?.into_owned())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixed(cells: Vec<Arg>) -> Self {
+        Self { side: Side::Fixed(cells), leaves: vec![] }
+    }
+}
+
 impl WholeMove {
     pub(super) fn run(&self, memory: &mut impl StMemory) -> Result<()> {
         let values = self.values(memory)?;
@@ -221,22 +238,24 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    /// The moves into and out of a structure port of an FB. `callee` names the port as its body does.
+    /// The moves into and out of a structure port of an FB, and the cells of the argument. `callee` names the port as its body does.
     pub(super) fn whole_port(
         &mut self,
         callee: &Compiler<'_>,
         node: &StNode,
         port: &gx3sim_ir::st::StArgumentBinding,
         table: &str,
-    ) -> Result<(WholeMove, WholeMove)> {
+    ) -> Result<(WholeMove, WholeMove, WholeCells)> {
         let formal = format!("_lid/{table}/{}", port.formal_row);
         let (actual, address) = self.whole_operand(node)?;
         let (_, again) = self.whole_operand(node)?;
+        let (_, compared) = self.whole_operand(node)?;
         if actual != port.actual_operand {
             return Err("ST FB structure binding differs".into());
         }
         let inward = self.whole_leaves("Ast", actual, &formal)?;
         let outward = self.whole_leaves("Ast", &formal, actual)?;
+        let cells = self.whole_leaves("Ast", &formal, actual)?;
         Ok((
             WholeMove {
                 source: self.whole_side(actual, address, &inward)?,
@@ -247,6 +266,10 @@ impl<'a> Compiler<'a> {
                 source: callee.whole_side(&formal, None, &outward)?,
                 target: self.whole_side(actual, again, &outward)?,
                 leaves: outward,
+            },
+            WholeCells {
+                side: self.whole_side(actual, compared, &cells)?,
+                leaves: cells,
             },
         ))
     }
