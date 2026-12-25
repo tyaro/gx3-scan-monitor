@@ -352,7 +352,10 @@ impl Compiler<'_> {
                     let index = index.value.parse().map_err(|_| "invalid ST array index")?;
                     crate::memory::is_saved_element(saved, label, index)
                 }
-                "name" => saved_index == format!("l{{id={}}}", self.name_binding(index)?.0),
+                "name" => match self.name_binding(index)? {
+                    (device, "device") => crate::memory::is_saved_word(saved_index, device),
+                    (label, _) => saved_index == format!("l{{id={label}}}"),
+                },
                 _ if is_reference(index) => self.is_saved_as(index, saved_index)?,
                 _ => saved_index.starts_with("tl{"),
             })

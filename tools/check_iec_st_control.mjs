@@ -1,4 +1,5 @@
-// FOR, CASE and variable indexes in the ST of a PLCopen XML run without a GX3.
+// FOR, CASE and variable indexes in the ST of a PLCopen XML run without a GX3, and in
+// samples/iec-st-control.gx3, the same XML imported and converted by GX Works3 (R08EN).
 // samples/iec-st-control/build.mjs writes the XML. Most of its programs are those of GX3 samples whose
 // values were read from the CPU simulator of GX Works3 (check_st_for_range.mjs, check_st_case_label.mjs,
 // check_st_index.mjs), and the same values are expected here.
@@ -38,17 +39,22 @@ const words = [
   [700, [20, 2, 30, 30, 10, 3]],
 ];
 
-const directory = mkdtempSync(join(tmpdir(), 'gx3-iec-st-control-'));
-try {
-  const xml = join(directory, 'control.xml');
-  execFileSync(process.execPath, [fileURLToPath(new URL('../samples/iec-st-control/build.mjs', import.meta.url)), xml]);
-  await withMonitor(executable, xml, [], async ({ command, read }) => {
+async function check(project) {
+  await withMonitor(executable, project, [], async ({ command, read }) => {
     for (let scan = 1; scan <= 2; scan += 1) {
       await command('step');
       for (const [first, values] of words) await checkDevices(read, 'signed_word', 'D', first, values);
     }
   });
+}
+
+const directory = mkdtempSync(join(tmpdir(), 'gx3-iec-st-control-'));
+try {
+  const xml = join(directory, 'control.xml');
+  execFileSync(process.execPath, [fileURLToPath(new URL('../samples/iec-st-control/build.mjs', import.meta.url)), xml]);
+  await check(xml);
+  await check(fileURLToPath(new URL('../samples/iec-st-control.gx3', import.meta.url)));
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
-console.log('IEC ST control passed: FOR, CASE and variable indexes give the expected values for 2 scans.');
+console.log('IEC ST control passed: the XML and the GX3 match the expected values for 2 scans.');

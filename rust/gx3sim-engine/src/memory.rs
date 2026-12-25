@@ -421,6 +421,15 @@ pub(crate) fn element_key(base: &str, index: i32) -> String {
     format!("A{{a=l{{id={base}}}:i=[c{{s=K_1:v={index}:t={index}:si=s}}]}}")
 }
 
+/// Whether the saved operand `d{s=D:a=50:vt=nn}` is this word device, which the reader names `D50`.
+pub(crate) fn is_saved_word(saved: &str, name: &str) -> bool {
+    let word = |raw| match Arg::parse(raw, "A16s", false).ok()?.place {
+        Place::Word(device) => Some(device),
+        _ => None,
+    };
+    saved.starts_with("d{") && word(saved).is_some_and(|device| word(name) == Some(device))
+}
+
 /// Whether the saved operand is this element. GX Works3 saves an index that does not fit INT as
 /// DINT (`K_2`), and may leave the display text `t` out. `element_key` is the one name used here.
 pub(crate) fn is_saved_element(saved: &str, base: &str, index: i64) -> bool {
@@ -3825,6 +3834,20 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_word_device_is_matched_by_its_address() {
+        for (saved, name, same) in [
+            ("d{s=D:a=50:vt=nn}", "D50", true),
+            ("d{s=W:a=26:vt=nn}", "W1A", true),
+            ("d{s=D:a=50:vt=nn}", "D51", false),
+            ("d{s=D:a=50:vt=nn}", "W50", false),
+            ("d{s=M:a=50:vt=nn}", "M50", false),
+            ("l{id=_lid/1/2}", "D50", false),
+        ] {
+            assert_eq!(super::is_saved_word(saved, name), same, "{saved} {name}");
+        }
+    }
 
     #[test]
     fn disabled_fun_results_keep_piece_identity_and_survive_partial_overwrites() {

@@ -166,10 +166,10 @@ impl Span<'_> {
             }
             return Ok(node("number", span.start, span.end(), inner, vec![]));
         }
-        // A label, or an element or a member such as `ORDER[Pos]`, which is saved in the same place.
+        // A label, a device, or an element or a member such as `ORDER[Pos]`, which is saved in the same place.
         let raw = match saved.strip_prefix("l{id=").and_then(|s| s.strip_suffix('}')) {
             Some(label) => label,
-            None if ["A{", "I{"].iter().any(|kind| saved.starts_with(kind)) => saved,
+            None if ["A{", "I{", "d{"].iter().any(|kind| saved.starts_with(kind)) => saved,
             None => return Err("unsupported dynamic ST array index".into()),
         };
         let long = bindings
