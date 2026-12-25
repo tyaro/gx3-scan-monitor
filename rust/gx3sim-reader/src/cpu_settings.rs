@@ -5,8 +5,12 @@
 //! also embedded in converted programs. How GX Works3 derives it is unknown, so it is
 //! left as it was. GX Works3 renews it when it saves, and copies it into the programs
 //! when it converts them, so `Archive::require_converted` can tell the two apart.
+//! Projects that differ only in latch ranges or the file register share one 3409h, so
+//! a save without conversion cannot be told apart after changing only those.
 use crate::archive::Archive;
-use crate::project::parameters::{cpu_records, next_cpu_record, take, u16le, u32le, utf16};
+use crate::project::parameters::{
+    cpu_records, memory_setting_id, next_cpu_record, take, u16le, u32le, utf16,
+};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -111,6 +115,9 @@ fn write_archive(
             "CPU設定の書込みはR08ENCPUだけで確認しています。このGX3のCPU（{}）では、GX Works3の画面で設定してください",
             archive.unit
         ));
+    }
+    if memory_setting_id(&archive.read("CPU.PRM")?)?.is_none() {
+        return Err("CPU.PRMにレコード0x3409が無く、全変換が済んだかを後で確かめられないため、書き込めません".into());
     }
     let stored = Stored::load(archive)?;
     let after = stored.plan(request)?;

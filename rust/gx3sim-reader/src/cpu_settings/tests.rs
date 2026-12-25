@@ -169,6 +169,18 @@ fn a_project_saved_without_conversion_is_refused() {
 }
 
 #[test]
+fn writes_only_where_a_conversion_can_be_checked_later() {
+    let source = Archive::open(&sample()).unwrap();
+    let cpu = source.read("CPU.PRM").unwrap();
+    let without = replace_records(&cpu, &BTreeMap::from([(0x3409, Vec::new())])).unwrap();
+    let bytes = source.replace_template_member("CPU.PRM", &without).unwrap();
+    let other = Archive::from_bytes(bytes).unwrap();
+    assert!(other.require_converted().is_ok(), "reading stays as it was");
+    let error = write_archive(&other, &request(r#"{"device_points": {"D": 20480}}"#)).unwrap_err();
+    assert!(error.contains("0x3409"), "{error}");
+}
+
+#[test]
 fn existing_m_latches_limit_the_m_points() {
     let mut stored = Stored::load(&Archive::open(&sample()).unwrap()).unwrap();
     let latch = LatchRange { device: latch_name(0x01), start: 11000, points: 1024, latch: 1 };

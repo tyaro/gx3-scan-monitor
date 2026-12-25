@@ -194,10 +194,15 @@ impl Archive {
         let Some(id) = crate::project::parameters::memory_setting_id(&self.read("CPU.PRM")?)? else {
             return Ok(());
         };
+        let mut programs = 0;
         for name in self.names().filter(|name| name.to_ascii_lowercase().ends_with(".qpg")) {
+            programs += 1;
             if !self.read(name)?.windows(id.len()).any(|bytes| bytes == id) {
                 return stale();
             }
+        }
+        if programs == 0 {
+            return Err("変換済みのプログラムが無いGX3です。GX Works3で全変換し、保存してから使ってください".into());
         }
         Ok(())
     }
