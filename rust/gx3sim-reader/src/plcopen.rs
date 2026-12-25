@@ -348,7 +348,10 @@ fn parse_pou(
         return Err(format!("グローバルラベルと同じ名前のラベル {name} は未対応です"));
     }
     let constants = !own_constants.is_empty();
-    own_constants.extend(globals.constants.iter().map(|(name, value)| (name.clone(), value.clone())));
+    // GX Works3 refuses global labels and global constants in a function.
+    let none = Globals::default();
+    let visible = if kind == Kind::Function { &none } else { globals };
+    own_constants.extend(visible.constants.iter().map(|(name, value)| (name.clone(), value.clone())));
     let main = node.required("MainBody")?;
     main.elements("BodyContent")?;
     let content = main.required("BodyContent")?;
@@ -374,8 +377,15 @@ fn parse_pou(
             }
             syntax::st(&source.text, &own_constants)?
         }
-        (true, _) => diagram::parse(content, language, declarations.iter().chain(&globals.declarations), &own_constants)?,
+        (true, _) => diagram::parse(content, language, declarations.iter().chain(&visible.declarations), &own_constants)?,
     };
+    if kind == Kind::Function {
+        let mut named = BTreeSet::new();
+        syntax::labels(&body, &mut named);
+        if let Some(name) = named.iter().find(|name| globals.contains(name)) {
+            return Err(format!("ファンクションの中では、グローバルラベル {name} は使えません"));
+        }
+    }
     Ok(Pou {
         name,
         kind,

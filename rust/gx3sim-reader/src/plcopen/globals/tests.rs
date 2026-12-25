@@ -27,10 +27,10 @@ fn constants(list: &str) -> String {
 
 fn project(globals: &str, body: &str) -> String {
     format!(
-        r#"<Project xmlns="www.iec.ch/public/TC65SC65BWG7TF10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Types><GlobalNamespace><DataTypeDecl name="Spot"><UserDefinedTypeSpec xsi:type="StructTypeSpec">{}</UserDefinedTypeSpec></DataTypeDecl><FunctionBlock name="Swap"><Parameters><InoutVars>{}</InoutVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>One.PX := Two.PY; Total := Total + 1;</ST></BodyContent></MainBody></FunctionBlock><Program name="Trial"><Vars>{}</Vars><Vars constant="true">{}</Vars><MainBody>{body}</MainBody></Program></GlobalNamespace></Types><Instances><Configuration name="C"><Resource name="MAIN"><AddData><Data name="http://www.mitsubishielectric.com/xml/ResourceExecutionType"><ResourceExecutionType type="scan"/></Data></AddData><ProgramInstance name="Trial" typeName="pou" evaluationOrder="1"/></Resource>{globals}</Configuration></Instances></Project>"#,
+        r#"<Project xmlns="www.iec.ch/public/TC65SC65BWG7TF10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Types><GlobalNamespace><DataTypeDecl name="Spot"><UserDefinedTypeSpec xsi:type="StructTypeSpec">{}</UserDefinedTypeSpec></DataTypeDecl><FunctionBlock name="Swap"><Parameters><InoutVars>{}</InoutVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>One.PX := Two.PY; Total := Total + 1;</ST></BodyContent></MainBody></FunctionBlock><FunctionBlock name="Outer"><Parameters><InoutVars><Variable name="Io" orderWithinParamSet="0"><Type><TypeName>INT</TypeName></Type></Variable></InoutVars></Parameters><Vars><Variable name="Inner"><Type><TypeName>Swap</TypeName></Type></Variable></Vars><MainBody><BodyContent xsi:type="ST"><ST>Io := Io + 1;</ST></BodyContent></MainBody></FunctionBlock><Program name="Trial"><Vars>{}</Vars><Vars constant="true">{}</Vars><MainBody>{body}</MainBody></Program></GlobalNamespace></Types><Instances><Configuration name="C"><Resource name="MAIN"><AddData><Data name="http://www.mitsubishielectric.com/xml/ResourceExecutionType"><ResourceExecutionType type="scan"/></Data></AddData><ProgramInstance name="Trial" typeName="pou" evaluationOrder="1"/></Resource>{globals}</Configuration></Instances></Project>"#,
         variables("PX INT, PY INT").replace("<Variable", "<Member").replace("</Variable", "</Member"),
         variables("One Spot, Two Spot"),
-        variables("Count INT, Real REAL, Long DINT, Flag BOOL, Own Spot, Pads ARRAY[0..3] OF INT, Unit Swap"),
+        variables("Count INT, Real REAL, Long DINT, Flag BOOL, Own Spot, Pads ARRAY[0..3] OF INT, Unit Swap, Nest Outer"),
         constants("STEP INT 2"),
     )
 }
@@ -126,6 +126,7 @@ fn what_cannot_be_written_or_shared_is_refused() {
         ("FOR LAST := 0 TO 3 DO END_FOR;", "定数 LAST には書けません"),
         ("Unit(One := Lone, Two := Lone);", "重なっています"),
         ("Unit(One := Pair[0], Two := LAST);", "書込み可能な変数"),
+        ("Unit(One := Own, Two := Lone); Nest(Io := Total);", "TOTAL を、FBの本文でも直に使う"),
         ("List[RATE] := 1;", "整数定数"),
         ("List[BIG] := 1;", "宣言範囲外"),
         ("Count := BIG;", "型が一致しません"),
@@ -134,8 +135,27 @@ fn what_cannot_be_written_or_shared_is_refused() {
     ] {
         refused(&st(text), part);
     }
+    lowered(&st("Nest(Io := Count);")).unwrap();
     // The rows of a label of the program and those of a global one are not the same rows.
     lowered(&st("Unit(One := Own, Two := Lone);")).unwrap();
+}
+
+#[test]
+fn a_function_sees_no_global_label() {
+    let with = |body: &str| {
+        let function = format!(
+            r#"<Function name="Scale"><ResultType><TypeName>INT</TypeName></ResultType><Parameters><InputVars><Variable name="No" orderWithinParamSet="0"><Type><TypeName>INT</TypeName></Type></Variable></InputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>{body}</ST></BodyContent></MainBody></Function><Program"#
+        );
+        st("Count := Scale(LAST);").replacen("<Program", &function, 1)
+    };
+    lowered(&with("Scale := No + 1;")).unwrap();
+    for (body, name) in [
+        ("Scale := No * LAST;", "LAST"),
+        ("IF No = 1 THEN Scale := List[No]; END_IF;", "LIST"),
+        ("Total := No;", "TOTAL"),
+    ] {
+        refused(&with(body), &format!("グローバルラベル {name} は使えません"));
+    }
 }
 
 #[test]

@@ -718,6 +718,7 @@ impl<'a> Lower<'a> {
                                 decl.name, element.path
                             ));
                         }
+                        self.check_direct_use(pou, target, &decl.name, &element.path)?;
                         let root = Self::root(caller, &element.path)?;
                         // Which element it is shows only when it runs.
                         let rows = root.first_row..root.first_row + i64::from(root.shape.size());
@@ -732,6 +733,7 @@ impl<'a> Lower<'a> {
                         if actual.starts_with('$') {
                             return Err(format!("{target}: {} はIN_OUT用の結線で接続してください", decl.name));
                         }
+                        self.check_direct_use(pou, target, &decl.name, actual)?;
                         let part = Self::part(caller, actual)?;
                         if let Some(part) = &part {
                             let rows = part.first_row..part.first_row + i64::from(part.shape.size());
@@ -865,6 +867,32 @@ impl<'a> Lower<'a> {
             .find(|decl| decl.class == Class::Result)
             .map(|decl| Self::place(&callee, &decl.name).map(Value::Read))
             .transpose()?)
+    }
+
+    /// A VAR_IN_OUT is written back after the body, over what the body wrote to the same global label
+    /// itself. GX Works3 has not been compared, so such a call is refused.
+    fn check_direct_use(&self, pou: &'a Pou, target: &str, pin: &str, actual: &str) -> Result<()> {
+        let label = actual.split(['[', '.']).next().unwrap_or(actual);
+        if !self.globals.variables.contains_key(label) && !self.globals.aggregates.contains_key(label) {
+            return Ok(());
+        }
+        let (mut named, mut seen, mut pending) = (BTreeSet::new(), BTreeSet::new(), vec![pou]);
+        while let Some(pou) = pending.pop() {
+            if !seen.insert(pou.name.as_str()) {
+                continue;
+            }
+            syntax::labels(&pou.body, &mut named);
+            pending.extend(pou.declarations.iter().filter_map(|decl| match &decl.ty {
+                DeclType::Fb(ty) => self.pous.get(ty),
+                _ => None,
+            }));
+        }
+        if named.contains(label) {
+            return Err(format!(
+                "{target}: VAR_IN_OUT {pin} に渡すグローバルラベル {label} を、FBの本文でも直に使う呼出しは未対応です"
+            ));
+        }
+        Ok(())
     }
 
     /// Copy between two operands of the same shape.

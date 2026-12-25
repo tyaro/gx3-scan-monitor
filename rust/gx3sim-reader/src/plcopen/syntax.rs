@@ -1,5 +1,6 @@
 use super::globals::Constants;
 use crate::Result;
+use std::collections::BTreeSet;
 use gx3sim_ir::plcopen::Binary;
 
 #[derive(Clone)]
@@ -495,4 +496,63 @@ pub(super) fn expression(source: &str, constants: &Constants) -> Result<Expr> {
         return Err(format!("{source}: LD・FBD の添字には整数定数が必要です"));
     }
     Ok(result)
+}
+
+/// The labels a body names, without their members and indexes.
+pub(super) fn labels<'s>(body: &'s [Statement], found: &mut BTreeSet<&'s str>) {
+    fn name<'s>(path: &'s str, found: &mut BTreeSet<&'s str>) {
+        found.insert(path.split(['[', '.']).next().unwrap_or(path));
+    }
+    fn element<'s>(element: &'s Element, found: &mut BTreeSet<&'s str>) {
+        name(&element.path, found);
+        element.indexes.iter().for_each(|index| expr(index, found));
+    }
+    fn arguments<'s>(args: &'s [Argument], found: &mut BTreeSet<&'s str>) {
+        for arg in args {
+            let (Argument::Input(_, value) | Argument::InOut(_, value) | Argument::Output(_, value)) = arg;
+            expr(value, found);
+        }
+    }
+    fn expr<'s>(value: &'s Expr, found: &mut BTreeSet<&'s str>) {
+        match value {
+            Expr::Bool(_) | Expr::Int(_) | Expr::Dint(_) | Expr::Real(_) => {}
+            Expr::Name(path) => name(path, found),
+            Expr::Element(own) => element(own, found),
+            Expr::Not(value) => expr(value, found),
+            Expr::Binary(_, left, right) => {
+                expr(left, found);
+                expr(right, found);
+            }
+            Expr::Call(_, args) => arguments(args, found),
+        }
+    }
+    for statement in body {
+        match statement {
+            Statement::Assign(path, value) | Statement::DiagramSource(path, value) | Statement::DiagramSink(path, value) => {
+                name(path, found);
+                expr(value, found);
+            }
+            Statement::AssignElement(own, value) => {
+                element(own, found);
+                expr(value, found);
+            }
+            Statement::If(condition, yes, no) => {
+                expr(condition, found);
+                labels(yes, found);
+                labels(no, found);
+            }
+            Statement::For { control, first, last, step, body } => {
+                name(control, found);
+                [first, last, step].into_iter().for_each(|value| expr(value, found));
+                labels(body, found);
+            }
+            Statement::Case(selector, arms, otherwise) => {
+                expr(selector, found);
+                arms.iter().for_each(|(_, body)| labels(body, found));
+                labels(otherwise, found);
+            }
+            Statement::Call(_, args) => arguments(args, found),
+            Statement::BlockType(..) => {}
+        }
+    }
 }

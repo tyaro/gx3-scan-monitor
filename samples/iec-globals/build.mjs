@@ -11,7 +11,7 @@ const globals = [
     ['BIG_STEP', 'DINT', '70000'], ['RATE', 'REAL', '1.5'], ['RATE_TWICE', 'REAL', '3.0'], ['ENABLED', 'BOOL', 'TRUE']] },
   { name: 'G_WORK', vars: [['Idx', 'INT'], ['Seen', 'INT'], ['StartNo', 'INT'], ['Pos', 'INT'], ['List', 'ARRAY[0..3] OF INT'], ['STORE', 'ARRAY[0..3] OF StoreData'], ['Hit', 'ARRAY[0..8] OF INT'], ['Span', 'ARRAY[0..8] OF INT']] },
   { name: 'G_INDEX', vars: [['Base', 'INT'], ['SourceList', 'ARRAY[0..19] OF INT'], ['IoList', 'ARRAY[0..19] OF INT'], ['MoreList', 'ARRAY[0..19] OF INT'], ['EarlyList', 'ARRAY[0..9] OF INT'], ['LateList', 'ARRAY[0..9] OF INT'], ['Depot', 'ARRAY[0..5] OF StoreData']] },
-  { name: 'G_SHARE', vars: [['Total', 'INT'], ['Offset', 'INT'], ['Wide', 'DINT'], ['Ratio', 'REAL'], ['Whole', 'StoreData'], ['Shared', 'StoreData'], ['Board', 'ARRAY[0..6] OF StoreData']] },
+  { name: 'G_SHARE', vars: [['Total', 'INT'], ['Offset', 'INT'], ['Wide', 'DINT'], ['Ratio', 'REAL'], ['Whole', 'StoreData'], ['Board', 'ARRAY[0..6] OF StoreData']] },
 ];
 // まわった番号を 1 桁ずつ並べた値と、終わった後の制御変数を、D(no)・D(no + 1) に残す
 const loop = (no, range, more = '') => `Seen := 0;
@@ -23,7 +23,8 @@ D${no + 1} := Idx;`;
 const show = (first, name, count) => Array.from({ length: count }, (_, i) => `D${first + i} := ${name}[${i}];`).join('\n');
 
 const functions = [
-  { name: 'FN_SCALE', result: 'INT', inputs: [['No', 'INT']], text: 'FN_SCALE := No * STEP_UP + Offset;' },
+  // GX Works3 は、FUN の中のグローバルラベルとグローバルの定数をエラーにするので、引数で渡す
+  { name: 'FN_SCALE', result: 'INT', inputs: [['No', 'INT'], ['Times', 'INT'], ['Extra', 'INT']], text: 'FN_SCALE := No * Times + Extra;' },
 ];
 const functionBlocks = [
   { name: 'FB_IO', inouts: [['IO', 'INT']], inputs: [['Gain', 'INT']], text: 'IO := IO + Gain;\nBase := Base + 1;' },
@@ -33,9 +34,6 @@ const functionBlocks = [
   // 自分の定数まで数える。グローバルラベルは、どのインスタンスからも同じ 1 つ
   { name: 'FB_COUNT', outputs: [['Reached', 'INT']], locals: [['Own', 'INT']], constants: [['OWN_LIMIT', 'INT', '3']],
     text: 'IF Own < OWN_LIMIT THEN\n    Own := Own + 1;\nEND_IF;\nTotal := Total + 1;\nReached := Own;' },
-  // 渡されたグローバルラベルを、本文からも直に書く
-  { name: 'FB_ALIAS', inouts: [['Rec', 'StoreData'], ['Num', 'INT']],
-    text: 'Rec.COUNT := Rec.COUNT + 1;\nShared.COUNT := Shared.COUNT + 100;\nShared.ID := Shared.ID + 5;\nNum := Num + 1;\nOffset := Offset + 100;' },
 ];
 const programs = {
   FOR_START: [
@@ -118,7 +116,7 @@ ${show(410, 'LateList', 10)}
 D420 := Got;
 D421 := Base;`,
   },
-  // 2 つのプログラムと FB・FUN が、同じグローバルラベルを使う
+  // 2 つのプログラムと FB が、同じグローバルラベルを使う
   SHARE_A: {
     locals: [['Count1', 'FB_COUNT']],
     text: `Offset := 4;
@@ -135,7 +133,7 @@ IF Ratio = RATE_TWICE THEN
 ELSE
     D602 := 2;
 END_IF;
-D603 := FN_SCALE(10);
+D603 := FN_SCALE(10, STEP_UP, Offset);
 Whole.ID := Offset;
 Whole.SLOT[STEP_UP] := 9;
 Board[LAST_POS] := Whole;
@@ -150,14 +148,6 @@ D612 := Board[LAST_POS].SLOT[STEP_UP];
 D613 := Board[Offset + STEP_UP].ID;
 D614 := LOCAL_ADD + Offset;
 D615 := Whole.ID;`,
-  },
-  ALIAS: {
-    locals: [['Alias1', 'FB_ALIAS']],
-    text: `Offset := 10;
-Alias1(Rec := Shared, Num := Offset);
-D620 := Shared.COUNT;
-D621 := Shared.ID;
-D622 := Offset;`,
   },
 };
 

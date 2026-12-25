@@ -2,7 +2,7 @@
 // samples/iec-globals/build.mjs writes the XML. FOR_START, FOR_STEP and CASE_LABEL are programs of a GX3
 // sample whose values were read from the CPU simulator of GX Works3 (check_st_case_label.mjs), and the same
 // values are expected here. The values of BASE_INDEX are those of check_iec_st_control.mjs, and the ones
-// of SHARE_A, SHARE_B and ALIAS were worked out by hand before the first run.
+// of SHARE_A and SHARE_B were worked out by hand before the first run.
 // Usage: node tools/check_iec_globals.mjs <gx3sim>
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -30,21 +30,24 @@ const words = (scan) => [
   [600, [Math.min(scan, 3), scan === 1 ? 1 : 2, scan === 2 ? 1 : 2, 24]],
   // SHARE_B: both instances add to one Total.
   [610, [Math.min(scan, 3), 2 * scan, 9, 4, 34, 0]],
-  // ALIAS: what the FB writes to the global label itself is lost when its VAR_IN_OUT is written back.
-  [620, [scan, 0, 11]],
 ];
 
-const directory = mkdtempSync(join(tmpdir(), 'gx3-iec-globals-'));
-try {
-  const xml = join(directory, 'globals.xml');
-  execFileSync(process.execPath, [fileURLToPath(new URL('../samples/iec-globals/build.mjs', import.meta.url)), xml]);
-  await withMonitor(executable, xml, [], async ({ command, read }) => {
+async function check(project) {
+  await withMonitor(executable, project, [], async ({ command, read }) => {
     for (let scan = 1; scan <= 4; scan += 1) {
       await command('step');
       for (const [first, values] of words(scan)) await checkDevices(read, 'signed_word', 'D', first, values);
     }
   });
+}
+
+const directory = mkdtempSync(join(tmpdir(), 'gx3-iec-globals-'));
+try {
+  const xml = join(directory, 'globals.xml');
+  execFileSync(process.execPath, [fileURLToPath(new URL('../samples/iec-globals/build.mjs', import.meta.url)), xml]);
+  await check(xml);
+  await check(fileURLToPath(new URL('../samples/iec-globals.gx3', import.meta.url)));
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
-console.log('IEC globals passed: global labels and constants give the expected values for 4 scans.');
+console.log('IEC globals passed: the XML and the GX3 match the expected values for 4 scans.');
