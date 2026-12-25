@@ -208,11 +208,30 @@ fn the_guide_checks_replaced_m_latches_against_the_new_points() {
 }
 
 #[test]
+fn changed_records_keep_their_own_version() {
+    // R04CPU projects hold 3401h and 340Ah under other versions than the rest.
+    let mut cpu = Archive::open(&sample()).unwrap().read("CPU.PRM").unwrap();
+    let mut at = cpu.len() - cpu_records(&cpu).unwrap().len();
+    while cpu[at..at + 4] != [0xFF; 4] {
+        let size = u32::from_le_bytes(cpu[at..at + 4].try_into().unwrap()) as usize * 2;
+        let key = u16::from_le_bytes([cpu[at + 4], cpu[at + 5]]);
+        cpu[at + 7] = if matches!(key, 0x3401 | 0x340A) { 2 } else { 1 };
+        at += size;
+    }
+    let changes = BTreeMap::from([(0x3300, vec![0; 8]), (0x3401, vec![7; 8]), (0x3407, vec![9; 4])]);
+    assert!(record_version(&cpu, 0x3407).is_err(), "the sample has no latch record");
+    let changed = replace_records(&cpu, &changes).unwrap();
+    for (key, version) in [(0x3300, 1), (0x3401, 2), (0x3407, 1), (0x340A, 2), (0x3C00, 1)] {
+        assert_eq!(record_version(&changed, key).unwrap(), [0, version], "{key:04X}");
+    }
+}
+
+#[test]
 fn writes_only_to_the_verified_cpu() {
     let mut other = Archive::open(&sample()).unwrap();
-    other.unit_id = "4097".into();
+    other.unit_id = "4098".into();
     let error = write_archive(&other, &request(r#"{"device_points": {"D": 20480}}"#)).unwrap_err();
-    assert!(error.contains("R08ENCPUだけ"), "{error}");
+    assert!(error.contains("R04CPUとR08ENCPUだけ"), "{error}");
 }
 
 #[test]

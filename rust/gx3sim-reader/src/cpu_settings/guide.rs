@@ -9,9 +9,9 @@ use crate::Result;
 use serde::Serialize;
 use std::path::Path;
 
-/// Screen names were read from this version with this CPU.
+/// Screen names were read from this version with these CPUs.
 const SCREEN_VERSION: &str = "1.130L";
-const SCREEN_UNIT_ID: &str = super::WRITABLE_UNIT_ID;
+const SCREEN_UNIT_IDS: [&str; 2] = super::WRITABLE_UNIT_IDS;
 
 /// (symbol, name on the device settings screen, numbered in hexadecimal, can be latched)
 const DEVICES: [(&str, &str, bool, bool); 16] = [
@@ -217,7 +217,7 @@ pub(super) fn from_archive(
         before_sha256: before.map(|before| before.sha256().into()),
         only_requested_changes,
         screen_names_from: SCREEN_VERSION,
-        screen_names_checked_for_cpu: archive.unit_id == SCREEN_UNIT_ID,
+        screen_names_checked_for_cpu: SCREEN_UNIT_IDS.contains(&archive.unit_id.as_str()),
         steps,
         conversion,
     })
@@ -312,7 +312,7 @@ fn latch_text(ranges: &[LatchRange], device: &str, latch: u8, hex: bool) -> Stri
 impl Guide {
     pub fn markdown(&self) -> String {
         let mut text = format!(
-            "# CPUパラメータの設定手順\n\n- CPU: {}\n- 比べたGX3のSHA-256: `{}`\n- 画面の名前: GX Works3 {} とR08ENCPUで確かめたもの\n",
+            "# CPUパラメータの設定手順\n\n- CPU: {}\n- 比べたGX3のSHA-256: `{}`\n- 画面の名前: GX Works3 {} とR04CPU・R08ENCPUで確かめたもの\n",
             self.cpu, self.project_sha256, self.screen_names_from
         );
         if let Some(before) = &self.before_sha256 {

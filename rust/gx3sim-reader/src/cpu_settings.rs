@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const K: u32 = 1024;
-const WRITABLE_UNIT_ID: &str = "4105";
+const WRITABLE_UNIT_IDS: [&str; 2] = ["4097", "4105"]; // R04CPU, R08ENCPU
 const MEMORY: u16 = 0x3400;
 const DEVICES: u16 = 0x3401;
 const LATCH: u16 = 0x3407;
@@ -109,10 +109,10 @@ fn write_archive(
     archive: &Archive,
     request: &CpuSettingsRequest,
 ) -> Result<(Vec<u8>, CpuSettingsReport)> {
-    // Only compared with real GX Works3 saves for this CPU so far.
-    if archive.unit_id != WRITABLE_UNIT_ID {
+    // Only compared with real GX Works3 saves for these CPUs so far.
+    if !WRITABLE_UNIT_IDS.contains(&archive.unit_id.as_str()) {
         return Err(format!(
-            "CPU設定の書込みはR08ENCPUだけで確認しています。このGX3のCPU（{}）では、GX Works3の画面で設定してください",
+            "CPU設定の書込みはR04CPUとR08ENCPUだけで確認しています。このGX3のCPU（{}）では、GX Works3の画面で設定してください",
             archive.unit
         ));
     }
@@ -683,13 +683,15 @@ fn replace_records(cpu: &[u8], changes: &CpuRecords) -> Result<Vec<u8>> {
     let mut output = cpu[..cpu.len() - rest.len()].to_vec();
     let mut left = changes.clone();
     let mut previous = None;
-    // The word after the key is the same in every record of one project.
-    let version = rest.get(6..8).ok_or("CPU.PRMが短すぎます")?.to_vec();
-    let write = |output: &mut Vec<u8>, key: u16, value: &[u8]| {
+    // The word after the key is a version that can differ between records, for example 3401h
+    // with step relays on an R04CPU. A changed record keeps its own. An added one takes that
+    // of 3400h, which was the same as that of 3407h in all 41 projects at hand.
+    let added = record_version(cpu, MEMORY)?;
+    let write = |output: &mut Vec<u8>, key: u16, version: &[u8], value: &[u8]| {
         if !value.is_empty() {
             output.extend(((value.len() / 2 + 4) as u32).to_le_bytes());
             output.extend(key.to_le_bytes());
-            output.extend_from_slice(&version);
+            output.extend_from_slice(version);
             output.extend_from_slice(value);
         }
     };
@@ -697,23 +699,35 @@ fn replace_records(cpu: &[u8], changes: &CpuRecords) -> Result<Vec<u8>> {
         let start = rest;
         let Some((key, _)) = next_cpu_record(&mut rest)? else {
             for (key, value) in &left {
-                write(&mut output, *key, value);
+                write(&mut output, *key, &added, value);
             }
             output.extend_from_slice(rest);
             return Ok(output);
         };
         let record = &start[..start.len() - rest.len()];
-        if previous.is_some_and(|previous| previous >= key) || record[6..8] != version {
+        if previous.is_some_and(|previous| previous >= key) {
             return Err("CPU.PRMのレコードの並びが未対応です".into());
         }
         previous = Some(key);
         while let Some(entry) = left.first_entry().filter(|entry| *entry.key() < key) {
             let (key, value) = entry.remove_entry();
-            write(&mut output, key, &value);
+            write(&mut output, key, &added, &value);
         }
         match left.remove(&key) {
-            Some(value) => write(&mut output, key, &value),
+            Some(value) => write(&mut output, key, &record[6..8], &value),
             None => output.extend_from_slice(record),
+        }
+    }
+}
+
+fn record_version(cpu: &[u8], wanted: u16) -> Result<[u8; 2]> {
+    let mut rest = cpu_records(cpu)?;
+    loop {
+        let start = rest;
+        match next_cpu_record(&mut rest)? {
+            Some((key, _)) if key == wanted => return Ok([start[6], start[7]]),
+            Some(_) => {}
+            None => return Err(format!("CPU.PRMにレコード0x{wanted:04X}がありません")),
         }
     }
 }
