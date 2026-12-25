@@ -383,3 +383,6 @@ samples/retain-local/build.mjs
 rust/gx3sim-engine/src/st/timer_coil.rs
 rust/gx3sim-reader/tests/fixtures/retain-timer.gx3
 samples/retain-timer/build.mjs
+samples/st-for-range.gx3
+samples/st-for-range/build.mjs
+tools/check_st_for_range.mjs
