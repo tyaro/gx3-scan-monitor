@@ -174,6 +174,12 @@ pub(super) fn bind(
                 .labels
                 .insert((span.start, span.end(), actual.clone()));
             node("name", span.start, span.end(), span.raw, vec![])
+        } else if code == "Ast" {
+            // The engine compares the structure and the bounds of both sides.
+            if formal.type_id != 99 || computed.is_some() {
+                return Err(format!("ST FB structure source mismatch: {}", name.raw));
+            }
+            span.whole(actual, code, bindings)?.0
         } else {
             if !formal.matches_code(code) {
                 return Err(format!("ST FB port type mismatch: {} ({code})", name.raw));

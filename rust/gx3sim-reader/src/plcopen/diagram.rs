@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) fn parse(nodes: &Node, language: &str, declarations: &[Decl]) -> Result<Vec<Statement>> {
     let arrays = declarations
         .iter()
-        .filter(|decl| matches!(decl.ty, DeclType::Array { .. }))
+        .filter(|decl| matches!(decl.ty, DeclType::Array { .. } | DeclType::Struct(_)))
         .map(|decl| decl.name.as_str())
         .collect::<BTreeSet<_>>();
     let group = if language == "LD" { "Rung" } else { "Network" };
@@ -167,7 +167,7 @@ impl Diagram<'_> {
                 )?;
             }
             "Coil" if ladder => {
-                let target = syntax::ident(node.attr("operand")?)?;
+                let target = syntax::target(node.attr("operand")?)?;
                 let rail = self.input(node.required("ConnectionPointIn")?, true)?;
                 let rail = if let Some(port) = node.one("ConnectionPointOut")? {
                     Expr::Name(self.save(port, Some(rail), false)?)
@@ -193,7 +193,7 @@ impl Diagram<'_> {
                 self.save(port, Some(data), true)?;
             }
             "DataSink" => {
-                let target = syntax::ident(node.attr("identifier")?)?;
+                let target = syntax::target(node.attr("identifier")?)?;
                 let (value, enable) = self.connected(node.required("ConnectionPointIn")?, false)?;
                 let assign = Statement::DiagramSink(target, value);
                 self.statements.push(match enable {

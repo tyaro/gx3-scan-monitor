@@ -4,7 +4,7 @@ mod readback;
 
 pub use readback::{readback, Readback, ReadbackError, ReadbackHashes};
 
-use super::{parse_pous, read_xml, read_xml_for_gx3, schedule, Class, DeclType, Kind, Pou};
+use super::{structs::parse_pous_for_gx3, read_xml, read_xml_for_gx3, schedule, Class, DeclType, Kind, Pou};
 use crate::{
     archive::Archive,
     database::{Database, Value},
@@ -254,6 +254,7 @@ fn check_labels(
                             Value::Integer(i64::from(*count)),
                         ]]
             }
+            DeclType::Struct(_) => return Err(format!("未対応のローカル宣言: {}", decl.name)),
             DeclType::Fb(fb) => {
                 let fb_id = sheets
                     .get(fb)
@@ -319,7 +320,7 @@ pub fn write_standard(
     compressed: &Path,
 ) -> Result<(Vec<u8>, BodyWriteReport)> {
     let (root, _) = read_xml_for_gx3(xml)?;
-    let pous = parse_pous(&root, true)?;
+    let pous = parse_pous_for_gx3(&root, true)?;
     if pous.len() > 256 {
         return Err("本文生成の上限は256 POUです".into());
     }

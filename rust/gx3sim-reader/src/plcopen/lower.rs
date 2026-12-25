@@ -1,23 +1,26 @@
 use super::{
+    structs::Shape,
     syntax::{Argument, Expr, Statement},
     Class, DeclType, Kind, Pou,
 };
 use crate::{device, Result};
 use gx3sim_ir::plcopen::{Place, Step, Type, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
-#[derive(Clone, Copy)]
-struct LocalArray {
-    element: Type,
-    lower: i32,
-    count: u32,
+/// An array, a structure, or a part of one: rows of consecutive label cells.
+#[derive(Clone)]
+struct Aggregate {
+    shape: Shape,
     first_row: i64,
 }
 
 struct Scope {
     id: usize,
     variables: BTreeMap<String, Place>,
-    arrays: BTreeMap<String, LocalArray>,
+    aggregates: BTreeMap<String, Aggregate>,
     instances: BTreeMap<String, String>,
 }
 
@@ -67,7 +70,7 @@ impl<'a> Lower<'a> {
         let mut frame = Scope {
             id,
             variables: BTreeMap::new(),
-            arrays: BTreeMap::new(),
+            aggregates: BTreeMap::new(),
             instances: BTreeMap::new(),
         };
         let mut next_array_row = pou.declarations.len() as i64 + 1;
@@ -82,14 +85,11 @@ impl<'a> Lower<'a> {
                         },
                     );
                 }
-                DeclType::Array { element, lower, count } => {
-                    frame.arrays.insert(decl.name.clone(), LocalArray {
-                        element: *element,
-                        lower: *lower,
-                        count: *count,
-                        first_row: next_array_row,
-                    });
-                    next_array_row += i64::from(*count);
+                DeclType::Array { .. } | DeclType::Struct(_) => {
+                    let shape = Shape::of(&decl.ty).ok_or("配列か構造体が必要です")?;
+                    let first_row = next_array_row;
+                    next_array_row += i64::from(shape.size());
+                    frame.aggregates.insert(decl.name.clone(), Aggregate { shape, first_row });
                 }
                 DeclType::Fb(name)
                     if pou.kind != Kind::Function
@@ -148,10 +148,22 @@ impl<'a> Lower<'a> {
         for statement in source {
             self.tick()?;
             match statement {
+                Statement::Assign(name, Expr::Name(source))
+                    if Self::whole(frame, name)?.is_some() || Self::whole(frame, source)?.is_some() =>
+                {
+                    match (Self::whole(frame, name)?, Self::whole(frame, source)?) {
+                        (Some(target), Some(from)) if target.shape == from.shape => {
+                            self.copy(frame.id, &from, frame.id, &target, steps)?;
+                        }
+                        _ => return Err(format!("{name}: 代入先と {source} の型・添字範囲が一致しません")),
+                    }
+                }
                 Statement::Assign(name, expr) => {
                     let value = self.value(expr, frame, steps)?;
                     self.store(frame, name, value, steps)?;
                 }
+                // Only an IN_OUT pin can take a whole array or structure, by its name.
+                Statement::DiagramSource(_, Expr::Name(name)) if Self::whole(frame, name)?.is_some() => {}
                 Statement::DiagramSource(wire, expr) => {
                     let value = match (expr, input_types.get(wire.as_str())) {
                         (Expr::Name(name), Some(&ty)) => {
@@ -271,7 +283,10 @@ impl<'a> Lower<'a> {
 
     fn wired_place(frame: &Scope, name: &str, ty: Type) -> Result<Place> {
         let mut place = Self::place(frame, name)?;
-        if !frame.variables.contains_key(name) && matches!(ty, Type::Dint | Type::Real) {
+        if !frame.variables.contains_key(name)
+            && device::parse(name).is_some()
+            && matches!(ty, Type::Dint | Type::Real)
+        {
             if place.ty != Type::Int {
                 return Err(format!("{name}: {ty:?} にはワードデバイスが必要です"));
             }
@@ -280,20 +295,39 @@ impl<'a> Lower<'a> {
         Ok(place)
     }
 
+    /// The rows of `LABEL[1].MEMBER`. None: not an array or a structure.
+    fn part(frame: &Scope, name: &str) -> Result<Option<Aggregate>> {
+        let (label, path) = name.split_at(name.find(['[', '.']).unwrap_or(name.len()));
+        let Some(root) = frame.aggregates.get(label) else {
+            return if path.is_empty() {
+                Ok(None)
+            } else {
+                Err(format!("{name}: 未宣言の配列または構造体 {label}"))
+            };
+        };
+        let (row, shape) = root.shape.follow(name, path)?;
+        Ok(Some(Aggregate {
+            shape: shape.clone(),
+            first_row: root.first_row + i64::from(row),
+        }))
+    }
+
+    /// Like `part`, for an operand that names more than one elementary value.
+    fn whole(frame: &Scope, name: &str) -> Result<Option<Aggregate>> {
+        Ok(Self::part(frame, name)?.filter(|part| !matches!(part.shape, Shape::Scalar(_))))
+    }
+
     fn place(frame: &Scope, name: &str) -> Result<Place> {
         if let Some(place) = frame.variables.get(name) {
             return Ok(place.clone());
         }
-        if let Some((label, index)) = name.strip_suffix(']').and_then(|raw| raw.split_once('[')) {
-            let array = frame.arrays.get(label).ok_or_else(|| format!("未宣言の配列 {label}"))?;
-            let index = index.parse::<i32>().map_err(|_| format!("{name}: 添字が不正です"))?;
-            let offset = i64::from(index) - i64::from(array.lower);
-            if !(0..i64::from(array.count)).contains(&offset) {
-                return Err(format!("{name}: 配列の添字が宣言範囲外です"));
-            }
+        if let Some(part) = Self::part(frame, name)? {
+            let Shape::Scalar(ty) = part.shape else {
+                return Err(format!("{name}: 配列・構造体の全体はここでは使えません"));
+            };
             return Ok(Place {
-                name: format!("_lid/{}/{}", frame.id, array.first_row + offset),
-                ty: array.element,
+                name: format!("_lid/{}/{}", frame.id, part.first_row),
+                ty,
             });
         }
         let device =
@@ -411,7 +445,8 @@ impl<'a> Lower<'a> {
         let mut fed = BTreeSet::new();
         let mut outputs = BTreeMap::new();
         let mut input_values = Vec::new();
-        let mut array_ports = BTreeMap::new();
+        let mut aggregate_ports = Vec::new();
+        let mut inout_rows = Vec::new();
         for arg in args {
             match arg {
                 Argument::Input(pin, value) | Argument::InOut(pin, value) => {
@@ -434,15 +469,25 @@ impl<'a> Lower<'a> {
                         if actual.starts_with('$') {
                             return Err(format!("{target}: {} はIN_OUT用の結線で接続してください", decl.name));
                         }
-                        if let DeclType::Array { element, lower, count } = decl.ty {
-                            let array = caller.arrays.get(actual).ok_or_else(|| {
-                                format!("{target}: VAR_IN_OUT {} には配列ラベルが必要です", decl.name)
+                        let part = Self::part(caller, actual)?;
+                        if let Some(part) = &part {
+                            let rows = part.first_row..part.first_row + i64::from(part.shape.size());
+                            if inout_rows
+                                .iter()
+                                .any(|used: &Range<i64>| used.start < rows.end && rows.start < used.end)
+                            {
+                                return Err(format!("{target}: VAR_IN_OUT {} の {actual} は、ほかのVAR_IN_OUTと重なっています", decl.name));
+                            }
+                            inout_rows.push(rows);
+                        }
+                        if let Some(formal) = callee.aggregates.get(&decl.name) {
+                            let part = part.ok_or_else(|| {
+                                format!("{target}: VAR_IN_OUT {} には配列か構造体のラベルが必要です", decl.name)
                             })?;
-                            if (array.element, array.lower, array.count) != (element, lower, count) {
+                            if part.shape != formal.shape {
                                 return Err(format!("{target}: VAR_IN_OUT {} と {actual} の要素型・添字範囲が一致しません", decl.name));
                             }
-                            let formal = callee.arrays[&decl.name];
-                            array_ports.insert(formal.first_row, (*array, formal));
+                            aggregate_ports.push((part, formal.clone()));
                             continue;
                         }
                         let wired_type = if wired {
@@ -490,12 +535,12 @@ impl<'a> Lower<'a> {
         for (name, value) in input_values {
             self.store(&mut callee, name, value, steps)?;
         }
-        for &(actual, formal) in array_ports.values() {
-            self.copy_array(caller.id, actual, callee.id, formal, steps)?;
+        for (actual, formal) in &aggregate_ports {
+            self.copy(caller.id, actual, callee.id, formal, steps)?;
         }
         self.body(pou, &mut callee, steps)?;
-        for &(actual, formal) in array_ports.values() {
-            self.copy_array(callee.id, formal, caller.id, actual, steps)?;
+        for (actual, formal) in &aggregate_ports {
+            self.copy(callee.id, formal, caller.id, actual, steps)?;
         }
         // Read all outputs before changing their actual destinations.
         let output_values = outputs
@@ -522,24 +567,30 @@ impl<'a> Lower<'a> {
             .transpose()?)
     }
 
-    fn copy_array(
+    /// Copy between two parts of the same shape.
+    fn copy(
         &mut self,
         source_scope: usize,
-        source: LocalArray,
+        source: &Aggregate,
         target_scope: usize,
-        target: LocalArray,
+        target: &Aggregate,
         steps: &mut Vec<Step>,
     ) -> Result<()> {
-        for offset in 0..i64::from(source.count) {
-            self.tick()?;
+        self.budget = usize::try_from(source.shape.size())
+            .ok()
+            .and_then(|size| self.budget.checked_sub(size))
+            .ok_or("PLCopen XMLの実行計画が大きすぎます")?;
+        let mut leaves = Vec::new();
+        source.shape.leaves(&mut leaves);
+        for (offset, ty) in (0..).zip(leaves) {
             steps.push(Step::Assign {
                 target: Place {
                     name: format!("_lid/{target_scope}/{}", target.first_row + offset),
-                    ty: target.element,
+                    ty,
                 },
                 value: Value::Read(Place {
                     name: format!("_lid/{source_scope}/{}", source.first_row + offset),
-                    ty: source.element,
+                    ty,
                 }),
             });
         }

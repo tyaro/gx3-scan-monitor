@@ -1,5 +1,5 @@
 //! Read back the source sheets written by the PLCopen GX3 generator.
-use super::{check_pair, diagram, parse_pous, read_xml, Archive, Database, Kind, Tree, Value};
+use super::{check_pair, diagram, parse_pous_for_gx3, read_xml, Archive, Database, Kind, Tree, Value};
 use crate::{project, symbols::Symbols, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -67,7 +67,7 @@ pub fn readback(
             );
         }
     }
-    let pous = parse_pous(&root, true)?;
+    let pous = parse_pous_for_gx3(&root, true)?;
     if pous.len() > 256 {
         return Err("比較の上限は256 POUです".to_owned().into());
     }

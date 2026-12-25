@@ -678,9 +678,34 @@ fn scalar_label_id(raw: &str) -> bool {
         })
 }
 
+/// The member `STORE[1].TRACK` of its constant element `STORE[1].TRACK[2]`.
+fn inner_element(raw: &str) -> Option<&str> {
+    let (path, indexes) = array_fields(raw)?;
+    (path.starts_with("I{") && constant_array_indexes(indexes).is_some()).then_some(path)
+}
+
+/// Whether the operand is a member of such an element, or of an element of an array in an FB instance.
+fn has_inner_element(mut raw: &str) -> bool {
+    while let Some(base) = node_fields(raw, "I").and_then(|fields| fields.get("b").copied()) {
+        let of_instance = constant_element(base).is_some_and(|(array, _)| array.starts_with("I{"));
+        if of_instance || inner_element(base).is_some() {
+            return true;
+        }
+        raw = base;
+    }
+    false
+}
+
 pub(crate) fn structure_member(mut raw: &str) -> Option<&str> {
     let mut leaf = None;
-    while raw.starts_with("I{") {
+    loop {
+        // A constant element of an array of structures inside a structure: `STORE[1].TRACK[2]`.
+        if let Some(path) = inner_element(raw) {
+            raw = path;
+        }
+        if !raw.starts_with("I{") {
+            break;
+        }
         let fields = node_fields(raw, "I").filter(|fields| fields.len() == 2)?;
         let member = fields.get("m")?;
         let id = member
@@ -701,7 +726,8 @@ pub(crate) fn structure_member(mut raw: &str) -> Option<&str> {
         Some((base, _)) => base,
         None => raw.strip_prefix("l{id=")?.strip_suffix('}')?,
     };
-    scalar_label_id(id).then_some(())?;
+    // The label may be one of an FB instance, as `Kept` is in the body of the FB.
+    (scalar_label_id(id) || id.starts_with("I{") && instance_member(id).is_some()).then_some(())?;
     leaf
 }
 
@@ -1289,8 +1315,8 @@ impl Arg {
                 });
             }
         }
-        // `ITEM.ARR[2]` in LD and FBD has not been compared with GX Works3.
-        if is_member_element(raw) {
+        // `ITEM.ARR[2]` or `STORE[1].TRACK[2].ID` in LD and FBD has not been compared with GX Works3.
+        if is_member_element(raw) || has_inner_element(raw) {
             return Err(format!("unsupported LD label shape: {raw}"));
         }
         if code == "Ar64" {
@@ -3907,6 +3933,34 @@ mod tests {
         for raw in ["_lid/30/-1", "_lid/90/1"] {
             assert!(Arg::word_block(raw, "A16", false, &labels).is_err());
         }
+    }
+
+    #[test]
+    fn structures_in_arrays_inside_structures_are_separate_cells_in_st_only() {
+        let labels: gx3sim_ir::LabelShapes = serde_json::from_value(serde_json::json!({
+            "declarations": {}, "fb_tables": [], "member_locations": [], "member_at": []
+        }))
+        .unwrap();
+        let at = |base: &str, i: i32| format!("A{{a={base}:i=[c{{s=K_1:v={i}:t={i}:si=s}}]}}");
+        let member = |base: &str, id: &str| format!("I{{b={base}:m=pl{{id={id}}}}}");
+        // STORE[i].TRACK[j].PX, and Kept[j].PX of two instances of an FB.
+        let track = |i, j| member(&at(&member(&at("l{id=_lid/1/1}", i), "_lid/20/6"), j), "_lid/30/1");
+        let kept = |unit: i32, j| {
+            let own = member_key(&format!("_lid/1/{unit}"), "_lid/40/4");
+            member(&at(&format!("l{{id={own}}}"), j), "_lid/30/1")
+        };
+        let cells = [track(0, 1), track(0, 2), track(1, 1), track(1, 2), kept(8, 0), kept(8, 1), kept(9, 0)];
+        let mut memory = Memory::default();
+        for (value, raw) in (1..).zip(&cells) {
+            memory.write(&Arg::parse(raw, "A16s", true).unwrap(), Scalar::Int(value)).unwrap();
+        }
+        for (value, raw) in (1..).zip(&cells) {
+            assert_eq!(memory.read(&Arg::parse(raw, "A16s", false).unwrap()).unwrap(), Scalar::Int(value), "{raw}");
+            assert!(Arg::for_ld(raw, "A16s", false, &labels).is_err(), "{raw}");
+        }
+        // An index that is not a constant has no cell of its own.
+        let moving = track(1, 2).replace("c{s=K_1:v=2:t=2:si=s}", "l{id=_lid/1/2}");
+        assert!(Arg::parse(&moving, "A16s", false).is_err());
     }
 
     #[test]

@@ -1,0 +1,187 @@
+use crate::plcopen::{lower::Lower, parse_pous, structs::parse_pous_for_gx3, xml};
+use gx3sim_ir::plcopen::{Place, Step, Type, Value};
+
+const TYPES: &str = "Spot: PX INT, PY INT; Lane: ID INT, READY BOOL, TOTAL DINT, SPOT Spot, TRACK ARRAY[1..2] OF Spot; Other: PX INT, PY INT";
+
+fn variables(tag: &str, list: &str) -> String {
+    list.split(", ")
+        .enumerate()
+        .map(|(i, own)| {
+            let (name, ty) = own.split_once(' ').unwrap();
+            format!(r#"<{tag} name="{name}" orderWithinParamSet="{i}"><Type><TypeName>{ty}</TypeName></Type></{tag}>"#)
+        })
+        .collect()
+}
+
+fn project(types: &str, vars: &str, st: &str) -> String {
+    let types: String = types
+        .split("; ")
+        .map(|own| {
+            let (name, members) = own.split_once(": ").unwrap();
+            format!(
+                r#"<DataTypeDecl name="{name}"><UserDefinedTypeSpec xsi:type="StructTypeSpec">{}</UserDefinedTypeSpec></DataTypeDecl>"#,
+                variables("Member", members)
+            )
+        })
+        .collect();
+    let body = |st: &str| {
+        let st = st.replace('<', "&lt;").replace('>', "&gt;");
+        format!(r#"<MainBody><BodyContent xsi:type="ST"><ST>{st}</ST></BodyContent></MainBody>"#)
+    };
+    format!(
+        r#"<Project xmlns="www.iec.ch/public/TC65SC65BWG7TF10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Types><GlobalNamespace>{types}<FunctionBlock name="Swap"><Parameters><InoutVars>{}</InoutVars></Parameters>{}</FunctionBlock><Program name="Trial"><Vars>{}</Vars>{}</Program></GlobalNamespace></Types></Project>"#,
+        variables("Variable", "One Spot, Two Spot"),
+        body("One.PX := Two.PY;"),
+        variables("Variable", vars),
+        body(st)
+    )
+}
+
+fn steps(types: &str, vars: &str, st: &str) -> crate::Result<Vec<Step>> {
+    let root = xml(project(types, vars, st).as_bytes())?;
+    let pous = parse_pous(&root, true)?;
+    Lower::new(&pous).program(&pous["TRIAL"])
+}
+
+const VARS: &str = "Lanes ARRAY[-1..1] OF Lane, Lone Lane, Alike Other, Count INT, Unit Swap";
+
+fn error(st: &str) -> String {
+    match steps(TYPES, VARS, st) {
+        Ok(_) => panic!("accepted {st}"),
+        Err(error) => error,
+    }
+}
+
+fn rows(steps: &[Step]) -> Vec<(String, String, Type)> {
+    steps
+        .iter()
+        .map(|step| match step {
+            Step::Assign { target, value: Value::Read(Place { name, ty }) } => {
+                assert_eq!(target.ty, *ty);
+                (target.name.clone(), name.clone(), *ty)
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn members_take_consecutive_rows_in_declaration_order() {
+    // Five declarations, then 9 rows for each Lane: Lanes from row 6, Lone from row 33.
+    let one = |st: &str| rows(&steps(TYPES, VARS, st).unwrap()).remove(0);
+    let row = |n: i32| format!("_lid/1/{n}");
+    assert_eq!(one("Lone.ID := Lanes[-1].ID;"), (row(33), row(6), Type::Int));
+    assert_eq!(one("Lanes[1].TRACK[2].PY := Lone.SPOT.PX;"), (row(32), row(36), Type::Int));
+    assert_eq!(one("lone.total := lanes[0].Total;"), (row(35), row(17), Type::Dint));
+}
+
+#[test]
+fn a_whole_part_is_copied_member_by_member() {
+    use Type::{Bool, Dint, Int};
+    let copied = rows(&steps(TYPES, VARS, "Lone := Lanes[0];").unwrap());
+    let expected = [Int, Bool, Dint, Int, Int, Int, Int, Int, Int];
+    assert_eq!(copied.len(), expected.len());
+    for (i, ((target, source, ty), expected)) in copied.into_iter().zip(expected).enumerate() {
+        assert_eq!((target, source, ty), (format!("_lid/1/{}", 33 + i), format!("_lid/1/{}", 15 + i), expected));
+    }
+    assert_eq!(rows(&steps(TYPES, VARS, "Lone.TRACK := Lanes[1].TRACK;").unwrap()).len(), 4);
+}
+
+#[test]
+fn wrong_members_indexes_and_types_are_refused() {
+    for (st, part) in [
+        ("Lone.NONE := 1;", "メンバー NONE がありません"),
+        ("Lanes[2].ID := 1;", "宣言範囲外"),
+        ("Lone.TRACK[0].PX := 1;", "宣言範囲外"),
+        ("Lone[0].ID := 1;", "配列でない所"),
+        ("Lanes.ID := 1;", "構造体でない所"),
+        ("Count.ID := 1;", "未宣言の配列または構造体 COUNT"),
+        ("Unit.One := 1;", "未宣言の配列または構造体 UNIT"),
+        ("Count := Lone;", "型・添字範囲が一致しません"),
+        ("Lone := 1;", "全体はここでは使えません"),
+        // The members are alike, the type names are not.
+        ("Lone.SPOT := Alike;", "型・添字範囲が一致しません"),
+        ("Lone.TOTAL := Lone.ID;", "型が一致しません"),
+        ("M0 := D0.A;", "ビット指定は未対応"),
+        ("Unit(One := Lone.SPOT, Two := Alike);", "一致しません"),
+        ("Unit(One := Lone.SPOT, Two := Lone.SPOT);", "重なっています"),
+        ("Unit(One := Lone.SPOT, Two := Lone);", "重なっています"),
+        ("Unit(One := Lone.SPOT, Two := Lanes[0]);", "一致しません"),
+    ] {
+        let error = error(st);
+        assert!(error.contains(part), "{st}: {error}");
+    }
+    assert!(steps(TYPES, VARS, "Unit(One := Lone.SPOT, Two := Lanes[0].TRACK[1]);").is_ok());
+}
+
+#[test]
+fn unusable_types_are_refused_only_when_a_label_uses_them() {
+    for (types, part) in [
+        ("Spot: PX INT, PY INT; Lane: AGAIN Lane", "自分を含む"),
+        ("Spot: PX INT, PY INT; Lane: NEXT Back; Back: PRIOR Lane", "自分を含む"),
+        ("Spot: PX INT, PY INT; Lane: TEXT WSTRING", "TEXT の型は未対応"),
+        ("Spot: PX INT, PY INT; Lane: ID INT, id INT", "ID が重複"),
+        ("Spot: PX INT, PY INT; Lane: ID INT; lane: ID INT", "定義が重複"),
+        ("Spot: PX INT, PY INT; Lane: BIG ARRAY[0..2147483646] OF Wide; Wide: A1 INT, A2 INT, A3 INT", "表現できる範囲"),
+    ] {
+        let error = steps(types, "Lone Lane", "").err().unwrap_or_else(|| panic!("accepted {types}"));
+        assert!(error.contains(part), "{types}: {error}");
+    }
+    assert!(steps("Spot: PX INT, PY INT; Lane: TEXT WSTRING", "Count INT", "Count := 1;").is_ok());
+}
+
+#[test]
+fn a_large_structure_stops_before_the_plan_grows() {
+    let types = "Spot: PX INT, PY INT; Lane: BIG ARRAY[0..400000000] OF Spot";
+    let error = steps(types, "Lone Lane, Next Lane", "Lone := Next;").err().unwrap();
+    assert!(error.contains("実行計画が大きすぎます"), "{error}");
+}
+
+#[test]
+fn the_gx3_side_refuses_structures() {
+    let root = xml(project(TYPES, VARS, "").as_bytes()).unwrap();
+    let error = parse_pous_for_gx3(&root, true).err().unwrap();
+    assert!(error.contains("構造体を含む"), "{error}");
+}
+
+#[test]
+fn diagram_terminals_take_members_and_whole_structures() {
+    let source = |identifier: &str, id: u32| format!(r#"<FbdObject xsi:type="DataSource" identifier="{identifier}"><ConnectionPointOut connectionPointOutId="{id}"/></FbdObject>"#);
+    let link = |id: u32| format!(r#"<ConnectionPointIn><Connection refConnectionPointOutId="{id}"/></ConnectionPointIn>"#);
+    let pin = |name: &str, id: u32| format!(r#"<InOutVariable parameterName="{name}">{}</InOutVariable>"#, link(id));
+    let body = format!(
+        r#"<BodyContent xsi:type="LD"><Rung evaluationOrder="1"><LdObject xsi:type="LeftPowerRail"><ConnectionPointOut connectionPointOutId="1"/></LdObject><LdObject xsi:type="Contact" operand="Lone.READY">{}<ConnectionPointOut connectionPointOutId="2"/></LdObject><LdObject xsi:type="Coil" operand="Lanes[1].READY">{}</LdObject></Rung><Rung evaluationOrder="2">{}<FbdObject xsi:type="DataSink" identifier="Lanes[0].TOTAL">{}</FbdObject>{}{}<FbdObject xsi:type="Block" typeName="Swap" instanceName="Unit"><InOutVariables>{}{}</InOutVariables></FbdObject></Rung></BodyContent>"#,
+        link(1),
+        link(2),
+        source("Lone.TOTAL", 3),
+        link(3),
+        source("Lone.SPOT", 4),
+        source("Lanes[0].TRACK[1]", 5),
+        pin("One", 4),
+        pin("Two", 5),
+    );
+    let text = project(TYPES, VARS, "").replace(r#"<BodyContent xsi:type="ST"><ST></ST></BodyContent>"#, &body);
+    let root = xml(text.as_bytes()).unwrap();
+    let pous = parse_pous(&root, true).unwrap();
+    let steps = Lower::new(&pous).program(&pous["TRIAL"]).unwrap();
+    let written: Vec<_> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Assign { target, .. } if target.name.starts_with("_lid/1/") => Some((target.name.as_str(), target.ty)),
+            _ => None,
+        })
+        .collect();
+    // The coil, the sink, then both structures the block may have changed.
+    assert_eq!(written, [
+        ("_lid/1/25", Type::Bool),
+        ("_lid/1/17", Type::Dint),
+        ("_lid/1/36", Type::Int),
+        ("_lid/1/37", Type::Int),
+        ("_lid/1/20", Type::Int),
+        ("_lid/1/21", Type::Int),
+    ]);
+    // An INT member next to another one is not a 32-bit device.
+    let error = text.replace("Lone.TOTAL", "Lone.ID");
+    let pous = parse_pous(&xml(error.as_bytes()).unwrap(), true).unwrap();
+    assert!(Lower::new(&pous).program(&pous["TRIAL"]).err().unwrap().contains("型が一致しません"));
+}

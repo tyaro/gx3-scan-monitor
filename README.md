@@ -114,6 +114,24 @@ pwsh -File tools/build_scan_monitor_windows.ps1
 
 短いSTをCLIでLD・FBDに変換し、同じ入力で試走できます。[使い方と合成サンプル](samples/st-diagrams/README.md)
 
+## IECのXMLで構造体を使う試作
+
+PLCopen XML（IEC 61131-10）は、GX3に変換せずにそのまま試走できます。STの本文とLD・FBDの端子で、構造体のローカルラベルを使えます。
+
+- 入れ子の構造体、構造体の配列、メンバーの配列（1次元）を、`Lanes[1].TRACK[2].PX` のように読み書きできます。配列や構造体の全体の代入と、STのFBの `VAR_IN_OUT` に渡すこともできます。
+- 添字は定数だけです。メンバーの型は `BOOL`・`INT`・`DINT`・`REAL` と、それらの配列、構造体です。
+- 初期値、停電保持、グローバルラベル、FBの入力・出力とファンクションでの構造体は未対応です。構造体を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
+- 同じ構造体や重なる部分を、1回の呼出しで2つの `VAR_IN_OUT` に渡すと止めます。
+
+見本は [`samples/iec-structs/build.mjs`](samples/iec-structs/build.mjs) で作れます。同じXMLをGX Works3に取り込んで全変換した [`samples/iec-structs.gx3`](samples/iec-structs.gx3)（R08EN）の試走と、両方が先に決めた期待値に一致することを、[`tools/check_iec_structs.mjs`](tools/check_iec_structs.mjs) で確かめています。どちらもこのシミュレータの結果で、GX Works3のCPUシミュレータの値とはまだ比べていません。
+
+GX3の試走でも、STのFBの引数に構造体を渡せます（添字は定数だけ）。同じ構造体や重なる部分を2つの `VAR_IN_OUT` に渡すと、GX Works3の値と比べていないため止めます。LD・FBDでの、構造体の中の構造体の配列（`Lanes[1].TRACK[2].PX`）は未対応です。
+
+```powershell
+node samples/iec-structs/build.mjs structs.xml
+.\gx3sim.exe --monitor structs.xml
+```
+
 ## CPUパラメータの一部をGX3に書き込む試作
 
 標準保存のGX3から、デバイス点数（M・B・D・W）、メモリの配分、ファイルレジスタ、ラッチ範囲（B・D・W）を読み、変えた値を別名のGX3に書き込めます。元のGX3は変えません。

@@ -392,3 +392,8 @@ tools/check_st_for_range.mjs
 samples/st-case-label.gx3
 samples/st-case-label/build.mjs
 tools/check_st_case_label.mjs
+rust/gx3sim-reader/src/plcopen/structs.rs
+rust/gx3sim-reader/src/plcopen/structs/tests.rs
+samples/iec-structs/build.mjs
+tools/check_iec_structs.mjs
+samples/iec-structs.gx3
