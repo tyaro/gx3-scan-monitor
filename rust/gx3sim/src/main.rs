@@ -25,7 +25,7 @@ const USAGE: &str = "使い方: gx3sim <IR_FILE|標準GX3|PLCopen XML> [--inspec
 監視: gx3sim --monitor <標準GX3|PLCopen XML> [--help]
 多局監視: gx3sim --monitor --multi 局1.gx3 局2.gx3 [--help]
 通信: --slmp [HOST:]PORT [--scans N] [--slmp-fast] [--end-digests]
-複数PLC: gx3sim --multi 設定.json [--until-ms N] [--fast] [--parallel] [--end-digests] [--link-trace] [--scan-timing] [--station-outage 局:開始ms:復帰ms] [--watch-end 局:番地]
+複数PLC: gx3sim --multi 設定.json [--until-ms N] [--fast] [--parallel] [--end-digests] [--link-trace] [--scan-timing] [--station-outage 局:開始ms:復帰ms] [--station-restart 局:停電ms:復電ms] [--commands] [--watch-end 局:番地]
   --parallel は外部SLMP接続のない試走で同時刻の局を並列計算
 CC-Link IE Control自動復元: gx3sim --multi 局1.gx3 [局1の試走設定] 局2.gx3 [局2の試走設定] [--links-only] [--cycle-ms N]
 ライブラリ: gx3sim --library-instruction <MlibDB.db|SlibDB.db> <命令名>

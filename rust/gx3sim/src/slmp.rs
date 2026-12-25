@@ -525,8 +525,14 @@ fn respond(mut stream: TcpStream, handle: impl Fn(&[u8]) -> Option<Vec<u8>>) -> 
     Ok(())
 }
 
-pub(crate) fn serve(listener: TcpListener, io: ScanIo) -> io::Result<()> {
+/// While there is no I/O (the PLC has no power), a request closes its connection.
+pub(crate) fn serve(
+    listener: TcpListener,
+    current: tokio::sync::watch::Receiver<Option<ScanIo>>,
+) -> io::Result<()> {
     serve_requests(listener, move |request| {
+        // Close before looking at the request: the refusal of an operation is an answer too.
+        let io = current.borrow().clone()?;
         handle_with_policy(Some(&io), request, None, None, None, false)
     })
 }
@@ -611,7 +617,7 @@ pub(crate) fn run(
     for skipped in runner.set_labels(labels)? {
         eprintln!("SLMPのラベルアクセスから除外しました: {skipped}");
     }
-    serve(listener, runner.io()).map_err(|e| e.to_string())?;
+    serve(listener, tokio::sync::watch::channel(Some(runner.io())).1).map_err(|e| e.to_string())?;
     eprintln!("SLMP TCP {address} 待受開始");
     for scan in 0..count.unwrap_or(u64::MAX) {
         let start = Instant::now();

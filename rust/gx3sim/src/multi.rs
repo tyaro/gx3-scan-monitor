@@ -1,5 +1,6 @@
 //! Load station projects and run their local SLMP endpoints on one timeline.
 mod auto;
+mod power;
 
 use crate::{project_input, slmp};
 use gx3sim_engine::{
@@ -233,6 +234,8 @@ struct Launch {
     link_trace: bool,
     timing: bool,
     outages: Vec<StationOutage>,
+    restarts: Vec<power::Restart>,
+    commands: bool,
     watches: Vec<(usize, String, DeviceRange)>,
 }
 
@@ -270,6 +273,8 @@ fn prepare(mut args: impl Iterator<Item = OsString>, monitor: bool) -> Result<La
     let mut auto_links = direct;
     let mut cycle_ms = None;
     let mut outages = Vec::new();
+    let mut restarts = Vec::new();
+    let mut commands = false;
     let mut watches = Vec::new();
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -290,6 +295,10 @@ fn prepare(mut args: impl Iterator<Item = OsString>, monitor: bool) -> Result<La
             Some("--station-outage") if !monitor => {
                 outages.push(project_input::argument("--station-outage", &mut args)?);
             }
+            Some("--station-restart") if !monitor => {
+                restarts.push(project_input::argument("--station-restart", &mut args)?);
+            }
+            Some("--commands") if !monitor => commands = true,
             Some("--watch-end") if !monitor => {
                 watches.push(project_input::argument("--watch-end", &mut args)?);
             }
@@ -338,6 +347,9 @@ fn prepare(mut args: impl Iterator<Item = OsString>, monitor: bool) -> Result<La
     }
     if fast && until.is_none() {
         return Err("--fast には --until-ms を指定してください".into());
+    }
+    if fast && commands {
+        return Err("--fast と --commands は同時に指定できません".into());
     }
     if parallel && config.stations.iter().any(|station| station.slmp.is_some()) {
         return Err("--parallel とSLMP待受は同時に指定できません".into());
@@ -388,22 +400,32 @@ fn prepare(mut args: impl Iterator<Item = OsString>, monitor: bool) -> Result<La
             .copied()
             .ok_or_else(|| format!("PLC {name} が未登録です"))
     };
+    let period = |value: &str, usage: &str| {
+        let invalid = || format!("{usage} の形式で指定してください: {value}");
+        let (name, times) = value.split_once(':').ok_or_else(invalid)?;
+        let (start, end) = times.split_once(':').ok_or_else(invalid)?;
+        let milliseconds = |text: &str| {
+            text.parse::<u64>()
+                .map(Duration::from_millis)
+                .map_err(|_| invalid())
+        };
+        Ok::<_, String>((station_index(name)?, milliseconds(start)?, milliseconds(end)?))
+    };
     let outages = outages
         .iter()
         .map(|value| {
-            let invalid = || format!("局停止は 局:開始ms:復帰ms の形式で指定してください: {value}");
-            let (name, times) = value.split_once(':').ok_or_else(invalid)?;
-            let (start, end) = times.split_once(':').ok_or_else(invalid)?;
-            let milliseconds = |text: &str| {
-                text.parse::<u64>()
-                    .map(Duration::from_millis)
-                    .map_err(|_| invalid())
-            };
-            Ok::<_, String>(StationOutage {
-                station: station_index(name)?,
-                start: milliseconds(start)?,
-                end: milliseconds(end)?,
-            })
+            let (station, start, end) = period(value, "局停止は 局:開始ms:復帰ms")?;
+            Ok::<_, String>(StationOutage { station, start, end })
+        })
+        .collect::<Result<_, _>>()?;
+    let restarts = restarts
+        .iter()
+        .map(|value| {
+            let (station, off, on) = period(value, "電源の入れ直しは 局:停電ms:復電ms")?;
+            if off > on {
+                return Err(format!("復電は停電より後の時刻で指定してください: {value}"));
+            }
+            Ok::<_, String>(power::Restart { station, off, on })
         })
         .collect::<Result<_, _>>()?;
     let watches = watches
@@ -444,6 +466,8 @@ fn prepare(mut args: impl Iterator<Item = OsString>, monitor: bool) -> Result<La
         link_trace,
         timing,
         outages,
+        restarts,
+        commands,
         watches,
     })
 }
@@ -489,6 +513,8 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
         link_trace,
         timing,
         outages,
+        restarts,
+        commands,
         watches,
     } = prepare(args, false)?;
     for diagnostic in diagnostics {
@@ -500,13 +526,15 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
     if links_only {
         return Ok(());
     }
+    let mut power = power::Power::new(restarts, commands, stations.len());
     let engines = stations
         .iter()
-        .map(|station| {
-            station
-                .document(&base)
-                .and_then(|doc| Engine::new(&doc))
-                .map_err(|e| format!("{}: {e}", station.name))
+        .enumerate()
+        .map(|(index, station)| {
+            let doc = station.document(&base).map_err(|e| format!("{}: {e}", station.name))?;
+            let engine = Engine::new(&doc).map_err(|e| format!("{}: {e}", station.name))?;
+            power.keep(index, &station.name, doc)?;
+            Ok::<_, String>(engine)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let station_error = |error: gx3sim_engine::multi::StationError| {
@@ -532,10 +560,11 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
         if let Some(listener) = listener {
             let name = &stations[index].name;
             let address = listener.local_addr().map_err(|e| format!("{name}: {e}"))?;
-            slmp::serve(listener, schedule.io(index)).map_err(|e| format!("{name}: {e}"))?;
+            slmp::serve(listener, power.io(index, schedule.io(index))).map_err(|e| format!("{name}: {e}"))?;
             eprintln!("PLC {name} SLMP TCP {address} 待受開始");
         }
     }
+    power.listen()?;
     let origin = Instant::now();
     let mut counts = vec![0; stations.len()];
     let mut step = gx3sim_engine::multi::Step::default();
@@ -551,6 +580,10 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
         if !fast {
             std::thread::sleep(now.saturating_sub(origin.elapsed()));
         }
+        if power.apply(now, &mut schedule, &stations)? {
+            // The next scan of a station without power is later.
+            continue;
+        }
         let started = timing.then(Instant::now);
         advance(&mut schedule, &mut step).map_err(station_error)?;
         if let Some(started) = started {
@@ -563,6 +596,7 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
         for &(index, ref end) in &step.ends {
             let name = &stations[index].name;
             counts[index] += 1;
+            power.ended(index, name, now, &schedule);
             crate::report_operation_warnings(Some(name), end.scan, &end.operation_warnings);
             if digests {
                 let digest = schedule
