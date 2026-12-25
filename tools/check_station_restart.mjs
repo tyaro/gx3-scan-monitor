@@ -73,7 +73,7 @@ async function commanded() {
     throw new Error(`${pattern} did not appear:\n${lines.join('\n')}`);
   };
   // One 3E request for one word of D, or M0 in bit units. Null when the PLC closes the connection.
-  const request = (port, command, sub, data) => new Promise((done, fail) => {
+  const request = (port, command, sub, data, end = 0) => new Promise((done, fail) => {
     const body = Buffer.concat([Buffer.from([0x10, 0, command & 0xff, command >> 8, sub, 0]), Buffer.from(data)]);
     const socket = connect({ host: '127.0.0.1', port }, () => {
       socket.write(Buffer.concat([Buffer.from([0x50, 0, 0, 0xff, 0xff, 3, 0, body.length, 0]), body]));
@@ -85,13 +85,15 @@ async function commanded() {
     socket.on('data', (chunk) => {
       reply = Buffer.concat([reply, chunk]);
       if (reply.length >= 9 && reply.length >= 9 + reply.readUInt16LE(7)) {
-        assert.equal(reply.readUInt16LE(9), 0, 'SLMP end code');
+        assert.equal(reply.readUInt16LE(9), end, 'SLMP end code');
         done(reply.subarray(11));
         socket.end();
       }
     });
   });
   const word = async (port, number) => (await request(port, 0x0401, 0, [number & 0xff, number >> 8, 0, 0xa8, 1, 0]))?.readUInt16LE(0);
+  // This mode has no remote operation, and says so while the PLC has power.
+  const stop = (port) => request(port, 0x1002, 0, [1, 0], 0xc059);
   const m0 = (port, on) => request(port, 0x1401, 1, [0, 0, 0, 0x90, 1, 0, on ? 0x10 : 0]);
   const eventually = async (read, expected, what) => {
     let value;
@@ -109,12 +111,16 @@ async function commanded() {
     await m0(a, false);
     await eventually(() => word(b, 700), 21, 'D700 of B');
 
+    assert.ok(await stop(a), 'an answer to the remote STOP');
     child.stdin.write('restart C\nrestart A 1500\n');
     await until(/restart C: .*未登録/);
     await until(/^POWER A OFF /);
     assert.equal(await word(a, 500), undefined, 'A does not answer without power');
+    assert.equal(await stop(a), null, 'nor to an operation it refuses');
+    assert.ok(await stop(b));
     assert.equal(await word(b, 700), 21, 'B goes on with the last value of A');
     await until(/^POWER A ON /);
+    assert.ok(await stop(a));
     assert.deepEqual([await word(a, 500), await word(a, 600)], [21, 0], 'only the latched D500 stays');
     await m0(a, true);
     await eventually(() => word(a, 600), 22, 'A takes writes again');

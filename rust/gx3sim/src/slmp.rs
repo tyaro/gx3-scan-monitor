@@ -531,8 +531,9 @@ pub(crate) fn serve(
     current: tokio::sync::watch::Receiver<Option<ScanIo>>,
 ) -> io::Result<()> {
     serve_requests(listener, move |request| {
-        let io = current.borrow().clone();
-        handle_with_policy(io.as_ref(), request, None, None, None, false)
+        // Close before looking at the request: the refusal of an operation is an answer too.
+        let io = current.borrow().clone()?;
+        handle_with_policy(Some(&io), request, None, None, None, false)
     })
 }
 
