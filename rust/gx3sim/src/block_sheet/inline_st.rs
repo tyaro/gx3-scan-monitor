@@ -114,6 +114,10 @@ impl St<'_, '_> {
             ("member", [base]) => {
                 format!("{}.{}", self.text(base, access, used), node.value)
             }
+            ("case_range", [low, high]) => {
+                let low = self.text(low, access, used);
+                format!("{low}..{}", self.text(high, access, used))
+            }
             ("paren", [inner]) => {
                 // The saved type belongs to the parentheses.
                 if let Some(code) = self.types.get(&place(node)).cloned() {
