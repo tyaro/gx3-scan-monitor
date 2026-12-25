@@ -389,3 +389,6 @@ rust/gx3sim-reader/src/cpu_settings/guide.rs
 samples/st-for-range.gx3
 samples/st-for-range/build.mjs
 tools/check_st_for_range.mjs
+samples/st-case-label.gx3
+samples/st-case-label/build.mjs
+tools/check_st_case_label.mjs

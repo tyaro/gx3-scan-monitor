@@ -398,37 +398,54 @@ impl Statements {
         bindings: &mut Bindings<'_>,
     ) -> Result<Value> {
         let start = text.keyword("CASE")?;
-        let selector = text.operand()?;
+        let selector = Expr::parse(text, 0)?;
         text.keyword("OF")?;
         marker(entries, "StCase")?;
-        let (copy, ops, types) = super::super::call_frame::move_entry(entries)?;
-        if types != ["A16", "A16"] || ops[1] != "tl{id=_iid/0}" {
+        let (begin, finish) = selector.range();
+        let (copy, operation, types, value, status, kind, saved) = match selector {
+            Expr::Leaf(selector) => {
+                let index = self.arithmetic.calculated_indexes(&selector, entries, bindings)?;
+                let (copy, mut ops, types) = super::super::call_frame::move_entry(entries)?;
+                if types != ["A16", "A16"] {
+                    return Err("ST CASE selector is not a word".into());
+                }
+                self.arithmetic.still_hold(&index)?;
+                let (value, kind) = selector.source(&ops[0], "A16", bindings)?;
+                (copy, "MOV".to_owned(), types, value, "transfer", kind, ops.swap_remove(1))
+            }
+            expression => {
+                let result = self.arithmetic.bind(&expression, entries, bindings, "assignment_target")?;
+                if result.types != ["A16s"; 3] {
+                    return Err("unsupported ST CASE selector expression".into());
+                }
+                (result.position, result.operation, result.types, result.node, "operator", "", result.operand)
+            }
+        };
+        if saved != "tl{id=_iid/0}" {
             return Err("unexpected ST case selector save".into());
         }
-        let (value, kind) = selector.source(&ops[0], "A16", bindings)?;
         marker(entries, "StCaseOf")?;
         let mut parts = vec![value];
         let mut controls = Vec::new();
         text.spaces()?;
         while case_label(text) {
-            let mut labels = vec![text.operand()?];
+            let mut labels = vec![CaseLabel::parse(text)?];
             text.spaces()?;
             while text.rest.starts_with(',') {
                 text.punctuation(",")?;
-                labels.push(text.operand()?);
+                labels.push(CaseLabel::parse(text)?);
                 text.spaces()?;
             }
-            let label_start = labels[0].start;
-            let label_end = labels.last().unwrap().end();
+            let label_start = labels[0].range().0;
+            let label_end = labels[labels.len() - 1].range().1;
             text.punctuation(":")?;
             marker(entries, "StCaseIf")?;
             enabled(entries)?;
             self.on = true;
             let direct =
                 matches!(entries.peek(),Some(MilEntry::Instruction{kind,..}) if kind=="lct");
-            let mut constants = Vec::new();
-            let mut matches = Vec::new();
-            let gate = if direct {
+            let (matches, gate) = if direct {
+                let mut matches = Vec::new();
                 for (index, label) in labels.iter().enumerate() {
                     let Some(MilEntry::Instruction {
                         position,
@@ -448,33 +465,23 @@ impl Statements {
                         || condition != "a"
                         || operand_types != ["A16s", "A16s"]
                         || operands.len() != 2
-                        || operands[0] != ops[1]
+                        || operands[0] != saved
                     {
                         return Err("CASE label differs from equality contact".into());
                     }
-                    constants.push(label.constant(&operands[1], "A16s")?);
-                    matches.push((label.start, label.end(), position, position));
+                    let CaseLabel { low, high: None } = label else {
+                        return Err("ST CASE range differs from equality contact".into());
+                    };
+                    let (value, kind) = low.case_value(&operands[1], bindings)?;
+                    matches.push(CaseMatch { value, kinds: vec![kind], position, load: position, writer: position });
                 }
-                marker(entries, "StCaseThen")?
+                (matches, marker(entries, "StCaseThen")?)
             } else {
-                let [label] = labels.as_slice() else {
-                    return Err("multiple ST CASE labels require equality contacts".into());
-                };
-                let (compare, cmp) = operation(entries, "StEqOp", ["A16s", "A16s", "Abl"])?;
-                if cmp[0] != ops[1] {
-                    return Err("CASE comparison selector differs".into());
-                }
-                let (load, gate) = self.condition_marker(entries, &cmp[2], "StCaseThen")?;
-                constants.push(label.constant(&cmp[1], "A16s")?);
-                matches.push((label.start, label.end(), compare, load));
-                gate
+                self.case_matches(&labels, &saved, entries, bindings)?
             };
             let (block, end) = self.block(text, entries, bindings)?;
-            controls.extend(
-                matches
-                    .into_iter()
-                    .map(|(start, end, compare, load)| (start, end, compare, load, gate, direct)),
-            );
+            let constants = matches.iter().map(|m| m.value.clone()).collect();
+            controls.extend(matches.into_iter().map(|m| (m, gate, direct)));
             parts.push(node(
                 "case_branch",
                 label_start,
@@ -503,19 +510,238 @@ impl Statements {
         let end = text.offset;
         marker(entries, "StEndCase")?;
         text.punctuation(";")?;
-        self.transfers.push(json!({"statement_start":start,"statement_end":end,"role":"case_selector","start":selector.start,"end":selector.end(),"status":"transfer","reason":"","position":copy,"operation":"MOV","operand_types":types,"source_kind":kind}));
-        for (begin, finish, compare, load, gate, direct) in controls {
+        self.transfers.push(json!({"statement_start":start,"statement_end":end,"role":"case_selector","start":begin,"end":finish,"status":status,"reason":"","position":copy,"operation":operation,"operand_types":types,"source_kind":kind}));
+        for (label, gate, direct) in controls {
             let kind = if direct { "condition" } else { "temporary" };
-            let operation = if direct { "EQ" } else { "StEqOp" };
-            self.constructs.push(json!({"statement_start":start,"statement_end":end,"role":"case_label","start":begin,"end":finish,"status":"bound","reason":"","position":compare,"operation":operation,"operand_kinds":["case_selector","constant"],"result":kind,"operand_types":["A16s","A16s","Abl"]}));
-            self.conditions.push(json!({"statement_start":start,"statement_end":end,"role":"case_label","start":begin,"end":finish,"status":"bound","reason":"","marker":gate,"load":load,"source_kind":kind,"writer":compare,"operand_type":"Abl"}));
+            let (begin, finish) = (&label.value["start"], &label.value["end"]);
+            let operation = match label.kinds.len() {
+                1 if direct => "EQ",
+                1 => "StEqOp",
+                _ => "BitAndOp",
+            };
+            let kinds: Vec<_> = std::iter::once("case_selector").chain(label.kinds).collect();
+            self.constructs.push(json!({"statement_start":start,"statement_end":end,"role":"case_label","start":begin,"end":finish,"status":"bound","reason":"","position":label.position,"operation":operation,"operand_kinds":kinds,"result":kind,"operand_types":["A16s","A16s","Abl"]}));
+            self.conditions.push(json!({"statement_start":start,"statement_end":end,"role":"case_label","start":begin,"end":finish,"status":"bound","reason":"","marker":gate,"load":label.load,"source_kind":kind,"writer":label.writer,"operand_type":"Abl"}));
         }
         self.on = false;
         Ok(node("case", start, end, "", parts))
     }
+
+    /// The comparisons of one branch, up to its `StCaseThen`. GX Works3 does not keep the written order of the
+    /// labels (a range comes before a single value), so each comparison is matched to a label that is still free.
+    /// The joined result has to cover every label.
+    fn case_matches(
+        &mut self,
+        labels: &[CaseLabel<'_>],
+        selector: &str,
+        entries: &mut Entries,
+        bindings: &mut Bindings<'_>,
+    ) -> Result<(Vec<CaseMatch>, usize)> {
+        let word = ["A16s", "A16s", "Abl"];
+        let mut matches: Vec<Option<CaseMatch>> = labels.iter().map(|_| None).collect();
+        // The labels that each temporary stands for, with the position that wrote it.
+        let mut covers: std::collections::BTreeMap<String, (usize, Vec<usize>)> = Default::default();
+        loop {
+            let name = match entries.peek() {
+                Some(MilEntry::Instruction { operation, .. }) => operation.clone(),
+                _ => return Err("missing ST CASE comparison".into()),
+            };
+            let (position, temporary, covered) = match name.as_str() {
+                "StEqOp" => {
+                    let (position, mut ops) = operation(entries, "StEqOp", word)?;
+                    if ops[0] != selector {
+                        return Err("CASE comparison selector differs".into());
+                    }
+                    let mut found = None;
+                    for (index, label) in labels.iter().enumerate() {
+                        if let (None, CaseLabel { low, high: None }) = (&matches[index], label) {
+                            if let Ok((value, kind)) = low.case_value(&ops[1], bindings) {
+                                found = Some((index, value, vec![kind]));
+                                break;
+                            }
+                        }
+                    }
+                    let (index, value, kinds) = found.ok_or("CASE label differs from its comparison")?;
+                    matches[index] = Some(CaseMatch { value, kinds, position, load: 0, writer: 0 });
+                    (position, ops.swap_remove(2), vec![index])
+                }
+                "StLeOp" => {
+                    let (_, above) = operation(entries, "StLeOp", word)?;
+                    let (_, below) = operation(entries, "StLeOp", word)?;
+                    let (position, mut both) = operation(entries, "BitAndOp", ["Abl"; 3])?;
+                    if above[1] != selector
+                        || below[0] != selector
+                        || above[2] == below[2]
+                        || both[..2] != [above[2].as_str(), below[2].as_str()]
+                        || !self.arithmetic.is_bool_temp(&above[2])
+                        || !self.arithmetic.is_bool_temp(&below[2])
+                    {
+                        return Err("CASE range comparison differs".into());
+                    }
+                    covers.remove(&above[2]);
+                    covers.remove(&below[2]);
+                    let mut found = None;
+                    for (index, label) in labels.iter().enumerate() {
+                        if let (None, CaseLabel { low, high: Some(high) }) = (&matches[index], label) {
+                            let low = low.case_value(&above[0], bindings);
+                            let high = high.case_value(&below[1], bindings);
+                            if let (Ok((low, low_kind)), Ok((high, high_kind))) = (low, high) {
+                                let (start, end) = label.range();
+                                let value = node("case_range", start, end, "..", vec![low, high]);
+                                found = Some((index, value, vec![low_kind, high_kind]));
+                                break;
+                            }
+                        }
+                    }
+                    let (index, value, kinds) = found.ok_or("CASE range differs from its comparison")?;
+                    matches[index] = Some(CaseMatch { value, kinds, position, load: 0, writer: 0 });
+                    (position, both.swap_remove(2), vec![index])
+                }
+                "BitOrOp" => {
+                    let (position, mut either) = operation(entries, "BitOrOp", ["Abl"; 3])?;
+                    let mut joined = Vec::new();
+                    for side in &either[..2] {
+                        joined.extend(covers.remove(side).ok_or("CASE comparisons are joined differently")?.1);
+                    }
+                    (position, either.swap_remove(2), joined)
+                }
+                _ => break,
+            };
+            if !self.arithmetic.is_bool_temp(&temporary) {
+                return Err("invalid ST CASE temporary".into());
+            }
+            self.arithmetic.wrote(&temporary, position);
+            covers.insert(temporary, (position, covered));
+        }
+        // Every label is in `covers` at most once, so the count tells that none is missing.
+        let Some((result, (writer, _))) = covers.iter().find(|(_, (_, covered))| covered.len() == labels.len()) else {
+            return Err("CASE comparisons do not cover every label".into());
+        };
+        let (load, gate) = self.condition_marker(entries, result, "StCaseThen")?;
+        let matches = matches.into_iter().flatten().map(|found| CaseMatch { load, writer: *writer, ..found }).collect();
+        Ok((matches, gate))
+    }
 }
 
+/// One value of a `CASE` branch, or a range as in `FIRST..LAST`.
+struct CaseLabel<'a> {
+    low: Span<'a>,
+    high: Option<Span<'a>>,
+}
+
+struct CaseMatch {
+    value: Value,
+    kinds: Vec<&'static str>,
+    position: usize,
+    load: usize,
+    writer: usize,
+}
+
+impl<'a> CaseLabel<'a> {
+    fn parse(text: &mut Source<'a>) -> Result<Self> {
+        let low = Self::value(text)?;
+        text.spaces()?;
+        let high = if text.rest.starts_with("..") {
+            text.skip(2);
+            Some(Self::value(text)?)
+        } else {
+            None
+        };
+        Ok(Self { low, high })
+    }
+    fn value(text: &mut Source<'a>) -> Result<Span<'a>> {
+        text.spaces()?;
+        let length = case_value_length(text.rest);
+        if length == 0 {
+            return Err(format!("ST位置{}のCASEの値が未対応", text.offset));
+        }
+        let value = Span::new(text.offset, &text.rest[..length]);
+        text.skip(length);
+        Ok(value)
+    }
+    fn range(&self) -> (usize, usize) {
+        (self.low.start, self.high.as_ref().unwrap_or(&self.low).end())
+    }
+}
+
+impl Span<'_> {
+    /// A number or a constant label.
+    fn case_value(&self, saved: &str, bindings: &mut Bindings<'_>) -> Result<(Value, &'static str)> {
+        if !saved.starts_with("c{") && !saved.starts_with("_lid/") {
+            return Err("unsupported ST CASE value".into());
+        }
+        self.source(saved, "A16s", bindings)
+    }
+}
+
+/// The length of a number or a name. `..` is not a part of it.
+fn case_value_length(text: &str) -> usize {
+    text.char_indices()
+        .take_while(|&(index, ch)| {
+            ch.is_alphanumeric()
+                || !ch.is_ascii() && !ch.is_whitespace()
+                || matches!(ch, '_' | '#')
+                || ch == '-' && (index == 0 || text[..index].ends_with('#'))
+        })
+        .last()
+        .map_or(0, |(index, ch)| index + ch.len_utf8())
+}
+
+/// A value of `CASE` starts here: nothing else is followed by `:` (without `=`), `,` or `..`, except a device
+/// with a type, as in `D0:U := 5`.
 pub(super) fn case_label(text: &Source<'_>) -> bool {
-    let n = text.rest.bytes().take_while(u8::is_ascii_digit).count();
-    n > 0 && text.rest[n..].trim_start().starts_with([':', ','])
+    let (name, after) = text.rest.split_at(case_value_length(text.rest));
+    let rest = after.trim_start();
+    if name.is_empty() {
+        return false;
+    }
+    match rest.strip_prefix(':') {
+        Some(rest) => !rest.starts_with('=') && !(is_device(name) && has_type(after)),
+        None => rest.starts_with(',') || rest.starts_with(".."),
+    }
+}
+
+/// `D0`, or `ZR0LZ0` and `D0Z1` with an index register.
+fn is_device(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let base = name
+        .rsplit_once('Z')
+        .filter(|(_, index)| !index.is_empty() && index.bytes().all(|digit| digit.is_ascii_digit()))
+        .map(|(base, _)| base.strip_suffix('L').unwrap_or(base));
+    crate::device::parse(&name).is_some() || base.is_some_and(|base| crate::device::parse(base).is_some())
+}
+
+/// `:U :=`
+fn has_type(after: &str) -> bool {
+    let Some(rest) = after.strip_prefix(':') else {
+        return false;
+    };
+    let target = rest.trim_start_matches(|ch: char| ch.is_ascii_alphabetic());
+    let suffix = rest[..rest.len() - target.len()].to_ascii_uppercase();
+    matches!(suffix.as_str(), "U" | "D" | "UD" | "E" | "ED") && target.trim_start().starts_with(":=")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_case_value_is_told_from_a_statement() {
+        let label = |rest| case_label(&Source { rest, offset: 0 });
+        for text in ["1: X := 2;", "1:X := 2;", "-1 : ;", "INT#-5:", "3, 4:", "2..5:", "FIRST:X := 1;", "FIRST..LAST:", "最初 , 5:", "D_1:U := 1;", "FIRST1:U := 1;", "D1:X := 1;"] {
+            assert!(label(text), "{text}");
+        }
+        for text in ["X := 2;", "X:=2;", "D0:U := 5;", "W1F:UD:=5;", "ZR0LZ0:D := 5;", "D0Z1:e := 1.5;", "D0 := 5;", "LIST[1] := 2;", "WORK.A := 2;", "TIMER1(IN := X);", "RETURN;", ";", ""] {
+            assert!(!label(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_range_is_read_as_two_values() {
+        for (rest, low, high) in [("2..FIRST:", "2", Some("FIRST")), ("LAST .. -1,", "LAST", Some("-1")), ("7:", "7", None)] {
+            let mut text = Source { rest, offset: 0 };
+            let label = CaseLabel::parse(&mut text).unwrap();
+            assert_eq!((label.low.raw, label.high.as_ref().map(|high| high.raw)), (low, high));
+        }
+    }
 }
