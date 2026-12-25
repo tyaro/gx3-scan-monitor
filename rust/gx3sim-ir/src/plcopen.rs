@@ -15,6 +15,26 @@ pub struct Place {
     pub ty: Type,
 }
 
+/// An element whose place is worked out each time: consecutive rows of the label table `table`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Element {
+    /// As the source writes it, with `?` for each index in `indexes`.
+    pub name: String,
+    pub table: String,
+    pub first_row: i64,
+    pub ty: Type,
+    pub indexes: Vec<Index>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Index {
+    pub value: Value,
+    pub lower: i32,
+    pub count: u32,
+    /// Rows from one element to the next.
+    pub stride: u32,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum Binary {
     Add,
@@ -34,6 +54,7 @@ pub enum Value {
     Dint(i32),
     Real(f32),
     Read(Place),
+    Element(Box<Element>),
     Not(Box<Value>),
     Binary(Binary, Box<Value>, Box<Value>),
 }
@@ -47,6 +68,7 @@ impl Value {
             Self::Dint(_) => Ok(Type::Dint),
             Self::Real(_) => Ok(Type::Real),
             Self::Read(place) => Ok(place.ty),
+            Self::Element(element) => Ok(element.ty),
             Self::Not(value) if value.ty()? == Type::Bool => Ok(Type::Bool),
             Self::Binary(op, left, right) => {
                 let ty = left.ty()?;
@@ -67,6 +89,9 @@ impl Value {
     }
 }
 
+/// The ranges of a CASE branch and its body.
+pub type Arm = (Vec<(i16, i16)>, Vec<Step>);
+
 #[derive(Deserialize, Serialize, Debug)]
 pub enum Step {
     Assign {
@@ -77,6 +102,26 @@ pub enum Step {
         condition: Value,
         yes: Vec<Step>,
         no: Vec<Step>,
+    },
+    AssignElement {
+        target: Element,
+        value: Value,
+    },
+    /// `last` and `step` are read again for every pass. `step_kept`: the increment uses the step read
+    /// before the body, not the one the body left.
+    For {
+        control: Place,
+        first: Value,
+        last: Value,
+        step: Value,
+        step_kept: bool,
+        body: Vec<Step>,
+    },
+    /// The first arm with a range that holds the selector runs. Both ends are included.
+    Case {
+        selector: Value,
+        arms: Vec<Arm>,
+        otherwise: Vec<Step>,
     },
 }
 

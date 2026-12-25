@@ -284,7 +284,7 @@ impl Diagram<'_> {
                     };
                     args.push(Argument::Output(
                         name,
-                        self.output_name(port, enable.clone())?,
+                        Expr::Name(self.output_name(port, enable.clone())?),
                     ));
                 }
             }

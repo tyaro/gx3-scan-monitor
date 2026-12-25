@@ -8,6 +8,13 @@ use std::{
     rc::Rc,
 };
 
+/// Where a `[?]` of a path steps: the index range and the rows from one element to the next.
+pub(super) struct Span {
+    pub(super) lower: i32,
+    pub(super) count: u32,
+    pub(super) stride: u32,
+}
+
 /// The layout of one label: every elementary value takes one row.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Shape {
@@ -70,10 +77,12 @@ impl Shape {
         }
     }
 
-    /// Follow `[1].MEMBER[2]` from this label. `name` is the whole operand, for messages.
-    pub(super) fn follow(&self, name: &str, mut path: &str) -> Result<(u32, &Self)> {
+    /// Follow `[1].MEMBER[2]` from this label. `name` is the whole operand, for messages. A `[?]`
+    /// stays at the first element and is returned.
+    pub(super) fn follow(&self, name: &str, mut path: &str) -> Result<(u32, &Self, Vec<Span>)> {
         let mut shape = self;
         let mut row = 0;
+        let mut spans = Vec::new();
         while !path.is_empty() {
             if let Some(rest) = path.strip_prefix('[') {
                 let (index, rest) = rest
@@ -82,12 +91,16 @@ impl Shape {
                 let Self::Array { element, lower, count } = shape else {
                     return Err(format!("{name}: 配列でない所に添字があります"));
                 };
-                let index = index.parse::<i32>().map_err(|_| format!("{name}: 添字が不正です"))?;
-                let offset = u32::try_from(i64::from(index) - i64::from(*lower))
-                    .ok()
-                    .filter(|offset| offset < count)
-                    .ok_or_else(|| format!("{name}: 配列の添字が宣言範囲外です"))?;
-                row += offset * element.size();
+                if index == "?" {
+                    spans.push(Span { lower: *lower, count: *count, stride: element.size() });
+                } else {
+                    let index = index.parse::<i32>().map_err(|_| format!("{name}: 添字が不正です"))?;
+                    let offset = u32::try_from(i64::from(index) - i64::from(*lower))
+                        .ok()
+                        .filter(|offset| offset < count)
+                        .ok_or_else(|| format!("{name}: 配列の添字が宣言範囲外です"))?;
+                    row += offset * element.size();
+                }
                 shape = element;
                 path = rest;
             } else {
@@ -108,7 +121,7 @@ impl Shape {
                 path = rest;
             }
         }
-        Ok((row, shape))
+        Ok((row, shape, spans))
     }
 }
 
@@ -182,13 +195,22 @@ impl<'a> Structs<'a> {
     }
 }
 
-/// The GX3 side has no writer or reader for structure tables yet.
+/// The GX3 side has no writer or reader for structure tables, loops and variable indexes yet.
 pub(super) fn parse_pous_for_gx3(root: &Node, parse_body: bool) -> Result<BTreeMap<String, Pou>> {
     let namespace = root.required("Types")?.required("GlobalNamespace")?;
     if namespace.all("DataTypeDecl").next().is_some() {
         return Err("構造体を含むPLCopen XMLは、GX3への書込みと照合に未対応です".into());
     }
-    super::parse_pous(root, parse_body)
+    let pous = super::parse_pous(root, parse_body)?;
+    for pou in pous.values() {
+        if syntax::trial_only(&pou.body) {
+            return Err(format!(
+                "{}: FOR・CASE・変数の添字を含むPLCopen XMLは、GX3への書込みと照合に未対応です",
+                pou.name
+            ));
+        }
+    }
+    Ok(pous)
 }
 
 pub(super) fn check_kind(kind: Kind, declarations: &[Decl]) -> Result<()> {
