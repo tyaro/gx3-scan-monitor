@@ -236,7 +236,7 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_function_struct.mjs rust/target/release/gx3sim.exe
 
-      - name: Verify structures of an IEC XML run without a GX3
+      - name: Verify structures of an IEC XML and of its GX3
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_structs.mjs rust/target/release/gx3sim.exe
 

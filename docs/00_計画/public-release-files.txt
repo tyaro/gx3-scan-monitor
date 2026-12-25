@@ -396,3 +396,4 @@ rust/gx3sim-reader/src/plcopen/structs.rs
 rust/gx3sim-reader/src/plcopen/structs/tests.rs
 samples/iec-structs/build.mjs
 tools/check_iec_structs.mjs
+samples/iec-structs.gx3

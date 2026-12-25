@@ -426,6 +426,23 @@ impl Call {
                 } else {
                     (transfer(&actual, &member)?, reverse)
                 }
+            } else if code == "Ast" {
+                if chained::all_index_nodes(node)
+                    .is_none_or(|indexes| indexes.iter().any(|index| index.kind != "number"))
+                {
+                    return Err("ST FB structure argument with an index that is not a constant is unsupported".into());
+                }
+                let mut callee = Compiler::new(&body, scope.labels, scope.functions, scope.call_stack)?;
+                callee.instance = Some((&instance, &body.table));
+                let (inward, outward) = scope.whole_port(&callee, node, port, &body.table)?;
+                if inout {
+                    in_outs.arrays.push(format!("l{{id={}}}", scope.bound_label(whole::root(&port.actual_operand))?));
+                }
+                if output {
+                    (Statement::Whole(Box::new(outward)), None)
+                } else {
+                    (Statement::Whole(Box::new(inward)), inout.then(|| Statement::Whole(Box::new(outward))))
+                }
             } else if output && chained::has_calculated_index(node) {
                 let transfer = Transfer::Element {
                     from: Address::Shared(Arg::parse(&member, code, false)?),
