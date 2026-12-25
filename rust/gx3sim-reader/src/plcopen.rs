@@ -6,6 +6,7 @@ mod skeleton;
 mod lower;
 mod syntax;
 mod st_diagrams;
+mod structs;
 pub use st_diagrams::generate_st_diagrams;
 pub use gx3_write::{readback, write_standard, Readback, ReadbackError, ReadbackHashes};
 pub use skeleton::build_skeleton;
@@ -23,6 +24,7 @@ use std::{
     io::Read,
     path::Path,
 };
+use structs::{Shape, Structs};
 use syntax::{Expr, Statement};
 
 const NAMESPACE: &str = "www.iec.ch/public/TC65SC65BWG7TF10";
@@ -219,6 +221,8 @@ enum Kind {
 enum DeclType {
     Scalar(Type),
     Array { element: Type, lower: i32, count: u32 },
+    /// A structure, or an array of structures.
+    Struct(Shape),
     Fb(String),
 }
 
@@ -256,7 +260,7 @@ fn elementary(value: &str) -> Option<Type> {
     }
 }
 
-fn parse_pou(node: &Node, kind: Kind, parse_body: bool) -> Result<Pou> {
+fn parse_pou(node: &Node, kind: Kind, parse_body: bool, structs: &Structs) -> Result<Pou> {
     let name = syntax::ident(node.attr("name")?)?;
     let mut declarations = Vec::new();
     let mut parameter_order = BTreeSet::new();
@@ -274,7 +278,7 @@ fn parse_pou(node: &Node, kind: Kind, parse_body: bool) -> Result<Pou> {
                 if !parameter_order.insert(order) {
                     return Err("orderWithinParamSet が重複しています".into());
                 }
-                params.push((order, declaration(var, class)?));
+                params.push((order, declaration(var, class, structs)?));
             }
         }
     }
@@ -292,7 +296,7 @@ fn parse_pou(node: &Node, kind: Kind, parse_body: bool) -> Result<Pou> {
             return Err("RETAIN は未対応です".into());
         }
         for var in section.elements("Variable")? {
-            declarations.push(declaration(var, class)?);
+            declarations.push(declaration(var, class, structs)?);
         }
     }
     if let Some(result) = node.one("ResultType")? {
@@ -329,11 +333,7 @@ fn parse_pou(node: &Node, kind: Kind, parse_body: bool) -> Result<Pou> {
     {
         return Err("VAR_IN_OUTの宣言はSTのFBに対応しています".into());
     }
-    if kind == Kind::Function
-        && declarations.iter().any(|decl| matches!(decl.ty, DeclType::Array { .. }))
-    {
-        return Err("配列の宣言はプログラムとFBに対応しています".into());
-    }
+    structs::check_kind(kind, &declarations)?;
     let body = match (parse_body, language) {
         (false, _) => Vec::new(),
         (true, "ST") => {
@@ -355,7 +355,7 @@ fn parse_pou(node: &Node, kind: Kind, parse_body: bool) -> Result<Pou> {
     })
 }
 
-fn declaration_type(ty: &Node, class: Class) -> Result<DeclType> {
+fn declaration_type(ty: &Node, class: Class, structs: &Structs) -> Result<DeclType> {
     let name = if let Some(spec) = ty.one("InstantlyDefinedType")? {
         ty.elements("InstantlyDefinedType")?;
         if spec.variant() != "ArrayTypeSpec"
@@ -378,6 +378,7 @@ fn declaration_type(ty: &Node, class: Class) -> Result<DeclType> {
             base.required("TypeName")?.text.trim(),
             range.attr("lower")?,
             range.attr("upper")?,
+            structs,
         );
     } else {
         ty.elements("TypeName")?;
@@ -389,7 +390,7 @@ fn declaration_type(ty: &Node, class: Class) -> Result<DeclType> {
             let (lower, upper) = bounds.split_once("..").ok_or("配列の添字範囲が不正です")?;
             let mut parts = trailing.split_whitespace();
             if let (Some("OF"), Some(base), None) = (parts.next(), parts.next(), parts.next()) {
-                return array_type(class, base, lower.trim(), upper.trim());
+                return array_type(class, base, lower.trim(), upper.trim(), structs);
             }
             return Err("配列の要素型を指定してください".into());
         }
@@ -397,6 +398,11 @@ fn declaration_type(ty: &Node, class: Class) -> Result<DeclType> {
     let name = syntax::ident(&name)?;
     if let Some(ty) = elementary(&name) {
         Ok(DeclType::Scalar(ty))
+    } else if let Some(shape) = structs.get(&name)? {
+        if !matches!(class, Class::Local | Class::InOut) {
+            return Err("構造体はローカルVARとVAR_IN_OUTに対応しています".into());
+        }
+        Ok(DeclType::Struct(shape))
     } else if class == Class::Local {
         Ok(DeclType::Fb(name))
     } else {
@@ -404,27 +410,37 @@ fn declaration_type(ty: &Node, class: Class) -> Result<DeclType> {
     }
 }
 
-fn array_type(class: Class, base: &str, lower: &str, upper: &str) -> Result<DeclType> {
+fn array_type(
+    class: Class,
+    base: &str,
+    lower: &str,
+    upper: &str,
+    structs: &Structs,
+) -> Result<DeclType> {
     if !matches!(class, Class::Local | Class::InOut) {
         return Err("配列はローカルVARとVAR_IN_OUTに対応しています".into());
     }
-    let element = elementary(&base.to_ascii_uppercase()).ok_or("配列の要素型が未対応です")?;
+    let base = base.to_ascii_uppercase();
     let lower = lower.parse::<i32>().map_err(|_| "配列の下限が不正です")?;
     let upper = upper.parse::<i32>().map_err(|_| "配列の上限が不正です")?;
     let count = u32::try_from(i64::from(upper) - i64::from(lower) + 1)
         .ok()
         .filter(|count| *count > 0)
         .ok_or("配列の要素数が表現できる範囲にありません")?;
-    Ok(DeclType::Array { element, lower, count })
+    if let Some(element) = elementary(&base) {
+        return Ok(DeclType::Array { element, lower, count });
+    }
+    let element = structs.get(&base)?.ok_or("配列の要素型が未対応です")?;
+    Ok(DeclType::Struct(Shape::array(element, lower, count)?))
 }
 
-fn declaration(node: &Node, class: Class) -> Result<Decl> {
+fn declaration(node: &Node, class: Class, structs: &Structs) -> Result<Decl> {
     node.elements("Type")?;
     if node.attrs.contains_key("address") || node.flag("retain")? {
         return Err("変数の絶対割付・RETAIN は未対応です".into());
     }
     let ty = node.required("Type")?;
-    let ty = declaration_type(ty, class)?;
+    let ty = declaration_type(ty, class, structs)?;
     Ok(Decl {
         name: syntax::ident(node.attr("name")?)?,
         class,
@@ -505,17 +521,19 @@ fn read_xml_for_gx3(path: &Path) -> Result<(Node, Vec<u8>)> {
 
 fn parse_pous(root: &Node, parse_body: bool) -> Result<BTreeMap<String, Pou>> {
     let namespace = root.required("Types")?.required("GlobalNamespace")?;
+    let structs = Structs::read(namespace)?;
     let mut pous = BTreeMap::new();
     for node in namespace.children.iter().filter(|node| !node.metadata()) {
         let kind = match node.tag.as_str() {
             "Program" => Kind::Program,
             "FunctionBlock" => Kind::Fb,
             "Function" => Kind::Function,
+            "DataTypeDecl" => continue,
             tag => return Err(format!("未対応のPOU定義 {tag}")),
         };
         let name = node.attr("name")?;
-        let pou = parse_pou(node, kind, parse_body).map_err(|error| format!("{name}: {error}"))?;
-        if pous.insert(pou.name.clone(), pou).is_some() {
+        let pou = parse_pou(node, kind, parse_body, &structs).map_err(|error| format!("{name}: {error}"))?;
+        if structs.contains(&pou.name) || pous.insert(pou.name.clone(), pou).is_some() {
             return Err(format!("POU名 {name} が重複しています"));
         }
     }

@@ -35,8 +35,8 @@ function functionPou({ name, result, inputs = [], locals: own = [], text }) {
     + `${own.length ? `<TempVars constant="false" retain="false">${own.map((v, i) => variable(v, inputs.length + 1 + i, 'Variable')).join('\n')}</TempVars>` : ''}${mainBody(text)}</Function>`;
 }
 
-/** programs は { 名前: 本文 } か { 名前: { locals, retained, text } }。 */
-export function writeProject({ name: project, resource, struct, globals, functionBlocks = [], functions = [], programs }) {
+/** struct は 1 つか、使う順の配列。programs は { 名前: 本文 } か { 名前: { locals, retained, text } }。 */
+export function writeProject({ name: project, resource, struct, globals = [], functionBlocks = [], functions = [], programs }) {
   const only = process.argv.slice(3);
   const chosen = Object.entries(programs).filter(([name]) => !only.length || only.includes(name));
   writeFileSync(process.argv[2], `<?xml version="1.0" encoding="utf-8"?>
@@ -45,7 +45,7 @@ export function writeProject({ name: project, resource, struct, globals, functio
 <ContentHeader name="${project}" creationDateTime="2026-12-17T00:00:00Z"/>
 <Types><GlobalNamespace>${functionBlocks.length || functions.length ? `
 <AddData>${functionBlocks.length ? data('FbFiles', '<FbFiles><FbFile name="FBFILE" functionBlockType="macro"/></FbFiles>') : ''}${functions.length ? data('FunFiles', '<FunFiles><FunFile name="FUNFILE"/></FunFiles>') : ''}</AddData>` : ''}
-<DataTypeDecl name="${struct.name}"><UserDefinedTypeSpec xsi:type="StructTypeSpec">${struct.members.map((m, i) => variable(m, i + 1, 'Member')).join('\n')}</UserDefinedTypeSpec></DataTypeDecl>
+${[struct].flat().map(({ name, members }) => `<DataTypeDecl name="${name}"><UserDefinedTypeSpec xsi:type="StructTypeSpec">${members.map((m, i) => variable(m, i + 1, 'Member')).join('\n')}</UserDefinedTypeSpec></DataTypeDecl>`).join('\n')}
 ${[...functions.map(functionPou), ...functionBlocks.map(functionBlock), ...chosen.map(([name, program]) => `<Program name="${name}">${locals(program.locals)}${locals(program.retained, (program.locals?.length ?? 0) + 1, true)}${mainBody(program.text ?? program)}</Program>`)].join('\n')}
 </GlobalNamespace></Types>
 <Instances><Configuration name="${project}"><Resource name="${resource}" resourceTypeName="prgFile">

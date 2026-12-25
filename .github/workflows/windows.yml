@@ -236,6 +236,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_function_struct.mjs rust/target/release/gx3sim.exe
 
+      - name: Verify structures of an IEC XML run without a GX3
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_iec_structs.mjs rust/target/release/gx3sim.exe
+
       - name: Verify SLMP label read and write
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_slmp_labels.mjs rust/target/release/gx3sim.exe

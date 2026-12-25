@@ -75,7 +75,7 @@ impl<'a> Parser<'a> {
                 text.bytes()
                     .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
                     .count()
-            } else if "(),;+-*=<>[]".contains(text.as_bytes()[0] as char) {
+            } else if "(),;+-*=<>[].".contains(text.as_bytes()[0] as char) {
                 1
             } else {
                 return Err(format!(
@@ -131,10 +131,26 @@ impl<'a> Parser<'a> {
         ident(self.next()?)
     }
 
-    fn indexed_name(&mut self, name: String) -> Result<String> {
-        if !self.take("[") {
-            return Ok(name);
+    /// The rest of `LABEL[1].MEMBER[2]`, spelled without spaces.
+    fn path(&mut self, name: String) -> Result<String> {
+        let mut path = name;
+        loop {
+            if self.peek() == Some("[") {
+                path = self.indexed_name(path)?;
+            } else if self.peek() == Some(".") {
+                if crate::device::parse(&path).is_some() {
+                    return Err(format!("ST: デバイス {path} のビット指定は未対応です"));
+                }
+                self.expect(".")?;
+                path = format!("{path}.{}", self.name()?);
+            } else {
+                return Ok(path);
+            }
         }
+    }
+
+    fn indexed_name(&mut self, name: String) -> Result<String> {
+        self.expect("[")?;
         let negative = self.take("-");
         let magnitude = self.next()?.parse::<u32>().map_err(|_| "ST: 配列の添字には整数定数が必要です")?;
         let index = if negative { -i64::from(magnitude) } else { i64::from(magnitude) };
@@ -176,7 +192,7 @@ impl<'a> Parser<'a> {
             "TRUE" => Ok(Expr::Bool(true)),
             "FALSE" => Ok(Expr::Bool(false)),
             name if self.take("(") => Ok(Expr::Call(name.into(), self.args()?)),
-            name => self.indexed_name(name.into()).map(Expr::Name),
+            name => self.path(name.into()).map(Expr::Name),
         }
     }
 
@@ -212,7 +228,8 @@ impl<'a> Parser<'a> {
                     Some("=>") => {
                         let pin = self.name()?;
                         self.expect("=>")?;
-                        Argument::Output(pin, self.name()?)
+                        let actual = self.name()?;
+                        Argument::Output(pin, self.path(actual)?)
                     }
                     _ => Argument::Input(None, self.expr(0)?),
                 });
@@ -258,7 +275,7 @@ impl<'a> Parser<'a> {
                     if parser.take("(") {
                         Statement::Call(name, parser.args()?)
                     } else {
-                        let target = parser.indexed_name(name)?;
+                        let target = parser.path(name)?;
                         parser.expect(":=")?;
                         Statement::Assign(target, parser.expr(0)?)
                     }
@@ -300,6 +317,17 @@ pub(super) fn ident(name: &str) -> Result<String> {
 
 pub(super) fn st(source: &str) -> Result<Vec<Statement>> {
     Parser::new(source)?.statements(&[])
+}
+
+/// A label, a member or a device that a coil or a data sink writes.
+pub(super) fn target(source: &str) -> Result<String> {
+    let mut parser = Parser::new(source)?;
+    let name = parser.name()?;
+    let path = parser.path(name)?;
+    if parser.peek().is_some() {
+        return Err(format!("未対応の書込み先 {source}"));
+    }
+    Ok(path)
 }
 
 pub(super) fn expression(source: &str) -> Result<Expr> {

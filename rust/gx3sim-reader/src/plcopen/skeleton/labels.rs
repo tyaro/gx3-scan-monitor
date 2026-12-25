@@ -117,6 +117,9 @@ pub(super) fn write(
                     instances.insert((entry.label, row), fb_label);
                     (name, 99, 3)
                 }
+                DeclType::Struct(_) => {
+                    return Err(format!("{}: 構造体は骨組み生成で未対応です", entry.source.name))
+                }
                 DeclType::Fb(_) => {
                     return Err(format!(
                         "{}: プログラム内のローカルFB実体のみ対応しています",

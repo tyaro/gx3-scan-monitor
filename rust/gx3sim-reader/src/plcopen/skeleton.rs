@@ -4,7 +4,7 @@ mod labels;
 mod navigation;
 mod parameters;
 
-use super::{parse_pous, read_xml_for_gx3, schedule, Kind, Node, Pou};
+use super::{structs::parse_pous_for_gx3, read_xml_for_gx3, schedule, Kind, Node, Pou};
 use crate::{
     archive::Archive,
     database::{Database, Value},
@@ -297,7 +297,7 @@ pub fn build_skeleton(
     seed_compressed: &Path,
 ) -> Result<(Vec<u8>, SkeletonReport)> {
     let (source, raw) = read_xml_for_gx3(xml)?;
-    let pous = parse_pous(&source, false)?;
+    let pous = parse_pous_for_gx3(&source, false)?;
     let files = groups(&source, &pous)?;
     let template =
         fs::read(compressed).map_err(|e| format!("圧縮テンプレートを開けません: {e}"))?;
