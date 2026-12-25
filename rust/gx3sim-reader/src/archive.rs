@@ -178,6 +178,15 @@ impl Archive {
         Ok(bytes)
     }
 
+    pub(crate) fn is_marked(&self) -> bool {
+        self.comment() == UNCONVERTED
+    }
+
+    pub(crate) fn has_memory_setting_id(&self) -> Result<bool, String> {
+        let cpu = self.read("CPU.PRM")?;
+        Ok(crate::project::parameters::memory_setting_id(&cpu)?.is_some())
+    }
+
     /// Refuse converted programs that belong to other CPU parameters. GX Works3 drops the
     /// mark on any save, but renews CPU.PRM record 3409h then and copies it into the
     /// programs only when it converts them.
@@ -185,7 +194,7 @@ impl Archive {
         let stale = || {
             Err("CPU設定を変えた後、まだ変換していないGX3です。GX Works3で開いて全変換し、保存してから使ってください".into())
         };
-        if self.comment() == UNCONVERTED {
+        if self.is_marked() {
             return stale();
         }
         if !self.by_name.contains_key("CPU.PRM") {

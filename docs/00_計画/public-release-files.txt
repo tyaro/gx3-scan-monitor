@@ -385,3 +385,4 @@ rust/gx3sim-reader/tests/fixtures/retain-timer.gx3
 samples/retain-timer/build.mjs
 rust/gx3sim-reader/src/cpu_settings.rs
 rust/gx3sim-reader/src/cpu_settings/tests.rs
+rust/gx3sim-reader/src/cpu_settings/guide.rs

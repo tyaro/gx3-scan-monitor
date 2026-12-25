@@ -212,3 +212,54 @@ fn the_zr_latch_follows_the_file_register() {
     assert!(report.changed_records.contains(&"CPU.PRM/0x3407".into()));
     assert!(report.changed_records.contains(&"W3PA/2045".into()));
 }
+
+fn states(archive: &Archive, json: &str) -> (Vec<(String, guide::StepState)>, guide::StepState) {
+    let guide = guide::from_archive(archive, &request(json)).unwrap();
+    (guide.steps.into_iter().map(|step| (step.value, step.state)).collect(), guide.conversion)
+}
+
+#[test]
+fn the_guide_separates_unset_written_and_verified() {
+    use guide::StepState::{CheckOnScreen, ToSet, Verified, Written};
+    let source = Archive::open(&sample()).unwrap();
+    let (before, conversion) = states(&source, EVERYTHING);
+    assert_eq!(before.len(), 4 + 3 + 4 + 2);
+    assert_eq!((before[0].clone(), conversion), (("100 Kワード".into(), ToSet), ToSet));
+    assert!(before.contains(&("22K".into(), ToSet)));
+    assert!(before.contains(&("0 ～ 3FF".into(), ToSet)));
+
+    let (bytes, _) = write(&sample(), &request(EVERYTHING)).unwrap();
+    let written = Archive::from_bytes(bytes).unwrap();
+    let (after, conversion) = states(&written, EVERYTHING);
+    assert!(after.iter().all(|(_, state)| *state == Written), "{after:?}");
+    assert_eq!(conversion, ToSet);
+
+    // The sample itself was converted and saved by GX Works3.
+    let points = source_points(&source);
+    let same = format!(r#"{{"device_points": {{"D": {points}, "L": 8192}}}}"#);
+    let (saved, conversion) = states(&source, &same);
+    assert_eq!(saved, [("18K".into(), Verified), ("8K".into(), CheckOnScreen)]);
+    assert_eq!(conversion, Verified);
+}
+
+fn source_points(archive: &Archive) -> u32 {
+    Stored::load(archive).unwrap().settings.device_points["D"]
+}
+
+#[test]
+fn the_guide_asks_to_clear_leftover_latches_and_refuses_impossible_settings() {
+    let (bytes, _) = write(&sample(), &request(EVERYTHING)).unwrap();
+    let written = Archive::from_bytes(bytes).unwrap();
+    let (steps, _) = states(&written, r#"{"latch_ranges": []}"#);
+    assert_eq!(steps.len(), 2);
+    assert!(steps.iter().all(|step| *step == ("設定なし".into(), guide::StepState::ToSet)));
+    for (json, reason) in [
+        (r#"{"device_points": {"X": 1024}}"#, "設定できません"),
+        (r#"{"device_points": {"D": 1048576}}"#, "デバイスエリア"),
+        (r#"{"latch_ranges": [{"device": "L", "start": 0, "points": 1, "latch": 1}]}"#, "ラッチ(2)だけ"),
+        ("{}", "項目がありません"),
+    ] {
+        let error = guide::from_archive(&written, &request(json)).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+}

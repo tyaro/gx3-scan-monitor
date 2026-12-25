@@ -718,5 +718,6 @@ fn replace_records(cpu: &[u8], changes: &CpuRecords) -> Result<Vec<u8>> {
     }
 }
 
+pub mod guide;
 #[cfg(test)]
 mod tests;
