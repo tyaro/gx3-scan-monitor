@@ -918,9 +918,9 @@ impl<'a> Lower<'a> {
             if !seen.insert(pou.name.as_str()) {
                 continue;
             }
-            let mut named = BTreeSet::new();
-            syntax::labels(&pou.body, &mut named);
-            for name in named {
+            let mut named = syntax::Named::default();
+            syntax::named(&pou.body, &mut named);
+            for name in named.labels {
                 if pou.declarations.iter().any(|decl| decl.name == name) {
                     continue;
                 }
@@ -946,6 +946,8 @@ impl<'a> Lower<'a> {
                 DeclType::Fb(ty) => self.pous.get(ty),
                 _ => None,
             }));
+            // A function reaches no global label, but it can name a device.
+            pending.extend(named.calls.into_iter().filter_map(|name| self.pous.get(name)));
         }
         Ok(())
     }

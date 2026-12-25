@@ -380,9 +380,9 @@ fn parse_pou(
         (true, _) => diagram::parse(content, language, declarations.iter().chain(&visible.declarations), &own_constants)?,
     };
     if kind == Kind::Function {
-        let mut named = BTreeSet::new();
-        syntax::labels(&body, &mut named);
-        if let Some(name) = named.iter().find(|name| globals.contains(name)) {
+        let mut named = syntax::Named::default();
+        syntax::named(&body, &mut named);
+        if let Some(name) = named.labels.iter().find(|name| globals.contains(name)) {
             return Err(format!("ファンクションの中では、グローバルラベル {name} は使えません"));
         }
     }

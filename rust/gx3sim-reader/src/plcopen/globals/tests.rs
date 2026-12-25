@@ -299,3 +299,28 @@ fn addresses_that_do_not_fit_the_label_are_refused() {
     );
     refused(&local, "Address");
 }
+
+#[test]
+fn an_fb_does_not_get_a_device_that_a_function_it_calls_names() {
+    let project = |function: &str, body: &str, text: &str| {
+        let one = |name: &str, body: &str| {
+            format!(
+                r#"<Function name="{name}"><ResultType><TypeName>INT</TypeName></ResultType><Parameters><InputVars><Variable name="No" orderWithinParamSet="0"><Type><TypeName>INT</TypeName></Type></Variable></InputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>{body}</ST></BodyContent></MainBody></Function>"#
+            )
+        };
+        let functions = one("Deep", function) + &one("Scale", "Scale := Deep(No := No);");
+        with_addresses("Total INT, Word INT @D10, Far INT @D50", text)
+            .replace("<ST>Io := Io + 1;</ST>", &format!("<ST>{body}</ST>"))
+            .replace("<Program ", &(functions + "<Program "))
+    };
+    let through = "Io := Io + Scale(No := 1);";
+    for function in ["D10 := No; Deep := No;", "Deep := D10;"] {
+        for actual in ["Word", "D10"] {
+            refused(&project(function, through, &format!("Nest(Io := {actual});")), "D10 として直に使う呼出しは未対応です");
+        }
+        // Another device, or a function the FB does not call.
+        lowered(&project(function, through, "Nest(Io := Far);")).unwrap();
+        lowered(&project(function, "Io := Io + 1;", "Nest(Io := Word); Count := Scale(No := 1);")).unwrap();
+    }
+    lowered(&project("D11 := No; Deep := No;", through, "Nest(Io := Word);")).unwrap();
+}
