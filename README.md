@@ -116,11 +116,11 @@ pwsh -File tools/build_scan_monitor_windows.ps1
 
 ## IECのXMLで構造体を使う試作
 
-PLCopen XML（IEC 61131-10）は、GX3に変換せずにそのまま試走できます。STの本文とLD・FBDの端子で、構造体のローカルラベルを使えます。
+PLCopen XML（IEC 61131-10）は、GX3に変換せずにそのまま試走できます。STの本文とLD・FBDの端子で、構造体のラベルを使えます。
 
 - 入れ子の構造体、構造体の配列、メンバーの配列（1次元）を、`Lanes[1].TRACK[2].PX` のように読み書きできます。配列や構造体の全体の代入と、STのFBの `VAR_IN_OUT` に渡すこともできます。
 - STの添字には、変数や計算（`Lanes[No + 1].ID`、`Table[Order[No]]`）も書けます。LD・FBDの端子の添字は定数だけです。メンバーの型は `BOOL`・`INT`・`DINT`・`REAL` と、それらの配列、構造体です。
-- 初期値、停電保持、グローバルラベル、FBの入力・出力とファンクションでの構造体は未対応です。構造体を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
+- 初期値、停電保持、FBの入力・出力とファンクションでの構造体は未対応です。構造体を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 - 同じ構造体や重なる部分を、1回の呼出しで2つの `VAR_IN_OUT` に渡すと止めます。
 
 見本は [`samples/iec-structs/build.mjs`](samples/iec-structs/build.mjs) で作れます。同じXMLをGX Works3に取り込んで全変換した [`samples/iec-structs.gx3`](samples/iec-structs.gx3)（R08EN）の試走と、両方が先に決めた期待値に一致することを、[`tools/check_iec_structs.mjs`](tools/check_iec_structs.mjs) で確かめています。どちらもこのシミュレータの結果で、GX Works3のCPUシミュレータの値とはまだ比べていません。
@@ -135,6 +135,17 @@ STでは、`IF` のほかに `FOR`・`CASE` を使えます。
 - これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
 [`tools/check_iec_st_control.mjs`](tools/check_iec_st_control.mjs) は、GX Works3のCPUシミュレータで値を確かめたGX3の見本（`st-for-range`・`st-case-label`・`st-nested-index`・`st-fb-index`）のSTを、読める形に直したXML（[`samples/iec-st-control/build.mjs`](samples/iec-st-control/build.mjs)）で試走し、同じ値になることを確かめます。直したのは、グローバルラベルをローカルラベルやデバイスに、定数ラベルを数字に、WORDをINTにした所などです。同じXMLをGX Works3に取り込んで全変換した [`samples/iec-st-control.gx3`](samples/iec-st-control.gx3)（R08EN）も、同じ期待値で試走します。直した後の見本は、GX Works3のCPUシミュレータでは動かしていません。
+
+グローバルラベルと定数も使えます。
+
+- グローバルラベルの型は `BOOL`・`INT`・`DINT`・`REAL` と、それらの配列、構造体です。番地の割付、停電保持、定数でないラベルの初期値、FBのインスタンスは未対応です。
+- 定数は、グローバルでもローカル（`VAR CONSTANT`）でも、`BOOL`・`INT`・`DINT`・`REAL` の1つの値です。`INT` の定数は、`FOR` の範囲と `BY`、`CASE` の値、配列の添字にも書けます。配列の宣言の範囲には書けません。
+- グローバルラベルと同じ名前のローカルラベルがあると止めます。
+- FUNの中では、グローバルラベルもグローバルの定数も使えません（GX Works3も変換エラーにします）。引数で渡します。
+- `VAR_IN_OUT` に渡したグローバルラベルを、そのFB（中のFBも含む）の本文でも直に使う呼出しは止めます。書いた値がどちらになるかを、GX Works3とまだ比べていないためです。
+- これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
+
+見本は [`samples/iec-globals/build.mjs`](samples/iec-globals/build.mjs) で作れます。それをGX Works3に取り込んで全変換した [`samples/iec-globals.gx3`](samples/iec-globals.gx3) もあり、[`tools/check_iec_globals.mjs`](tools/check_iec_globals.mjs) が両方を同じ期待値と比べます。`FOR`・`CASE` の3つのプログラムは、GX Works3のCPUシミュレータで値を確かめた見本（`st-case-label`）と同じ値になります。ほかの値は手で決めたもので、CPUシミュレータの値とはまだ比べていません。
 
 GX3の試走でも、STのFBの引数に構造体を渡せます（添字は定数だけ）。同じ構造体や重なる部分を2つの `VAR_IN_OUT` に渡すと、GX Works3の値と比べていないため止めます。LD・FBDでの、構造体の中の構造体の配列（`Lanes[1].TRACK[2].PX`）は未対応です。
 

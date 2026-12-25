@@ -468,7 +468,7 @@ fn program(xml: &mut String, name: &str, language: &str, body: &str) {
 /// Produce a three-program PLCopen XML trial from an ST body. The offsets are
 /// explicit so the original and generated programs never share output devices.
 pub fn generate_st_diagrams(source: &str, ld_offset: u32, fbd_offset: u32) -> Result<String> {
-    let statements = syntax::st(source)?;
+    let statements = syntax::st(source, &Default::default())?;
     if statements.is_empty() || statements.len() > 64 {
         return Err("ST試作では1〜64件の代入を指定してください".into());
     }

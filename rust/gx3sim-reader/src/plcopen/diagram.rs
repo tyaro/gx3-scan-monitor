@@ -1,4 +1,5 @@
 use super::{
+    globals::Constants,
     syntax::{self, Argument, Expr, Statement},
     Decl, DeclType, Node,
 };
@@ -6,9 +7,13 @@ use crate::Result;
 use gx3sim_ir::plcopen::Binary;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn parse(nodes: &Node, language: &str, declarations: &[Decl]) -> Result<Vec<Statement>> {
+pub(super) fn parse<'d>(
+    nodes: &Node,
+    language: &str,
+    declarations: impl Iterator<Item = &'d Decl>,
+    constants: &Constants,
+) -> Result<Vec<Statement>> {
     let arrays = declarations
-        .iter()
         .filter(|decl| matches!(decl.ty, DeclType::Array { .. } | DeclType::Struct(_)))
         .map(|decl| decl.name.as_str())
         .collect::<BTreeSet<_>>();
@@ -33,6 +38,7 @@ pub(super) fn parse(nodes: &Node, language: &str, declarations: &[Decl]) -> Resu
         let mut diagram = Diagram {
             index,
             arrays: &arrays,
+            constants,
             ports: BTreeMap::new(),
             writable_sources: BTreeMap::new(),
             statements: &mut statements,
@@ -57,6 +63,7 @@ enum Wire {
 struct Diagram<'a> {
     index: usize,
     arrays: &'a BTreeSet<&'a str>,
+    constants: &'a Constants,
     ports: BTreeMap<u64, Wire>,
     writable_sources: BTreeMap<u64, String>,
     statements: &'a mut Vec<Statement>,
@@ -157,7 +164,7 @@ impl Diagram<'_> {
                 }
             }
             "Contact" if ladder => {
-                let contact = syntax::expression(node.attr("operand")?)?;
+                let contact = syntax::expression(node.attr("operand")?, self.constants)?;
                 let contact = node.negate(contact)?;
                 let rail = self.input(node.required("ConnectionPointIn")?, true)?;
                 self.save(
@@ -167,7 +174,7 @@ impl Diagram<'_> {
                 )?;
             }
             "Coil" if ladder => {
-                let target = syntax::target(node.attr("operand")?)?;
+                let target = syntax::target(node.attr("operand")?, self.constants)?;
                 let rail = self.input(node.required("ConnectionPointIn")?, true)?;
                 let rail = if let Some(port) = node.one("ConnectionPointOut")? {
                     Expr::Name(self.save(port, Some(rail), false)?)
@@ -178,7 +185,7 @@ impl Diagram<'_> {
                 self.statements.push(Statement::Assign(target, value));
             }
             "DataSource" => {
-                let data = syntax::expression(node.attr("identifier")?)?;
+                let data = syntax::expression(node.attr("identifier")?, self.constants)?;
                 let port = node.required("ConnectionPointOut")?;
                 if let Expr::Name(name) = &data {
                     let id = port.number("connectionPointOutId")?;
@@ -193,7 +200,7 @@ impl Diagram<'_> {
                 self.save(port, Some(data), true)?;
             }
             "DataSink" => {
-                let target = syntax::target(node.attr("identifier")?)?;
+                let target = syntax::target(node.attr("identifier")?, self.constants)?;
                 let (value, enable) = self.connected(node.required("ConnectionPointIn")?, false)?;
                 let assign = Statement::DiagramSink(target, value);
                 self.statements.push(match enable {

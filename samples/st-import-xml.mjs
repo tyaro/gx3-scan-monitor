@@ -8,9 +8,9 @@ const variable = ([name, type, init, at], line, tag, order) => `<${tag} name="${
   + `<Type><TypeName>${type}</TypeName></Type>${init ? `<InitialValue><SimpleValue value="${init}"/></InitialValue>` : ''}${at ? `<Address address="${at}"/>` : ''}</${tag}>`;
 
 const mainBody = (text) => `<MainBody><AddData>${data('BodyProperties', '<BodyProperties orderWithinBodyProperties="1" workSheetName="STSheet" executeOrder="1"/>')}</AddData><BodyContent xsi:type="ST"><ST>${esc(text)}</ST></BodyContent></MainBody>`;
-const locals = (vars = [], start = 1, retain = false, access = 'private') => vars.length
-  ? `<Vars constant="false" retain="${retain}" accessSpecifier="${access}">${vars.map((v, i) => variable(v, start + i, 'Variable')).join('\n')}</Vars>` : '';
-// マクロ型の FB。{ name, inouts, inputs, outputs, retainedOutputs, locals, retained, publics, retainedPublics, text }
+const locals = (vars = [], start = 1, retain = false, access = 'private', constant = false) => vars.length
+  ? `<Vars constant="${constant}" retain="${retain}" accessSpecifier="${access}">${vars.map((v, i) => variable(v, start + i, 'Variable')).join('\n')}</Vars>` : '';
+// マクロ型の FB。{ name, inouts, inputs, outputs, retainedOutputs, locals, retained, publics, retainedPublics, constants, text }
 function functionBlock({ name, text, ...own }) {
   let line = 1;
   const next = (key, make) => {
@@ -21,10 +21,10 @@ function functionBlock({ name, text, ...own }) {
   };
   const ports = (key, tag, retain) => next(key, (vars, start) =>
     `<${tag}${retain ? ' retain="true"' : ''}>${vars.map((v, i) => variable(v, start + i, 'Variable', true)).join('\n')}</${tag}>`);
-  const inner = (key, retain, access) => next(key, (vars, start) => locals(vars, start, retain, access));
+  const inner = (key, retain, access, constant) => next(key, (vars, start) => locals(vars, start, retain, access, constant));
   return `<FunctionBlock name="${name}"><AddData>${data('FbPouFile', '<FbPouFile name="FBFILE"/>')}</AddData>`
     + `<Parameters>${ports('inouts', 'InoutVars')}${ports('inputs', 'InputVars')}${ports('outputs', 'OutputVars')}${ports('retainedOutputs', 'OutputVars', true)}</Parameters>`
-    + `${inner('locals')}${inner('retained', true)}${inner('publics', false, 'public')}${inner('retainedPublics', true, 'public')}${mainBody(text)}</FunctionBlock>`;
+    + `${inner('locals')}${inner('retained', true)}${inner('publics', false, 'public')}${inner('retainedPublics', true, 'public')}${inner('constants', false, 'private', true)}${mainBody(text)}</FunctionBlock>`;
 }
 
 // ファンクション。{ name, result, inputs, locals, text }
@@ -35,7 +35,7 @@ function functionPou({ name, result, inputs = [], locals: own = [], text }) {
     + `${own.length ? `<TempVars constant="false" retain="false">${own.map((v, i) => variable(v, inputs.length + 1 + i, 'Variable')).join('\n')}</TempVars>` : ''}${mainBody(text)}</Function>`;
 }
 
-/** struct は 1 つか、使う順の配列。programs は { 名前: 本文 } か { 名前: { locals, retained, text } }。 */
+/** struct は 1 つか、使う順の配列。programs は { 名前: 本文 } か { 名前: { locals, retained, constants, text } }。 */
 export function writeProject({ name: project, resource, struct, globals = [], functionBlocks = [], functions = [], programs }) {
   const only = process.argv.slice(3);
   const chosen = Object.entries(programs).filter(([name]) => !only.length || only.includes(name));
@@ -46,7 +46,7 @@ export function writeProject({ name: project, resource, struct, globals = [], fu
 <Types><GlobalNamespace>${functionBlocks.length || functions.length ? `
 <AddData>${functionBlocks.length ? data('FbFiles', '<FbFiles><FbFile name="FBFILE" functionBlockType="macro"/></FbFiles>') : ''}${functions.length ? data('FunFiles', '<FunFiles><FunFile name="FUNFILE"/></FunFiles>') : ''}</AddData>` : ''}
 ${[struct].flat().map(({ name, members }) => `<DataTypeDecl name="${name}"><UserDefinedTypeSpec xsi:type="StructTypeSpec">${members.map((m, i) => variable(m, i + 1, 'Member')).join('\n')}</UserDefinedTypeSpec></DataTypeDecl>`).join('\n')}
-${[...functions.map(functionPou), ...functionBlocks.map(functionBlock), ...chosen.map(([name, program]) => `<Program name="${name}">${locals(program.locals)}${locals(program.retained, (program.locals?.length ?? 0) + 1, true)}${mainBody(program.text ?? program)}</Program>`)].join('\n')}
+${[...functions.map(functionPou), ...functionBlocks.map(functionBlock), ...chosen.map(([name, program]) => `<Program name="${name}">${locals(program.locals)}${locals(program.retained, (program.locals?.length ?? 0) + 1, true)}${locals(program.constants, (program.locals?.length ?? 0) + (program.retained?.length ?? 0) + 1, false, 'private', true)}${mainBody(program.text ?? program)}</Program>`)].join('\n')}
 </GlobalNamespace></Types>
 <Instances><Configuration name="${project}"><Resource name="${resource}" resourceTypeName="prgFile">
 <AddData>${data('ResourceExecutionType', '<ResourceExecutionType type="scan"/>')}</AddData>

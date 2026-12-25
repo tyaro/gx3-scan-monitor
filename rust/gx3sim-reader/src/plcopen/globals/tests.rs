@@ -1,0 +1,210 @@
+use crate::plcopen::{lower::Lower, parse_project, schedule, structs::parse_pous_for_gx3, xml, Node};
+use gx3sim_ir::plcopen::{Step, Type, Value};
+
+const GLOBALS: &str = "Total INT, Wide DINT, List ARRAY[0..3] OF INT, Lone Spot, Pair ARRAY[0..1] OF Spot";
+const CONSTANTS: &str = "LAST INT 3, BIG DINT 70000, RATE REAL 1.5, READY BOOL true, LOW INT -1";
+
+fn variables(list: &str) -> String {
+    list.split(", ")
+        .filter(|own| !own.is_empty())
+        .enumerate()
+        .map(|(i, own)| {
+            let (name, ty) = own.split_once(' ').unwrap();
+            format!(r#"<Variable name="{name}" orderWithinParamSet="{i}"><Type><TypeName>{ty}</TypeName></Type></Variable>"#)
+        })
+        .collect()
+}
+
+fn constants(list: &str) -> String {
+    list.split(", ")
+        .filter(|own| !own.is_empty())
+        .map(|own| {
+            let [name, ty, value] = own.split(' ').collect::<Vec<_>>()[..] else { panic!("{own}") };
+            format!(r#"<Variable name="{name}"><Type><TypeName>{ty}</TypeName></Type><InitialValue><SimpleValue value="{value}"/></InitialValue></Variable>"#)
+        })
+        .collect()
+}
+
+fn project(globals: &str, body: &str) -> String {
+    format!(
+        r#"<Project xmlns="www.iec.ch/public/TC65SC65BWG7TF10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Types><GlobalNamespace><DataTypeDecl name="Spot"><UserDefinedTypeSpec xsi:type="StructTypeSpec">{}</UserDefinedTypeSpec></DataTypeDecl><FunctionBlock name="Swap"><Parameters><InoutVars>{}</InoutVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>One.PX := Two.PY; Total := Total + 1;</ST></BodyContent></MainBody></FunctionBlock><FunctionBlock name="Outer"><Parameters><InoutVars><Variable name="Io" orderWithinParamSet="0"><Type><TypeName>INT</TypeName></Type></Variable></InoutVars></Parameters><Vars><Variable name="Inner"><Type><TypeName>Swap</TypeName></Type></Variable></Vars><MainBody><BodyContent xsi:type="ST"><ST>Io := Io + 1;</ST></BodyContent></MainBody></FunctionBlock><Program name="Trial"><Vars>{}</Vars><Vars constant="true">{}</Vars><MainBody>{body}</MainBody></Program></GlobalNamespace></Types><Instances><Configuration name="C"><Resource name="MAIN"><AddData><Data name="http://www.mitsubishielectric.com/xml/ResourceExecutionType"><ResourceExecutionType type="scan"/></Data></AddData><ProgramInstance name="Trial" typeName="pou" evaluationOrder="1"/></Resource>{globals}</Configuration></Instances></Project>"#,
+        variables("PX INT, PY INT").replace("<Variable", "<Member").replace("</Variable", "</Member"),
+        variables("One Spot, Two Spot"),
+        variables("Count INT, Real REAL, Long DINT, Flag BOOL, Own Spot, Pads ARRAY[0..3] OF INT, Unit Swap, Nest Outer"),
+        constants("STEP INT 2"),
+    )
+}
+
+fn st(text: &str) -> String {
+    let text = text.replace('<', "&lt;").replace('>', "&gt;");
+    let globals = format!(
+        r#"<GlobalVars constant="false">{}</GlobalVars><GlobalVars constant="true">{}</GlobalVars>"#,
+        variables(GLOBALS),
+        constants(CONSTANTS)
+    );
+    project(&globals, &format!(r#"<BodyContent xsi:type="ST"><ST>{text}</ST></BodyContent>"#))
+}
+
+fn lowered(source: &str) -> crate::Result<Vec<Step>> {
+    let root: Node = xml(source.as_bytes())?;
+    assert_eq!(schedule(&root)?.len(), 1);
+    let (pous, globals) = parse_project(&root, true)?;
+    Lower::new(&pous, &globals)?.program(&pous["TRIAL"])
+}
+
+fn refused(source: &str, part: &str) {
+    let error = lowered(source).err().unwrap_or_else(|| panic!("accepted, expected {part}"));
+    assert!(error.contains(part), "{part}: {error}");
+}
+
+#[test]
+fn global_labels_have_one_table_for_every_pou() {
+    // Five declarations in scope 1, then List from row 6, Lone from row 10 and Pair from row 12.
+    let steps = lowered(&st("Count := lone.py; Unit(One := Pair[1], Two := Own); Total := List[LAST];")).unwrap();
+    let written: Vec<_> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Assign { target, value: Value::Read(from) } => Some((target.name.as_str(), from.name.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(written[0], ("_lid/2/1", "_lid/1/11"));
+    // Pair[1] goes into the VAR_IN_OUT of the FB, whose scope is 3, and back.
+    assert_eq!(written[1], ("_lid/3/3", "_lid/1/14"));
+    assert!(written.contains(&("_lid/1/14", "_lid/3/3")));
+    assert_eq!(*written.last().unwrap(), ("_lid/1/1", "_lid/1/9"));
+    // The FB counts in the global label, not in one of its own.
+    assert!(steps.iter().any(|step| matches!(step, Step::Assign { target, value: Value::Binary(..) } if target.name == "_lid/1/1")));
+}
+
+#[test]
+fn constants_become_literals_wherever_a_literal_can_stand() {
+    let one = |text: &str| lowered(&st(text)).unwrap().remove(0);
+    let assigned = |text: &str| match one(text) {
+        Step::Assign { value, .. } => value,
+        other => panic!("{other:?}"),
+    };
+    assert!(matches!(assigned("Count := last;"), Value::Int(3)));
+    assert!(matches!(assigned("Count := STEP;"), Value::Int(2)));
+    assert!(matches!(assigned("Long := BIG;"), Value::Dint(70_000)));
+    assert!(matches!(assigned("Real := RATE;"), Value::Real(value) if value == 1.5));
+    assert!(matches!(assigned("Flag := READY;"), Value::Bool(true)));
+    let Step::Case { arms, .. } = one("CASE Count OF LOW..0, LAST: Count := 1; STEP: ; END_CASE;") else { panic!() };
+    let ranges: Vec<_> = arms.iter().map(|(ranges, _)| ranges.as_slice()).collect();
+    assert_eq!(ranges, [&[(-1, 0), (3, 3)][..], &[(2, 2)][..]]);
+    let Step::For { first, last, step, .. } = one("FOR Total := LOW TO LAST BY STEP DO END_FOR;") else { panic!() };
+    assert!(matches!((first, last, step), (Value::Int(-1), Value::Int(3), Value::Int(2))));
+    // A calculation with a constant is still a variable index.
+    assert!(matches!(one("List[LAST - 1] := 1;"), Step::AssignElement { .. }));
+}
+
+#[test]
+fn a_diagram_reads_constants_and_global_labels() {
+    let body = |target: &str| {
+        format!(r#"<BodyContent xsi:type="FBD"><Network evaluationOrder="1"><FbdObject xsi:type="DataSource" identifier="LAST"><ConnectionPointOut connectionPointOutId="1"/></FbdObject><FbdObject xsi:type="DataSink" identifier="{target}"><ConnectionPointIn><Connection refConnectionPointOutId="1"/></ConnectionPointIn></FbdObject></Network></BodyContent>"#)
+    };
+    let source = |target: &str| {
+        let globals = format!(
+            r#"<GlobalVars>{}</GlobalVars><GlobalVars constant="true">{}</GlobalVars>"#,
+            variables(GLOBALS),
+            constants(CONSTANTS)
+        );
+        project(&globals, &body(target))
+    };
+    refused(&source("Pair[STEP].PX"), "宣言範囲外");
+    let steps = lowered(&source("List[STEP]")).unwrap();
+    assert!(matches!(&steps[0], Step::Assign { value: Value::Int(3), .. }), "{steps:?}");
+    assert!(matches!(&steps[1], Step::Assign { target, .. } if target.name == "_lid/1/8" && target.ty == Type::Int));
+    refused(&source("LAST"), "定数 LAST には書けません");
+}
+
+#[test]
+fn what_cannot_be_written_or_shared_is_refused() {
+    for (text, part) in [
+        ("LAST := 1;", "定数 LAST には書けません"),
+        ("STEP := 1;", "定数 STEP には書けません"),
+        ("FOR LAST := 0 TO 3 DO END_FOR;", "定数 LAST には書けません"),
+        ("Unit(One := Lone, Two := Lone);", "重なっています"),
+        ("Unit(One := Pair[0], Two := LAST);", "書込み可能な変数"),
+        ("Unit(One := Own, Two := Lone); Nest(Io := Total);", "TOTAL を、FBの本文でも直に使う"),
+        ("List[RATE] := 1;", "整数定数"),
+        ("List[BIG] := 1;", "宣言範囲外"),
+        ("Count := BIG;", "型が一致しません"),
+        ("CASE Count OF BIG: Count := 1; END_CASE;", "整数定数"),
+        ("CASE Count OF Total: Count := 1; END_CASE;", "整数定数"),
+    ] {
+        refused(&st(text), part);
+    }
+    lowered(&st("Nest(Io := Count);")).unwrap();
+    // The rows of a label of the program and those of a global one are not the same rows.
+    lowered(&st("Unit(One := Own, Two := Lone);")).unwrap();
+}
+
+#[test]
+fn a_function_sees_no_global_label() {
+    let with = |body: &str| {
+        let function = format!(
+            r#"<Function name="Scale"><ResultType><TypeName>INT</TypeName></ResultType><Parameters><InputVars><Variable name="No" orderWithinParamSet="0"><Type><TypeName>INT</TypeName></Type></Variable></InputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>{body}</ST></BodyContent></MainBody></Function><Program"#
+        );
+        st("Count := Scale(LAST);").replacen("<Program", &function, 1)
+    };
+    lowered(&with("Scale := No + 1;")).unwrap();
+    for (body, name) in [
+        ("Scale := No * LAST;", "LAST"),
+        ("IF No = 1 THEN Scale := List[No]; END_IF;", "LIST"),
+        ("Total := No;", "TOTAL"),
+    ] {
+        refused(&with(body), &format!("グローバルラベル {name} は使えません"));
+    }
+}
+
+#[test]
+fn unsupported_declarations_are_refused() {
+    let globals = |text: &str| project(text, r#"<BodyContent xsi:type="ST"><ST>;</ST></BodyContent>"#);
+    let fixed = |own: &str| globals(&format!(r#"<GlobalVars constant="true">{}</GlobalVars>"#, constants(own)));
+    let plain = |own: &str| globals(&format!("<GlobalVars>{}</GlobalVars>", variables(own)));
+    lowered(&globals("")).unwrap();
+    lowered(&plain("Total INT")).unwrap();
+    for (source, part) in [
+        (globals(r#"<GlobalVars retain="true"/>"#), "RETAIN"),
+        (plain("Total INT").replace("</Type></Variable></GlobalVars>", r#"</Type><Address address="D10"/></Variable></GlobalVars>"#), "TOTAL"),
+        (plain("Total INT").replace("</Type></Variable></GlobalVars>", r#"</Type><InitialValue/></Variable></GlobalVars>"#), "InitialValue"),
+        (plain("Total INT, total DINT"), "重複"),
+        (plain("Other Swap"), "未対応です"),
+        (plain("Count INT"), "グローバルラベルと同じ名前のラベル COUNT"),
+        (fixed("STEP INT 1"), "グローバルラベルと同じ名前のラベル STEP"),
+        (plain("Swap INT"), "同じ名前のPOU"),
+        (fixed("LAST INT 40000"), "読めません"),
+        (fixed("LAST REAL inf"), "読めません"),
+        (fixed("LAST BOOL 2"), "読めません"),
+        (fixed("LAST Spot 1"), "未対応です"),
+        (globals(&format!(r#"<GlobalVars constant="true">{}</GlobalVars>"#, variables("LAST INT"))), "初期値がありません"),
+        (globals("<AccessVars/>"), "未対応の要素 AccessVars"),
+    ] {
+        let error = xml(source.as_bytes())
+            .and_then(|root| {
+                schedule(&root)?;
+                let (pous, globals) = parse_project(&root, true)?;
+                Lower::new(&pous, &globals)?.program(&pous["TRIAL"])
+            })
+            .err()
+            .unwrap_or_else(|| panic!("accepted, expected {part}"));
+        assert!(error.to_uppercase().contains(&part.to_uppercase()), "{part}: {error}");
+    }
+}
+
+#[test]
+fn the_gx3_side_refuses_globals_and_constants() {
+    let own_types = |source: String| {
+        let types = source.find("<DataTypeDecl").unwrap()..source.find("</DataTypeDecl>").unwrap() + 15;
+        source.replace(&source[types], "").replace("Spot</TypeName>", "INT</TypeName>").replace("One.PX := Two.PY; Total := Total + 1;", "One := Two;")
+    };
+    let body = r#"<BodyContent xsi:type="ST"><ST>;</ST></BodyContent>"#;
+    let refuse = |source: &str| parse_pous_for_gx3(&xml(source.as_bytes()).unwrap(), true).map(|_| ());
+    let local = own_types(project("", body));
+    assert!(refuse(&local).unwrap_err().contains("定数"));
+    let without = local.replace(&constants("STEP INT 2"), "");
+    refuse(&without).unwrap();
+    let global = without.replace("</Configuration>", &format!("<GlobalVars>{}</GlobalVars></Configuration>", variables("Total INT")));
+    assert!(refuse(&global).unwrap_err().contains("グローバルラベル"));
+}

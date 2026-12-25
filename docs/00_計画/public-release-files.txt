@@ -401,3 +401,8 @@ rust/gx3sim-reader/src/plcopen/structs/tests/control.rs
 samples/iec-st-control/build.mjs
 tools/check_iec_st_control.mjs
 samples/iec-st-control.gx3
+rust/gx3sim-reader/src/plcopen/globals.rs
+rust/gx3sim-reader/src/plcopen/globals/tests.rs
+samples/iec-globals/build.mjs
+tools/check_iec_globals.mjs
+samples/iec-globals.gx3

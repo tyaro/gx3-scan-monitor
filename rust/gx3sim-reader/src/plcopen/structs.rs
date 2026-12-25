@@ -201,7 +201,10 @@ pub(super) fn parse_pous_for_gx3(root: &Node, parse_body: bool) -> Result<BTreeM
     if namespace.all("DataTypeDecl").next().is_some() {
         return Err("構造体を含むPLCopen XMLは、GX3への書込みと照合に未対応です".into());
     }
-    let pous = super::parse_pous(root, parse_body)?;
+    let (pous, globals) = super::parse_project(root, parse_body)?;
+    if !globals.is_empty() || pous.values().any(|pou| pou.constants) {
+        return Err("グローバルラベル・定数を含むPLCopen XMLは、GX3への書込みと照合に未対応です".into());
+    }
     for pou in pous.values() {
         if syntax::trial_only(&pou.body) {
             return Err(format!(

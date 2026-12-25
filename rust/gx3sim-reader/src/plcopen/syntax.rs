@@ -1,10 +1,14 @@
+use super::globals::Constants;
 use crate::Result;
+use std::collections::BTreeSet;
 use gx3sim_ir::plcopen::Binary;
 
 #[derive(Clone)]
 pub(super) enum Expr {
     Bool(bool),
     Int(i16),
+    Dint(i32),
+    Real(f32),
     Name(String),
     Element(Element),
     Not(Box<Expr>),
@@ -56,7 +60,7 @@ pub(super) fn trial_only(body: &[Statement]) -> bool {
             Expr::Not(inner) => element(inner),
             Expr::Binary(_, left, right) => element(left) || element(right),
             Expr::Call(_, args) => arguments(args),
-            Expr::Bool(_) | Expr::Int(_) | Expr::Name(_) => false,
+            Expr::Bool(_) | Expr::Int(_) | Expr::Dint(_) | Expr::Real(_) | Expr::Name(_) => false,
         }
     }
     fn arguments(args: &[Argument]) -> bool {
@@ -87,12 +91,13 @@ pub(super) fn diagram_operator(name: &str) -> Option<(Binary, gx3sim_ir::plcopen
 
 struct Parser<'a> {
     tokens: Vec<&'a str>,
+    constants: &'a Constants,
     at: usize,
     depth: usize,
 }
 
 impl<'a> Parser<'a> {
-    fn new(mut text: &'a str) -> Result<Self> {
+    fn new(mut text: &'a str, constants: &'a Constants) -> Result<Self> {
         let mut tokens = Vec::new();
         while !text.is_empty() {
             text = text.trim_start();
@@ -133,6 +138,7 @@ impl<'a> Parser<'a> {
         }
         Ok(Self {
             tokens,
+            constants,
             at: 0,
             depth: 0,
         })
@@ -173,6 +179,15 @@ impl<'a> Parser<'a> {
         ident(self.next()?)
     }
 
+    /// The name of something that is written.
+    fn written(&mut self) -> Result<String> {
+        let name = self.name()?;
+        if self.constants.contains_key(&name) {
+            return Err(format!("ST: 定数 {name} には書けません"));
+        }
+        Ok(name)
+    }
+
     /// The rest of `LABEL[1].MEMBER[2]`, spelled without spaces.
     fn path(&mut self, name: String) -> Result<Expr> {
         let mut path = name;
@@ -196,6 +211,19 @@ impl<'a> Parser<'a> {
 
     fn indexed_name(&mut self, name: String, indexes: &mut Vec<Expr>) -> Result<String> {
         self.expect("[")?;
+        if self.tokens.get(self.at + 1) == Some(&"]") {
+            let constant = self.peek().and_then(|token| self.constants.get(&token.to_ascii_uppercase()));
+            let index = match constant {
+                Some(Expr::Int(index)) => Some(i32::from(*index)),
+                Some(Expr::Dint(index)) => Some(*index),
+                Some(_) => return Err("ST: 配列の添字には整数定数が必要です".into()),
+                None => None,
+            };
+            if let Some(index) = index {
+                self.at += 2;
+                return Ok(format!("{name}[{index}]"));
+            }
+        }
         let number = self.at + usize::from(self.peek() == Some("-"));
         let constant = self.tokens.get(number).is_some_and(|token| token.as_bytes()[0].is_ascii_digit())
             && self.tokens.get(number + 1) == Some(&"]");
@@ -245,7 +273,10 @@ impl<'a> Parser<'a> {
             "TRUE" => Ok(Expr::Bool(true)),
             "FALSE" => Ok(Expr::Bool(false)),
             name if self.take("(") => Ok(Expr::Call(name.into(), self.args()?)),
-            name => self.path(name.into()),
+            name => match self.constants.get(name) {
+                Some(value) => Ok(value.clone()),
+                None => self.path(name.into()),
+            },
         }
     }
 
@@ -281,7 +312,7 @@ impl<'a> Parser<'a> {
                     Some("=>") => {
                         let pin = self.name()?;
                         self.expect("=>")?;
-                        let actual = self.name()?;
+                        let actual = self.written()?;
                         Argument::Output(pin, self.path(actual)?)
                     }
                     _ => Argument::Input(None, self.expr(0)?),
@@ -305,7 +336,7 @@ impl<'a> Parser<'a> {
     }
 
     fn for_loop(&mut self) -> Result<Statement> {
-        let control = self.name()?;
+        let control = self.written()?;
         self.expect(":=")?;
         let first = self.expr(0)?;
         self.expect("TO")?;
@@ -372,8 +403,10 @@ impl<'a> Parser<'a> {
         self.nested(|parser| {
             let mut statements = Vec::new();
             while let Some(token) = parser.peek() {
-                // No statement starts with a number: it is the next label of a CASE.
-                let label = token == "-" || token.as_bytes()[0].is_ascii_digit();
+                // No statement starts with a number or `NAME:`: it is the next label of a CASE.
+                let label = token == "-"
+                    || token.as_bytes()[0].is_ascii_digit()
+                    || parser.tokens.get(parser.at + 1).is_some_and(|next| [":", "..", ","].contains(next));
                 if until.iter().any(|end| token.eq_ignore_ascii_case(end))
                     || label && until.contains(&"END_CASE")
                 {
@@ -391,7 +424,7 @@ impl<'a> Parser<'a> {
                 } else if parser.take("CASE") {
                     parser.case()?
                 } else {
-                    let name = parser.name()?;
+                    let name = parser.written()?;
                     if parser.take("(") {
                         Statement::Call(name, parser.args()?)
                     } else {
@@ -435,14 +468,14 @@ pub(super) fn ident(name: &str) -> Result<String> {
     Ok(name.to_ascii_uppercase())
 }
 
-pub(super) fn st(source: &str) -> Result<Vec<Statement>> {
-    Parser::new(source)?.statements(&[])
+pub(super) fn st(source: &str, constants: &Constants) -> Result<Vec<Statement>> {
+    Parser::new(source, constants)?.statements(&[])
 }
 
 /// A label, a member or a device that a coil or a data sink writes.
-pub(super) fn target(source: &str) -> Result<String> {
-    let mut parser = Parser::new(source)?;
-    let name = parser.name()?;
+pub(super) fn target(source: &str, constants: &Constants) -> Result<String> {
+    let mut parser = Parser::new(source, constants)?;
+    let name = parser.written()?;
     let path = parser.path(name)?;
     if parser.peek().is_some() {
         return Err(format!("未対応の書込み先 {source}"));
@@ -453,8 +486,8 @@ pub(super) fn target(source: &str) -> Result<String> {
     }
 }
 
-pub(super) fn expression(source: &str) -> Result<Expr> {
-    let mut parser = Parser::new(source)?;
+pub(super) fn expression(source: &str, constants: &Constants) -> Result<Expr> {
+    let mut parser = Parser::new(source, constants)?;
     let result = parser.expr(0)?;
     if parser.peek().is_some() {
         return Err(format!("未対応の式 {source}"));
@@ -463,4 +496,63 @@ pub(super) fn expression(source: &str) -> Result<Expr> {
         return Err(format!("{source}: LD・FBD の添字には整数定数が必要です"));
     }
     Ok(result)
+}
+
+/// The labels a body names, without their members and indexes.
+pub(super) fn labels<'s>(body: &'s [Statement], found: &mut BTreeSet<&'s str>) {
+    fn name<'s>(path: &'s str, found: &mut BTreeSet<&'s str>) {
+        found.insert(path.split(['[', '.']).next().unwrap_or(path));
+    }
+    fn element<'s>(element: &'s Element, found: &mut BTreeSet<&'s str>) {
+        name(&element.path, found);
+        element.indexes.iter().for_each(|index| expr(index, found));
+    }
+    fn arguments<'s>(args: &'s [Argument], found: &mut BTreeSet<&'s str>) {
+        for arg in args {
+            let (Argument::Input(_, value) | Argument::InOut(_, value) | Argument::Output(_, value)) = arg;
+            expr(value, found);
+        }
+    }
+    fn expr<'s>(value: &'s Expr, found: &mut BTreeSet<&'s str>) {
+        match value {
+            Expr::Bool(_) | Expr::Int(_) | Expr::Dint(_) | Expr::Real(_) => {}
+            Expr::Name(path) => name(path, found),
+            Expr::Element(own) => element(own, found),
+            Expr::Not(value) => expr(value, found),
+            Expr::Binary(_, left, right) => {
+                expr(left, found);
+                expr(right, found);
+            }
+            Expr::Call(_, args) => arguments(args, found),
+        }
+    }
+    for statement in body {
+        match statement {
+            Statement::Assign(path, value) | Statement::DiagramSource(path, value) | Statement::DiagramSink(path, value) => {
+                name(path, found);
+                expr(value, found);
+            }
+            Statement::AssignElement(own, value) => {
+                element(own, found);
+                expr(value, found);
+            }
+            Statement::If(condition, yes, no) => {
+                expr(condition, found);
+                labels(yes, found);
+                labels(no, found);
+            }
+            Statement::For { control, first, last, step, body } => {
+                name(control, found);
+                [first, last, step].into_iter().for_each(|value| expr(value, found));
+                labels(body, found);
+            }
+            Statement::Case(selector, arms, otherwise) => {
+                expr(selector, found);
+                arms.iter().for_each(|(_, body)| labels(body, found));
+                labels(otherwise, found);
+            }
+            Statement::Call(_, args) => arguments(args, found),
+            Statement::BlockType(..) => {}
+        }
+    }
 }

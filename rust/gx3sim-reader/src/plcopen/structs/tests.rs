@@ -1,4 +1,4 @@
-use crate::plcopen::{lower::Lower, parse_pous, structs::parse_pous_for_gx3, xml};
+use crate::plcopen::{lower::Lower, parse_project, structs::parse_pous_for_gx3, xml};
 use gx3sim_ir::plcopen::{Place, Step, Type, Value};
 
 mod control;
@@ -41,8 +41,8 @@ fn project(types: &str, vars: &str, st: &str) -> String {
 
 fn steps(types: &str, vars: &str, st: &str) -> crate::Result<Vec<Step>> {
     let root = xml(project(types, vars, st).as_bytes())?;
-    let pous = parse_pous(&root, true)?;
-    Lower::new(&pous).program(&pous["TRIAL"])
+    let (pous, globals) = parse_project(&root, true)?;
+    Lower::new(&pous, &globals).unwrap().program(&pous["TRIAL"])
 }
 
 const VARS: &str = "Lanes ARRAY[-1..1] OF Lane, Lone Lane, Alike Other, Count INT, Unit Swap";
@@ -164,8 +164,8 @@ fn diagram_terminals_take_members_and_whole_structures() {
     );
     let text = project(TYPES, VARS, "").replace(r#"<BodyContent xsi:type="ST"><ST></ST></BodyContent>"#, &body);
     let root = xml(text.as_bytes()).unwrap();
-    let pous = parse_pous(&root, true).unwrap();
-    let steps = Lower::new(&pous).program(&pous["TRIAL"]).unwrap();
+    let (pous, globals) = parse_project(&root, true).unwrap();
+    let steps = Lower::new(&pous, &globals).unwrap().program(&pous["TRIAL"]).unwrap();
     let written: Vec<_> = steps
         .iter()
         .filter_map(|step| match step {
@@ -184,6 +184,6 @@ fn diagram_terminals_take_members_and_whole_structures() {
     ]);
     // An INT member next to another one is not a 32-bit device.
     let error = text.replace("Lone.TOTAL", "Lone.ID");
-    let pous = parse_pous(&xml(error.as_bytes()).unwrap(), true).unwrap();
-    assert!(Lower::new(&pous).program(&pous["TRIAL"]).err().unwrap().contains("型が一致しません"));
+    let (pous, globals) = parse_project(&xml(error.as_bytes()).unwrap(), true).unwrap();
+    assert!(Lower::new(&pous, &globals).unwrap().program(&pous["TRIAL"]).err().unwrap().contains("型が一致しません"));
 }
