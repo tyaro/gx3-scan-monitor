@@ -334,7 +334,8 @@ fn command(
         }
         _ => return Err(COMMAND),
     };
-    // Words and double words together. The manuals do not tell the code of no points at all.
+    // Words and double words together, 1 or more. ZR counts twice on a High Performance model QCPU
+    // only, and the CPUs here are iQ-R. The manuals do not tell the code of no points at all.
     if opcode == 0x0403 && !(1..=if extended { 96 } else { 192 }).contains(&items) {
         return Err(RANDOM_POINTS);
     }
