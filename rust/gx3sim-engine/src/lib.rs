@@ -561,6 +561,11 @@ impl Engine {
 }
 
 impl ProgramImage {
+    /// SM402 is ON in the scan of the initial programs and in the first one of the others.
+    fn first_run_scan(&self, scan: usize) -> bool {
+        scan <= usize::from(self.initial_scan)
+    }
+
     fn run_scan(
         &self,
         state: &mut CpuState,
@@ -597,7 +602,7 @@ impl ProgramImage {
             return Err("cpu_stopped: STOP".into());
         }
         state.memory.scan_number = state.number;
-        state.memory.first_run_scan = state.number <= usize::from(self.initial_scan);
+        state.memory.first_run_scan = self.first_run_scan(state.number);
         state.memory.operation_warnings = OperationWarnings::default();
         let now = state.number as f64 * self.scan_ms;
         state.memory.now_ms = now;

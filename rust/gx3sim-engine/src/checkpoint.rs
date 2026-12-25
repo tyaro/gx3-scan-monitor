@@ -55,7 +55,7 @@ impl Engine {
         memory.r08en_address_layout = engine.state.memory.r08en_address_layout;
         memory.restore_counter_aliases()?;
         memory.restore_layout(engine.state.memory);
-        memory.first_run_scan = memory.scan_number == 0;
+        memory.first_run_scan = engine.program.first_run_scan(memory.scan_number);
         engine.state.memory = memory;
         engine.state.edges = edges;
         engine.state.number = number;
@@ -190,6 +190,28 @@ mod tests {
             Engine::import_end(&doc, &cpu.export_end().unwrap()),
             Err(e) if e.contains("conflicting saved states for counter C8")
         ));
+    }
+
+    #[test]
+    fn first_scan_relays_survive_a_checkpoint_after_initial_programs() {
+        let mut doc = gx3sim_ir::read_ir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
+        )
+        .unwrap();
+        for with_initial in [false, true] {
+            if with_initial {
+                let name = doc.plan.sheets[0].program_name.get_or_insert("FIRST".into());
+                doc.plan.initial = vec![name.clone()];
+            }
+            let mut cpu = Engine::new(&doc).unwrap();
+            for scan in 0..3 {
+                cpu.scan().unwrap();
+                let first = scan <= usize::from(with_initial);
+                assert_eq!(cpu.state.memory.first_run_scan, first);
+                let restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+                assert_eq!(restored.state.memory.first_run_scan, first);
+            }
+        }
     }
 
     #[test]

@@ -688,6 +688,38 @@ fn ld_enabled_fbs(root: &Node) -> Result<BTreeSet<String>> {
     Ok(enabled)
 }
 
+/// Take out the programs that only stand by or have no execution type: the trial
+/// never runs them, so what they contain does not have to be readable.
+fn drop_unused_programs(root: &mut Node) -> Result<()> {
+    let (mut running, mut unused) = (BTreeSet::new(), BTreeSet::new());
+    for Scheduled { program, execution, .. } in executions(root)? {
+        match execution {
+            Execution::Scan | Execution::Initial => running.insert(program),
+            Execution::Standby | Execution::None => unused.insert(program),
+        };
+    }
+    let namespace = root
+        .children
+        .iter_mut()
+        .filter(|node| node.tag == "Types")
+        .flat_map(|types| &mut types.children)
+        .find(|node| node.tag == "GlobalNamespace")
+        .ok_or("GlobalNamespace がありません")?;
+    for name in unused {
+        let program = |node: &Node| {
+            node.tag == "Program"
+                && node.attr("name").and_then(syntax::ident).is_ok_and(|own| own == name)
+        };
+        if !namespace.children.iter().any(program) {
+            return Err(format!("プログラム {name} がありません"));
+        }
+        if !running.contains(&name) {
+            namespace.children.retain(|node| !program(node));
+        }
+    }
+    Ok(())
+}
+
 pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::TrialIr)> {
     let latch = options.initial == "latch";
     if !(latch || options.initial == "zero") || options.dm_member.is_some() || options.tree_from.is_some() {
@@ -696,7 +728,8 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
                 .into(),
         );
     }
-    let (root, raw) = read_xml(path)?;
+    let (mut root, raw) = read_xml(path)?;
+    drop_unused_programs(&mut root)?;
     let (pous, globals) = parse_project(&root, true)?;
     let mut lower = lower::Lower::new(&pous, &globals)?;
     let mut plan = Vec::new();
@@ -704,10 +737,6 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
     let mut initial = BTreeSet::new();
     let mut skipped = Vec::new();
     for (index, Scheduled { file: resource, program: name, execution }) in executions(&root)?.into_iter().enumerate() {
-        let pou = pous
-            .get(&name)
-            .filter(|pou| pou.kind == Kind::Program)
-            .ok_or_else(|| format!("実行するプログラム {name} がありません"))?;
         match execution {
             Execution::Scan => {}
             Execution::Initial => {
@@ -723,6 +752,10 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
                 continue;
             }
         }
+        let pou = pous
+            .get(&name)
+            .filter(|pou| pou.kind == Kind::Program)
+            .ok_or_else(|| format!("実行するプログラム {name} がありません"))?;
         let key = (resource.to_owned(), (index + 1).to_string());
         plan.push(
             json!({"program_position":index + 1,"block_position":0,"program_name":resource,
