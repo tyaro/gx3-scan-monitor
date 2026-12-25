@@ -130,3 +130,13 @@ pub struct Sheet {
     pub key: crate::Key,
     pub steps: Vec<Step>,
 }
+
+/// The operand at a row of a table: a label table such as `_lid/1`, or a device area such as `D`,
+/// whose rows are its device numbers.
+pub fn row_name(table: &str, row: i64) -> String {
+    match table {
+        "X" | "Y" | "B" | "W" | "SB" | "SW" => format!("{table}{row:X}"),
+        _ if table.starts_with('_') => format!("{table}/{row}"),
+        _ => format!("{table}{row}"),
+    }
+}

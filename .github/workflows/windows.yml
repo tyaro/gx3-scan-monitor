@@ -248,6 +248,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_globals.mjs rust/target/release/gx3sim.exe
 
+      - name: Verify device addresses of global labels in an IEC XML trial
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_iec_addresses.mjs rust/target/release/gx3sim.exe
+
       - name: Verify SLMP label read and write
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_slmp_labels.mjs rust/target/release/gx3sim.exe

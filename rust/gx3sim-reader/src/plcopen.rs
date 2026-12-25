@@ -477,6 +477,11 @@ fn array_type(
 
 fn declaration(node: &Node, class: Class, structs: &Structs) -> Result<Decl> {
     node.elements("Type")?;
+    declared(node, class, structs)
+}
+
+/// Like `declaration`, when the caller has checked the elements.
+fn declared(node: &Node, class: Class, structs: &Structs) -> Result<Decl> {
     if node.attrs.contains_key("address") || node.flag("retain")? {
         return Err("変数の絶対割付・RETAIN は未対応です".into());
     }

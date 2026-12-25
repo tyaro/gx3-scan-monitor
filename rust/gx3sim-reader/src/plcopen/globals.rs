@@ -1,6 +1,6 @@
 //! Global labels and constants of the PLCopen XML.
-use super::{declaration, elementary, structs::Structs, syntax, Class, Decl, DeclType, Node};
-use crate::Result;
+use super::{declaration, declared, elementary, structs::Structs, syntax, Class, Decl, DeclType, Node};
+use crate::{device, Result};
 use gx3sim_ir::plcopen::Type;
 use std::collections::BTreeMap;
 use syntax::Expr;
@@ -13,6 +13,22 @@ pub(super) type Constants = BTreeMap<String, Expr>;
 pub(super) struct Globals {
     pub(super) declarations: Vec<Decl>,
     pub(super) constants: Constants,
+    /// The first device of each label that has one.
+    pub(super) addresses: BTreeMap<String, Address>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Address {
+    pub(super) area: String,
+    pub(super) first: i64,
+}
+
+/// Device points one value takes.
+pub(super) fn points(ty: Type) -> i64 {
+    match ty {
+        Type::Bool | Type::Int => 1,
+        Type::Dint | Type::Real => 2,
+    }
 }
 
 impl Globals {
@@ -49,9 +65,24 @@ impl Globals {
             self.constants.insert(name, value);
             return Ok(());
         }
-        let decl = declaration(var, Class::Local, structs)?;
+        let address = var.one("Address")?;
+        let decl = if address.is_none() {
+            declaration(var, Class::Local, structs)?
+        } else {
+            if let Some(other) = var
+                .children
+                .iter()
+                .find(|child| !child.metadata() && !matches!(child.tag.as_str(), "Type" | "Address"))
+            {
+                return Err(format!("未対応の要素 {}", other.tag));
+            }
+            declared(var, Class::Local, structs)?
+        };
         if let DeclType::Fb(ty) = &decl.ty {
             return Err(format!("型 {ty} は未対応です"));
+        }
+        if let Some(address) = address {
+            self.addresses.insert(decl.name.clone(), read_address(address.attr("address")?.trim(), &decl.ty)?);
         }
         self.declarations.push(decl);
         Ok(())
@@ -64,6 +95,27 @@ impl Globals {
     pub(super) fn is_empty(&self) -> bool {
         self.constants.is_empty() && self.declarations.is_empty()
     }
+}
+
+fn read_address(raw: &str, ty: &DeclType) -> Result<Address> {
+    let (ty, count) = match ty {
+        DeclType::Scalar(ty) => (*ty, 1),
+        DeclType::Array { element, count, .. } => (*element, *count),
+        _ => return Err(format!("構造体の番地の割付 {raw} は未対応です")),
+    };
+    let name = raw.to_ascii_uppercase();
+    let first = device::parse(&name)
+        .filter(|first| !matches!(first.area, "Z" | "V" | "DX" | "DY"))
+        .ok_or_else(|| format!("番地 {raw} は未対応です"))?;
+    if first.bit != (ty == Type::Bool) {
+        let need = if ty == Type::Bool { "ビット" } else { "ワード" };
+        return Err(format!("{ty:?} の番地 {raw} には{need}デバイスが必要です"));
+    }
+    let last = i64::from(first.address) + i64::from(count) * points(ty) - 1;
+    if last > i64::from(u32::MAX) {
+        return Err(format!("番地 {raw} からの割付が表現できる範囲にありません"));
+    }
+    Ok(Address { area: first.area.to_owned(), first: first.address.into() })
 }
 
 /// A `Variable` of a group with `constant="true"`: a scalar with an initial value.

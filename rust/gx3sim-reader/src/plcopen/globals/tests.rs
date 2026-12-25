@@ -126,7 +126,7 @@ fn what_cannot_be_written_or_shared_is_refused() {
         ("FOR LAST := 0 TO 3 DO END_FOR;", "定数 LAST には書けません"),
         ("Unit(One := Lone, Two := Lone);", "重なっています"),
         ("Unit(One := Pair[0], Two := LAST);", "書込み可能な変数"),
-        ("Unit(One := Own, Two := Lone); Nest(Io := Total);", "TOTAL を、FBの本文でも直に使う"),
+        ("Unit(One := Own, Two := Lone); Nest(Io := Total);", "TOTAL を、FBの本文でも TOTAL として直に使う"),
         ("List[RATE] := 1;", "整数定数"),
         ("List[BIG] := 1;", "宣言範囲外"),
         ("Count := BIG;", "型が一致しません"),
@@ -167,7 +167,6 @@ fn unsupported_declarations_are_refused() {
     lowered(&plain("Total INT")).unwrap();
     for (source, part) in [
         (globals(r#"<GlobalVars retain="true"/>"#), "RETAIN"),
-        (plain("Total INT").replace("</Type></Variable></GlobalVars>", r#"</Type><Address address="D10"/></Variable></GlobalVars>"#), "TOTAL"),
         (plain("Total INT").replace("</Type></Variable></GlobalVars>", r#"</Type><InitialValue/></Variable></GlobalVars>"#), "InitialValue"),
         (plain("Total INT, total DINT"), "重複"),
         (plain("Other Swap"), "未対応です"),
@@ -207,4 +206,96 @@ fn the_gx3_side_refuses_globals_and_constants() {
     refuse(&without).unwrap();
     let global = without.replace("</Configuration>", &format!("<GlobalVars>{}</GlobalVars></Configuration>", variables("Total INT")));
     assert!(refuse(&global).unwrap_err().contains("グローバルラベル"));
+}
+
+/// `Label TYPE @D10` in the global labels.
+fn with_addresses(labels: &str, text: &str) -> String {
+    let labels: String = labels
+        .split(", ")
+        .map(|own| {
+            let (own, address) = own.split_once(" @").unwrap_or((own, ""));
+            let var = variables(own);
+            if address.is_empty() { var } else { var.replace("</Variable>", &format!(r#"<Address address="{address}"/></Variable>"#)) }
+        })
+        .collect();
+    let globals = format!(r#"<GlobalVars>{labels}</GlobalVars>"#);
+    project(&globals, &format!(r#"<BodyContent xsi:type="ST"><ST>{text}</ST></BodyContent>"#))
+}
+
+const ADDRESSED: &str = "Total INT, Word INT @D10, List ARRAY[2..4] OF INT @d20, Longs ARRAY[0..2] OF DINT @D30, Link ARRAY[0..3] OF INT @W1E, Mark BOOL @M5, Across ARRAY[0..3] OF INT @D21, Near ARRAY[2..4] OF INT @D22, Same ARRAY[2..4] OF INT @D20";
+
+#[test]
+fn addressed_labels_are_their_devices() {
+    let one = |text: &str| lowered(&with_addresses(ADDRESSED, text)).unwrap().remove(0);
+    let copied = |text: &str| match one(text) {
+        Step::Assign { target, value: Value::Read(from) } => (target.name, target.ty, from.name),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(copied("Word := List[4];"), ("D10".into(), Type::Int, "D22".into()));
+    assert_eq!(copied("Longs[2] := Longs[1];"), ("D34".into(), Type::Dint, "D32".into()));
+    // W1E, W1F, W20
+    assert_eq!(copied("Link[2] := Total;"), ("W20".into(), Type::Int, "_lid/1/1".into()));
+    assert_eq!(copied("Mark := Flag;").0, "M5");
+    let Step::AssignElement { target, .. } = one("Longs[Count] := Long;") else { panic!() };
+    assert_eq!((target.table.as_str(), target.first_row, target.indexes[0].stride), ("D", 30, 2));
+    assert_eq!(gx3sim_ir::plcopen::row_name("W", 32), "W20");
+    // The same place twice is a copy to itself; one shifted by a word is not.
+    lowered(&with_addresses(ADDRESSED, "Same := List;")).unwrap();
+    refused(&with_addresses(ADDRESSED, "Near := List;"), "番地が一部重なる");
+}
+
+#[test]
+fn an_fb_does_not_get_a_device_it_also_reaches_another_way() {
+    let nest = |labels: &str, body: &str, text: &str| {
+        with_addresses(labels, text).replace("<ST>Io := Io + 1;</ST>", &format!("<ST>{body}</ST>"))
+    };
+    let labels = "Total INT, Word INT @D10, Other INT @D10, Longs ARRAY[0..2] OF DINT @D9, Far INT @D50";
+    for (body, text) in [
+        ("Io := Word;", "Nest(Io := Word);"),
+        ("Io := Other;", "Nest(Io := Word);"),
+        ("Io := D10;", "Nest(Io := Word);"),
+        ("Io := Word;", "Nest(Io := D10);"),
+        ("Longs[1] := Longs[0];", "Nest(Io := Word);"),
+    ] {
+        refused(&nest(labels, body, text), "として直に使う呼出しは未対応です");
+        lowered(&nest(labels, body, "Nest(Io := Far);")).unwrap();
+        lowered(&nest(labels, body, "Nest(Io := Count);")).unwrap();
+    }
+    // Two VAR_IN_OUT at one place, under different names.
+    let pair = |one: &str, two: &str| {
+        let text = format!("Unit(One := {one}, Two := {two});");
+        with_addresses(labels, &text)
+            .replace(&variables("One Spot, Two Spot"), &variables("One INT, Two INT"))
+            .replace("One.PX := Two.PY;", "One := Two;")
+    };
+    lowered(&pair("Word", "Far")).unwrap();
+    for (one, two) in [("Word", "Other"), ("Word", "D10"), ("D10", "Other")] {
+        refused(&pair(one, two), "重なっています");
+    }
+}
+
+#[test]
+fn addresses_that_do_not_fit_the_label_are_refused() {
+    for (labels, part) in [
+        ("Word INT @M10", "ワードデバイス"),
+        ("Mark BOOL @D10", "ビットデバイス"),
+        ("Mark BOOL @D10.5", "番地 D10.5 は未対応"),
+        ("Word INT @K4M0", "番地 K4M0 は未対応"),
+        ("Word INT @%MW0", "番地 %MW0 は未対応"),
+        ("Word INT @Z0", "番地 Z0 は未対応"),
+        ("Longs ARRAY[0..1] OF DINT @D4294967293", "表現できる範囲"),
+        ("Lone Spot @D10", "構造体の番地"),
+        ("Pair ARRAY[0..1] OF Spot @D10", "構造体の番地"),
+    ] {
+        refused(&with_addresses(&format!("Total INT, {labels}"), "Count := 1;"), part);
+    }
+    // Only global labels take an address.
+    let constant = format!(r#"<GlobalVars constant="true">{}</GlobalVars>"#, constants("LAST INT 3"))
+        .replace("</Variable>", r#"<Address address="D10"/></Variable>"#);
+    refused(&project(&constant, r#"<BodyContent xsi:type="ST"><ST>;</ST></BodyContent>"#), "Address");
+    let local = with_addresses("Total INT", ";").replace(
+        r#"<Variable name="Long" orderWithinParamSet="2"><Type><TypeName>DINT</TypeName></Type>"#,
+        r#"<Variable name="Long" orderWithinParamSet="2"><Type><TypeName>DINT</TypeName></Type><Address address="D10"/>"#,
+    );
+    refused(&local, "Address");
 }
