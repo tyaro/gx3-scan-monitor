@@ -498,22 +498,28 @@ pub(super) fn expression(source: &str, constants: &Constants) -> Result<Expr> {
     Ok(result)
 }
 
-/// The labels a body names, without their members and indexes.
-pub(super) fn labels<'s>(body: &'s [Statement], found: &mut BTreeSet<&'s str>) {
-    fn name<'s>(path: &'s str, found: &mut BTreeSet<&'s str>) {
-        found.insert(path.split(['[', '.']).next().unwrap_or(path));
+/// What a body names: labels without their members and indexes, and what it calls.
+#[derive(Default)]
+pub(super) struct Named<'s> {
+    pub(super) labels: BTreeSet<&'s str>,
+    pub(super) calls: BTreeSet<&'s str>,
+}
+
+pub(super) fn named<'s>(body: &'s [Statement], found: &mut Named<'s>) {
+    fn name<'s>(path: &'s str, found: &mut Named<'s>) {
+        found.labels.insert(path.split(['[', '.']).next().unwrap_or(path));
     }
-    fn element<'s>(element: &'s Element, found: &mut BTreeSet<&'s str>) {
+    fn element<'s>(element: &'s Element, found: &mut Named<'s>) {
         name(&element.path, found);
         element.indexes.iter().for_each(|index| expr(index, found));
     }
-    fn arguments<'s>(args: &'s [Argument], found: &mut BTreeSet<&'s str>) {
+    fn arguments<'s>(args: &'s [Argument], found: &mut Named<'s>) {
         for arg in args {
             let (Argument::Input(_, value) | Argument::InOut(_, value) | Argument::Output(_, value)) = arg;
             expr(value, found);
         }
     }
-    fn expr<'s>(value: &'s Expr, found: &mut BTreeSet<&'s str>) {
+    fn expr<'s>(value: &'s Expr, found: &mut Named<'s>) {
         match value {
             Expr::Bool(_) | Expr::Int(_) | Expr::Dint(_) | Expr::Real(_) => {}
             Expr::Name(path) => name(path, found),
@@ -523,7 +529,10 @@ pub(super) fn labels<'s>(body: &'s [Statement], found: &mut BTreeSet<&'s str>) {
                 expr(left, found);
                 expr(right, found);
             }
-            Expr::Call(_, args) => arguments(args, found),
+            Expr::Call(target, args) => {
+                found.calls.insert(target);
+                arguments(args, found);
+            }
         }
     }
     for statement in body {
@@ -538,20 +547,23 @@ pub(super) fn labels<'s>(body: &'s [Statement], found: &mut BTreeSet<&'s str>) {
             }
             Statement::If(condition, yes, no) => {
                 expr(condition, found);
-                labels(yes, found);
-                labels(no, found);
+                named(yes, found);
+                named(no, found);
             }
             Statement::For { control, first, last, step, body } => {
                 name(control, found);
                 [first, last, step].into_iter().for_each(|value| expr(value, found));
-                labels(body, found);
+                named(body, found);
             }
             Statement::Case(selector, arms, otherwise) => {
                 expr(selector, found);
-                arms.iter().for_each(|(_, body)| labels(body, found));
-                labels(otherwise, found);
+                arms.iter().for_each(|(_, body)| named(body, found));
+                named(otherwise, found);
             }
-            Statement::Call(_, args) => arguments(args, found),
+            Statement::Call(target, args) => {
+                found.calls.insert(target);
+                arguments(args, found);
+            }
             Statement::BlockType(..) => {}
         }
     }
