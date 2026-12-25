@@ -56,6 +56,7 @@ pub fn check(project: &Path, tagmap: &Path) -> Result<Report, String> {
 
 pub fn check_bytes(project: &Path, bytes: &[u8]) -> Result<Report, String> {
     let archive = Archive::open(project)?;
+    archive.require_converted()?;
     let tags = read(&archive)?;
     let fadb = read_map(bytes)?;
     let mut gx3 = BTreeMap::new();

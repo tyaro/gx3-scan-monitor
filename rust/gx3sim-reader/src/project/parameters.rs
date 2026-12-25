@@ -3,17 +3,17 @@ use crate::archive::Archive;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 
-fn take<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
+pub(crate) fn take<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
     let (value, rest) = data
         .split_at_checked(n)
         .ok_or("truncated parameter record")?;
     *data = rest;
     Ok(value)
 }
-fn u16le(data: &mut &[u8]) -> Result<u16, String> {
+pub(crate) fn u16le(data: &mut &[u8]) -> Result<u16, String> {
     Ok(u16::from_le_bytes(take(data, 2)?.try_into().unwrap()))
 }
-fn u32le(data: &mut &[u8]) -> Result<u32, String> {
+pub(crate) fn u32le(data: &mut &[u8]) -> Result<u32, String> {
     Ok(u32::from_le_bytes(take(data, 4)?.try_into().unwrap()))
 }
 pub(crate) fn utf16(data: &[u8]) -> Result<String, String> {
@@ -28,7 +28,7 @@ pub(crate) fn utf16(data: &[u8]) -> Result<String, String> {
         .collect();
     String::from_utf16(&units).map_err(|e| e.to_string())
 }
-fn cpu_records(data: &[u8]) -> Result<&[u8], String> {
+pub(crate) fn cpu_records(data: &[u8]) -> Result<&[u8], String> {
     let mut h = data;
     if u16le(&mut h)? != 128 {
         return Err("unsupported CPU.PRM header".into());
@@ -41,7 +41,7 @@ fn cpu_records(data: &[u8]) -> Result<&[u8], String> {
         .ok_or_else(|| "CPU.PRM record offset".into())
 }
 
-fn next_cpu_record<'a>(records: &mut &'a [u8]) -> Result<Option<(u16, &'a [u8])>, String> {
+pub(crate) fn next_cpu_record<'a>(records: &mut &'a [u8]) -> Result<Option<(u16, &'a [u8])>, String> {
     if *records == [255; 4] {
         return Ok(None);
     }
@@ -56,6 +56,17 @@ fn next_cpu_record<'a>(records: &mut &'a [u8]) -> Result<Option<(u16, &'a [u8])>
         words.checked_mul(2).ok_or("CPU.PRM length overflow")?,
     )?;
     Ok(Some((key, &record[8..])))
+}
+
+/// The eight bytes GX Works3 derives from the memory and device settings.
+pub(crate) fn memory_setting_id(cpu: &[u8]) -> Result<Option<[u8; 8]>, String> {
+    let mut records = cpu_records(cpu)?;
+    while let Some((key, value)) = next_cpu_record(&mut records)? {
+        if key == 0x3409 {
+            return value.try_into().map(Some).map_err(|_| "CPU.PRM 0x3409 の長さが未対応です".into());
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Serialize)]
@@ -89,9 +100,11 @@ pub(crate) fn file_register_capacity(archive: &Archive) -> Result<FileRegisterCa
         .ok_or("CPU.PRM 0x3300 のファイルレジスタ容量が0です")?;
     let chars = usize::from(u16le(&mut setting)?);
     let name = utf16(take(&mut setting, chars * 2)?)?;
+    // The payload is padded to four bytes: three words come before the name.
+    let padding: &[u8] = if chars.is_multiple_of(2) { &[0xff; 2] } else { &[] };
     let file_name = name
         .strip_suffix('\0')
-        .filter(|name| !name.is_empty() && !name.contains('\0') && setting.is_empty())
+        .filter(|name| !name.is_empty() && !name.contains('\0') && setting == padding)
         .ok_or("CPU.PRM 0x3300 のファイル名形式が未対応です")?;
     Ok(FileRegisterCapacity {
         words,
