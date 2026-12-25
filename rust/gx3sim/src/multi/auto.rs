@@ -62,6 +62,8 @@ pub(super) fn discover(projects: &[(String, PathBuf)], cycle_ms: u64) -> Result<
             diagnostics.push("実行可能な局間転送経路なし".into());
         } else {
             result.networks.push(Network {
+                // The status needs the state of every station, and some have no project here.
+                members: Vec::new(),
                 number,
                 period: Duration::from_millis(cycle_ms),
                 routes,

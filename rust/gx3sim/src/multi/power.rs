@@ -1,4 +1,4 @@
-//! Cut the power of one station and return it while the others go on.
+//! Cut the power of one station, or stop it for a while, while the others go on.
 use super::Station;
 use gx3sim_engine::{multi::MultiPlc, scan_boundary::ScanIo};
 use gx3sim_ir::TrialIr;
@@ -78,21 +78,36 @@ impl Power {
         while self.scheduled.first().is_some_and(|restart| restart.off <= now) {
             let Restart { station, on, .. } = self.scheduled.remove(0);
             let name = &stations[station].name;
-            self.cut(station, name, on, plc).map_err(|e| format!("{name}: {e}"))?;
-            changed = true;
+            match self.cut(station, name, on, plc).map_err(|e| format!("{name}: {e}")) {
+                Ok(()) => changed = true,
+                // A command may have stopped the station or cut its power: the other stations go on.
+                Err(error) if self.commands => eprintln!("--station-restart {error}"),
+                Err(error) => return Err(error),
+            }
         }
         while let Some(line) = self.lines.as_ref().and_then(|lines| lines.try_recv().ok()) {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            let result = parse(line, stations).and_then(|(station, pause)| {
-                let on = plc
-                    .last_time()
-                    .unwrap_or_default()
-                    .checked_add(pause)
-                    .ok_or("停電の長さが範囲を超えています")?;
-                self.cut(station, &stations[station].name, on, plc)
+            let time = plc.last_time().unwrap_or_default();
+            let result = parse(line, stations).and_then(|(station, command)| {
+                let name = &stations[station].name;
+                match command {
+                    Command::Restart(pause) => {
+                        let on = time.checked_add(pause).ok_or("停電の長さが範囲を超えています")?;
+                        self.cut(station, name, on, plc)?;
+                    }
+                    Command::Stop => {
+                        plc.suspend(station)?;
+                        println!("STATION {name} STOP {}", time.as_nanos());
+                    }
+                    Command::Resume => {
+                        plc.resume(station)?;
+                        println!("STATION {name} RESUME {}", time.as_nanos());
+                    }
+                }
+                Ok(())
             });
             match result {
                 Ok(()) => changed = true,
@@ -145,20 +160,32 @@ fn without_power<I, T>(
 
 const NEEDS_LATCH: &str = "電源を入れ直す局には、試走設定の initial に latch か latch+labels を指定してください";
 
-/// `restart 局 [停電ms]`
-fn parse(line: &str, stations: &[Station]) -> Result<(usize, Duration), String> {
+#[derive(Debug, PartialEq)]
+enum Command {
+    Restart(Duration),
+    Stop,
+    Resume,
+}
+
+/// `restart 局 [停電ms]`, `stop 局` or `resume 局`
+fn parse(line: &str, stations: &[Station]) -> Result<(usize, Command), String> {
     let words: Vec<_> = line.split_whitespace().collect();
-    let (name, pause) = match words[..] {
-        ["restart", name] => (name, "0"),
-        ["restart", name, pause] => (name, pause),
-        _ => return Err("restart 局 [停電ms] の形式で指定してください".into()),
+    let restart = |pause: &str| {
+        let pause = pause.parse().map_err(|_| "停電の長さは 0 以上の整数のミリ秒で指定してください")?;
+        Ok::<_, String>(Command::Restart(Duration::from_millis(pause)))
+    };
+    let (name, command) = match words[..] {
+        ["restart", name] => (name, restart("0")?),
+        ["restart", name, pause] => (name, restart(pause)?),
+        ["stop", name] => (name, Command::Stop),
+        ["resume", name] => (name, Command::Resume),
+        _ => return Err("restart 局 [停電ms]、stop 局、resume 局 のどれかの形式で指定してください".into()),
     };
     let station = stations
         .iter()
         .position(|station| station.name == name)
         .ok_or_else(|| format!("PLC {name} が未登録です"))?;
-    let pause = pause.parse().map_err(|_| "停電の長さは 0 以上の整数のミリ秒で指定してください")?;
-    Ok((station, Duration::from_millis(pause)))
+    Ok((station, command))
 }
 
 #[cfg(test)]
@@ -187,11 +214,14 @@ mod tests {
     #[test]
     fn commands_name_a_station_and_an_optional_pause() {
         let stations = ["A1", "局2"].map(|name| Station { name: name.into(), ..Station::default() });
-        assert_eq!(parse("restart A1", &stations), Ok((0, Duration::ZERO)));
-        assert_eq!(parse("restart  局2 1500", &stations), Ok((1, Duration::from_millis(1500))));
+        assert_eq!(parse("restart A1", &stations), Ok((0, Command::Restart(Duration::ZERO))));
+        assert_eq!(parse("restart  局2 1500", &stations), Ok((1, Command::Restart(Duration::from_millis(1500)))));
+        assert_eq!(parse("stop A1", &stations), Ok((0, Command::Stop)));
+        assert_eq!(parse("resume 局2", &stations), Ok((1, Command::Resume)));
         for (line, part) in [
             ("restart", "形式"),
-            ("stop A1", "形式"),
+            ("stop A1 1", "形式"),
+            ("resume", "形式"),
             ("restart A1 1 2", "形式"),
             ("restart B1", "未登録"),
             ("restart A1 -1", "整数"),

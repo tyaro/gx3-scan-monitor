@@ -3,7 +3,7 @@ use super::{Station, StationError};
 use crate::memory::external::{area_is_bit, RefreshRange};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,11 +43,24 @@ pub struct Route {
     pub receivers: Vec<Endpoint>,
 }
 
+/// A station of the network whose CPU reads the link status.
+#[derive(Clone, Serialize)]
+pub struct Member {
+    pub station: usize,
+    /// Station number on the network, 1 to 120.
+    pub number: u16,
+    /// Where SB0 and SW0 of the network module are refreshed to in the CPU.
+    pub relays: (String, u32),
+    pub registers: (String, u32),
+}
+
 #[derive(Clone, Serialize)]
 pub struct Network {
     pub number: u16,
     pub period: Duration,
     pub routes: Vec<Route>,
+    /// Stations left out neither read the link status nor appear in it.
+    pub members: Vec<Member>,
 }
 
 pub struct Transfer {
@@ -63,7 +76,23 @@ pub(super) struct CyclicNetwork {
     pub(super) period: Duration,
     pub(super) next: Duration,
     routes: Vec<CyclicRoute>,
+    /// Each with the first of its refresh slots, in the order of STATUS.
+    members: Vec<(Member, usize)>,
 }
+
+/// Link special devices with a state here: SB or SW, number, points.
+const STATUS: [(bool, u32, u16); 8] = [
+    (true, 0x47, 1),   // baton pass of the own station
+    (true, 0x49, 1),   // data link of the own station
+    (false, 0x40, 1),  // network number
+    (false, 0x42, 1),  // station number
+    (true, 0xa0, 1),   // baton pass, any station
+    (true, 0xb0, 1),   // data link, any station
+    (false, 0xa0, 8),  // baton pass, one bit a station
+    (false, 0xb0, 8),  // data link, one bit a station
+];
+/// From here on the entries tell of the other stations.
+const OTHERS: usize = 4;
 
 #[derive(Serialize)]
 struct CyclicRoute {
@@ -83,8 +112,12 @@ pub(super) struct NetworkState {
 
 impl CyclicNetwork {
     fn topology(&self) -> Result<[u8; 32], String> {
-        let topology = bincode::serialize(&(self.number, self.period, &self.routes))
+        let mut topology = bincode::serialize(&(self.number, self.period, &self.routes))
             .map_err(|e| e.to_string())?;
+        // A network without members keeps the hash of the states saved before there were any.
+        if !self.members.is_empty() {
+            topology.extend(bincode::serialize(&self.members).map_err(|e| e.to_string())?);
+        }
         Ok(Sha256::digest(topology).into())
     }
 
@@ -97,6 +130,11 @@ impl CyclicNetwork {
                 let (endpoint, slot) = &route.receivers[0];
                 stations[endpoint.station].refresh[*slot].sample.to_vec()
             })
+            .chain(self.members.iter().flat_map(|(member, first)| {
+                stations[member.station].refresh[*first..][..STATUS.len()]
+                    .iter()
+                    .map(|range| range.sample.to_vec())
+            }))
             .collect();
         Ok(NetworkState {
             topology: self.topology()?,
@@ -110,13 +148,15 @@ impl CyclicNetwork {
         state: NetworkState,
         stations: &mut [Station],
     ) -> Result<(), String> {
-        if state.topology != self.topology()? || state.samples.len() != self.routes.len() {
+        if state.topology != self.topology()? || state.samples.len() != self.routes.len() + self.members.len() * STATUS.len()
+        {
             return Err(format!(
                 "ネットワーク No.{} のリンク設定が保存時と異なります",
                 self.number
             ));
         }
-        for (route, sample) in self.routes.iter().zip(state.samples) {
+        let mut samples = state.samples.into_iter();
+        for (route, sample) in self.routes.iter().zip(samples.by_ref()) {
             if sample.len() != route.source_range.clone().count()
                 || route.area.bit() && sample.iter().any(|&value| value > 1)
             {
@@ -127,8 +167,47 @@ impl CyclicNetwork {
             }
             route.stage(sample.into(), stations);
         }
+        for (member, first) in &self.members {
+            for ((slot, (bit, _, points)), sample) in (*first..).zip(STATUS).zip(samples.by_ref()) {
+                // Empty until the station was on the link once.
+                if !sample.is_empty() && sample.len() != usize::from(points)
+                    || bit && sample.iter().any(|&value| value > 1)
+                {
+                    return Err(format!("ネットワーク No.{} のリンクの状態が不正です", self.number));
+                }
+                stations[member.station].refresh[slot].sample = sample.into();
+            }
+        }
         self.next = state.next;
         Ok(())
+    }
+
+    /// Set the link status for the next refresh of every member.
+    fn stage_status(&self, now: Duration, stations: &mut [Station]) {
+        let mut faults = [0; 8];
+        for (member, _) in &self.members {
+            if !stations[member.station].can_transmit(now) {
+                let bit = usize::from(member.number - 1);
+                faults[bit / 16] |= 1 << (bit % 16);
+            }
+        }
+        let any = u16::from(faults != [0; 8]);
+        for (member, first) in &self.members {
+            let station = &mut stations[member.station];
+            if station.starting() {
+                continue;
+            }
+            let own = u16::from(!station.can_transmit(now));
+            let values: [&[u16]; STATUS.len()] =
+                [&[own], &[own], &[self.number], &[member.number], &[any], &[any], &faults, &faults];
+            // A station off the link knows nothing of the others and keeps what it had.
+            let known = if own == 0 { STATUS.len() } else { OTHERS };
+            for (range, value) in station.refresh[*first..].iter_mut().zip(values).take(known) {
+                if *range.sample != *value {
+                    range.sample = value.into();
+                }
+            }
+        }
     }
 }
 
@@ -248,11 +327,39 @@ pub(super) fn compile(
                 .map_err(|error: String| format!("{context}: {error}"))?;
                 routes.push(route);
             }
+            let mut numbers = BTreeSet::new();
+            let mut members = Vec::new();
+            for member in network.members {
+                if !(1..=120).contains(&member.number) || !numbers.insert(member.number) {
+                    return Err(format!("{prefix}: 局番 {} が 1〜120 でないか、重複しています", member.number));
+                }
+                let first = stations
+                    .get(member.station)
+                    .ok_or_else(|| format!("{prefix}: PLC番号 {} が未登録です", member.station))?
+                    .refresh
+                    .len();
+                for (bit, number, points) in STATUS {
+                    let (area, start) = if bit { &member.relays } else { &member.registers };
+                    let slot = (|| {
+                        if area_is_bit(area)? != bit {
+                            return Err("SBはビット、SWはワードのデバイスを指定してください".into());
+                        }
+                        let start = start.checked_add(number).ok_or("番地が範囲外です")?;
+                        let cells = range(start, points)?;
+                        reserve(&mut occupied, (member.station, area.clone()), &cells)?;
+                        RefreshRange::new(area.clone(), cells, bit)
+                    })()
+                    .map_err(|error: String| format!("{prefix} 局番 {} のリンクの状態: {error}", member.number))?;
+                    stations[member.station].refresh.push(slot);
+                }
+                members.push((member, first));
+            }
             Ok(CyclicNetwork {
                 number: network.number,
                 period: network.period,
                 next: Duration::ZERO,
                 routes,
+                members,
             })
         })
         .collect()
@@ -314,6 +421,7 @@ pub(super) fn cycle(
             network.routes[route_index].stage(Arc::from(transfer.values.as_slice()), stations);
             result.push(transfer);
         }
+        network.stage_status(now, stations);
         network.next = next;
     }
     Ok(result)
