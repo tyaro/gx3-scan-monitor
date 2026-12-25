@@ -170,7 +170,7 @@ fn unsupported_declarations_are_refused() {
         (plain("Other Swap").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#), "未対応です"),
         (
             plain("Total INT").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#).replace("</Variable></GlobalVars>", r#"<Address address="D10"/></Variable></GlobalVars>"#),
-            "停電保持と番地の割付",
+            "番地を割り付けた停電保持のラベル",
         ),
         (plain("Total INT").replace("</Type></Variable></GlobalVars>", r#"</Type><InitialValue/></Variable></GlobalVars>"#), "InitialValue"),
         (plain("Total INT, total DINT"), "重複"),

@@ -83,8 +83,9 @@ impl Globals {
             return Err(format!("型 {ty} は未対応です"));
         }
         if let Some(address) = address {
+            // GX Works3 takes a device of the latch ranges here, and the XML does not have the ranges.
             if retain {
-                return Err("停電保持と番地の割付は、一緒には指定できません".into());
+                return Err("番地を割り付けた停電保持のラベルは未対応です（XMLにラッチ範囲が無いため）".into());
             }
             self.addresses.insert(decl.name.clone(), read_address(address.attr("address")?.trim(), &decl.ty)?);
         }

@@ -156,7 +156,7 @@ STでは、`IF` のほかに `FOR`・`CASE` を使えます。
 - `--initial latch` を付けて `--monitor` で開くと、CPU再起動で値が残ります。既定の `zero` では、GX3と同じくCPU再起動を使えません。
 - XMLにはCPUパラメータが無いので、ラッチ範囲は無いものとして扱います。残るデバイスは `L` だけで、`D`・`M` などは0に戻ります。
 - 1局だけの電源の入れ直しでも残ります。`--multi` の設定にはXMLを直に書けないので、`--initial latch --export-ir` で書き出したJSONを指定します。
-- FBの入力・`VAR_IN_OUT`・一時変数・ファンクションの変数・定数・FBのインスタンスそのものと、番地を割り付けたグローバルラベルには指定できません。理由を出して止まります。
+- FBの入力・`VAR_IN_OUT`・一時変数・ファンクションの変数・定数・FBのインスタンスそのものには指定できません。番地を割り付けた停電保持のグローバルラベルは、XMLからラッチ範囲が分からないため未対応です。どちらも理由を出して止まります。
 - 停電保持の変数を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
 見本は [`samples/iec-retain/build.mjs`](samples/iec-retain/build.mjs) で作れます。[`tools/check_iec_retain.mjs`](tools/check_iec_retain.mjs) は、その再起動の前後の値を、GX Works3のCPUシミュレータで値を確かめたGX3の見本（`retain-local.gx3`）と比べます。比べているのは、プログラム・FB・FBの中のFBの、`INT` の変数・配列・構造体のメンバーです。`BOOL`・`DINT`・`REAL`、構造体の配列、変数の添字で書いた要素は手で決めた値で、GX Works3とはまだ比べていません。
