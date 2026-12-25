@@ -414,3 +414,5 @@ samples/iec-addresses.gx3
 samples/st-for-limit.gx3
 samples/st-for-limit/build.mjs
 tools/check_st_for_limit.mjs
+samples/iec-retain/build.mjs
+tools/check_iec_retain.mjs
