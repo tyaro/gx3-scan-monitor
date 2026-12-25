@@ -192,6 +192,22 @@ fn existing_m_latches_limit_the_m_points() {
 }
 
 #[test]
+fn the_guide_checks_replaced_m_latches_against_the_new_points() {
+    let load = || {
+        let mut stored = Stored::load(&Archive::open(&sample()).unwrap()).unwrap();
+        stored.settings.latch_ranges =
+            vec![LatchRange { device: "M".into(), start: 2048, points: 16, latch: 1 }];
+        stored
+    };
+    let replace = r#"{"device_points": {"M": 1024}, "latch_ranges": [{"device": "M", "start": 0, "points": 512, "latch": 1}]}"#;
+    let target = guide::target(load(), &request(replace)).unwrap();
+    assert_eq!(target.latch_ranges, [LatchRange { device: "M".into(), start: 0, points: 512, latch: 1 }]);
+    // A range that stays is still a limit.
+    let error = guide::target(load(), &request(r#"{"device_points": {"M": 1024}}"#)).unwrap_err();
+    assert!(error.contains("点数を超えます"), "{error}");
+}
+
+#[test]
 fn writes_only_to_the_verified_cpu() {
     let mut other = Archive::open(&sample()).unwrap();
     other.unit_id = "4097".into();

@@ -96,8 +96,8 @@ pub(super) fn from_archive(
         Some(before) if before.unit_id != archive.unit_id => {
             return Err("設定前のGX3とCPUの形名が違います".into());
         }
-        Some(before) => target(&Stored::load(before)?, request)?,
-        None => target(&stored, request)?,
+        Some(before) => target(Stored::load(before)?, request)?,
+        None => target(Stored::load(archive)?, request)?,
     };
     let saved = !archive.is_marked();
     let compare = |same: bool| match (same, saved) {
@@ -224,7 +224,7 @@ pub(super) fn from_archive(
 }
 
 /// The settings that `stored` should hold once the request is made, as far as they can be read.
-fn target(stored: &Stored, request: &CpuSettingsRequest) -> Result<CpuSettings> {
+pub(super) fn target(mut stored: Stored, request: &CpuSettingsRequest) -> Result<CpuSettings> {
     let ranges = request.latch_ranges.as_deref().unwrap_or_default();
     for name in request.device_points.keys() {
         if !DEVICES.iter().any(|(symbol, ..)| symbol == name) {
@@ -259,14 +259,15 @@ fn target(stored: &Stored, request: &CpuSettingsRequest) -> Result<CpuSettings> 
             ranges.iter().filter(|range| LATCHED.contains(&range.device.as_str())).cloned().collect()
         }),
     };
+    let by_hand: Vec<_> =
+        ranges.iter().filter(|range| !LATCHED.contains(&range.device.as_str())).cloned().collect();
+    // Ranges about to be replaced must not be checked against the new points.
+    stored
+        .settings
+        .latch_ranges
+        .retain(|old| !by_hand.iter().any(|range| range.device == old.device));
     let mut target = stored.plan(&writable)?;
-    if let Some(ranges) = &request.latch_ranges {
-        let by_hand = |range: &&LatchRange| !LATCHED.contains(&range.device.as_str());
-        target
-            .latch_ranges
-            .retain(|old| !ranges.iter().filter(by_hand).any(|range| range.device == old.device));
-        target.latch_ranges.extend(ranges.iter().filter(by_hand).cloned());
-    }
+    target.latch_ranges.extend(by_hand);
     // Points that cannot be read back still bound the latch ranges asked for with them.
     let mut limits = target.clone();
     limits.device_points.extend(request.device_points.clone());
