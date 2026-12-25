@@ -345,6 +345,12 @@ fn writers(source: &TrialIr, point: &Point) -> Vec<String> {
                         .is_some_and(|offset| (offset as usize) < point.range.points)
             }),
             Step::If { yes, no, .. } => writes(yes, point) || writes(no, point),
+            // Only labels have elements.
+            Step::AssignElement { .. } => false,
+            Step::For { body, .. } => writes(body, point),
+            Step::Case { arms, otherwise, .. } => {
+                arms.iter().any(|(_, body)| writes(body, point)) || writes(otherwise, point)
+            }
         })
     }
     source

@@ -240,6 +240,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_structs.mjs rust/target/release/gx3sim.exe
 
+      - name: Verify FOR, CASE and variable indexes of an IEC XML
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_iec_st_control.mjs rust/target/release/gx3sim.exe
+
       - name: Verify SLMP label read and write
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_slmp_labels.mjs rust/target/release/gx3sim.exe

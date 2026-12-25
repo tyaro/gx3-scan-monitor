@@ -1,6 +1,8 @@
 use crate::plcopen::{lower::Lower, parse_pous, structs::parse_pous_for_gx3, xml};
 use gx3sim_ir::plcopen::{Place, Step, Type, Value};
 
+mod control;
+
 const TYPES: &str = "Spot: PX INT, PY INT; Lane: ID INT, READY BOOL, TOTAL DINT, SPOT Spot, TRACK ARRAY[1..2] OF Spot; Other: PX INT, PY INT";
 
 fn variables(tag: &str, list: &str) -> String {

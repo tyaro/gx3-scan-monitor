@@ -1,10 +1,10 @@
 use super::{
     structs::Shape,
-    syntax::{Argument, Expr, Statement},
+    syntax::{self, Argument, Expr, Statement},
     Class, DeclType, Kind, Pou,
 };
 use crate::{device, Result};
-use gx3sim_ir::plcopen::{Place, Step, Type, Value};
+use gx3sim_ir::plcopen::{Element, Index, Place, Step, Type, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -15,6 +15,59 @@ use std::{
 struct Aggregate {
     shape: Shape,
     first_row: i64,
+}
+
+/// An operand of a scope: an elementary value, an array or a structure. With `indexes`, the rows
+/// are those of the first elements, and each index moves them.
+#[derive(Clone)]
+struct Located {
+    name: String,
+    scope: usize,
+    shape: Shape,
+    first_row: i64,
+    indexes: Vec<Index>,
+}
+
+impl Located {
+    fn table(&self) -> String {
+        format!("_lid/{}", self.scope)
+    }
+
+    fn element(&self, offset: i64, ty: Type) -> Element {
+        Element {
+            name: self.name.clone(),
+            table: self.table(),
+            first_row: self.first_row + offset,
+            ty,
+            indexes: self.indexes.clone(),
+        }
+    }
+
+    fn read(&self, offset: i64, ty: Type) -> Value {
+        if self.indexes.is_empty() {
+            Value::Read(self.place(offset, ty))
+        } else {
+            Value::Element(Box::new(self.element(offset, ty)))
+        }
+    }
+
+    fn write(&self, offset: i64, ty: Type, value: Value) -> Step {
+        if self.indexes.is_empty() {
+            Step::Assign { target: self.place(offset, ty), value }
+        } else {
+            Step::AssignElement { target: self.element(offset, ty), value }
+        }
+    }
+
+    fn place(&self, offset: i64, ty: Type) -> Place {
+        Place { name: format!("{}/{}", self.table(), self.first_row + offset), ty }
+    }
+}
+
+/// Where an FB writes an output or a VAR_IN_OUT back.
+enum Destination<'e> {
+    Name(&'e str),
+    Element(Element),
 }
 
 struct Scope {
@@ -148,19 +201,71 @@ impl<'a> Lower<'a> {
         for statement in source {
             self.tick()?;
             match statement {
-                Statement::Assign(name, Expr::Name(source))
-                    if Self::whole(frame, name)?.is_some() || Self::whole(frame, source)?.is_some() =>
-                {
-                    match (Self::whole(frame, name)?, Self::whole(frame, source)?) {
-                        (Some(target), Some(from)) if target.shape == from.shape => {
-                            self.copy(frame.id, &from, frame.id, &target, steps)?;
-                        }
-                        _ => return Err(format!("{name}: 代入先と {source} の型・添字範囲が一致しません")),
+                Statement::Assign(name, source) => {
+                    let target = Self::whole(frame, name)?.map(|part| Self::fixed(frame, name, part));
+                    if !self.assign_whole(name, target, source, frame, steps)? {
+                        let value = self.value(source, frame, steps)?;
+                        self.store(frame, name, value, steps)?;
                     }
                 }
-                Statement::Assign(name, expr) => {
-                    let value = self.value(expr, frame, steps)?;
-                    self.store(frame, name, value, steps)?;
+                Statement::AssignElement(element, source) => {
+                    // The value comes first, and a function in it can change what an index reads.
+                    if contains_call(source) && element.indexes.iter().any(|index| !matches!(index, Expr::Name(_))) {
+                        return Err(format!(
+                            "{}: 計算した添字の要素に、関数の呼出しを含む値は代入できません",
+                            element.path
+                        ));
+                    }
+                    let target = self.locate(element, frame)?;
+                    let Shape::Scalar(ty) = target.shape else {
+                        self.assign_whole(&element.path, Some(target), source, frame, steps)?;
+                        continue;
+                    };
+                    let value = self.value(source, frame, steps)?;
+                    if value.ty()? != ty {
+                        return Err(format!("{}: 代入先と値の型が一致しません", element.path));
+                    }
+                    steps.push(target.write(0, ty, value));
+                }
+                Statement::For { control, first, last, step, body } => {
+                    let target = frame
+                        .variables
+                        .get(control)
+                        .filter(|place| place.ty == Type::Int)
+                        .cloned()
+                        .ok_or_else(|| format!("{control}: FOR の制御変数には INT のラベルが必要です"))?;
+                    if contains_call(last) {
+                        return Err("FOR の終わりの値に書いた関数の呼出しは未対応です".into());
+                    }
+                    if !matches!(step, Expr::Int(_) | Expr::Name(_)) {
+                        return Err("FOR の BY には、定数・変数・添字が定数の要素を書いてください".into());
+                    }
+                    let mut int = |source, steps: &mut _| {
+                        let value = self.value(source, frame, steps)?;
+                        if value.ty()? != Type::Int {
+                            return Err(format!("{control}: FOR の範囲には INT が必要です"));
+                        }
+                        Ok(value)
+                    };
+                    let (first, last, step) = (int(first, steps)?, int(last, steps)?, int(step, steps)?);
+                    let mut inner = Vec::new();
+                    self.statements(body, frame, &mut inner)?;
+                    steps.push(Step::For { control: target, first, last, step, body: inner });
+                }
+                Statement::Case(selector, arms, otherwise) => {
+                    let selector = self.value(selector, frame, steps)?;
+                    if selector.ty()? != Type::Int {
+                        return Err("CASE で選ぶ値には INT が必要です".into());
+                    }
+                    let mut inner = Vec::new();
+                    for (ranges, body) in arms {
+                        let mut steps = Vec::new();
+                        self.statements(body, frame, &mut steps)?;
+                        inner.push((ranges.clone(), steps));
+                    }
+                    let mut rest = Vec::new();
+                    self.statements(otherwise, frame, &mut rest)?;
+                    steps.push(Step::Case { selector, arms: inner, otherwise: rest });
                 }
                 // Only an IN_OUT pin can take a whole array or structure, by its name.
                 Statement::DiagramSource(_, Expr::Name(name)) if Self::whole(frame, name)?.is_some() => {}
@@ -257,7 +362,7 @@ impl<'a> Lower<'a> {
                         }
                         _ => None,
                     })
-                } else if let Some((_, ty)) = super::syntax::diagram_operator(name) {
+                } else if let Some((_, ty)) = syntax::diagram_operator(name) {
                     Some(ty)
                 } else if name == "NOT" {
                     Some(Type::Bool)
@@ -305,7 +410,10 @@ impl<'a> Lower<'a> {
                 Err(format!("{name}: 未宣言の配列または構造体 {label}"))
             };
         };
-        let (row, shape) = root.shape.follow(name, path)?;
+        let (row, shape, spans) = root.shape.follow(name, path)?;
+        if !spans.is_empty() {
+            return Err(format!("{name}: 変数の添字はここでは使えません"));
+        }
         Ok(Some(Aggregate {
             shape: shape.clone(),
             first_row: root.first_row + i64::from(row),
@@ -315,6 +423,116 @@ impl<'a> Lower<'a> {
     /// Like `part`, for an operand that names more than one elementary value.
     fn whole(frame: &Scope, name: &str) -> Result<Option<Aggregate>> {
         Ok(Self::part(frame, name)?.filter(|part| !matches!(part.shape, Shape::Scalar(_))))
+    }
+
+    fn fixed(frame: &Scope, name: &str, part: Aggregate) -> Located {
+        Located {
+            name: name.into(),
+            scope: frame.id,
+            shape: part.shape,
+            first_row: part.first_row,
+            indexes: Vec::new(),
+        }
+    }
+
+    /// The label that `LANES[?].TRACK[2]` starts with.
+    fn root<'f>(frame: &'f Scope, path: &str) -> Result<&'f Aggregate> {
+        let label = path.split(['[', '.']).next().unwrap_or(path);
+        frame
+            .aggregates
+            .get(label)
+            .ok_or_else(|| format!("{path}: 未宣言の配列または構造体 {label}"))
+    }
+
+    fn locate(&mut self, element: &syntax::Element, frame: &mut Scope) -> Result<Located> {
+        let name = &element.path;
+        let (row, shape, spans, start) = {
+            let root = Self::root(frame, name)?;
+            let (row, shape, spans) = root.shape.follow(name, &name[name.find(['[', '.']).unwrap_or(name.len())..])?;
+            (row, shape.clone(), spans, root.first_row)
+        };
+        let mut indexes = Vec::new();
+        for (span, source) in spans.into_iter().zip(&element.indexes) {
+            if contains_call(source) {
+                return Err(format!("{name}: 添字の中の関数の呼出しは未対応です"));
+            }
+            let value = self.value(source, frame, &mut Vec::new())?;
+            if !matches!(value.ty()?, Type::Int | Type::Dint) {
+                return Err(format!("{name}: 添字には INT か DINT が必要です"));
+            }
+            indexes.push(Index { value, lower: span.lower, count: span.count, stride: span.stride });
+        }
+        Ok(Located { name: name.clone(), scope: frame.id, shape, first_row: start + i64::from(row), indexes })
+    }
+
+    /// Keep the place an operand names now.
+    fn pin(&mut self, mut operand: Located, steps: &mut Vec<Step>) -> Result<Located> {
+        for index in &mut operand.indexes {
+            index.value = self.capture(index.value.clone(), steps)?;
+        }
+        Ok(operand)
+    }
+
+    /// Copy an array or a structure as a whole. False: neither side is one.
+    fn assign_whole(
+        &mut self,
+        name: &str,
+        target: Option<Located>,
+        source: &Expr,
+        frame: &mut Scope,
+        steps: &mut Vec<Step>,
+    ) -> Result<bool> {
+        let from = match source {
+            Expr::Name(name) => Self::whole(frame, name)?.map(|part| Self::fixed(frame, name, part)),
+            Expr::Element(element) => {
+                Some(self.locate(element, frame)?).filter(|from| !matches!(from.shape, Shape::Scalar(_)))
+            }
+            _ => None,
+        };
+        match (target, from) {
+            (None, None) => Ok(false),
+            (Some(target), Some(from)) if target.shape == from.shape => {
+                let from = self.pin(from, steps)?;
+                let target = self.pin(target, steps)?;
+                self.copy(&from, &target, steps)?;
+                Ok(true)
+            }
+            (Some(_), None) if !matches!(source, Expr::Name(_) | Expr::Element(_)) => {
+                Err(format!("{name}: 配列・構造体の全体はここでは使えません"))
+            }
+            _ => Err(format!("{name}: 代入先と値の型・添字範囲が一致しません")),
+        }
+    }
+
+    /// The element an FB writes back to. As a GX3 does, a calculated index keeps its value from
+    /// before the call, and a plain variable is read again after it.
+    fn written_element(
+        &mut self,
+        target: &str,
+        element: &syntax::Element,
+        frame: &mut Scope,
+        steps: &mut Vec<Step>,
+    ) -> Result<Element> {
+        let name = &element.path;
+        let plain = element.indexes.iter().all(|index| {
+            matches!(index, Expr::Name(name) if frame.variables.contains_key(name) || device::parse(name).is_some())
+        });
+        let calculated = element.indexes.iter().all(|index| {
+            matches!(index, Expr::Binary(..)) && !syntax::trial_only(&[Statement::Assign(String::new(), index.clone())])
+        });
+        if !plain && !calculated {
+            return Err(format!(
+                "{target}: 出力とVAR_IN_OUTの {name} の添字には、変数だけか、変数と定数の計算だけを書いてください"
+            ));
+        }
+        let mut located = self.locate(element, frame)?;
+        if calculated {
+            located = self.pin(located, steps)?;
+        }
+        let Shape::Scalar(ty) = located.shape else {
+            return Err(format!("{target}: 配列・構造体を渡す {name} の添字には整数定数が必要です"));
+        };
+        Ok(located.element(0, ty))
     }
 
     fn place(frame: &Scope, name: &str) -> Result<Place> {
@@ -374,6 +592,13 @@ impl<'a> Lower<'a> {
             Expr::Bool(value) => Value::Bool(*value),
             Expr::Int(value) => Value::Int(*value),
             Expr::Name(name) => Value::Read(Self::place(frame, name)?),
+            Expr::Element(element) => {
+                let located = self.locate(element, frame)?;
+                let Shape::Scalar(ty) = located.shape else {
+                    return Err(format!("{}: 配列・構造体の全体はここでは使えません", element.path));
+                };
+                located.read(0, ty)
+            }
             Expr::Not(value) => Value::Not(Box::new(self.value(value, frame, steps)?)),
             Expr::Binary(op, left, right) => {
                 let left = self.value(left, frame, steps)?;
@@ -403,7 +628,7 @@ impl<'a> Lower<'a> {
         steps: &mut Vec<Step>,
         expression: bool,
     ) -> Result<Option<Value>> {
-        if (super::syntax::diagram_operator(target).is_some() || matches!(target, "MOVE" | "MOV" | "NOT"))
+        if (syntax::diagram_operator(target).is_some() || matches!(target, "MOVE" | "MOV" | "NOT"))
             && !self.pous.contains_key(target)
             && !caller.instances.contains_key(target)
         {
@@ -462,7 +687,21 @@ impl<'a> Lower<'a> {
                         return Err(format!("{target}: 入力ピン {} が重複しています", decl.name));
                     }
                     let wired = matches!(arg, Argument::InOut(..));
-                    let value = if decl.class == Class::InOut {
+                    let value = if let (Class::InOut, Expr::Element(element)) = (decl.class, value) {
+                        if callee.aggregates.contains_key(&decl.name) {
+                            return Err(format!(
+                                "{target}: VAR_IN_OUT {} に渡す {} の添字には整数定数が必要です",
+                                decl.name, element.path
+                            ));
+                        }
+                        let root = Self::root(caller, &element.path)?;
+                        // Which element it is shows only when it runs.
+                        let rows = root.first_row..root.first_row + i64::from(root.shape.size());
+                        reserve(&mut inout_rows, rows, target, &decl.name, &element.path)?;
+                        let element = self.written_element(target, element, caller, steps)?;
+                        outputs.insert(decl.name.as_str(), (Destination::Element(element.clone()), None));
+                        Value::Element(Box::new(element))
+                    } else if decl.class == Class::InOut {
                         let Expr::Name(actual) = value else {
                             return Err(format!("{target}: VAR_IN_OUT {} には書込み可能な変数が必要です", decl.name));
                         };
@@ -472,13 +711,7 @@ impl<'a> Lower<'a> {
                         let part = Self::part(caller, actual)?;
                         if let Some(part) = &part {
                             let rows = part.first_row..part.first_row + i64::from(part.shape.size());
-                            if inout_rows
-                                .iter()
-                                .any(|used: &Range<i64>| used.start < rows.end && rows.start < used.end)
-                            {
-                                return Err(format!("{target}: VAR_IN_OUT {} の {actual} は、ほかのVAR_IN_OUTと重なっています", decl.name));
-                            }
-                            inout_rows.push(rows);
+                            reserve(&mut inout_rows, rows, target, &decl.name, actual)?;
                         }
                         if let Some(formal) = callee.aggregates.get(&decl.name) {
                             let part = part.ok_or_else(|| {
@@ -487,7 +720,10 @@ impl<'a> Lower<'a> {
                             if part.shape != formal.shape {
                                 return Err(format!("{target}: VAR_IN_OUT {} と {actual} の要素型・添字範囲が一致しません", decl.name));
                             }
-                            aggregate_ports.push((part, formal.clone()));
+                            aggregate_ports.push((
+                                Self::fixed(caller, actual, part),
+                                Self::fixed(&callee, &decl.name, formal.clone()),
+                            ));
                             continue;
                         }
                         let wired_type = if wired {
@@ -498,7 +734,7 @@ impl<'a> Lower<'a> {
                         } else {
                             None
                         };
-                        outputs.insert(decl.name.as_str(), (actual, wired_type));
+                        outputs.insert(decl.name.as_str(), (Destination::Name(actual), wired_type));
                         match wired_type {
                             Some(ty) => {
                                 let place = Self::wired_place(caller, actual, ty)?;
@@ -522,25 +758,54 @@ impl<'a> Lower<'a> {
                     let pin = pin.as_str();
                     if !pou.declarations.iter().any(|decl| {
                         decl.name == pin && matches!(decl.class, Class::Output | Class::Result)
-                    }) || outputs.insert(pin, (actual, None)).is_some()
+                    }) || outputs.contains_key(pin)
                     {
                         return Err(format!("{target}: 未定義または重複した出力ピン {pin}"));
                     }
+                    let destination = match actual {
+                        Expr::Name(name) => Destination::Name(name),
+                        Expr::Element(element) => {
+                            Destination::Element(self.written_element(target, element, caller, steps)?)
+                        }
+                        _ => return Err(format!("{target}: 出力ピン {pin} には変数が必要です")),
+                    };
+                    outputs.insert(pin, (destination, None));
                 }
             }
         }
         if fed.len() != inputs.len() {
             return Err(format!("{target}: 接続されていない入力ピンがあります"));
         }
+        let mut written = BTreeSet::new();
+        for (destination, _) in outputs.values() {
+            if let Destination::Name(name) = destination {
+                if !name.starts_with('$') {
+                    written.insert(Self::place(caller, name)?.name);
+                }
+            }
+        }
+        for (destination, _) in outputs.values() {
+            let Destination::Element(element) = destination else { continue };
+            if element
+                .indexes
+                .iter()
+                .any(|index| matches!(&index.value, Value::Read(place) if written.contains(&place.name)))
+            {
+                return Err(format!(
+                    "{target}: {} の添字の変数を、同じ呼出しの出力かVAR_IN_OUTで書き換えられません",
+                    element.name
+                ));
+            }
+        }
         for (name, value) in input_values {
             self.store(&mut callee, name, value, steps)?;
         }
         for (actual, formal) in &aggregate_ports {
-            self.copy(caller.id, actual, callee.id, formal, steps)?;
+            self.copy(actual, formal, steps)?;
         }
         self.body(pou, &mut callee, steps)?;
         for (actual, formal) in &aggregate_ports {
-            self.copy(callee.id, formal, caller.id, actual, steps)?;
+            self.copy(formal, actual, steps)?;
         }
         // Read all outputs before changing their actual destinations.
         let output_values = outputs
@@ -550,7 +815,18 @@ impl<'a> Lower<'a> {
                 Ok((actual, value))
             })
             .collect::<Result<Vec<_>>>()?;
-        for ((actual, wired_type), value) in output_values {
+        for ((destination, wired_type), value) in output_values {
+            let actual = match destination {
+                Destination::Name(name) => name,
+                Destination::Element(target) => {
+                    self.tick()?;
+                    if target.ty != value.ty()? {
+                        return Err(format!("{}: 代入先と値の型が一致しません", target.name));
+                    }
+                    steps.push(Step::AssignElement { target, value });
+                    continue;
+                }
+            };
             if let Some(ty) = wired_type {
                 self.tick()?;
                 let target = Self::wired_place(caller, actual, ty)?;
@@ -567,15 +843,8 @@ impl<'a> Lower<'a> {
             .transpose()?)
     }
 
-    /// Copy between two parts of the same shape.
-    fn copy(
-        &mut self,
-        source_scope: usize,
-        source: &Aggregate,
-        target_scope: usize,
-        target: &Aggregate,
-        steps: &mut Vec<Step>,
-    ) -> Result<()> {
+    /// Copy between two operands of the same shape.
+    fn copy(&mut self, source: &Located, target: &Located, steps: &mut Vec<Step>) -> Result<()> {
         self.budget = usize::try_from(source.shape.size())
             .ok()
             .and_then(|size| self.budget.checked_sub(size))
@@ -583,16 +852,7 @@ impl<'a> Lower<'a> {
         let mut leaves = Vec::new();
         source.shape.leaves(&mut leaves);
         for (offset, ty) in (0..).zip(leaves) {
-            steps.push(Step::Assign {
-                target: Place {
-                    name: format!("_lid/{target_scope}/{}", target.first_row + offset),
-                    ty,
-                },
-                value: Value::Read(Place {
-                    name: format!("_lid/{source_scope}/{}", source.first_row + offset),
-                    ty,
-                }),
-            });
+            steps.push(target.write(offset, ty, source.read(offset, ty)));
         }
         Ok(())
     }
@@ -605,7 +865,7 @@ impl<'a> Lower<'a> {
         steps: &mut Vec<Step>,
         expression: bool,
     ) -> Result<Option<Value>> {
-        let operator = super::syntax::diagram_operator(name);
+        let operator = syntax::diagram_operator(name);
         let inputs: &[&str] = if operator.is_some() {
             &["IN1", "IN2"]
         } else {
@@ -658,6 +918,9 @@ impl<'a> Lower<'a> {
             take("IN")?
         };
         if let Some(output) = output {
+            let Expr::Name(output) = output else {
+                return Err(format!("{name}: 出力の添字には整数定数が必要です"));
+            };
             self.store(frame, output, result.clone(), steps)?;
         } else if !expression {
             return Err(format!("{name}: 出力が接続されていません"));
@@ -666,8 +929,18 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// Two VAR_IN_OUT must not share rows: the last one written back would undo the other.
+fn reserve(used: &mut Vec<Range<i64>>, rows: Range<i64>, target: &str, pin: &str, actual: &str) -> Result<()> {
+    if used.iter().any(|other| other.start < rows.end && rows.start < other.end) {
+        return Err(format!("{target}: VAR_IN_OUT {pin} の {actual} は、ほかのVAR_IN_OUTと重なっています"));
+    }
+    used.push(rows);
+    Ok(())
+}
+
 fn contains_call(expr: &Expr) -> bool {
     match expr {
+        Expr::Element(element) => element.indexes.iter().any(contains_call),
         Expr::Call(..) => true,
         Expr::Binary(_, left, right) => contains_call(left) || contains_call(right),
         Expr::Not(inner) => contains_call(inner),

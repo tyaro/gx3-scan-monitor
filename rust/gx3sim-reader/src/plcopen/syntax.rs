@@ -6,6 +6,7 @@ pub(super) enum Expr {
     Bool(bool),
     Int(i16),
     Name(String),
+    Element(Element),
     Not(Box<Expr>),
     Binary(Binary, Box<Expr>, Box<Expr>),
     Call(String, Vec<Argument>),
@@ -17,11 +18,19 @@ impl Expr {
     }
 }
 
+/// `LANES[I + 1].TRACK[2]` as the path `LANES[?].TRACK[2]` and its indexes that are not constants.
+#[derive(Clone)]
+pub(super) struct Element {
+    pub(super) path: String,
+    pub(super) indexes: Vec<Expr>,
+}
+
 #[derive(Clone)]
 pub(super) enum Argument {
     Input(Option<String>, Expr),
     InOut(Option<String>, Expr),
-    Output(String, String),
+    /// The actual is a `Name` or an `Element`.
+    Output(String, Expr),
 }
 
 pub(super) enum Statement {
@@ -31,6 +40,39 @@ pub(super) enum Statement {
     Call(String, Vec<Argument>),
     BlockType(String, String),
     If(Expr, Vec<Statement>, Vec<Statement>),
+    AssignElement(Element, Expr),
+    For { control: String, first: Expr, last: Expr, step: Expr, body: Vec<Statement> },
+    Case(Expr, Vec<Arm>, Vec<Statement>),
+}
+
+/// The label ranges of a CASE branch, both ends included, and its body.
+pub(super) type Arm = (Vec<(i16, i16)>, Vec<Statement>);
+
+/// Whether the body has something that only the direct trial reads.
+pub(super) fn trial_only(body: &[Statement]) -> bool {
+    fn element(expr: &Expr) -> bool {
+        match expr {
+            Expr::Element(_) => true,
+            Expr::Not(inner) => element(inner),
+            Expr::Binary(_, left, right) => element(left) || element(right),
+            Expr::Call(_, args) => arguments(args),
+            Expr::Bool(_) | Expr::Int(_) | Expr::Name(_) => false,
+        }
+    }
+    fn arguments(args: &[Argument]) -> bool {
+        args.iter().any(|arg| match arg {
+            Argument::Input(_, value) | Argument::InOut(_, value) | Argument::Output(_, value) => element(value),
+        })
+    }
+    body.iter().any(|statement| match statement {
+        Statement::AssignElement(..) | Statement::For { .. } | Statement::Case(..) => true,
+        Statement::Assign(_, value) | Statement::DiagramSource(_, value) | Statement::DiagramSink(_, value) => {
+            element(value)
+        }
+        Statement::Call(_, args) => arguments(args),
+        Statement::BlockType(..) => false,
+        Statement::If(condition, yes, no) => element(condition) || trial_only(yes) || trial_only(no),
+    })
 }
 
 pub(super) fn diagram_operator(name: &str) -> Option<(Binary, gx3sim_ir::plcopen::Type)> {
@@ -69,13 +111,13 @@ impl<'a> Parser<'a> {
                 text = comment.split_once('\n').map_or("", |(_, rest)| rest);
                 continue;
             }
-            let length = if text.starts_with(":=") || text.starts_with("=>") {
+            let length = if [":=", "=>", ".."].iter().any(|token| text.starts_with(token)) {
                 2
             } else if text.as_bytes()[0].is_ascii_alphanumeric() || text.starts_with('_') {
                 text.bytes()
                     .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
                     .count()
-            } else if "(),;+-*=<>[].".contains(text.as_bytes()[0] as char) {
+            } else if "(),;:+-*=<>[].".contains(text.as_bytes()[0] as char) {
                 1
             } else {
                 return Err(format!(
@@ -132,25 +174,36 @@ impl<'a> Parser<'a> {
     }
 
     /// The rest of `LABEL[1].MEMBER[2]`, spelled without spaces.
-    fn path(&mut self, name: String) -> Result<String> {
+    fn path(&mut self, name: String) -> Result<Expr> {
         let mut path = name;
+        let mut indexes = Vec::new();
         loop {
             if self.peek() == Some("[") {
-                path = self.indexed_name(path)?;
+                path = self.indexed_name(path, &mut indexes)?;
             } else if self.peek() == Some(".") {
                 if crate::device::parse(&path).is_some() {
                     return Err(format!("ST: デバイス {path} のビット指定は未対応です"));
                 }
                 self.expect(".")?;
                 path = format!("{path}.{}", self.name()?);
+            } else if indexes.is_empty() {
+                return Ok(Expr::Name(path));
             } else {
-                return Ok(path);
+                return Ok(Expr::Element(Element { path, indexes }));
             }
         }
     }
 
-    fn indexed_name(&mut self, name: String) -> Result<String> {
+    fn indexed_name(&mut self, name: String, indexes: &mut Vec<Expr>) -> Result<String> {
         self.expect("[")?;
+        let number = self.at + usize::from(self.peek() == Some("-"));
+        let constant = self.tokens.get(number).is_some_and(|token| token.as_bytes()[0].is_ascii_digit())
+            && self.tokens.get(number + 1) == Some(&"]");
+        if !constant {
+            indexes.push(self.expr(0)?);
+            self.expect("]")?;
+            return Ok(format!("{name}[?]"));
+        }
         let negative = self.take("-");
         let magnitude = self.next()?.parse::<u32>().map_err(|_| "ST: 配列の添字には整数定数が必要です")?;
         let index = if negative { -i64::from(magnitude) } else { i64::from(magnitude) };
@@ -192,7 +245,7 @@ impl<'a> Parser<'a> {
             "TRUE" => Ok(Expr::Bool(true)),
             "FALSE" => Ok(Expr::Bool(false)),
             name if self.take("(") => Ok(Expr::Call(name.into(), self.args()?)),
-            name => self.path(name.into()).map(Expr::Name),
+            name => self.path(name.into()),
         }
     }
 
@@ -242,6 +295,65 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
+    /// `Lanes[0].ID := 1`, or the same with a variable index.
+    fn assignment(target: Expr, value: Expr) -> Result<Statement> {
+        match target {
+            Expr::Name(name) => Ok(Statement::Assign(name, value)),
+            Expr::Element(element) => Ok(Statement::AssignElement(element, value)),
+            _ => Err("ST: 代入先には変数が必要です".into()),
+        }
+    }
+
+    fn for_loop(&mut self) -> Result<Statement> {
+        let control = self.name()?;
+        self.expect(":=")?;
+        let first = self.expr(0)?;
+        self.expect("TO")?;
+        let last = self.expr(0)?;
+        let step = if self.take("BY") { self.expr(0)? } else { Expr::Int(1) };
+        self.expect("DO")?;
+        let body = self.statements(&["END_FOR"])?;
+        self.expect("END_FOR")?;
+        Ok(Statement::For { control, first, last, step, body })
+    }
+
+    fn case_label(&mut self) -> Result<i16> {
+        match self.atom()? {
+            Expr::Int(value) => Ok(value),
+            _ => Err("ST: CASE の値には整数定数が必要です".into()),
+        }
+    }
+
+    fn case(&mut self) -> Result<Statement> {
+        let selector = self.expr(0)?;
+        self.expect("OF")?;
+        let mut arms = Vec::new();
+        while self.peek().is_some_and(|token| {
+            !["ELSE", "END_CASE"].iter().any(|end| token.eq_ignore_ascii_case(end))
+        }) {
+            let mut ranges = Vec::new();
+            loop {
+                let low = self.case_label()?;
+                let high = if self.take("..") { self.case_label()? } else { low };
+                if low > high {
+                    return Err(format!("ST: CASE の範囲 {low}..{high} が逆です"));
+                }
+                ranges.push((low, high));
+                if !self.take(",") {
+                    break;
+                }
+            }
+            self.expect(":")?;
+            arms.push((ranges, self.statements(&["ELSE", "END_CASE"])?));
+        }
+        if arms.is_empty() {
+            return Err("ST: CASE に値がありません".into());
+        }
+        let otherwise = if self.take("ELSE") { self.statements(&["END_CASE"])? } else { Vec::new() };
+        self.expect("END_CASE")?;
+        Ok(Statement::Case(selector, arms, otherwise))
+    }
+
     fn if_branch(&mut self) -> Result<Statement> {
         let condition = self.expr(0)?;
         self.expect("THEN")?;
@@ -260,7 +372,11 @@ impl<'a> Parser<'a> {
         self.nested(|parser| {
             let mut statements = Vec::new();
             while let Some(token) = parser.peek() {
-                if until.iter().any(|end| token.eq_ignore_ascii_case(end)) {
+                // No statement starts with a number: it is the next label of a CASE.
+                let label = token == "-" || token.as_bytes()[0].is_ascii_digit();
+                if until.iter().any(|end| token.eq_ignore_ascii_case(end))
+                    || label && until.contains(&"END_CASE")
+                {
                     break;
                 }
                 if parser.take(";") {
@@ -270,6 +386,10 @@ impl<'a> Parser<'a> {
                     let branch = parser.if_branch()?;
                     parser.expect("END_IF")?;
                     branch
+                } else if parser.take("FOR") {
+                    parser.for_loop()?
+                } else if parser.take("CASE") {
+                    parser.case()?
                 } else {
                     let name = parser.name()?;
                     if parser.take("(") {
@@ -277,7 +397,7 @@ impl<'a> Parser<'a> {
                     } else {
                         let target = parser.path(name)?;
                         parser.expect(":=")?;
-                        Statement::Assign(target, parser.expr(0)?)
+                        Self::assignment(target, parser.expr(0)?)?
                     }
                 };
                 parser.expect(";")?;
@@ -327,7 +447,10 @@ pub(super) fn target(source: &str) -> Result<String> {
     if parser.peek().is_some() {
         return Err(format!("未対応の書込み先 {source}"));
     }
-    Ok(path)
+    match path {
+        Expr::Name(path) => Ok(path),
+        _ => Err(format!("{source}: LD・FBD の添字には整数定数が必要です")),
+    }
 }
 
 pub(super) fn expression(source: &str) -> Result<Expr> {
@@ -335,6 +458,9 @@ pub(super) fn expression(source: &str) -> Result<Expr> {
     let result = parser.expr(0)?;
     if parser.peek().is_some() {
         return Err(format!("未対応の式 {source}"));
+    }
+    if trial_only(&[Statement::Assign(String::new(), result.clone())]) {
+        return Err(format!("{source}: LD・FBD の添字には整数定数が必要です"));
     }
     Ok(result)
 }

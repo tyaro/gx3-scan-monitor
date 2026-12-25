@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 
 type Result<T> = std::result::Result<T, String>;
 type Span = (i64, i64);
-const LOOP_LIMIT: usize = 100_000;
+pub(crate) const LOOP_LIMIT: usize = 100_000;
 
 fn array_element_code(declaration: Option<i64>, code: &str) -> Option<&'static str> {
     match (declaration, code) {
