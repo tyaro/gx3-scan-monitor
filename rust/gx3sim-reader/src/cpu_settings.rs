@@ -3,7 +3,8 @@
 //!
 //! CPU.PRM record 3409h follows the memory and device settings one to one and is
 //! also embedded in converted programs. How GX Works3 derives it is unknown, so it
-//! is left as it was: a written project always needs a full conversion.
+//! is left as it was: a written project always needs a full conversion, and is marked
+//! so that a trial run refuses it until GX Works3 has saved it again.
 use crate::archive::Archive;
 use crate::project::parameters::{cpu_records, next_cpu_record, take, u16le, u32le, utf16};
 use crate::Result;
@@ -12,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const K: u32 = 1024;
+const WRITABLE_UNIT_ID: &str = "4105";
 const MEMORY: u16 = 0x3400;
 const DEVICES: u16 = 0x3401;
 const LATCH: u16 = 0x3407;
@@ -20,6 +22,10 @@ const USE_COMMON_FILE: u16 = 2;
 /// (device, area code, W3PA item) for the devices that can be written.
 const WRITABLE: [(&str, u16, u32); 4] =
     [("M", 0x01, 2002), ("B", 0x14, 2009), ("D", 0x20, 2011), ("W", 0x30, 2012)];
+/// Areas whose latch ranges can be written. ZR follows the file register instead.
+const LATCHED: [(&str, u16); 3] = [("B", 0x14), ("D", 0x20), ("W", 0x30)];
+const ZR: u16 = 0x28;
+const LATCH_ITEM: u32 = 2045;
 const MEMORY_ITEMS: [u32; 4] = [1002, 1003, 1004, 1006];
 const TRAILER: usize = 56;
 
@@ -33,6 +39,17 @@ pub struct CpuSettings {
     /// Capacity left over from the CPU total after the four areas.
     pub unassigned_words: u32,
     pub file_register: Option<FileRegister>,
+    pub latch_ranges: Vec<LatchRange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatchRange {
+    pub device: String,
+    pub start: u32,
+    pub points: u32,
+    /// Latch (1) or latch (2) of the CPU parameters.
+    pub latch: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +76,8 @@ pub struct CpuSettingsRequest {
     pub device_points: BTreeMap<String, u32>,
     pub memory_words: Option<MemoryWords>,
     pub file_register: Option<FileRegister>,
+    /// Replaces every B, D and W range. The ZR range is kept.
+    pub latch_ranges: Option<Vec<LatchRange>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -86,6 +105,13 @@ fn write_archive(
     archive: &Archive,
     request: &CpuSettingsRequest,
 ) -> Result<(Vec<u8>, CpuSettingsReport)> {
+    // Only compared with real GX Works3 saves for this CPU so far.
+    if archive.unit_id != WRITABLE_UNIT_ID {
+        return Err(format!(
+            "CPU設定の書込みはR08ENCPUだけで確認しています。このGX3のCPU（{}）では、GX Works3の画面で設定してください",
+            archive.unit
+        ));
+    }
     let stored = Stored::load(archive)?;
     let after = stored.plan(request)?;
     if after == stored.settings {
@@ -115,7 +141,7 @@ fn write_archive(
     if let Some(item) = left.first() {
         return Err(format!("W3PA項目 {item} がありません"));
     }
-    let bytes = archive.replace_sheet_members(&members)?;
+    let bytes = Archive::from_bytes(archive.replace_sheet_members(&members)?)?.mark_unconverted()?;
     let generated = Archive::from_bytes(bytes.clone())?;
     if archive.names().ne(generated.names()) {
         return Err("出力GX3のメンバーが一致しません".into());
@@ -167,7 +193,6 @@ struct Stored {
     settings: CpuSettings,
     total_words: u32,
     devices: Vec<DeviceRow>,
-    latches: Vec<(u16, u32, u32)>,
 }
 
 impl Stored {
@@ -215,18 +240,35 @@ impl Stored {
             return Err("CPU.PRM 0x3401のデバイス点数の形式が未対応です".into());
         }
 
-        let mut latches = Vec::new();
+        let mut latch_ranges = Vec::new();
         if let Some(mut data) = records.get(&LATCH).copied() {
             for _ in 0..u32le(&mut data)? {
                 let code = u16le(&mut data)?;
-                u16le(&mut data)?;
-                let count = u32le(&mut data)?;
-                latches.push((code, count, u32le(&mut data)?));
+                let latch = match u16le(&mut data)? {
+                    0 => 1,
+                    0x0100 => 2,
+                    _ => return Err("CPU.PRM 0x3407のラッチ範囲の形式が未対応です".into()),
+                };
+                let points = u32le(&mut data)?;
+                let start = u32le(&mut data)?;
+                latch_ranges.push(LatchRange { device: latch_name(code), start, points, latch });
             }
             if !data.is_empty() {
                 return Err("CPU.PRM 0x3407のラッチ範囲の形式が未対応です".into());
             }
         }
+        // GX Works3 shows the ranges in the order they were entered, so keep that order.
+        let stored = crate::project::parameters::find_item(archive, LATCH_ITEM, latch_rows)?
+            .ok_or("W3PA項目 2045 がありません")?;
+        let sorted = |ranges: &[LatchRange]| {
+            let mut ranges = ranges.to_vec();
+            ranges.sort_by_key(latch_key);
+            ranges
+        };
+        if sorted(&stored) != sorted(&latch_ranges) {
+            return Err("CPU.PRMとW3PA項目 2045 のラッチ範囲が一致しません".into());
+        }
+        let latch_ranges = stored;
 
         let file_register = file_register(record(FILE_REGISTER)?)?;
         let mut device_points = BTreeMap::new();
@@ -239,8 +281,9 @@ impl Stored {
             memory_words: MemoryWords { device, label, latch_label, file_storage },
             unassigned_words,
             file_register,
+            latch_ranges,
         };
-        let stored = Self { cpu: cpu.clone(), settings, total_words, devices, latches };
+        let stored = Self { cpu: cpu.clone(), settings, total_words, devices };
         stored.check_w3pa(archive)?;
         Ok(stored)
     }
@@ -292,11 +335,6 @@ impl Stored {
             if !self.devices.iter().any(|row| row.code == *code && row.in_k) {
                 return Err(format!("元のGX3の{name}の点数の形式が未対応です"));
             }
-            if let Some((_, count, start)) = self.latches.iter().find(|(latched, count, start)| {
-                latched == code && u64::from(*start) + u64::from(*count) > u64::from(*points)
-            }) {
-                return Err(format!("{name}の点数 {points} が、ラッチ範囲（先頭 {start}、{count} 点）に足りません"));
-            }
             after.device_points.insert(name.clone(), *points);
         }
         if let Some(register) = &request.file_register {
@@ -314,8 +352,33 @@ impl Stored {
             {
                 return Err("ファイルレジスタの容量は1024ワード単位で指定してください".into());
             }
+            // GX Works3 latches the whole file register as ZR with latch (2).
+            let before = self.settings.file_register.as_ref().map_or(0, |old| old.words);
+            let whole = LatchRange { device: "ZR".into(), start: 0, points: before, latch: 2 };
+            match after.latch_ranges.iter_mut().find(|range| range.device == "ZR") {
+                Some(range) if *range == whole => range.points = register.words,
+                Some(range) if u64::from(range.start) + u64::from(range.points) <= u64::from(register.words) => {}
+                Some(_) => return Err("ファイルレジスタの容量が、ZRのラッチ範囲に足りません".into()),
+                None => after.latch_ranges.push(LatchRange { points: register.words, ..whole }),
+            }
             after.file_register = Some(register.clone());
         }
+        if let Some(ranges) = &request.latch_ranges {
+            if let Some(range) =
+                ranges.iter().find(|range| !LATCHED.iter().any(|(name, _)| *name == range.device))
+            {
+                return Err(format!("{}のラッチ範囲の書込みは未対応です。GX Works3の画面で設定してください", range.device));
+            }
+            if ranges.iter().any(|range| range.points == 0 || !matches!(range.latch, 1 | 2)) {
+                return Err("ラッチ範囲は1点以上、ラッチの種類は1か2で指定してください".into());
+            }
+            let mut written = ranges.clone();
+            written.sort_by_key(latch_key);
+            after.latch_ranges.retain(|range| !LATCHED.iter().any(|(name, _)| *name == range.device));
+            written.append(&mut after.latch_ranges);
+            after.latch_ranges = written;
+        }
+        check_latches(&after)?;
         let needed = self.minimum_device_words(&after.device_points)?;
         if needed > u64::from(after.memory_words.device) {
             return Err(format!(
@@ -390,6 +453,19 @@ impl Stored {
             }
             records.insert(FILE_REGISTER, data);
         }
+        if after.latch_ranges != self.settings.latch_ranges {
+            let mut ranges = after.latch_ranges.clone();
+            ranges.sort_by_key(latch_key);
+            let mut data = (ranges.len() as u32).to_le_bytes().to_vec();
+            for range in &ranges {
+                data.extend(latch_code(&range.device)?.to_le_bytes());
+                data.extend((u16::from(range.latch - 1) << 8).to_le_bytes());
+                data.extend(range.points.to_le_bytes());
+                data.extend(range.start.to_le_bytes());
+            }
+            // Without any range, GX Works3 leaves the record out.
+            records.insert(LATCH, if ranges.is_empty() { Vec::new() } else { data });
+        }
         let before = self.items(&self.settings)?;
         let items =
             self.items(after)?.into_iter().filter(|(item, value)| before[item] != *value).collect();
@@ -422,8 +498,100 @@ impl Stored {
         items.insert(3103, scalar(3103, &[u8::from(mode != 0)]));
         items.insert(3104, scalar(3104, &words.to_le_bytes()));
         items.insert(3105, text(3105, name));
+        items.insert(LATCH_ITEM, latch_item(&settings.latch_ranges)?);
         Ok(items)
     }
+}
+
+fn latch_name(code: u16) -> String {
+    match LATCHED.iter().find(|(_, latched)| *latched == code) {
+        Some((name, _)) => (*name).to_owned(),
+        None if code == ZR => "ZR".to_owned(),
+        None => format!("0x{code:02X}"),
+    }
+}
+
+fn latch_code(device: &str) -> Result<u16> {
+    LATCHED
+        .iter()
+        .find_map(|(name, code)| (*name == device).then_some(*code))
+        .or_else(|| (device == "ZR").then_some(ZR))
+        .or_else(|| u16::from_str_radix(device.strip_prefix("0x")?, 16).ok())
+        .ok_or_else(|| format!("ラッチ範囲のデバイス {device} が未対応です"))
+}
+
+fn latch_key(range: &LatchRange) -> (u16, u32) {
+    (latch_code(&range.device).unwrap_or(u16::MAX), range.start)
+}
+
+fn check_latches(settings: &CpuSettings) -> Result<()> {
+    let mut ranges = settings.latch_ranges.clone();
+    ranges.sort_by_key(latch_key);
+    for range in &ranges {
+        let end = u64::from(range.start) + u64::from(range.points);
+        let limit = match range.device.as_str() {
+            "ZR" => settings.file_register.as_ref().map(|register| register.words),
+            name => settings.device_points.get(name).copied(),
+        };
+        if limit.is_some_and(|limit| end > u64::from(limit)) {
+            return Err(format!(
+                "{}のラッチ範囲（先頭 {}、{} 点）が、デバイスの点数を超えます",
+                range.device, range.start, range.points
+            ));
+        }
+    }
+    if ranges.windows(2).any(|pair| {
+        pair[0].device == pair[1].device
+            && u64::from(pair[0].start) + u64::from(pair[0].points) > u64::from(pair[1].start)
+    }) {
+        return Err("ラッチ範囲が重なっています".into());
+    }
+    Ok(())
+}
+
+const LATCH_ROW: usize = 17;
+
+/// Rows of (area code, start, points, 1, latch type), after the same head as a string item.
+fn latch_item(ranges: &[LatchRange]) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    for word in [4, ranges.len() as u32] {
+        body.extend(word.to_le_bytes());
+    }
+    if !ranges.is_empty() {
+        for word in [1, 2, (ranges.len() * LATCH_ROW) as u32] {
+            body.extend(word.to_le_bytes());
+        }
+    }
+    for range in ranges {
+        for word in [u32::from(latch_code(&range.device)?), range.start, range.points, 1] {
+            body.extend(word.to_le_bytes());
+        }
+        body.push(range.latch - 1);
+    }
+    Ok(record(LATCH_ITEM, &body))
+}
+
+fn latch_rows(record: &[u8]) -> Result<Vec<LatchRange>> {
+    let unsupported = || "W3PA項目 2045 のラッチ範囲の形式が未対応です".to_owned();
+    let rows = match record.len() {
+        80 => &[],
+        _ => record.get(36..record.len().saturating_sub(TRAILER)).ok_or_else(unsupported)?,
+    };
+    let mut ranges = Vec::new();
+    for mut row in rows.chunks(LATCH_ROW) {
+        let code = u16::try_from(u32le(&mut row)?).map_err(|_| unsupported())?;
+        let start = u32le(&mut row)?;
+        let points = u32le(&mut row)?;
+        let latch = match take(&mut row, 5)? {
+            [1, 0, 0, 0, kind @ (0 | 1)] => kind + 1,
+            _ => return Err(unsupported()),
+        };
+        ranges.push(LatchRange { device: latch_name(code), start, points, latch });
+    }
+    if latch_item(&ranges)? != record {
+        return Err(unsupported());
+    }
+    Ok(ranges)
 }
 
 fn file_register(mut data: &[u8]) -> Result<Option<FileRegister>> {
@@ -502,22 +670,42 @@ fn text(item: u32, value: &str) -> Vec<u8> {
     record(item, &body)
 }
 
+/// Replace, insert or (with an empty payload) remove records, keeping ascending keys.
 fn replace_records(cpu: &[u8], changes: &CpuRecords) -> Result<Vec<u8>> {
     let mut rest = cpu_records(cpu)?;
     let mut output = cpu[..cpu.len() - rest.len()].to_vec();
+    let mut left = changes.clone();
+    let mut previous = None;
+    // The word after the key is the same in every record of one project.
+    let version = rest.get(6..8).ok_or("CPU.PRMが短すぎます")?.to_vec();
+    let write = |output: &mut Vec<u8>, key: u16, value: &[u8]| {
+        if !value.is_empty() {
+            output.extend(((value.len() / 2 + 4) as u32).to_le_bytes());
+            output.extend(key.to_le_bytes());
+            output.extend_from_slice(&version);
+            output.extend_from_slice(value);
+        }
+    };
     loop {
         let start = rest;
         let Some((key, _)) = next_cpu_record(&mut rest)? else {
+            for (key, value) in &left {
+                write(&mut output, *key, value);
+            }
             output.extend_from_slice(rest);
             return Ok(output);
         };
         let record = &start[..start.len() - rest.len()];
-        match changes.get(&key) {
-            Some(value) => {
-                output.extend(((value.len() / 2 + 4) as u32).to_le_bytes());
-                output.extend_from_slice(&record[4..8]);
-                output.extend_from_slice(value);
-            }
+        if previous.is_some_and(|previous| previous >= key) || record[6..8] != version {
+            return Err("CPU.PRMのレコードの並びが未対応です".into());
+        }
+        previous = Some(key);
+        while let Some(entry) = left.first_entry().filter(|entry| *entry.key() < key) {
+            let (key, value) = entry.remove_entry();
+            write(&mut output, key, &value);
+        }
+        match left.remove(&key) {
+            Some(value) => write(&mut output, key, &value),
             None => output.extend_from_slice(record),
         }
     }

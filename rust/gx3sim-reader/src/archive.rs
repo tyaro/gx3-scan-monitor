@@ -37,6 +37,8 @@ pub struct Archive {
     pub unit_id: String,
 }
 
+const UNCONVERTED: &[u8] = b"gx3sim:awaiting_gx_works3_conversion";
+
 impl Archive {
     pub fn open(path: &Path) -> Result<Self, String> {
         let error = |err: std::io::Error| format!("プロジェクトを開けません: {err}");
@@ -155,6 +157,33 @@ impl Archive {
 
     pub fn sha256(&self) -> &str {
         &self.sha256
+    }
+
+    fn comment(&self) -> &[u8] {
+        directory(&self.bytes).map_or(&[], |(central, size, _)| {
+            self.bytes.get(central + size + 22..).unwrap_or_default()
+        })
+    }
+
+    /// Mark a project whose parameters were written here. GX Works3 builds a new ZIP
+    /// when it saves, so the mark is gone once the project was converted and saved.
+    pub(crate) fn mark_unconverted(&self) -> Result<Vec<u8>, String> {
+        if !self.comment().is_empty() && self.comment() != UNCONVERTED {
+            return Err("ZIPコメントのあるGX3への書込みは未対応です".into());
+        }
+        let mut bytes = self.bytes[..self.bytes.len() - self.comment().len()].to_vec();
+        let length = bytes.len() - 2;
+        bytes[length..].copy_from_slice(&(UNCONVERTED.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(UNCONVERTED);
+        Ok(bytes)
+    }
+
+    /// Converted programs inside a marked project still belong to the old parameters.
+    pub fn require_converted(&self) -> Result<(), String> {
+        if self.comment() == UNCONVERTED {
+            return Err("CPU設定を書き込んだ後、まだ変換していないGX3です。GX Works3で開いて全変換し、保存してから使ってください".into());
+        }
+        Ok(())
     }
 
     pub fn read(&self, name: &str) -> Result<Vec<u8>, String> {

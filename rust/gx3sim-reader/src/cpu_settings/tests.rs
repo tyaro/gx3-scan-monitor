@@ -16,7 +16,11 @@ fn rejected(json: &str) -> String {
 const EVERYTHING: &str = r#"{
     "device_points": {"M": 30720, "B": 12288, "D": 22528, "W": 16384},
     "memory_words": {"device": 102400, "label": 102400, "latch_label": 4096, "file_storage": 69632},
-    "file_register": {"file_name": "FILEREG", "words": 65536}
+    "file_register": {"file_name": "FILEREG", "words": 65536},
+    "latch_ranges": [
+        {"device": "W", "start": 0, "points": 1024, "latch": 1},
+        {"device": "D", "start": 11000, "points": 1048, "latch": 2}
+    ]
 }"#;
 
 #[test]
@@ -28,6 +32,9 @@ fn writes_every_setting_and_reads_it_back() {
     assert_eq!(after.device_points["W"], 16384);
     assert_eq!(after.memory_words.file_storage, 69632);
     assert_eq!(after.file_register.unwrap().file_name, "FILEREG");
+    let latches: Vec<_> =
+        after.latch_ranges.iter().map(|r| (r.device.as_str(), r.start, r.points, r.latch)).collect();
+    assert_eq!(latches, [("D", 11000, 1048, 2), ("W", 0, 1024, 1), ("ZR", 0, 65536, 2)]);
     let total = |s: &CpuSettings| {
         let m = s.memory_words;
         m.device + m.label + m.latch_label + m.file_storage + s.unassigned_words
@@ -107,9 +114,67 @@ fn refuses_a_project_whose_two_stores_disagree() {
 
 #[test]
 fn keeps_latch_ranges_inside_the_device_points() {
-    let mut stored = Stored::load(&Archive::open(&sample()).unwrap()).unwrap();
-    stored.latches = vec![(0x20, 1024, 11000)];
-    let error = stored.plan(&request(r#"{"device_points": {"D": 11264}}"#)).unwrap_err();
-    assert!(error.contains("ラッチ範囲"), "{error}");
-    assert!(stored.plan(&request(r#"{"device_points": {"D": 12288}}"#)).is_ok());
+    let latch = |start: u32, points: u32| {
+        format!(r#"{{"device": "D", "start": {start}, "points": {points}, "latch": 1}}"#)
+    };
+    let ask = |points: u32, latches: &[String]| {
+        format!(r#"{{"device_points": {{"D": {points}}}, "latch_ranges": [{}]}}"#, latches.join(","))
+    };
+    let error = rejected(&ask(11264, &[latch(11000, 1024)]));
+    assert!(error.contains("点数を超えます"), "{error}");
+    let error = rejected(&ask(12288, &[latch(1024, 10), latch(1000, 25)]));
+    assert!(error.contains("重なって"), "{error}");
+    assert!(rejected(&ask(12288, &[latch(0, 0)])).contains("1点以上"));
+    let zr = r#"{"latch_ranges": [{"device": "ZR", "start": 0, "points": 1, "latch": 2}]}"#;
+    assert!(rejected(zr).contains("未対応"));
+
+    let (bytes, _) = write(&sample(), &request(&ask(12288, &[latch(11000, 1024)]))).unwrap();
+    let latched = Archive::from_bytes(bytes).unwrap();
+    let error = write_archive(&latched, &request(r#"{"device_points": {"D": 11264}}"#)).unwrap_err();
+    assert!(error.contains("点数を超えます"), "{error}");
+}
+
+#[test]
+fn the_capacity_reader_accepts_names_of_odd_and_even_length() {
+    for name in ["FILEREG", "DATA"] {
+        let json = format!(r#"{{"file_register": {{"file_name": "{name}", "words": 4096}}}}"#);
+        let (bytes, _) = write(&sample(), &request(&json)).unwrap();
+        let archive = Archive::from_bytes(bytes).unwrap();
+        let capacity = crate::project::parameters::file_register_capacity(&archive).unwrap();
+        assert_eq!(capacity.words, 4096);
+        assert_eq!(serde_json::to_value(&capacity).unwrap()["file_name"], name);
+    }
+}
+
+#[test]
+fn a_written_project_is_marked_until_gx_works3_saves_it() {
+    let source = Archive::open(&sample()).unwrap();
+    assert!(source.require_converted().is_ok());
+    let (bytes, _) = write(&sample(), &request(r#"{"device_points": {"D": 20480}}"#)).unwrap();
+    let written = Archive::from_bytes(bytes).unwrap();
+    assert!(written.require_converted().unwrap_err().contains("全変換"));
+    let (bytes, _) = write_archive(&written, &request(r#"{"device_points": {"D": 21504}}"#)).unwrap();
+    assert!(Archive::from_bytes(bytes).unwrap().require_converted().is_err());
+}
+
+#[test]
+fn writes_only_to_the_verified_cpu() {
+    let mut other = Archive::open(&sample()).unwrap();
+    other.unit_id = "4097".into();
+    let error = write_archive(&other, &request(r#"{"device_points": {"D": 20480}}"#)).unwrap_err();
+    assert!(error.contains("R08ENCPUだけ"), "{error}");
+}
+
+#[test]
+fn the_zr_latch_follows_the_file_register() {
+    let register = |words: u32| {
+        request(&format!(r#"{{"file_register": {{"file_name": "DATA", "words": {words}}}}}"#))
+    };
+    let (bytes, _) = write(&sample(), &register(4096)).unwrap();
+    let small = Archive::from_bytes(bytes).unwrap();
+    let (_, report) = write_archive(&small, &register(8192)).unwrap();
+    let zr = LatchRange { device: "ZR".into(), start: 0, points: 8192, latch: 2 };
+    assert_eq!(report.after.latch_ranges.last(), Some(&zr));
+    assert!(report.changed_records.contains(&"CPU.PRM/0x3407".into()));
+    assert!(report.changed_records.contains(&"W3PA/2045".into()));
 }

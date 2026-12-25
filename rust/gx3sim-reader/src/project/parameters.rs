@@ -89,9 +89,11 @@ pub(crate) fn file_register_capacity(archive: &Archive) -> Result<FileRegisterCa
         .ok_or("CPU.PRM 0x3300 のファイルレジスタ容量が0です")?;
     let chars = usize::from(u16le(&mut setting)?);
     let name = utf16(take(&mut setting, chars * 2)?)?;
+    // The payload is padded to four bytes: three words come before the name.
+    let padding: &[u8] = if chars.is_multiple_of(2) { &[0xff; 2] } else { &[] };
     let file_name = name
         .strip_suffix('\0')
-        .filter(|name| !name.is_empty() && !name.contains('\0') && setting.is_empty())
+        .filter(|name| !name.is_empty() && !name.contains('\0') && setting == padding)
         .ok_or("CPU.PRM 0x3300 のファイル名形式が未対応です")?;
     Ok(FileRegisterCapacity {
         words,
