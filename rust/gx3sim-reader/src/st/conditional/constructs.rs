@@ -200,7 +200,12 @@ impl Statements {
         };
         marker(entries, "StForTo")?;
         let (begin, finish) = limit.range();
-        let computed = if matches!(limit, Expr::Leaf(_)) {
+        // An array element, a structure member or a device is copied to a temporary before every comparison.
+        let mut held = None;
+        let computed = if let Expr::Leaf(limit) = &limit {
+            let index = self.arithmetic.calculated_indexes(limit, entries, bindings)?;
+            held = self.copied(entries, |to| to.starts_with("tl{"))?;
+            self.arithmetic.still_hold(&index)?;
             None
         } else {
             Some(
@@ -213,7 +218,11 @@ impl Statements {
             return Err("FOR limit control differs".into());
         }
         let (last, limit_kind) = match (limit, computed) {
-            (Expr::Leaf(limit), None) => limit.source(&cmp[1], "A16s", bindings)?,
+            (Expr::Leaf(limit), None) => match held {
+                Some((_, source, temporary)) if temporary == cmp[1] => limit.source(&source, "A16", bindings)?,
+                Some(_) => return Err("FOR limit differs from the comparison".into()),
+                None => limit.source(&cmp[1], "A16s", bindings)?,
+            },
             (_, Some(result)) if matches!(result.code.as_str(), "A16" | "A16s") && result.operand == cmp[1] => {
                 self.arithmetic.used(&result, compare, compare_op, begin, finish);
                 (result.node, "temporary")
