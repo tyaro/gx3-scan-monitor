@@ -1,5 +1,6 @@
-// Global labels with device addresses run without a GX3.
-// samples/iec-addresses/build.mjs writes the XML. CASE_LABEL, IO_* and ORDER are programs of GX3 samples
+// Global labels with device addresses run without a GX3, and the GX3 converted from the same XML gives the same values.
+// samples/iec-addresses/build.mjs writes the XML; samples/iec-addresses.gx3 is it imported into GX Works3
+// (R08EN) and converted as a whole. CASE_LABEL, IO_* and ORDER are programs of GX3 samples
 // whose values were read from the CPU simulator of GX Works3 (check_st_case_label.mjs, check_st_index.mjs),
 // and the same values are expected here. The values of TYPES and SHOW were worked out by hand before the
 // first run.
@@ -59,7 +60,8 @@ try {
   const xml = join(directory, 'addresses.xml');
   execFileSync(process.execPath, [fileURLToPath(new URL('../samples/iec-addresses/build.mjs', import.meta.url)), xml]);
   await check(xml);
+  await check(fileURLToPath(new URL('../samples/iec-addresses.gx3', import.meta.url)));
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
-console.log('IEC addresses passed: global labels with addresses give the expected values for 4 scans.');
+console.log('IEC addresses passed: the XML and the converted GX3 give the expected values for 4 scans.');

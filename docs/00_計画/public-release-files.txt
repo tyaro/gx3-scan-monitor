@@ -408,3 +408,4 @@ tools/check_iec_globals.mjs
 samples/iec-globals.gx3
 samples/iec-addresses/build.mjs
 tools/check_iec_addresses.mjs
+samples/iec-addresses.gx3
