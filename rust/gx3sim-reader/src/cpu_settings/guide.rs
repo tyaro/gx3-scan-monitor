@@ -1,7 +1,10 @@
 //! Steps for making the same settings by hand in GX Works3, compared with a saved project.
 //! The steps come from the request that `write` takes, so both always ask for the same values.
-use super::{CpuSettingsRequest, LatchRange, Stored, K, LATCHED, WRITABLE};
+use super::{
+    check_latches, latch_key, CpuSettings, CpuSettingsRequest, LatchRange, Stored, K, LATCHED, WRITABLE,
+};
 use crate::archive::Archive;
+use crate::project::parameters::memory_setting_id;
 use crate::Result;
 use serde::Serialize;
 use std::path::Path;
@@ -67,6 +70,10 @@ pub struct Step {
 pub struct Guide {
     pub cpu: String,
     pub project_sha256: String,
+    /// The project as it was before the settings were made.
+    pub before_sha256: Option<String>,
+    /// Whether the project holds the earlier settings plus this request and nothing else.
+    pub only_requested_changes: Option<bool>,
     pub screen_names_from: &'static str,
     /// False when the screens of this CPU were never compared with the names used here.
     pub screen_names_checked_for_cpu: bool,
@@ -74,13 +81,24 @@ pub struct Guide {
     pub conversion: StepState,
 }
 
-pub fn guide(project: &Path, request: &CpuSettingsRequest) -> Result<Guide> {
-    from_archive(&Archive::open(project)?, request)
+pub fn guide(project: &Path, before: Option<&Path>, request: &CpuSettingsRequest) -> Result<Guide> {
+    let before = before.map(Archive::open).transpose()?;
+    from_archive(&Archive::open(project)?, before.as_ref(), request)
 }
 
-pub(super) fn from_archive(archive: &Archive, request: &CpuSettingsRequest) -> Result<Guide> {
+pub(super) fn from_archive(
+    archive: &Archive,
+    before: Option<&Archive>,
+    request: &CpuSettingsRequest,
+) -> Result<Guide> {
     let stored = Stored::load(archive)?;
-    check_request(&stored, request)?;
+    let target = match before {
+        Some(before) if before.unit_id != archive.unit_id => {
+            return Err("設定前のGX3とCPUの形名が違います".into());
+        }
+        Some(before) => target(&Stored::load(before)?, request)?,
+        None => target(&stored, request)?,
+    };
     let saved = !archive.is_marked();
     let compare = |same: bool| match (same, saved) {
         (false, _) => StepState::ToSet,
@@ -137,8 +155,9 @@ pub(super) fn from_archive(archive: &Archive, request: &CpuSettingsRequest) -> R
                 .filter(|(symbol, ..)| {
                     // Every readable range is replaced, so a leftover one has to go as well.
                     let listed = |range: &LatchRange| range.device == *symbol && range.latch == latch;
-                    ranges.iter().any(listed)
-                        || (LATCHED.contains(symbol) && now.latch_ranges.iter().any(listed))
+                    let replaced = LATCHED.contains(symbol)
+                        || ranges.iter().any(|range| range.device == *symbol);
+                    ranges.iter().any(listed) || (replaced && now.latch_ranges.iter().any(listed))
                 })
                 .collect();
             for (symbol, name, hex, _) in devices {
@@ -151,17 +170,43 @@ pub(super) fn from_archive(archive: &Archive, request: &CpuSettingsRequest) -> R
             }
         }
     }
+    if let Some(register) = &request.file_register {
+        // GX Works3 keeps this range in step with the file register, and so does `write`.
+        let show = |settings: &CpuSettings| latch_text(&settings.latch_ranges, "ZR", 2, false);
+        let screen = [&detail[..], &["ラッチ範囲設定", "ラッチ(2)"]].concat();
+        let (wanted, current) = (show(&target), show(now));
+        add(&screen, "ファイルレジスタ（ZR）の先頭 ～ 最終".into(), wanted.clone(), Some(current));
+        // Without the earlier project, a partial range may be intended or left over.
+        if before.is_none() && wanted != format!("0 ～ {}", register.words - 1) {
+            if let Some(step) = steps.last_mut() {
+                step.state = StepState::CheckOnScreen;
+            }
+        }
+    }
     if steps.is_empty() {
         return Err("設定する項目がありません".into());
     }
 
-    // Only these settings leave a trace that tells whether the programs were converted.
-    let traceable = request.memory_words.is_some() || !request.device_points.is_empty();
+    let only_requested_changes = before.map(|_| {
+        let mut now = now.clone();
+        now.latch_ranges.sort_by_key(latch_key);
+        now == target
+    });
+    // 3409h follows the device points and the memory split. Only a value that differs from
+    // the earlier project and is in the programs shows that they were converted since.
+    let id = |archive: &Archive| memory_setting_id(&archive.read("CPU.PRM")?);
+    let converted_since = match before {
+        Some(before) => {
+            let (old, new) = (id(before)?, id(archive)?);
+            old.is_some() && new.is_some() && old != new
+        }
+        None => false,
+    };
     let conversion = if archive.require_converted().is_err()
         || steps.iter().any(|step| step.state == StepState::ToSet)
     {
         StepState::ToSet
-    } else if traceable && archive.has_memory_setting_id()? {
+    } else if converted_since && only_requested_changes == Some(true) {
         StepState::Verified
     } else {
         StepState::CheckOnScreen
@@ -169,6 +214,8 @@ pub(super) fn from_archive(archive: &Archive, request: &CpuSettingsRequest) -> R
     Ok(Guide {
         cpu: format!("{}CPU", archive.unit),
         project_sha256: archive.sha256().into(),
+        before_sha256: before.map(|before| before.sha256().into()),
+        only_requested_changes,
         screen_names_from: SCREEN_VERSION,
         screen_names_checked_for_cpu: archive.unit_id == SCREEN_UNIT_ID,
         steps,
@@ -176,7 +223,8 @@ pub(super) fn from_archive(archive: &Archive, request: &CpuSettingsRequest) -> R
     })
 }
 
-fn check_request(stored: &Stored, request: &CpuSettingsRequest) -> Result<()> {
+/// The settings that `stored` should hold once the request is made, as far as they can be read.
+fn target(stored: &Stored, request: &CpuSettingsRequest) -> Result<CpuSettings> {
     let ranges = request.latch_ranges.as_deref().unwrap_or_default();
     for name in request.device_points.keys() {
         if !DEVICES.iter().any(|(symbol, ..)| symbol == name) {
@@ -211,7 +259,26 @@ fn check_request(stored: &Stored, request: &CpuSettingsRequest) -> Result<()> {
             ranges.iter().filter(|range| LATCHED.contains(&range.device.as_str())).cloned().collect()
         }),
     };
-    stored.plan(&writable).map(|_| ())
+    let mut target = stored.plan(&writable)?;
+    if let Some(ranges) = &request.latch_ranges {
+        let by_hand = |range: &&LatchRange| !LATCHED.contains(&range.device.as_str());
+        target
+            .latch_ranges
+            .retain(|old| !ranges.iter().filter(by_hand).any(|range| range.device == old.device));
+        target.latch_ranges.extend(ranges.iter().filter(by_hand).cloned());
+    }
+    // Points that cannot be read back still bound the latch ranges asked for with them.
+    let mut limits = target.clone();
+    limits.device_points.extend(request.device_points.clone());
+    check_latches(&limits)?;
+    let readable = |range: &LatchRange| {
+        range.device == "ZR"
+            || range.device.starts_with("0x")
+            || WRITABLE.iter().any(|(device, ..)| *device == range.device)
+    };
+    target.latch_ranges.retain(readable);
+    target.latch_ranges.sort_by_key(latch_key);
+    Ok(target)
 }
 
 fn k_words(words: u32) -> String {
@@ -247,6 +314,12 @@ impl Guide {
             "# CPUパラメータの設定手順\n\n- CPU: {}\n- 比べたGX3のSHA-256: `{}`\n- 画面の名前: GX Works3 {} とR08ENCPUで確かめたもの\n",
             self.cpu, self.project_sha256, self.screen_names_from
         );
+        if let Some(before) = &self.before_sha256 {
+            text += &format!("- 設定前のGX3のSHA-256: `{before}`\n");
+        }
+        if self.only_requested_changes == Some(false) {
+            text += "- **読み取れる設定が、設定前のGX3に指定を足した結果と違います。** 設定が済んでいないか、指定に無い設定も変わっています\n";
+        }
         if !self.screen_names_checked_for_cpu {
             text += "- **このCPUの画面では確かめていません。** 項目の名前や位置が違うことがあります\n";
         }
@@ -269,14 +342,14 @@ impl Guide {
         }
         text += "\n「ラッチ範囲設定」は、デバイス設定の表で、そのデバイスのラッチの欄をダブルクリックすると開きます。\n";
         text += &format!(
-            "\n## 3. 反映して全変換する\n\n1. 画面の右下の「適用」を押します。\n2. メニューの「変換」→「全変換」を選び、「OK」を押します。\n3. 出力の画面で、エラーが0件であることを確かめます。\n4. プロジェクトを保存します。\n\n全変換の状態: {}\n",
+            "\n## 3. 反映して全変換する\n\n1. 「チェック」を押し、結果を確かめます。この道具は、GX3から読み取れないデバイスの点数や上限を検査していません。\n2. 画面の右下の「適用」を押します。\n3. メニューの「変換」→「全変換」を選び、「OK」を押します。\n4. 出力の画面で、エラーが0件であることを確かめます。\n5. プロジェクトを保存します。\n\n全変換の状態: {}\n",
             match self.conversion {
                 StepState::Verified => "照合済み",
-                StepState::CheckOnScreen => "画面で確認（この設定だけでは、変換の有無をGX3から見分けられません）",
+                StepState::CheckOnScreen => "画面で確認（全変換したことは、このGX3からは確かめられません）",
                 _ => "まだ（または未確認）",
             }
         );
-        text += "\n## 4. 確かめる\n\n保存したGX3で、もう一度この手順を出します。全変換の状態も含めて、すべて「照合済み」になれば、指定どおりです。「画面で確認」は、画面の値を見て確かめてください。\n";
+        text += "\n## 4. 確かめる\n\n保存したGX3で、もう一度この手順を別の名前で出します。`--before` に設定前のGX3を渡すと、デバイス点数かメモリの配分が変わったときは、全変換したことも確かめます。全変換の状態も含めて、すべて「照合済み」になれば、指定どおりです。「画面で確認」は、画面の値を見て確かめてください。\n";
         text
     }
 }

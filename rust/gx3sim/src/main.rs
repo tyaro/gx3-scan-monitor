@@ -40,7 +40,7 @@ ST図面試作: gx3sim --generate-st-diagrams <ST本文> <試走XML> <LD出力�
 PLCopen XML本文生成: gx3sim --write-plcopen-bodies <PLCopen XML> <標準GX3> <圧縮GX3> <出力GX3>
 CPU設定の表示: gx3sim --show-cpu-settings <標準GX3>
 CPU設定の書込み: gx3sim --write-cpu-settings <設定JSON> <標準GX3> <出力GX3>
-CPU設定を画面で行う手順: gx3sim --cpu-settings-guide <設定JSON> <標準GX3> [出力Markdown]
+CPU設定を画面で行う手順: gx3sim --cpu-settings-guide <設定JSON> <標準GX3> [出力Markdown] [--before <設定前の標準GX3>]
 PLCopen XML骨組み生成: gx3sim --build-plcopen-skeleton <PLCopen XML> <標準テンプレート> <圧縮テンプレート> <標準書式見本> <圧縮書式見本> <出力GX3>
 PLCopen XML照合: gx3sim --compare-plcopen <PLCopen XML> <全変換済み標準GX3> <対応する圧縮GX3> <試験定義.json>
 標準GX3: --export-ir <出力.json[.gz]> / --list-members / --mil-member <メンバー> / --dm-member <保存メモリ> / --gx3-order / --tree-from <対応する圧縮GX3> / --scans N / --scan-ms MS / --set D0=値 / --set-file <入力.txt> / --set-at 秒:X0=1 / --operation-error skip-zero|stop|skip / --initial zero|dm|dm+labels|latch|latch+labels";
@@ -152,13 +152,24 @@ fn run() -> Result<(), String> {
     }
     if args.peek().is_some_and(|arg| arg == "--cpu-settings-guide") {
         args.next();
-        let paths = args.map(PathBuf::from).collect::<Vec<_>>();
+        let (mut paths, mut before) = (Vec::new(), None);
+        while let Some(arg) = args.next() {
+            if arg == "--before" && before.is_none() {
+                before = Some(PathBuf::from(args.next().ok_or(USAGE)?));
+            } else {
+                paths.push(PathBuf::from(arg));
+            }
+        }
         let (request, project, output) = match paths.as_slice() {
             [request, project] => (request, project, None),
             [request, project, output] => (request, project, Some(output)),
             _ => return Err(USAGE.into()),
         };
-        let guide = gx3sim_reader::cpu_settings::guide::guide(project, &read_cpu_request(request)?)?;
+        let guide = gx3sim_reader::cpu_settings::guide::guide(
+            project,
+            before.as_deref(),
+            &read_cpu_request(request)?,
+        )?;
         if let Some(output) = output {
             return save_plcopen(output, guide.markdown().as_bytes(), &guide);
         }

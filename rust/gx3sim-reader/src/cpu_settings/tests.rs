@@ -214,7 +214,7 @@ fn the_zr_latch_follows_the_file_register() {
 }
 
 fn states(archive: &Archive, json: &str) -> (Vec<(String, guide::StepState)>, guide::StepState) {
-    let guide = guide::from_archive(archive, &request(json)).unwrap();
+    let guide = guide::from_archive(archive, None, &request(json)).unwrap();
     (guide.steps.into_iter().map(|step| (step.value, step.state)).collect(), guide.conversion)
 }
 
@@ -223,7 +223,7 @@ fn the_guide_separates_unset_written_and_verified() {
     use guide::StepState::{CheckOnScreen, ToSet, Verified, Written};
     let source = Archive::open(&sample()).unwrap();
     let (before, conversion) = states(&source, EVERYTHING);
-    assert_eq!(before.len(), 4 + 3 + 4 + 2);
+    assert_eq!(before.len(), 4 + 3 + 4 + 2 + 1);
     assert_eq!((before[0].clone(), conversion), (("100 Kワード".into(), ToSet), ToSet));
     assert!(before.contains(&("22K".into(), ToSet)));
     assert!(before.contains(&("0 ～ 3FF".into(), ToSet)));
@@ -239,7 +239,7 @@ fn the_guide_separates_unset_written_and_verified() {
     let same = format!(r#"{{"device_points": {{"D": {points}, "L": 8192}}}}"#);
     let (saved, conversion) = states(&source, &same);
     assert_eq!(saved, [("18K".into(), Verified), ("8K".into(), CheckOnScreen)]);
-    assert_eq!(conversion, Verified);
+    assert_eq!(conversion, CheckOnScreen, "nothing shows a conversion without the earlier project");
 }
 
 fn source_points(archive: &Archive) -> u32 {
@@ -257,9 +257,104 @@ fn the_guide_asks_to_clear_leftover_latches_and_refuses_impossible_settings() {
         (r#"{"device_points": {"X": 1024}}"#, "設定できません"),
         (r#"{"device_points": {"D": 1048576}}"#, "デバイスエリア"),
         (r#"{"latch_ranges": [{"device": "L", "start": 0, "points": 1, "latch": 1}]}"#, "ラッチ(2)だけ"),
+        (
+            r#"{"device_points": {"M": 1024}, "latch_ranges": [{"device": "M", "start": 2048, "points": 1, "latch": 1}]}"#,
+            "点数を超えます",
+        ),
+        (
+            r#"{"latch_ranges": [{"device": "T", "start": 0, "points": 9, "latch": 1}, {"device": "C", "start": 4, "points": 1, "latch": 1}, {"device": "T", "start": 8, "points": 1, "latch": 2}]}"#,
+            "重なっています",
+        ),
         ("{}", "項目がありません"),
     ] {
-        let error = guide::from_archive(&written, &request(json)).unwrap_err();
+        let error = guide::from_archive(&written, None, &request(json)).unwrap_err();
         assert!(error.contains(reason), "{error}");
     }
+}
+
+/// `source` as if it had other settings before GX Works3 changed them to the present ones.
+fn earlier(source: &Archive, json: &str, other_id: bool) -> Archive {
+    let (bytes, _) = write_archive(source, &request(json)).unwrap();
+    let archive = Archive::from_bytes(bytes).unwrap();
+    if !other_id {
+        return archive;
+    }
+    let cpu = archive.read("CPU.PRM").unwrap();
+    let cpu = replace_records(&cpu, &BTreeMap::from([(0x3409, vec![1; 8])])).unwrap();
+    Archive::from_bytes(archive.replace_template_member("CPU.PRM", &cpu).unwrap()).unwrap()
+}
+
+#[test]
+fn only_a_changed_setting_id_shows_the_conversion() {
+    use guide::StepState::{CheckOnScreen, ToSet, Verified};
+    let source = Archive::open(&sample()).unwrap();
+    let points = source_points(&source);
+    let same = format!(r#"{{"device_points": {{"D": {points}}}, "latch_ranges": []}}"#);
+    let check = |before: &Archive, json: &str| {
+        let guide = guide::from_archive(&source, Some(before), &request(json)).unwrap();
+        (guide.conversion, guide.only_requested_changes)
+    };
+    let latch = r#"{"latch_ranges": [{"device": "D", "start": 0, "points": 16, "latch": 1}]}"#;
+    // The same D points and another latch range: 3409h stays, so nothing is shown.
+    assert_eq!(check(&earlier(&source, latch, false), &same), (CheckOnScreen, Some(true)));
+    let smaller = earlier(&source, r#"{"device_points": {"D": 1024}}"#, true);
+    assert_eq!(check(&smaller, &same), (Verified, Some(true)));
+    // Another project, or settings beyond the request.
+    let other = earlier(&source, r#"{"device_points": {"D": 1024, "W": 1024}}"#, true);
+    assert_eq!(check(&other, &same), (CheckOnScreen, Some(false)));
+    assert_eq!(check(&smaller, r#"{"device_points": {"D": 1024}}"#), (ToSet, Some(false)));
+}
+
+/// `archive` with the latch ranges of `other` in both places that hold them.
+fn with_latches_of(archive: &Archive, other: &Archive) -> Archive {
+    let record = |archive: &Archive| {
+        let cpu = archive.read("CPU.PRM").unwrap();
+        let mut records = cpu_records(&cpu).unwrap();
+        while let Some((key, value)) = next_cpu_record(&mut records).unwrap() {
+            if key == 0x3407 {
+                return value.to_vec();
+            }
+        }
+        panic!("no latch record")
+    };
+    let item = |archive: &Archive| {
+        latch_item(&Stored::load(archive).unwrap().settings.latch_ranges).unwrap()
+    };
+    let swap = |data: &[u8], old: &[u8], new: &[u8]| {
+        assert_eq!(old.len(), new.len());
+        let at = data.windows(old.len()).position(|window| window == old)?;
+        Some([&data[..at], new, &data[at + old.len()..]].concat())
+    };
+    let cpu = swap(&archive.read("CPU.PRM").unwrap(), &record(archive), &record(other)).unwrap();
+    let mut members = BTreeMap::from([("CPU.PRM".to_owned(), cpu)]);
+    for (name, data) in w3pa_members(archive).unwrap() {
+        if let Some(data) = swap(&data, &item(archive), &item(other)) {
+            members.insert(name, data);
+        }
+    }
+    assert_eq!(members.len(), 2);
+    Archive::from_bytes(archive.replace_sheet_members(&members).unwrap()).unwrap()
+}
+
+#[test]
+fn the_guide_covers_the_file_register_latch() {
+    use guide::StepState::{CheckOnScreen, ToSet, Written};
+    let register = |words: u32| {
+        format!(r#"{{"file_register": {{"file_name": "FILEREG", "words": {words}}}}}"#)
+    };
+    let source = Archive::open(&sample()).unwrap();
+    let small = earlier(&source, &register(1024), false);
+    let large = earlier(&small, &register(2048), false);
+    let leftover = with_latches_of(&large, &small);
+    let last = |now: &Archive, before: Option<&Archive>| {
+        let guide = guide::from_archive(now, before, &request(&register(2048))).unwrap();
+        let step = guide.steps.into_iter().last().unwrap();
+        (step.value, step.current.unwrap(), step.state)
+    };
+    let (whole, old) = ("0 ～ 2047".to_owned(), "0 ～ 1023".to_owned());
+    assert_eq!(last(&source, None), (whole.clone(), "設定なし".into(), ToSet));
+    assert_eq!(last(&small, None), (whole.clone(), old.clone(), ToSet));
+    assert_eq!(last(&large, Some(&small)), (whole.clone(), whole.clone(), Written));
+    assert_eq!(last(&leftover, Some(&small)), (whole, old.clone(), ToSet));
+    assert_eq!(last(&leftover, None), (old.clone(), old, CheckOnScreen));
 }

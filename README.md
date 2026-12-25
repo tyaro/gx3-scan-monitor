@@ -140,6 +140,12 @@ pwsh -File tools/build_scan_monitor_windows.ps1
 
 手順には、開く画面、項目の名前、設定する値、今の値、状態が並びます。画面で設定して保存したGX3でもう一度出すと、指定どおりの項目は「照合済み」になります。GX3から読み取れない項目は「画面で確認」のままです。
 
+```powershell
+.\gx3sim.exe --cpu-settings-guide .\settings.json .\saved.gx3 .\guide-after.md --before .\project.gx3
+```
+
+`--before` に設定前のGX3を渡すと、指定に無い設定が変わっていないかも比べます。全変換が「照合済み」になるのは、これを渡し、デバイス点数かメモリの配分が実際に変わったときだけです。
+
 ## SCADA向けの読取り割付を検証する
 
 配布ZIPの `gx3sim.exe` で、標準GX3と同じ版のFADBまたは展開済みの `TAGMAP.csv` を照合できます。SWM・2PIDHの割付、型、CPU設定のZR容量を確認し、すべて有効な場合に読取り専用タグをJSONで返します。REALは下位ワードから2ワードを使い、両方がZRの設定範囲に収まることを確認します。

@@ -533,7 +533,7 @@ fn latch_key(range: &LatchRange) -> (u16, u32) {
 
 fn check_latches(settings: &CpuSettings) -> Result<()> {
     let mut ranges = settings.latch_ranges.clone();
-    ranges.sort_by_key(latch_key);
+    ranges.sort_by(|a, b| (&a.device, a.start).cmp(&(&b.device, b.start)));
     for range in &ranges {
         let end = u64::from(range.start) + u64::from(range.points);
         let limit = match range.device.as_str() {
