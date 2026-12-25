@@ -206,6 +206,9 @@ pub(super) fn parse_pous_for_gx3(root: &Node, parse_body: bool) -> Result<BTreeM
         return Err("グローバルラベル・定数を含むPLCopen XMLは、GX3への書込みと照合に未対応です".into());
     }
     for pou in pous.values() {
+        if pou.declarations.iter().any(|decl| decl.retain) {
+            return Err(format!("{}: 停電保持を含むPLCopen XMLは、GX3への書込みと照合に未対応です", pou.name));
+        }
         if syntax::trial_only(&pou.body) {
             return Err(format!(
                 "{}: FOR・CASE・変数の添字を含むPLCopen XMLは、GX3への書込みと照合に未対応です",

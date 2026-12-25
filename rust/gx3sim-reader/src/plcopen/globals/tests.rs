@@ -166,7 +166,12 @@ fn unsupported_declarations_are_refused() {
     lowered(&globals("")).unwrap();
     lowered(&plain("Total INT")).unwrap();
     for (source, part) in [
-        (globals(r#"<GlobalVars retain="true"/>"#), "RETAIN"),
+        (fixed("LAST INT 1").replace("constant=\"true\"><Variable name=\"LAST\"", "constant=\"true\" retain=\"true\"><Variable name=\"LAST\""), "定数に停電保持"),
+        (plain("Other Swap").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#), "未対応です"),
+        (
+            plain("Total INT").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#).replace("</Variable></GlobalVars>", r#"<Address address="D10"/></Variable></GlobalVars>"#),
+            "停電保持と番地の割付",
+        ),
         (plain("Total INT").replace("</Type></Variable></GlobalVars>", r#"</Type><InitialValue/></Variable></GlobalVars>"#), "InitialValue"),
         (plain("Total INT, total DINT"), "重複"),
         (plain("Other Swap"), "未対応です"),
@@ -192,6 +197,59 @@ fn unsupported_declarations_are_refused() {
     }
 }
 
+/// One retained and one plain declaration of each kind. `Unit` is called twice, `Idle` never.
+fn retained_project() -> String {
+    let source = project(
+        &format!(r#"<GlobalVars>{}</GlobalVars><GlobalVars retain="true">{}</GlobalVars>"#, variables("Total INT"), variables("Kept DINT, Row ARRAY[1..2] OF Spot")),
+        r#"<BodyContent xsi:type="ST"><ST>Unit(); Again(); Unit();</ST></BodyContent>"#,
+    );
+    let swap = source.find(r#"<FunctionBlock name="Swap">"#).unwrap()..source.find(r#"<Program name="Trial">"#).unwrap();
+    let block = format!(
+        r#"<FunctionBlock name="Swap"><Parameters><OutputVars retain="true">{}</OutputVars></Parameters><Vars>{}</Vars><Vars retain="true">{}</Vars><MainBody><BodyContent xsi:type="ST"><ST>;</ST></BodyContent></MainBody></FunctionBlock>"#,
+        variables("Out INT"),
+        variables("Lost INT"),
+        variables("Pads ARRAY[0..1] OF INT"),
+    );
+    source.replace(&source[swap], &block).replace(
+        &variables("Count INT, Real REAL, Long DINT, Flag BOOL, Own Spot, Pads ARRAY[0..3] OF INT, Unit Swap, Nest Outer"),
+        &variables("Unit Swap, Again Swap, Idle Swap"),
+    )
+}
+
+fn retained(source: &str) -> crate::Result<Vec<(String, i64)>> {
+    let root = xml(source.as_bytes())?;
+    let (pous, globals) = parse_project(&root, true)?;
+    let mut lower = Lower::new(&pous, &globals)?;
+    lower.program(&pous["TRIAL"])?;
+    Ok(lower.retained)
+}
+
+#[test]
+fn retained_variables_are_listed_once_for_each_instance() {
+    let rows = |scope: &str, rows: &[i64]| rows.iter().map(|row| (scope.to_owned(), *row)).collect::<Vec<_>>();
+    // Scope 1 is global: Kept is row 2, and Row has two structures of two from row 4.
+    // Scope 2 is the program. In each called instance Out is row 1 and Pads has rows 4 and 5.
+    let expected = [rows("1", &[2, 4, 5, 6, 7]), rows("3", &[1, 4, 5]), rows("4", &[1, 4, 5])].concat();
+    assert_eq!(retained(&retained_project()).unwrap(), expected);
+}
+
+#[test]
+fn retention_is_refused_where_gx_works3_has_no_class_for_it() {
+    let source = retained_project();
+    let vars = r#"<Vars retain="true">"#;
+    for (changed, part) in [
+        (source.replace(r#"<OutputVars retain="true">"#, r#"<InputVars retain="true">"#).replace("</OutputVars>", "</InputVars>"), "InputVars の停電保持"),
+        (source.replace(vars, r#"<TempVars retain="true">"#).replace("</Vars><MainBody><BodyContent xsi:type=\"ST\"><ST>;", "</TempVars><MainBody><BodyContent xsi:type=\"ST\"><ST>;"), "TempVars"),
+        (source.replace(vars, r#"<Vars retain="true" constant="true">"#), "定数"),
+        (source.replace(r#"<Program name="Trial"><Vars>"#, r#"<Program name="Trial"><Vars retain="true">"#), "FBのインスタンス UNIT"),
+        (source.replace("ARRAY[0..1] OF INT", "ARRAY[0..2000000] OF INT"), "大きすぎます"),
+    ] {
+        assert_ne!(changed, source);
+        let error = retained(&changed).err().unwrap_or_else(|| panic!("accepted, expected {part}"));
+        assert!(error.contains(part), "{part}: {error}");
+    }
+}
+
 #[test]
 fn the_gx3_side_refuses_globals_and_constants() {
     let own_types = |source: String| {
@@ -204,6 +262,8 @@ fn the_gx3_side_refuses_globals_and_constants() {
     assert!(refuse(&local).unwrap_err().contains("定数"));
     let without = local.replace(&constants("STEP INT 2"), "");
     refuse(&without).unwrap();
+    let retained = without.replace(r#"<Program name="Trial"><Vars>"#, &format!(r#"<Program name="Trial"><Vars retain="true">{}</Vars><Vars>"#, variables("Kept INT")));
+    assert!(refuse(&retained).unwrap_err().contains("停電保持"));
     let global = without.replace("</Configuration>", &format!("<GlobalVars>{}</GlobalVars></Configuration>", variables("Total INT")));
     assert!(refuse(&global).unwrap_err().contains("グローバルラベル"));
 }

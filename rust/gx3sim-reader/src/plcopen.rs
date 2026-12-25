@@ -244,6 +244,20 @@ struct Decl {
     name: String,
     class: Class,
     ty: DeclType,
+    /// Keeps its value over a CPU restart.
+    retain: bool,
+}
+
+impl Decl {
+    /// The declaration in a section with this `retain`.
+    fn retained(mut self, retain: bool) -> Result<Self> {
+        // GX Works3 refuses this too (0x1102102E).
+        if retain && matches!(self.ty, DeclType::Fb(_)) {
+            return Err(format!("FBのインスタンス {} に停電保持は指定できません。FBの中の変数に指定してください", self.name));
+        }
+        self.retain = retain;
+        Ok(self)
+    }
 }
 
 struct Pou {
@@ -286,12 +300,17 @@ fn parse_pou(
                 "InoutVars" => Class::InOut,
                 tag => return Err(format!("宣言区分 {tag} は未対応です")),
             };
+            let retain = section.flag("retain")?;
+            // GX Works3 has no such class, and drops it when it imports the XML.
+            if retain && class != Class::Output {
+                return Err(format!("{} の停電保持は未対応です", section.tag));
+            }
             for var in section.elements("Variable")? {
                 let order = var.number("orderWithinParamSet")?;
                 if !parameter_order.insert(order) {
                     return Err("orderWithinParamSet が重複しています".into());
                 }
-                params.push((order, declaration(var, class, structs)?));
+                params.push((order, declaration(var, class, structs)?.retained(retain)?));
             }
         }
     }
@@ -305,10 +324,11 @@ fn parse_pou(
             "ResultType" if kind == Kind::Function => continue,
             tag => return Err(format!("POU要素 {tag} は未対応です")),
         };
-        if section.flag("retain")? {
-            return Err("RETAIN は未対応です".into());
-        }
         let constant = section.flag("constant")?;
+        let retain = section.flag("retain")?;
+        if retain && (constant || class == Class::Temp) {
+            return Err("定数と TempVars に停電保持は指定できません".into());
+        }
         if constant && class == Class::Temp {
             return Err("TempVars の定数は未対応です".into());
         }
@@ -320,7 +340,7 @@ fn parse_pou(
                 }
                 continue;
             }
-            declarations.push(declaration(var, class, structs)?);
+            declarations.push(declaration(var, class, structs)?.retained(retain)?);
         }
     }
     if let Some(result) = node.one("ResultType")? {
@@ -336,6 +356,7 @@ fn parse_pou(
                 ty: DeclType::Scalar(
                     elementary(&ty).ok_or_else(|| format!("未対応の戻り値型 {ty}"))?,
                 ),
+                retain: false,
             });
         }
     }
@@ -367,6 +388,9 @@ fn parse_pou(
         return Err("VAR_IN_OUTの宣言はSTのFBに対応しています".into());
     }
     structs::check_kind(kind, &declarations)?;
+    if kind == Kind::Function && declarations.iter().any(|decl| decl.retain) {
+        return Err("ファンクションの変数に停電保持は指定できません".into());
+    }
     let body = match (parse_body, language) {
         (false, _) => Vec::new(),
         (true, "ST") => {
@@ -483,7 +507,7 @@ fn declaration(node: &Node, class: Class, structs: &Structs) -> Result<Decl> {
 /// Like `declaration`, when the caller has checked the elements.
 fn declared(node: &Node, class: Class, structs: &Structs) -> Result<Decl> {
     if node.attrs.contains_key("address") || node.flag("retain")? {
-        return Err("変数の絶対割付・RETAIN は未対応です".into());
+        return Err("変数ごとの絶対割付・RETAIN は未対応です".into());
     }
     let ty = node.required("Type")?;
     let ty = declaration_type(ty, class, structs)?;
@@ -491,6 +515,7 @@ fn declared(node: &Node, class: Class, structs: &Structs) -> Result<Decl> {
         name: syntax::ident(node.attr("name")?)?,
         class,
         ty,
+        retain: false,
     })
 }
 
@@ -630,9 +655,10 @@ fn ld_enabled_fbs(root: &Node) -> Result<BTreeSet<String>> {
 }
 
 pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::TrialIr)> {
-    if options.initial != "zero" || options.dm_member.is_some() || options.tree_from.is_some() {
+    let latch = options.initial == "latch";
+    if !(latch || options.initial == "zero") || options.dm_member.is_some() || options.tree_from.is_some() {
         return Err(
-            "PLCopen XML ではゼロ初期化を指定し、GX3の圧縮ツリー・保存メモリは指定しないでください"
+            "PLCopen XML の初期状態には zero か latch を指定し、GX3の圧縮ツリー・保存メモリは指定しないでください"
                 .into(),
         );
     }
@@ -656,11 +682,11 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
             .map_err(|error| format!("{resource}/{name}: {error}"))?;
         sheets.push(gx3sim_ir::plcopen::Sheet { key, steps });
     }
-    let doc = json!({
+    let mut doc = json!({
         "format": "gx3reader.trial", "version": 2, "model_versions": [],
         "source": {"name":path.file_name().and_then(|name| name.to_str()).ok_or("XMLファイル名が不正です")?,
                    "sha256":hex::encode(Sha256::digest(&raw)), "cpu_model":null},
-        "trial": {"initial":"zero","control_system":false,"clock":[2026,11,26,12,0,0,4],
+        "trial": {"initial":options.initial,"control_system":false,"clock":[2026,11,26,12,0,0,4],
                   "indeterminate":"stop","operation_error":options.operation_error,"scans":options.scans,
                   "scan_ms":options.scan_ms,"inputs":options.inputs,"timed_inputs":options.timed_inputs},
         "plan": {"sheets":plan,"not_run":[],"other_languages":{},"skipped_programs":[]},
@@ -668,6 +694,13 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
         "initial_state":{"words":[],"bits":[],"labels":null,"timers":[]},
         "rows":[], "plcopen":sheets
     });
+    if !lower.retained.is_empty() {
+        doc["retained_labels"] = json!(lower.retained);
+    }
+    if latch {
+        // The XML has no CPU parameters, so no latch range either.
+        doc["latch_ranges"] = json!([]);
+    }
     let decoded = crate::decode(&doc)?;
     Ok((doc, decoded))
 }

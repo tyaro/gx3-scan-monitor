@@ -43,20 +43,21 @@ impl Globals {
             return Ok(globals);
         };
         for group in configuration.all("GlobalVars") {
-            if group.flag("retain")? {
-                return Err("グローバルラベルの RETAIN は未対応です".into());
-            }
             let constant = group.flag("constant")?;
+            let retain = group.flag("retain")?;
+            if constant && retain {
+                return Err("グローバルの定数に停電保持は指定できません".into());
+            }
             for var in group.elements("Variable")? {
                 globals
-                    .add(var, constant, structs)
+                    .add(var, constant, retain, structs)
                     .map_err(|error| format!("グローバルラベル {}: {error}", var.attr("name").unwrap_or("?")))?;
             }
         }
         Ok(globals)
     }
 
-    fn add(&mut self, var: &Node, constant: bool, structs: &Structs) -> Result<()> {
+    fn add(&mut self, var: &Node, constant: bool, retain: bool, structs: &Structs) -> Result<()> {
         if self.contains(&syntax::ident(var.attr("name")?)?) {
             return Err("宣言が重複しています".into());
         }
@@ -82,9 +83,12 @@ impl Globals {
             return Err(format!("型 {ty} は未対応です"));
         }
         if let Some(address) = address {
+            if retain {
+                return Err("停電保持と番地の割付は、一緒には指定できません".into());
+            }
             self.addresses.insert(decl.name.clone(), read_address(address.attr("address")?.trim(), &decl.ty)?);
         }
-        self.declarations.push(decl);
+        self.declarations.push(decl.retained(retain)?);
         Ok(())
     }
 

@@ -122,7 +122,7 @@ PLCopen XML（IEC 61131-10）は、GX3に変換せずにそのまま試走でき
 
 - 入れ子の構造体、構造体の配列、メンバーの配列（1次元）を、`Lanes[1].TRACK[2].PX` のように読み書きできます。配列や構造体の全体の代入と、STのFBの `VAR_IN_OUT` に渡すこともできます。
 - STの添字には、変数や計算（`Lanes[No + 1].ID`、`Table[Order[No]]`）も書けます。LD・FBDの端子の添字は定数だけです。メンバーの型は `BOOL`・`INT`・`DINT`・`REAL` と、それらの配列、構造体です。
-- 初期値、停電保持、FBの入力・出力とファンクションでの構造体は未対応です。構造体を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
+- 初期値と、FBの入力・出力とファンクションでの構造体は未対応です。構造体を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 - 同じ構造体や重なる部分を、1回の呼出しで2つの `VAR_IN_OUT` に渡すと止めます。
 
 見本は [`samples/iec-structs/build.mjs`](samples/iec-structs/build.mjs) で作れます。同じXMLをGX Works3に取り込んで全変換した [`samples/iec-structs.gx3`](samples/iec-structs.gx3)（R08EN）の試走と、両方が先に決めた期待値に一致することを、[`tools/check_iec_structs.mjs`](tools/check_iec_structs.mjs) で確かめています。どちらもこのシミュレータの結果で、GX Works3のCPUシミュレータの値とはまだ比べていません。
@@ -140,7 +140,7 @@ STでは、`IF` のほかに `FOR`・`CASE` を使えます。
 
 グローバルラベルと定数も使えます。
 
-- グローバルラベルの型は `BOOL`・`INT`・`DINT`・`REAL` と、それらの配列、構造体です。停電保持、定数でないラベルの初期値、FBのインスタンスは未対応です。
+- グローバルラベルの型は `BOOL`・`INT`・`DINT`・`REAL` と、それらの配列、構造体です。定数でないラベルの初期値、FBのインスタンスは未対応です。
 - グローバルラベルには番地（`D500`・`M100`・`W1E` など）を割り付けられます。1つの値か1次元の配列だけで、`DINT`・`REAL` は1つで2ワード使います。構造体への割付、ワードのビット（`D10.5`）、桁指定（`K4M0`）、`Z`・`V`・`DX`・`DY` は未対応です。CPUのデバイス点数を超えていないかは確かめません。
 - 定数は、グローバルでもローカル（`VAR CONSTANT`）でも、`BOOL`・`INT`・`DINT`・`REAL` の1つの値です。`INT` の定数は、`FOR` の範囲と `BY`、`CASE` の値、配列の添字にも書けます。配列の宣言の範囲には書けません。
 - グローバルラベルと同じ名前のローカルラベルがあると止めます。
@@ -149,6 +149,17 @@ STでは、`IF` のほかに `FOR`・`CASE` を使えます。
 - これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
 見本は [`samples/iec-globals/build.mjs`](samples/iec-globals/build.mjs) で作れます。それをGX Works3に取り込んで全変換した [`samples/iec-globals.gx3`](samples/iec-globals.gx3) もあり、[`tools/check_iec_globals.mjs`](tools/check_iec_globals.mjs) が両方を同じ期待値と比べます。`FOR`・`CASE` の3つのプログラムは、GX Works3のCPUシミュレータで値を確かめた見本（`st-case-label`）と同じ値になります。ほかの値は手で決めたもので、CPUシミュレータの値とはまだ比べていません。番地の割付の見本は [`samples/iec-addresses/build.mjs`](samples/iec-addresses/build.mjs) で、それをGX Works3に取り込んで全変換した [`samples/iec-addresses.gx3`](samples/iec-addresses.gx3)（R08EN）と両方を、[`tools/check_iec_addresses.mjs`](tools/check_iec_addresses.mjs) が同じ期待値と比べます。`TYPES` と `SHOW` のほかは、CPUシミュレータで値を確かめた見本（`st-case-label`・`st-fb-index`）の本文と割付です。
+
+停電保持（`retain="true"`）の変数も使えます。
+
+- 指定できるのは、グローバルラベル、プログラムとFBのローカル変数、FBの出力です。構造体と配列は全体が、FBの変数はインスタンスごとに残ります。
+- `--initial latch` を付けて `--monitor` で開くと、CPU再起動で値が残ります。既定の `zero` では、GX3と同じくCPU再起動を使えません。
+- XMLにはCPUパラメータが無いので、ラッチ範囲は無いものとして扱います。残るデバイスは `L` だけで、`D`・`M` などは0に戻ります。
+- 1局だけの電源の入れ直しでも残ります。`--multi` の設定にはXMLを直に書けないので、`--initial latch --export-ir` で書き出したJSONを指定します。
+- FBの入力・`VAR_IN_OUT`・一時変数・ファンクションの変数・定数・FBのインスタンスそのものと、番地を割り付けたグローバルラベルには指定できません。理由を出して止まります。
+- 停電保持の変数を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
+
+見本は [`samples/iec-retain/build.mjs`](samples/iec-retain/build.mjs) で作れます。[`tools/check_iec_retain.mjs`](tools/check_iec_retain.mjs) は、その再起動の前後の値を、GX Works3のCPUシミュレータで値を確かめたGX3の見本（`retain-local.gx3`）と比べます。比べているのは、プログラム・FB・FBの中のFBの、`INT` の変数・配列・構造体のメンバーです。`BOOL`・`DINT`・`REAL`、構造体の配列、変数の添字で書いた要素は手で決めた値で、GX Works3とはまだ比べていません。
 
 GX3の試走でも、STのFBの引数に構造体を渡せます（添字は定数だけ）。同じ構造体や重なる部分を2つの `VAR_IN_OUT` に渡すと、GX Works3の値と比べていないため止めます。LD・FBDでの、構造体の中の構造体の配列（`Lanes[1].TRACK[2].PX`）は未対応です。
 

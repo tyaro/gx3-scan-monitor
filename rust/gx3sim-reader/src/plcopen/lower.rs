@@ -98,7 +98,12 @@ pub(super) struct Lower<'a> {
     next_scope: usize,
     next_label: usize,
     budget: usize,
+    /// The rows that keep their values over a CPU restart.
+    pub(super) retained: Vec<gx3sim_ir::LabelKey>,
 }
+
+/// More than the label area of any CPU.
+const MAX_RETAINED: u64 = 1 << 20;
 
 impl<'a> Lower<'a> {
     pub(super) fn new(pous: &'a BTreeMap<String, Pou>, globals: &Globals) -> Result<Self> {
@@ -119,6 +124,8 @@ impl<'a> Lower<'a> {
                 (own.table, own.first_row, own.step) = (address.area.clone(), address.first, points(ty));
             }
         }
+        let mut retained = Vec::new();
+        retain(&mut retained, scope, &globals.declarations, &shared)?;
         Ok(Self {
             pous,
             globals: shared,
@@ -127,6 +134,7 @@ impl<'a> Lower<'a> {
             next_scope: scope,
             next_label: 0,
             budget: 50_000,
+            retained,
         })
     }
 
@@ -200,6 +208,7 @@ impl<'a> Lower<'a> {
     pub(super) fn program(&mut self, pou: &'a Pou) -> Result<Vec<Step>> {
         let id = self.new_scope();
         let mut frame = self.frame(pou, id)?;
+        retain(&mut self.retained, id, &pou.declarations, &frame)?;
         let mut steps = Vec::new();
         self.body(pou, &mut frame, &mut steps)?;
         Ok(steps)
@@ -707,6 +716,7 @@ impl<'a> Lower<'a> {
         {
             return Err(format!("無効な呼出し {target}"));
         }
+        let mut first_call = false;
         let id = if pou.kind == Kind::Fb {
             let key = (caller.id, target.to_owned());
             if let Some(&id) = self.instances.get(&key) {
@@ -714,12 +724,16 @@ impl<'a> Lower<'a> {
             } else {
                 let id = self.new_scope();
                 self.instances.insert(key, id);
+                first_call = true;
                 id
             }
         } else {
             self.new_scope()
         };
         let mut callee = self.frame(pou, id)?;
+        if first_call {
+            retain(&mut self.retained, id, &pou.declarations, &callee)?;
+        }
         let inputs = pou
             .declarations
             .iter()
@@ -1040,6 +1054,21 @@ impl<'a> Lower<'a> {
 
 /// Rows of one label table or device area.
 type Rows = (String, Range<i64>);
+
+/// Add the rows of the retained declarations of scope `id`.
+fn retain(rows: &mut Vec<gx3sim_ir::LabelKey>, id: usize, declarations: &[Decl], scope: &Scope) -> Result<()> {
+    for (index, decl) in declarations.iter().enumerate().filter(|(_, decl)| decl.retain) {
+        let own = match scope.aggregates.get(&decl.name) {
+            Some(own) => own.first_row..own.first_row + i64::from(own.shape.size()),
+            None => index as i64 + 1..index as i64 + 2,
+        };
+        if rows.len() as u64 + (own.end - own.start) as u64 > MAX_RETAINED {
+            return Err(format!("{}: 停電保持の変数が大きすぎます", decl.name));
+        }
+        rows.extend(own.map(|row| (id.to_string(), row)));
+    }
+    Ok(())
+}
 
 fn overlap(one: &Rows, two: &Rows) -> bool {
     one.0 == two.0 && one.1.start < two.1.end && two.1.start < one.1.end
