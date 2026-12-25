@@ -1,5 +1,6 @@
 //! Read the supported IEC 61131-10 source subset without opening a GX3.
 mod diagram;
+mod globals;
 mod gx3_write;
 mod gx3_names;
 mod skeleton;
@@ -24,6 +25,7 @@ use std::{
     io::Read,
     path::Path,
 };
+use globals::{Constants, Globals};
 use structs::{Shape, Structs};
 use syntax::{Expr, Statement};
 
@@ -146,6 +148,8 @@ fn xml(raw: &[u8]) -> Result<Node> {
         "taskName",
         "address",
         "retain",
+        "constant",
+        "value",
     ]
     .map(|name| (name, CString::new(name).unwrap()));
     let mut reader = Reader::new(raw, None, "PLCopen XML")?;
@@ -247,6 +251,8 @@ struct Pou {
     kind: Kind,
     language: &'static str,
     declarations: Vec<Decl>,
+    /// Whether it declares constants. The body already has their values.
+    constants: bool,
     body: Vec<Statement>,
 }
 
@@ -260,9 +266,16 @@ fn elementary(value: &str) -> Option<Type> {
     }
 }
 
-fn parse_pou(node: &Node, kind: Kind, parse_body: bool, structs: &Structs) -> Result<Pou> {
+fn parse_pou(
+    node: &Node,
+    kind: Kind,
+    parse_body: bool,
+    structs: &Structs,
+    globals: &Globals,
+) -> Result<Pou> {
     let name = syntax::ident(node.attr("name")?)?;
     let mut declarations = Vec::new();
+    let mut own_constants = Constants::new();
     let mut parameter_order = BTreeSet::new();
     let mut params = Vec::new();
     if let Some(group) = node.one("Parameters")? {
@@ -295,7 +308,18 @@ fn parse_pou(node: &Node, kind: Kind, parse_body: bool, structs: &Structs) -> Re
         if section.flag("retain")? {
             return Err("RETAIN は未対応です".into());
         }
+        let constant = section.flag("constant")?;
+        if constant && class == Class::Temp {
+            return Err("TempVars の定数は未対応です".into());
+        }
         for var in section.elements("Variable")? {
+            if constant {
+                let (name, value) = globals::read_constant(var)?;
+                if own_constants.insert(name, value).is_some() {
+                    return Err("変数の宣言が重複しています".into());
+                }
+                continue;
+            }
             declarations.push(declaration(var, class, structs)?);
         }
     }
@@ -316,9 +340,15 @@ fn parse_pou(node: &Node, kind: Kind, parse_body: bool, structs: &Structs) -> Re
         }
     }
     let mut labels = BTreeSet::new();
-    if !declarations.iter().all(|decl| labels.insert(&decl.name)) {
+    if !declarations.iter().map(|decl| &decl.name).chain(own_constants.keys()).all(|name| labels.insert(name)) {
         return Err("変数の宣言が重複しています".into());
     }
+    // GX Works3 refuses this too, unless its option allows it.
+    if let Some(name) = labels.iter().find(|name| globals.contains(name)) {
+        return Err(format!("グローバルラベルと同じ名前のラベル {name} は未対応です"));
+    }
+    let constants = !own_constants.is_empty();
+    own_constants.extend(globals.constants.iter().map(|(name, value)| (name.clone(), value.clone())));
     let main = node.required("MainBody")?;
     main.elements("BodyContent")?;
     let content = main.required("BodyContent")?;
@@ -342,15 +372,16 @@ fn parse_pou(node: &Node, kind: Kind, parse_body: bool, structs: &Structs) -> Re
             if !source.children.is_empty() {
                 return Err("ST 本文に未対応の子要素があります".into());
             }
-            syntax::st(&source.text)?
+            syntax::st(&source.text, &own_constants)?
         }
-        (true, _) => diagram::parse(content, language, &declarations)?,
+        (true, _) => diagram::parse(content, language, declarations.iter().chain(&globals.declarations), &own_constants)?,
     };
     Ok(Pou {
         name,
         kind,
         language,
         declarations,
+        constants,
         body,
     })
 }
@@ -453,7 +484,10 @@ fn schedule(root: &Node) -> Result<Vec<(&str, String)>> {
     instances.elements("Configuration")?;
     let configuration = instances.required("Configuration")?;
     let mut result = Vec::new();
-    for resource in configuration.elements("Resource")? {
+    for resource in configuration.children.iter().filter(|child| !child.metadata() && child.tag != "GlobalVars") {
+        if resource.tag != "Resource" {
+            return Err(format!("Configuration: 未対応の要素 {}", resource.tag));
+        }
         let name = resource.attr("name")?;
         let data = resource.required("AddData")?;
         let settings = data
@@ -519,9 +553,10 @@ fn read_xml_for_gx3(path: &Path) -> Result<(Node, Vec<u8>)> {
     Ok((root, raw))
 }
 
-fn parse_pous(root: &Node, parse_body: bool) -> Result<BTreeMap<String, Pou>> {
+fn parse_project(root: &Node, parse_body: bool) -> Result<(BTreeMap<String, Pou>, Globals)> {
     let namespace = root.required("Types")?.required("GlobalNamespace")?;
     let structs = Structs::read(namespace)?;
+    let globals = Globals::read(root, &structs)?;
     let mut pous = BTreeMap::new();
     for node in namespace.children.iter().filter(|node| !node.metadata()) {
         let kind = match node.tag.as_str() {
@@ -532,12 +567,15 @@ fn parse_pous(root: &Node, parse_body: bool) -> Result<BTreeMap<String, Pou>> {
             tag => return Err(format!("未対応のPOU定義 {tag}")),
         };
         let name = node.attr("name")?;
-        let pou = parse_pou(node, kind, parse_body, &structs).map_err(|error| format!("{name}: {error}"))?;
+        let pou = parse_pou(node, kind, parse_body, &structs, &globals).map_err(|error| format!("{name}: {error}"))?;
         if structs.contains(&pou.name) || pous.insert(pou.name.clone(), pou).is_some() {
             return Err(format!("POU名 {name} が重複しています"));
         }
     }
-    Ok(pous)
+    if let Some(name) = pous.keys().find(|name| globals.contains(name)) {
+        return Err(format!("グローバルラベル {name} と同じ名前のPOUがあります"));
+    }
+    Ok((pous, globals))
 }
 
 // GX Works3 stores EN/ENO visibility on the FB type, so each graphical
@@ -584,8 +622,8 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
         );
     }
     let (root, raw) = read_xml(path)?;
-    let pous = parse_pous(&root, true)?;
-    let mut lower = lower::Lower::new(&pous);
+    let (pous, globals) = parse_project(&root, true)?;
+    let mut lower = lower::Lower::new(&pous, &globals)?;
     let mut plan = Vec::new();
     let mut sheets = Vec::new();
     for (index, (resource, name)) in schedule(&root)?.into_iter().enumerate() {
@@ -626,13 +664,13 @@ mod tests {
     #[test]
     fn rejects_set_and_reset_coils_in_direct_trial() {
         let ordinary = generate_st_diagrams("M110 := M100 AND M101;", 10, 20).unwrap();
-        assert!(parse_pous(&xml(ordinary.as_bytes()).unwrap(), true).is_ok());
+        assert!(parse_project(&xml(ordinary.as_bytes()).unwrap(), true).is_ok());
         for modifier in ["set", "reset"] {
             let source = ordinary.replace(
                 "xsi:type=\"Coil\"",
                 &format!("xsi:type=\"Coil\" storage=\"{modifier}\""),
             );
-            let error = match parse_pous(&xml(source.as_bytes()).unwrap(), true) {
+            let error = match parse_project(&xml(source.as_bytes()).unwrap(), true) {
                 Ok(_) => panic!("accepted unsupported {modifier} coil"),
                 Err(error) => error,
             };
@@ -684,8 +722,8 @@ mod tests {
     </Rung></BodyContent></MainBody>
   </Program>
 </GlobalNamespace></Types></Project>"#;
-        let pous = parse_pous(&xml(project).unwrap(), true).unwrap();
-        let steps = lower::Lower::new(&pous).program(&pous["ENABLETRIAL"]).unwrap();
+        let (pous, globals) = parse_project(&xml(project).unwrap(), true).unwrap();
+        let steps = lower::Lower::new(&pous, &globals).unwrap().program(&pous["ENABLETRIAL"]).unwrap();
         let sources = steps.iter().filter_map(|step| match step {
             Step::Assign { value: Value::Read(place), .. } if place.name.starts_with('D') => {
                 Some((place.name.as_str(), place.ty))

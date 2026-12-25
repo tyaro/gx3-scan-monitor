@@ -1,5 +1,5 @@
 use super::{error, project, steps, variables, TYPES, VARS};
-use crate::plcopen::{lower::Lower, parse_pous, structs::parse_pous_for_gx3, xml};
+use crate::plcopen::{lower::Lower, parse_project, structs::parse_pous_for_gx3, xml};
 use gx3sim_ir::plcopen::{Step, Type, Value};
 
 const LISTS: &str = "Lanes ARRAY[-1..1] OF Lane, List ARRAY[0..3] OF INT, More ARRAY[0..3] OF INT, Count INT, Long DINT, Flag BOOL, Unit Swap";
@@ -10,8 +10,8 @@ fn call(st: &str) -> crate::Result<Vec<Step>> {
         .replace(&variables("Variable", "One Spot, Two Spot"), &variables("Variable", "One INT, Two INT"))
         .replace("One.PX := Two.PY;", "One := Two;");
     let root = xml(source.as_bytes())?;
-    let pous = parse_pous(&root, true)?;
-    Lower::new(&pous).program(&pous["TRIAL"])
+    let (pous, globals) = parse_project(&root, true)?;
+    Lower::new(&pous, &globals).unwrap().program(&pous["TRIAL"])
 }
 
 fn refused(result: crate::Result<Vec<Step>>, part: &str, st: &str) {

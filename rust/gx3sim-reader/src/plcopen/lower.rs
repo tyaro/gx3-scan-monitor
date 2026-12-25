@@ -1,7 +1,8 @@
 use super::{
+    globals::Globals,
     structs::Shape,
     syntax::{self, Argument, Expr, Statement},
-    Class, DeclType, Kind, Pou,
+    Class, Decl, DeclType, Kind, Pou,
 };
 use crate::{device, Result};
 use gx3sim_ir::plcopen::{Element, Index, Place, Step, Type, Value};
@@ -13,6 +14,7 @@ use std::{
 /// An array, a structure, or a part of one: rows of consecutive label cells.
 #[derive(Clone)]
 struct Aggregate {
+    scope: usize,
     shape: Shape,
     first_row: i64,
 }
@@ -79,6 +81,8 @@ struct Scope {
 
 pub(super) struct Lower<'a> {
     pous: &'a BTreeMap<String, Pou>,
+    /// What every frame can name besides its own labels.
+    globals: Scope,
     active: Vec<&'a str>,
     instances: BTreeMap<(usize, String), usize>,
     next_scope: usize,
@@ -87,15 +91,18 @@ pub(super) struct Lower<'a> {
 }
 
 impl<'a> Lower<'a> {
-    pub(super) fn new(pous: &'a BTreeMap<String, Pou>) -> Self {
-        Self {
+    pub(super) fn new(pous: &'a BTreeMap<String, Pou>, globals: &Globals) -> Result<Self> {
+        // The first scope, but only when there are global labels.
+        let scope = usize::from(!globals.declarations.is_empty());
+        Ok(Self {
             pous,
+            globals: Self::scope(scope, &globals.declarations, |name| Err(format!("未対応の型 {name}")))?,
             active: vec![],
             instances: BTreeMap::new(),
-            next_scope: 0,
+            next_scope: scope,
             next_label: 0,
             budget: 50_000,
-        }
+        })
     }
 
     fn tick(&mut self) -> Result<()> {
@@ -120,14 +127,26 @@ impl<'a> Lower<'a> {
     }
 
     fn frame(&self, pou: &Pou, id: usize) -> Result<Scope> {
+        let mut frame = Self::scope(id, &pou.declarations, |name| {
+            let known = pou.kind != Kind::Function && self.pous.get(name).is_some_and(|p| p.kind == Kind::Fb);
+            known.then_some(()).ok_or_else(|| format!("{}: 未対応のFB宣言 {name}", pou.name))
+        })?;
+        // No label of the POU has the name of a global one.
+        let Scope { variables, aggregates, .. } = &self.globals;
+        frame.variables.extend(variables.iter().map(|(name, place)| (name.clone(), place.clone())));
+        frame.aggregates.extend(aggregates.iter().map(|(name, own)| (name.clone(), own.clone())));
+        Ok(frame)
+    }
+
+    fn scope(id: usize, declarations: &[Decl], check_fb: impl Fn(&str) -> Result<()>) -> Result<Scope> {
         let mut frame = Scope {
             id,
             variables: BTreeMap::new(),
             aggregates: BTreeMap::new(),
             instances: BTreeMap::new(),
         };
-        let mut next_array_row = pou.declarations.len() as i64 + 1;
-        for (index, decl) in pou.declarations.iter().enumerate() {
+        let mut next_array_row = declarations.len() as i64 + 1;
+        for (index, decl) in declarations.iter().enumerate() {
             match &decl.ty {
                 DeclType::Scalar(ty) => {
                     frame.variables.insert(
@@ -142,15 +161,12 @@ impl<'a> Lower<'a> {
                     let shape = Shape::of(&decl.ty).ok_or("配列か構造体が必要です")?;
                     let first_row = next_array_row;
                     next_array_row += i64::from(shape.size());
-                    frame.aggregates.insert(decl.name.clone(), Aggregate { shape, first_row });
+                    frame.aggregates.insert(decl.name.clone(), Aggregate { scope: id, shape, first_row });
                 }
-                DeclType::Fb(name)
-                    if pou.kind != Kind::Function
-                        && self.pous.get(name).is_some_and(|p| p.kind == Kind::Fb) =>
-                {
+                DeclType::Fb(name) => {
+                    check_fb(name)?;
                     frame.instances.insert(decl.name.clone(), name.clone());
                 }
-                DeclType::Fb(name) => return Err(format!("{}: 未対応のFB宣言 {name}", pou.name)),
             }
         }
         Ok(frame)
@@ -202,7 +218,7 @@ impl<'a> Lower<'a> {
             self.tick()?;
             match statement {
                 Statement::Assign(name, source) => {
-                    let target = Self::whole(frame, name)?.map(|part| Self::fixed(frame, name, part));
+                    let target = Self::whole(frame, name)?.map(|part| Self::fixed(name, part));
                     if !self.assign_whole(name, target, source, frame, steps)? {
                         let value = self.value(source, frame, steps)?;
                         self.store(frame, name, value, steps)?;
@@ -420,6 +436,7 @@ impl<'a> Lower<'a> {
             return Err(format!("{name}: 変数の添字はここでは使えません"));
         }
         Ok(Some(Aggregate {
+            scope: root.scope,
             shape: shape.clone(),
             first_row: root.first_row + i64::from(row),
         }))
@@ -430,10 +447,10 @@ impl<'a> Lower<'a> {
         Ok(Self::part(frame, name)?.filter(|part| !matches!(part.shape, Shape::Scalar(_))))
     }
 
-    fn fixed(frame: &Scope, name: &str, part: Aggregate) -> Located {
+    fn fixed(name: &str, part: Aggregate) -> Located {
         Located {
             name: name.into(),
-            scope: frame.id,
+            scope: part.scope,
             shape: part.shape,
             first_row: part.first_row,
             indexes: Vec::new(),
@@ -451,10 +468,10 @@ impl<'a> Lower<'a> {
 
     fn locate(&mut self, element: &syntax::Element, frame: &mut Scope) -> Result<Located> {
         let name = &element.path;
-        let (row, shape, spans, start) = {
+        let (row, shape, spans, start, scope) = {
             let root = Self::root(frame, name)?;
             let (row, shape, spans) = root.shape.follow(name, &name[name.find(['[', '.']).unwrap_or(name.len())..])?;
-            (row, shape.clone(), spans, root.first_row)
+            (row, shape.clone(), spans, root.first_row, root.scope)
         };
         let mut indexes = Vec::new();
         for (span, source) in spans.into_iter().zip(&element.indexes) {
@@ -467,7 +484,7 @@ impl<'a> Lower<'a> {
             }
             indexes.push(Index { value, lower: span.lower, count: span.count, stride: span.stride });
         }
-        Ok(Located { name: name.clone(), scope: frame.id, shape, first_row: start + i64::from(row), indexes })
+        Ok(Located { name: name.clone(), scope, shape, first_row: start + i64::from(row), indexes })
     }
 
     /// Keep the place an operand names now.
@@ -488,7 +505,7 @@ impl<'a> Lower<'a> {
         steps: &mut Vec<Step>,
     ) -> Result<bool> {
         let from = match source {
-            Expr::Name(name) => Self::whole(frame, name)?.map(|part| Self::fixed(frame, name, part)),
+            Expr::Name(name) => Self::whole(frame, name)?.map(|part| Self::fixed(name, part)),
             Expr::Element(element) => {
                 Some(self.locate(element, frame)?).filter(|from| !matches!(from.shape, Shape::Scalar(_)))
             }
@@ -549,7 +566,7 @@ impl<'a> Lower<'a> {
                 return Err(format!("{name}: 配列・構造体の全体はここでは使えません"));
             };
             return Ok(Place {
-                name: format!("_lid/{}/{}", frame.id, part.first_row),
+                name: format!("_lid/{}/{}", part.scope, part.first_row),
                 ty,
             });
         }
@@ -596,6 +613,8 @@ impl<'a> Lower<'a> {
         Ok(match source {
             Expr::Bool(value) => Value::Bool(*value),
             Expr::Int(value) => Value::Int(*value),
+            Expr::Dint(value) => Value::Dint(*value),
+            Expr::Real(value) => Value::Real(*value),
             Expr::Name(name) => Value::Read(Self::place(frame, name)?),
             Expr::Element(element) => {
                 let located = self.locate(element, frame)?;
@@ -702,7 +721,7 @@ impl<'a> Lower<'a> {
                         let root = Self::root(caller, &element.path)?;
                         // Which element it is shows only when it runs.
                         let rows = root.first_row..root.first_row + i64::from(root.shape.size());
-                        reserve(&mut inout_rows, rows, target, &decl.name, &element.path)?;
+                        reserve(&mut inout_rows, (root.scope, rows), target, &decl.name, &element.path)?;
                         let element = self.written_element(target, element, caller, steps)?;
                         outputs.insert(decl.name.as_str(), (Destination::Element(element.clone()), None));
                         Value::Element(Box::new(element))
@@ -716,7 +735,7 @@ impl<'a> Lower<'a> {
                         let part = Self::part(caller, actual)?;
                         if let Some(part) = &part {
                             let rows = part.first_row..part.first_row + i64::from(part.shape.size());
-                            reserve(&mut inout_rows, rows, target, &decl.name, actual)?;
+                            reserve(&mut inout_rows, (part.scope, rows), target, &decl.name, actual)?;
                         }
                         if let Some(formal) = callee.aggregates.get(&decl.name) {
                             let part = part.ok_or_else(|| {
@@ -726,8 +745,8 @@ impl<'a> Lower<'a> {
                                 return Err(format!("{target}: VAR_IN_OUT {} と {actual} の要素型・添字範囲が一致しません", decl.name));
                             }
                             aggregate_ports.push((
-                                Self::fixed(caller, actual, part),
-                                Self::fixed(&callee, &decl.name, formal.clone()),
+                                Self::fixed(actual, part),
+                                Self::fixed(&decl.name, formal.clone()),
                             ));
                             continue;
                         }
@@ -934,12 +953,15 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// Rows of one scope.
+type Rows = (usize, Range<i64>);
+
 /// Two VAR_IN_OUT must not share rows: the last one written back would undo the other.
-fn reserve(used: &mut Vec<Range<i64>>, rows: Range<i64>, target: &str, pin: &str, actual: &str) -> Result<()> {
-    if used.iter().any(|other| other.start < rows.end && rows.start < other.end) {
+fn reserve(used: &mut Vec<Rows>, (scope, rows): Rows, target: &str, pin: &str, actual: &str) -> Result<()> {
+    if used.iter().any(|(own, other)| *own == scope && other.start < rows.end && rows.start < other.end) {
         return Err(format!("{target}: VAR_IN_OUT {pin} の {actual} は、ほかのVAR_IN_OUTと重なっています"));
     }
-    used.push(rows);
+    used.push((scope, rows));
     Ok(())
 }
 
