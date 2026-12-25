@@ -701,13 +701,14 @@ pub(super) fn case_label(text: &Source<'_>) -> bool {
     }
 }
 
-/// One to three letters, a digit and hexadecimal digits.
+/// `D0`, or `ZR0LZ0` and `D0Z1` with an index register.
 fn is_device(name: &str) -> bool {
-    let number = name.trim_start_matches(|ch: char| ch.is_ascii_alphabetic());
-    // The letters of a hexadecimal number that starts with a digit are after it.
-    (1..=3).contains(&(name.len() - number.len()))
-        && number.starts_with(|ch: char| ch.is_ascii_digit())
-        && number.bytes().all(|b| b.is_ascii_hexdigit())
+    let name = name.to_ascii_uppercase();
+    let base = name
+        .rsplit_once('Z')
+        .filter(|(_, index)| !index.is_empty() && index.bytes().all(|digit| digit.is_ascii_digit()))
+        .map(|(base, _)| base.strip_suffix('L').unwrap_or(base));
+    [Some(name.as_str()), base].into_iter().flatten().any(|name| crate::device::parse(name).is_some())
 }
 
 /// `:U :=`
@@ -716,7 +717,8 @@ fn has_type(after: &str) -> bool {
         return false;
     };
     let target = rest.trim_start_matches(|ch: char| ch.is_ascii_alphabetic());
-    target.len() < rest.len() && target.trim_start().starts_with(":=")
+    let suffix = rest[..rest.len() - target.len()].to_ascii_uppercase();
+    matches!(suffix.as_str(), "U" | "D" | "UD" | "E" | "ED") && target.trim_start().starts_with(":=")
 }
 
 #[cfg(test)]
@@ -726,10 +728,10 @@ mod tests {
     #[test]
     fn a_case_value_is_told_from_a_statement() {
         let label = |rest| case_label(&Source { rest, offset: 0 });
-        for text in ["1: X := 2;", "1:X := 2;", "-1 : ;", "INT#-5:", "3, 4:", "2..5:", "FIRST:X := 1;", "FIRST..LAST:", "最初 , 5:", "D_1:U := 1;"] {
+        for text in ["1: X := 2;", "1:X := 2;", "-1 : ;", "INT#-5:", "3, 4:", "2..5:", "FIRST:X := 1;", "FIRST..LAST:", "最初 , 5:", "D_1:U := 1;", "FIRST1:U := 1;", "D1:X := 1;"] {
             assert!(label(text), "{text}");
         }
-        for text in ["X := 2;", "X:=2;", "D0:U := 5;", "W1F:UD:=5;", "D0 := 5;", "LIST[1] := 2;", "WORK.A := 2;", "TIMER1(IN := X);", "RETURN;", ";", ""] {
+        for text in ["X := 2;", "X:=2;", "D0:U := 5;", "W1F:UD:=5;", "ZR0LZ0:D := 5;", "D0Z1:e := 1.5;", "D0 := 5;", "LIST[1] := 2;", "WORK.A := 2;", "TIMER1(IN := X);", "RETURN;", ";", ""] {
             assert!(!label(text), "{text}");
         }
     }
