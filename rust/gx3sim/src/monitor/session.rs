@@ -845,12 +845,14 @@ impl Session {
         Ok(())
     }
 
+    /// Remote RESET and RUN with clear initialize the CPU, not its clock.
     fn remote_initialize(&mut self, retain_latches: bool) -> Result<(), String> {
-        let runner = if retain_latches && self.doc.latch_ranges.is_some() && self.runner.scan_number() != 0 {
+        let mut runner = if retain_latches && self.doc.latch_ranges.is_some() && self.runner.scan_number() != 0 {
             self.runner.restart(&self.doc)?
         } else {
             ScanRunner::new(Engine::new(&self.doc)?)
         };
+        runner.keep_clock(&self.runner);
         self.install_runner(runner)
     }
 
