@@ -708,7 +708,7 @@ fn is_device(name: &str) -> bool {
         .rsplit_once('Z')
         .filter(|(_, index)| !index.is_empty() && index.bytes().all(|digit| digit.is_ascii_digit()))
         .map(|(base, _)| base.strip_suffix('L').unwrap_or(base));
-    [Some(name.as_str()), base].into_iter().flatten().any(|name| crate::device::parse(name).is_some())
+    crate::device::parse(&name).is_some() || base.is_some_and(|base| crate::device::parse(base).is_some())
 }
 
 /// `:U :=`
