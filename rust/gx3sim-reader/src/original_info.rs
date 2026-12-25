@@ -55,6 +55,7 @@ pub fn read_section(archive: &Archive, companion: Result<Option<&Tree>, &str>, n
                     let mode = match code {
                         0 => Some("standby"),
                         1 => Some("scan"),
+                        2 => Some("initial"),
                         4 => Some("fixed_scan"),
                         5 => Some("event"),
                         _ => None,

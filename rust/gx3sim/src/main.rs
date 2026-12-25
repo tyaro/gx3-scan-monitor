@@ -395,7 +395,10 @@ fn run() -> Result<(), String> {
             for (mode, row) in schedule
                 .rows
                 .iter()
-                .map(|row| ("scan", row))
+                .map(|row| {
+                    let initial = schedule.initial.contains(&row.program_name);
+                    (if initial { "initial" } else { "scan" }, row)
+                })
                 .chain(schedule.standby.iter().map(|row| ("standby", row)))
                 .chain(schedule.zoom.iter().map(|row| ("zoom", row)))
             {

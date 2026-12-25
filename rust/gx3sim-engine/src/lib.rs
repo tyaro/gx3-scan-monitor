@@ -78,6 +78,8 @@ enum Action {
 
 struct Scheduled {
     program_name: Option<String>,
+    /// Of an initial execution type program.
+    initial: bool,
     block: BlockKey,
     source_sheet: Option<gx3sim_ir::Key>,
     action: Action,
@@ -104,6 +106,8 @@ pub struct ScanProfile {
 
 /// Prepared execution data. Scans and interrupts borrow it without mutation.
 struct ProgramImage {
+    /// Whether the first scan belongs to the initial execution type programs.
+    initial_scan: bool,
     cpu_model: Option<std::sync::Arc<str>>,
     sfc: Option<ld::sfc::Program>,
     blocks: Vec<Vec<Row>>,
@@ -380,6 +384,7 @@ impl Engine {
                     .then(|| sheet.key.clone()),
                 action,
                 program_name: sheet.program_name.clone(),
+                initial: sheet.program_name.as_ref().is_some_and(|name| doc.plan.initial.contains(name)),
             });
         }
         let mut inputs = Vec::new();
@@ -422,6 +427,7 @@ impl Engine {
         }
         memory.install_label_slots(fb.label_slots);
         let program = ProgramImage {
+            initial_scan: !doc.plan.initial.is_empty(),
             cpu_model: doc.source.cpu_model.as_deref().map(Into::into),
             blocks: main_blocks,
             sfc,
@@ -555,6 +561,11 @@ impl Engine {
 }
 
 impl ProgramImage {
+    /// SM402 is ON in the scan of the initial programs and in the first one of the others.
+    fn first_run_scan(&self, scan: usize) -> bool {
+        scan <= usize::from(self.initial_scan)
+    }
+
     fn run_scan(
         &self,
         state: &mut CpuState,
@@ -591,7 +602,7 @@ impl ProgramImage {
             return Err("cpu_stopped: STOP".into());
         }
         state.memory.scan_number = state.number;
-        state.memory.first_run_scan = state.number == 0;
+        state.memory.first_run_scan = self.first_run_scan(state.number);
         state.memory.operation_warnings = OperationWarnings::default();
         let now = state.number as f64 * self.scan_ms;
         state.memory.now_ms = now;
@@ -654,6 +665,9 @@ impl ProgramImage {
         let trace_addresses = address_trace::active();
         for step in &self.schedule[range] {
             if *skipped == Some(step.block) {
+                continue;
+            }
+            if step.initial != (self.initial_scan && state.number == 0) {
                 continue;
             }
             *skipped = None;

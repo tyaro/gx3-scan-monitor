@@ -289,6 +289,13 @@ impl TrialIr {
         }
         check(!self.plan.sheets.is_empty(), "empty trial plan")?;
         check(
+            self.plan.initial.iter().all(|name| {
+                self.plan.sheets.iter().any(|sheet| sheet.program_name.as_ref() == Some(name))
+                    && !self.plan.standby_ld.contains(name)
+            }) && (self.plan.initial.is_empty() || self.sfc.is_none()),
+            "invalid initial execution program",
+        )?;
+        check(
             unique(self.plan.sheets.iter().map(|s| (&s.language, &s.key))),
             "duplicate planned sheet",
         )?;

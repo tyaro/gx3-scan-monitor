@@ -1,4 +1,4 @@
-use crate::plcopen::{lower::Lower, parse_project, schedule, structs::parse_pous_for_gx3, xml, Node};
+use crate::plcopen::{drop_unused_programs, executions, lower::Lower, parse_project, schedule, Execution, structs::parse_pous_for_gx3, xml, Node};
 use gx3sim_ir::plcopen::{Step, Type, Value};
 
 const GLOBALS: &str = "Total INT, Wide DINT, List ARRAY[0..3] OF INT, Lone Spot, Pair ARRAY[0..1] OF Spot";
@@ -247,6 +247,58 @@ fn retention_is_refused_where_gx_works3_has_no_class_for_it() {
         assert_ne!(changed, source);
         let error = retained(&changed).err().unwrap_or_else(|| panic!("accepted, expected {part}"));
         assert!(error.contains(part), "{part}: {error}");
+    }
+}
+
+#[test]
+fn execution_types_are_told_apart_and_the_gx3_side_takes_scan_only() {
+    let body = r#"<BodyContent xsi:type="ST"><ST>;</ST></BodyContent>"#;
+    let scan = project("", body);
+    let file = |kind: &str| {
+        let own = scan[scan.find("<Resource ").unwrap()..scan.find("</Resource>").unwrap() + 11]
+            .replace(r#"type="scan""#, &format!(r#"type="{kind}""#))
+            .replace(r#"name="MAIN""#, r#"name="OTHER""#);
+        xml(scan.replace("</Resource>", &format!("</Resource>{own}")).as_bytes()).unwrap()
+    };
+    for (kind, expected) in [
+        ("initial", Execution::Initial),
+        ("scan", Execution::Scan),
+        ("standby", Execution::Standby),
+        ("noExecution", Execution::None),
+    ] {
+        let root = file(kind);
+        let read = executions(&root).unwrap();
+        assert!(read.len() == 2 && read[0].execution == Execution::Scan && read[1].execution == expected, "{kind}");
+        assert_eq!(read[1].file, "OTHER");
+        assert_eq!(schedule(&root).is_ok(), kind == "scan", "{kind}");
+    }
+    for (kind, part) in [("fixedScan", "周期がありません"), ("event", "起動の条件がありません"), ("other", "実行種別 other")] {
+        assert!(executions(&file(kind)).err().unwrap().contains(part), "{kind}");
+    }
+    let only_initial = xml(scan.replace(r#"type="scan""#, r#"type="initial""#).as_bytes()).unwrap();
+    assert!(executions(&only_initial).err().unwrap().contains("スキャン実行する ProgramInstance がありません"));
+}
+
+#[test]
+fn a_program_that_never_runs_does_not_have_to_be_readable() {
+    let source = project("", r#"<BodyContent xsi:type="ST"><ST>;</ST></BodyContent>"#);
+    let spare = r#"<Program name="Spare"><MainBody><BodyContent xsi:type="ST"><ST>WHILE TRUE DO ; END_WHILE;</ST></BodyContent></MainBody></Program></GlobalNamespace>"#;
+    let own = source[source.find("<Resource ").unwrap()..source.find("</Resource>").unwrap() + 11]
+        .replace(r#"name="MAIN""#, r#"name="SPARE""#)
+        .replace(r#"name="Trial""#, r#"name="Spare""#);
+    let with = |kind: &str, spare: &str| {
+        let own = own.replace(r#"type="scan""#, &format!(r#"type="{kind}""#));
+        let source = source.replace("</GlobalNamespace>", spare).replace("</Resource>", &format!("</Resource>{own}"));
+        let mut root = xml(source.as_bytes()).unwrap();
+        drop_unused_programs(&mut root)?;
+        parse_project(&root, true).map(|(pous, _)| pous.contains_key("SPARE"))
+    };
+    for kind in ["standby", "noExecution"] {
+        assert!(!with(kind, spare).unwrap(), "{kind}");
+        assert!(with(kind, "</GlobalNamespace>").unwrap_err().contains("プログラム SPARE がありません"), "{kind}");
+    }
+    for kind in ["scan", "initial"] {
+        assert!(with(kind, spare).unwrap_err().starts_with("Spare: "), "{kind}");
     }
 }
 

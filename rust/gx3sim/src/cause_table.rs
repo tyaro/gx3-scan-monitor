@@ -915,6 +915,10 @@ impl Index {
         if !ir.plan.not_run.is_empty() {
             self.incomplete.insert("programs_not_analysed");
         }
+        // Their rows are listed as if they ran in every scan.
+        if !ir.plan.initial.is_empty() {
+            self.incomplete.insert("initial_programs_as_scan");
+        }
         let present: BTreeSet<&str> = ir.rows.iter().map(|row| row.key.0.as_str()).collect();
         let targets = ir
             .subroutines

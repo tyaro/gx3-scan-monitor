@@ -485,6 +485,22 @@ fn convert_schedule(
                 .filter_map(Value::as_str),
         )
         .collect();
+    // An initial program without a sheet has nothing to run.
+    let initial: Vec<_> = configured
+        .initial
+        .into_iter()
+        .filter(|name| {
+            plan.sheets
+                .iter()
+                .any(|sheet| sheet["program_name"].as_str() == Some(name))
+        })
+        .collect();
+    if !initial.is_empty() && !sfc_blocks.is_empty() {
+        return Err(format!(
+            "{}: 初期実行のプログラムとSFCを含むプロジェクトの試走は未対応",
+            initial[0]
+        ));
+    }
     let mut doc = json!({
         "format": if v2 { "gx3reader.trial" } else { "gx3reader.ld-trial" },
         "version": if v2 { 2 } else { 1 },
@@ -505,6 +521,9 @@ fn convert_schedule(
         "subroutines": { "depth": 16, "limit": 100_000, "targets": plan.targets },
         "timer_limits": limits, "units": hardware.units, "labels": labels,
     });
+    if !initial.is_empty() {
+        doc["plan"]["initial"] = json!(initial);
+    }
     if !label_device_aliases.is_empty() {
         doc["label_device_aliases"] = json!(label_device_aliases);
     }

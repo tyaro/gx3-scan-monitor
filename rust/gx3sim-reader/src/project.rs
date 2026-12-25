@@ -20,6 +20,8 @@ pub enum Language {
 #[derive(Debug)]
 pub struct ProjectSchedule {
     pub rows: Vec<LdBlock>,
+    /// Programs of `rows` that run once, before the first scan of the others.
+    pub initial: Vec<String>,
     pub standby: Vec<LdBlock>,
     pub zoom: Vec<LdBlock>,
     pub skipped_programs: Vec<(usize, String, String)>,
@@ -614,6 +616,7 @@ pub fn schedule_with_tree(
     let files = source_files(a);
     let mut schedule = ProjectSchedule {
         rows: vec![],
+        initial: vec![],
         standby: vec![],
         zoom: vec![],
         skipped_programs: vec![],
@@ -640,6 +643,7 @@ pub fn schedule_with_tree(
         let mode = match kind {
             0 => "standby",
             1 => "scan",
+            2 => "initial",
             4 => "fixed_scan",
             5 => "event",
             _ => return Err(format!("{name}: unsupported CPU execution type {kind}")),
@@ -663,6 +667,7 @@ pub fn schedule_with_tree(
                 .skipped_programs
                 .push((p + 1, name.clone(), "standby".into())),
             1 => (),
+            2 => schedule.initial.push(name.clone()),
             _ => return Err(format!("{name}: unsupported CPU execution type {kind}")),
         }
         for (b, (pou, block)) in group.blocks.iter().enumerate() {
@@ -675,7 +680,7 @@ pub fn schedule_with_tree(
             let diagram = sfc::diagram(a, &files, &rows)?;
             if let Some(d) = &diagram {
                 if *kind != 1 {
-                    return Err(format!("{name}/{block}: standby SFC is unsupported"));
+                    return Err(format!("{name}/{block}: {mode} SFC is unsupported"));
                 }
                 schedule.rows.push(LdBlock {
                     generated_process: false,
@@ -942,6 +947,28 @@ mod tests {
         assert!(binding(&groups, "001", "", &[]).is_err());
         assert!(guid("{00000000-0000-0000-0000-000000000000}").is_err());
         assert!(guid("_guid/00112233445566778899aabbccddeeff").is_err());
+    }
+
+    // The files stand in the order MAIN, LATER, INIT_A, INIT_B, WAITING.
+    #[test]
+    fn initial_and_standby_programs_are_told_apart() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../samples/iec-execution.gx3");
+        let archive = Archive::open(&path).unwrap();
+        let codes: Vec<_> = parameters::settings(&archive)
+            .unwrap()
+            .into_iter()
+            .map(|(_, code)| code)
+            .collect();
+        let read = schedule_with_tree(&archive, None).unwrap();
+        assert_eq!(read.initial, ["INIT_A", "INIT_B"]);
+        let names = |rows: &[LdBlock]| rows.iter().map(|r| r.program_name.clone()).collect::<Vec<_>>();
+        let mut rows = names(&read.rows);
+        rows.sort();
+        assert_eq!(rows, ["INIT_A", "INIT_B", "LATER", "MAIN"]);
+        assert_eq!(names(&read.standby), ["WAITING"]);
+        assert_eq!(read.skipped_programs.len(), 1);
+        assert_eq!(codes.iter().filter(|code| **code == 2).count(), 2);
     }
 
     // Expected row order from the independently read project tree. The
