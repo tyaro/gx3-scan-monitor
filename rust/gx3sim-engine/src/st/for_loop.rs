@@ -160,7 +160,7 @@ impl Compiler<'_> {
             || compare.operand_types != ["A16s", "A16s", "Abl"]
             || compare.result != "temporary"
             || variable_kind != "control_variable"
-            || !matches!(limit_kind.as_str(), "label" | "constant" | "temporary")
+            || !matches!(limit_kind.as_str(), "label" | "device" | "constant" | "temporary")
         {
             return Err("unsupported ST FOR limit comparison".into());
         }

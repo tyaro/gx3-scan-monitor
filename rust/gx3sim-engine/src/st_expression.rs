@@ -1443,7 +1443,7 @@ impl Expression {
         };
         let operand_of_typed_operation = matches!(
             (call.callee.as_str(), code),
-            ("DINT_TO_INT" | "WORD_TO_INT", "A16s") | ("INT_TO_WORD", "A16u")
+            ("DINT_TO_INT" | "WORD_TO_INT" | "BOOL_TO_INT", "A16s") | ("INT_TO_WORD" | "BOOL_TO_WORD", "A16u")
         );
         if call.callee_origin != "external"
             || !(code == dest || dest == "A32" && code == "A32s" || operand_of_typed_operation)

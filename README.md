@@ -37,6 +37,8 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 
 [`samples/st-for-range.gx3`](samples/st-for-range.gx3)（同じく R08EN）は、`FOR` の範囲にラベルを書く見本です。始まりの値に書いた定数ラベル・変数・配列の要素（`List[Pos + 1]` のような添字も含む）・構造体のメンバー・デバイスと、`BY` に書いた定数ラベル・変数・配列の要素を、[`tools/check_st_for_range.mjs`](tools/check_st_for_range.mjs) で同じように確かめています。始まりの値は 1 回だけ読みます。`BY` の値は回るたびに読み、その符号で回る向きを決めます。`BY` に書いた計算式と、`BY` にラベルを書いた `FOR` の終わりの値に書いた関数の呼出しは読めず、読込みで止まります。
 
+[`samples/st-for-limit.gx3`](samples/st-for-limit.gx3)（同じく R08EN）は、`FOR` の終わりの値に配列の要素・構造体のメンバー・デバイスを書く見本です。`List[Pos + 1]` や `List[List[1] + 1]` のような添字も含め、[`tools/check_st_for_limit.mjs`](tools/check_st_for_limit.mjs) で同じように確かめています。終わりの値は回るたびに読むので、本文がその要素や添字を変えると、次の回から効きます。`BOOL_TO_INT(Bits.0) + 2 * BOOL_TO_INT(Bits.1)` のように、ビットを数に直した値をそのまま計算に使う形も、この見本で確かめています。`BY` にラベルを書いた `FOR` の終わりの値に、計算した添字の要素（`List[Pos + 1]` など）を書いた形は確かめていません。
+
 [`samples/st-case-label.gx3`](samples/st-case-label.gx3)（同じく R08EN）は、`CASE` の値に定数ラベルを書く見本です。定数ラベル、数字との並び（`LAST_POS, 8:`）、範囲（`MINUS_ONE..0:`・`2..FIRST_POS:`）、範囲と 1 つの値の並び、選ぶ値に書いた計算式（`CASE Pos - 1 OF`）を、[`tools/check_st_case_label.mjs`](tools/check_st_case_label.mjs) で同じように確かめています。
 
 [`samples/st-fb-index.gx3`](samples/st-fb-index.gx3)（同じく R08EN）は、FB と計算した添字の見本です。FB の本文の `配列[Pos + 1 + Cnt]`・`STORE[No + 1].COUNT`・`STORE[No].SLOT[3 - Cnt]` と、FB の呼出しの入力・出力・入出力（`VAR_IN_OUT`）の引数に書いた `配列[Base + 1]`・`STORE[Base + 1].ID`、文字列の配列の要素へ出す引数を、[`tools/check_st_index.mjs`](tools/check_st_index.mjs) で確かめています。出力と入出力の引数の計算した添字は、保存された回路のとおり、FB を呼ぶ前の値を使います。計算の無い添字（`配列[Base]`）は、FB の本文で変わると、書戻しの先も変わります。1 回の呼出しで、計算した添字の入出力引数とほかの入出力引数が同じ要素を指すと、GX Works3 の CPU シミュレータと値が合わないため、`fb_in_out_overlap` を出して止まります。計算の無い書き方どうし（ただのラベルや定数の添字）では止まらず、値が違うことがあります。

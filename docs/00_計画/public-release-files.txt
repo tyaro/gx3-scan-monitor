@@ -411,3 +411,6 @@ tools/check_station_restart.mjs
 samples/iec-addresses/build.mjs
 tools/check_iec_addresses.mjs
 samples/iec-addresses.gx3
+samples/st-for-limit.gx3
+samples/st-for-limit/build.mjs
+tools/check_st_for_limit.mjs
