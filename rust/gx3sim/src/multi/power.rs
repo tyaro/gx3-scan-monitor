@@ -78,8 +78,12 @@ impl Power {
         while self.scheduled.first().is_some_and(|restart| restart.off <= now) {
             let Restart { station, on, .. } = self.scheduled.remove(0);
             let name = &stations[station].name;
-            self.cut(station, name, on, plc).map_err(|e| format!("{name}: {e}"))?;
-            changed = true;
+            match self.cut(station, name, on, plc).map_err(|e| format!("{name}: {e}")) {
+                Ok(()) => changed = true,
+                // A command may have stopped the station or cut its power: the other stations go on.
+                Err(error) if self.commands => eprintln!("--station-restart {error}"),
+                Err(error) => return Err(error),
+            }
         }
         while let Some(line) = self.lines.as_ref().and_then(|lines| lines.try_recv().ok()) {
             let line = line.trim();

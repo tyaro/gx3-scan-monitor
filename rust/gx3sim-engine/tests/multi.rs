@@ -813,6 +813,66 @@ fn members_see_which_stations_are_off_the_link() {
 }
 
 #[test]
+fn the_link_status_shows_only_a_stop_that_a_link_cycle_met() {
+    let mut doc: gx3sim_ir::TrialIr = serde_json::from_str(include_str!("fixtures/relay.json")).unwrap();
+    doc.trial.scan_ms = 10.0;
+    doc.trial.timed_inputs.clear();
+    let ms = Duration::from_millis;
+    let bits = [(1, 0xb0, 1), (16, 0xb0, 1 << 15), (17, 0xb1, 1), (120, 0xb7, 1 << 7)];
+    for (number, register, bit) in bits {
+        let mut net = network(1, 100, vec![route(LinkArea::Lw, "D", 110)]);
+        // The first station has its module at SB200 and SW200.
+        net.members = [(0, 2, 0x200), (1, number, 0)]
+            .map(|(station, number, start)| Member {
+                station,
+                number,
+                relays: ("SB".into(), start),
+                registers: ("SW".into(), start),
+            })
+            .into();
+        let mut plc = MultiPlc::new(vec![Engine::new(&doc).unwrap(), Engine::new(&doc).unwrap()])
+            .unwrap()
+            .with_networks(vec![net])
+            .unwrap();
+        let word = |plc: &MultiPlc, station, start| {
+            let range = DeviceRange { area: "SW".into(), start, points: 1, unit: AccessUnit::Word };
+            plc.observe_end(station, &[range]).unwrap()[0].as_ref().unwrap()[0]
+        };
+        let own = |plc: &MultiPlc| {
+            let range = DeviceRange { area: "SB".into(), start: 0x49, points: 1, unit: AccessUnit::Bit };
+            plc.observe_end(1, &[range]).unwrap()[0].as_ref().unwrap()[0]
+        };
+        // When the other station sees the fault, and when the station sees its own.
+        let run = |plc: &mut MultiPlc, until| {
+            let (mut other, mut mine) = (Vec::new(), Vec::new());
+            while let Some(now) = plc.next_time().filter(|&now| now <= ms(until)) {
+                for (station, _) in plc.step().unwrap().ends {
+                    if station == 0 && word(plc, 0, 0x200 + register) != 0 {
+                        assert_eq!(word(plc, 0, 0x200 + register), bit);
+                        other.push(now.as_millis());
+                    } else if station == 1 && own(plc) != 0 {
+                        mine.push(now.as_millis());
+                    }
+                }
+            }
+            (other, mine)
+        };
+        assert_eq!(run(&mut plc, 20), (vec![], vec![]));
+        plc.suspend(1).unwrap();
+        assert_eq!(run(&mut plc, 40), (vec![], vec![]));
+        plc.resume(1).unwrap();
+        assert_eq!(run(&mut plc, 250), (vec![], vec![]), "between two link cycles");
+
+        // The cycle at 300 ms meets this one, and the cycle at 400 ms finds the station back.
+        plc.suspend(1).unwrap();
+        assert_eq!(run(&mut plc, 320), (vec![310, 320], vec![]));
+        plc.resume(1).unwrap();
+        let ten = |from: u128| (from..=400).step_by(10).collect::<Vec<_>>();
+        assert_eq!(run(&mut plc, 600), (ten(330), ten(330)));
+    }
+}
+
+#[test]
 fn a_running_stop_does_not_mix_with_a_planned_one() {
     let mut plc = linked_pair()
         .with_outages(vec![gx3sim_engine::multi::StationOutage {

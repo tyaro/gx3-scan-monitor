@@ -151,9 +151,25 @@ async function commanded() {
   }
 }
 
+// A restart that comes due while its station is stopped is dropped; the trial goes on to its end.
+async function conflicting() {
+  const child = spawn(resolve(executable), [
+    '--multi', config({}), '--commands', '--until-ms', '2000', '--station-restart', 'A:1500:1600',
+  ], { windowsHide: true });
+  let output = '';
+  for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', (text) => { output += text; });
+  child.stdin.write('stop A\n');
+  const [code] = await once(child, 'close');
+  assert.equal(code, 0, output);
+  assert.match(output, /^STATION A STOP /m);
+  assert.match(output, /^--station-restart A: .*局停止/m);
+  assert.match(output, /^PLC B 試走 20 スキャン完了/m);
+}
+
 try {
   scheduled();
   await commanded();
+  await conflicting();
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
