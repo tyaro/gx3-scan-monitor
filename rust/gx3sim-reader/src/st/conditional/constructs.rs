@@ -14,10 +14,9 @@ fn operation(
             condition,
             operands,
             operand_types,
-        }) if kind == "m"
+        }) if (kind.as_str(), condition.as_str()) == if expected.starts_with("Bit") { ("cl", "a") } else { ("m", "") }
             && operation == expected
             && logic_type.is_empty()
-            && condition.is_empty()
             && operands.len() == 3
             && operand_types == types =>
         {
@@ -25,6 +24,20 @@ fn operation(
         }
         _ => Err(format!("expected ST construct operation {expected}")),
     }
+}
+
+/// A `FOR` read up to its increment.
+struct ForHead<'a> {
+    start: usize,
+    by: usize,
+    step: Span<'a>,
+    step_operand: String,
+    limit: Expr<'a>,
+    control: String,
+    var_node: Value,
+    add: usize,
+    first: Value,
+    transfer: Value,
 }
 
 impl Statements {
@@ -103,11 +116,13 @@ impl Statements {
         let (init, init_op, init_types, initial, init_status, init_kind, control, var_node) =
             match first {
                 Expr::Leaf(first) => {
+                    let index = self.arithmetic.calculated_indexes(&first, entries, bindings)?;
                     let (init, ops, types) = super::super::call_frame::move_entry(entries)?;
                     if types != ["A16", "A16"] {
                         return Err("FOR initial MOV is not a word".into());
                     }
-                    let initial = first.constant(&ops[0], "A16")?;
+                    self.arithmetic.still_hold(&index)?;
+                    let (initial, kind) = first.source(&ops[0], "A16", bindings)?;
                     let var_node = var.address(&ops[1], "A16", bindings)?.0;
                     (
                         init,
@@ -115,7 +130,7 @@ impl Statements {
                         types,
                         initial,
                         "transfer",
-                        "constant",
+                        kind,
                         ops[1].clone(),
                         var_node,
                     )
@@ -148,6 +163,15 @@ impl Statements {
         if inc[0] != control || inc[2] != control {
             return Err("FOR increment control differs".into());
         }
+        let explicit_step = match explicit_step {
+            Some((by, step)) if !inc[1].starts_with("c{") => {
+                let transfer = json!({"statement_start":start,"role":"for_init","start":var.start,"end":initial["end"],"status":init_status,"reason":"","position":init,"operation":init_op,"operand_types":init_types,"source_kind":init_kind});
+                let step_operand = inc[1].clone();
+                let head = ForHead { start, by, step, step_operand, limit, control, var_node, add, first: initial, transfer };
+                return self.for_by_value(head, text, entries, bindings);
+            }
+            step => step,
+        };
         let (by, step_start, step_end, step_text, stride, stride_value) = match explicit_step {
             Some((by, step)) => (
                 by,
@@ -240,6 +264,131 @@ impl Statements {
                 block,
             ],
         ))
+    }
+
+    /// `BY` with a label. The sign of the step is not known when the program is converted, so GX Works3
+    /// compares the control variable both ways: `0 < step AND control <= limit OR 0 >= step AND control >= limit`.
+    /// Array elements are first copied to temporaries, the limit before the step.
+    fn for_by_value(
+        &mut self,
+        head: ForHead<'_>,
+        text: &mut Source<'_>,
+        entries: &mut Entries,
+        bindings: &mut Bindings<'_>,
+    ) -> Result<Value> {
+        let ForHead { start, by, step, step_operand, limit, control, var_node, add, first, mut transfer } = head;
+        marker(entries, "StForTo")?;
+        let (begin, finish) = limit.range();
+        // The temporary that holds the limit, with the operation that wrote it.
+        let mut held = None;
+        let mut last = None;
+        match &limit {
+            Expr::Leaf(limit) => {
+                if let Some((position, source, temporary)) = self.copied(entries, |to| to != step_operand)? {
+                    last = Some(limit.source(&source, "A16", bindings)?);
+                    held = Some((temporary, position));
+                }
+            }
+            Expr::Call(..) => return Err("unsupported FOR limit call with a BY label".into()),
+            limit => {
+                let result = self.arithmetic.bind(limit, entries, bindings, "temporary")?;
+                if result.code != "A16s" {
+                    return Err("FOR limit calculation differs".into());
+                }
+                last = Some((result.node, "temporary"));
+                held = Some((result.operand, result.position));
+            }
+        }
+        let copy = self.copied(entries, |to| to == step_operand)?;
+        let (step_node, step_kind) = match &copy {
+            Some((_, source, _)) => (step.source(source, "A16", bindings)?.0, "temporary"),
+            None => step.source(&step_operand, "A16s", bindings)?,
+        };
+        let (up, up_at, to) = self.for_direction(entries, "StLtOp", "StLeOp", &control, &step_operand)?;
+        let (down, down_at, down_to) = self.for_direction(entries, "StGeOp", "StGeOp", &control, &step_operand)?;
+        if to != down_to
+            || held.is_some_and(|(temporary, position)| temporary != to || !self.arithmetic.written_at(&temporary, position))
+        {
+            return Err("FOR limit differs from the comparisons".into());
+        }
+        let (last, limit_kind) = match (last, &limit) {
+            (Some(last), _) => last,
+            (None, Expr::Leaf(limit)) => limit.source(&to, "A16s", bindings)?,
+            _ => return Err("missing FOR limit".into()),
+        };
+        let (joined, either) = operation(entries, "BitOrOp", ["Abl"; 3])?;
+        if either[0] != up
+            || either[1] != down
+            || !self.arithmetic.written_at(&up, up_at)
+            || !self.arithmetic.written_at(&down, down_at)
+        {
+            return Err("FOR limit comparisons are joined differently".into());
+        }
+        let (load, gate) = self.condition_marker(entries, &either[2], "StForDo")?;
+        self.arithmetic.wrote(&either[2], joined);
+        let (block, _) = self.block(text, entries, bindings)?;
+        // The increment after the body reads the copy that was made before it.
+        if copy.is_some_and(|(position, _, temporary)| !self.arithmetic.written_at(&temporary, position)) {
+            return Err("FOR step was overwritten before use".into());
+        }
+        text.keyword("END_FOR")?;
+        let end = text.offset;
+        marker(entries, "StEndFor")?;
+        text.punctuation(";")?;
+        transfer["statement_end"] = json!(end);
+        self.transfers.push(transfer);
+        self.constructs.push(json!({"statement_start":start,"statement_end":end,"role":"for_step","start":step.start,"end":step.end(),"status":"bound","reason":"","position":add,"operation":"StAddOp","operand_kinds":["control_variable",step_kind],"result":"control_variable","operand_types":["A16s","A16s","A16s"]}));
+        self.constructs.push(json!({"statement_start":start,"statement_end":end,"role":"for_limit","start":begin,"end":finish,"status":"bound","reason":"","position":joined,"operation":"BitOrOp","operand_kinds":["control_variable",limit_kind],"result":"temporary","operand_types":["A16s","A16s","Abl"]}));
+        self.conditions.push(json!({"statement_start":start,"statement_end":end,"role":"for_limit","start":begin,"end":finish,"status":"bound","reason":"","marker":gate,"load":load,"source_kind":"temporary","writer":joined,"operand_type":"Abl"}));
+        self.on = false;
+        let by = node("for_step", by, step.end(), "BY", vec![step_node]);
+        Ok(node("for", start, end, "", vec![var_node, first, last, by, block]))
+    }
+
+    /// A word copied to an accepted INT temporary, as (position, source, temporary).
+    fn copied(
+        &mut self,
+        entries: &mut Entries,
+        accepted: impl Fn(&str) -> bool,
+    ) -> Result<Option<(usize, String, String)>> {
+        match entries.peek() {
+            Some(MilEntry::Instruction { operation, operands, .. })
+                if operation == "MOV" && operands.last().is_some_and(|to| accepted(to)) => {}
+            _ => return Ok(None),
+        }
+        let (position, mut operands, types) = super::super::call_frame::move_entry(entries)?;
+        let temporary = operands.pop().unwrap_or_default();
+        if types != ["A16", "A16"] || !self.arithmetic.holds(&temporary, "A16s") {
+            return Err("FOR range is not copied to an INT temporary".into());
+        }
+        self.arithmetic.wrote(&temporary, position);
+        Ok(Some((position, operands.pop().unwrap_or_default(), temporary)))
+    }
+
+    /// `0 < step AND control <= limit`, or the same for the other direction, as (temporary, position, limit).
+    fn for_direction(
+        &mut self,
+        entries: &mut Entries,
+        sign: &str,
+        compare: &str,
+        control: &str,
+        step: &str,
+    ) -> Result<(String, usize, String)> {
+        let (signed_at, signed) = operation(entries, sign, ["A16s", "A16s", "Abl"])?;
+        self.arithmetic.wrote(&signed[2], signed_at);
+        let (compared_at, compared) = operation(entries, compare, ["A16s", "A16s", "Abl"])?;
+        self.arithmetic.wrote(&compared[2], compared_at);
+        let (position, both) = operation(entries, "BitAndOp", ["Abl"; 3])?;
+        if signed[..2] != ["c{s=K_1:v=0:si=s}", step]
+            || compared[0] != control
+            || both[..2] != [signed[2].as_str(), compared[2].as_str()]
+            || !self.arithmetic.written_at(&signed[2], signed_at)
+            || ![&signed[2], &compared[2], &both[2]].into_iter().all(|temporary| self.arithmetic.is_bool_temp(temporary))
+        {
+            return Err("FOR limit comparison differs".into());
+        }
+        self.arithmetic.wrote(&both[2], position);
+        Ok((both[2].clone(), position, compared[1].clone()))
     }
 
     pub(super) fn word_case(

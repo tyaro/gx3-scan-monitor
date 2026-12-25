@@ -8,8 +8,23 @@ pub(super) struct WordLoop {
     initial_target: Address,
     first: Expression,
     last: Expression,
-    step: i16,
+    step: Step,
     body: StProgram,
+}
+
+enum Step {
+    Constant(i16),
+    /// `kept`: the increment uses the value compared before the body, not the one the body left.
+    Value { value: Expression, kept: bool },
+}
+
+impl Step {
+    fn read(&self, memory: &mut impl StMemory) -> Result<i16> {
+        match self {
+            Self::Constant(step) => Ok(*step),
+            Self::Value { value, .. } => Ok(value.read(memory)?.integer()? as i16),
+        }
+    }
 }
 
 impl WordLoop {
@@ -25,11 +40,8 @@ impl WordLoop {
         for _ in 0..LOOP_LIMIT {
             let control = memory.load(&self.control)?.integer()?;
             let last = self.last.read(memory)?.integer()?;
-            let past_limit = if self.step < 0 {
-                control < last
-            } else {
-                control > last
-            };
+            let compared = self.step.read(memory)?;
+            let past_limit = if compared > 0 { control > last } else { control < last };
             crate::fc_trace::branch(
                 "FOR",
                 if past_limit { "end" } else { "enter" },
@@ -45,7 +57,11 @@ impl WordLoop {
                 super::Flow::Next => {}
             }
             let control = memory.load(&self.control)?.integer()? as i16;
-            let next = control.wrapping_add(self.step);
+            let step = match self.step {
+                Step::Value { kept: false, .. } => self.step.read(memory)?,
+                _ => compared,
+            };
+            let next = control.wrapping_add(step);
             memory.store(&self.control, Scalar::Int(i64::from(next)))?;
         }
         Err(format!("loop_limit: FOR {LOOP_LIMIT}"))
@@ -97,11 +113,11 @@ impl Compiler<'_> {
         }
         let (initial_code, first) = match (init.status.as_str(), init.operation.as_str()) {
             ("transfer", "MOV")
-                if initial.kind == "number"
-                    && init.operand_types == ["A16", "A16"]
-                    && init.source_kind == "constant" =>
+                if init.operand_types == ["A16", "A16"]
+                    && (initial.kind == "number" && init.source_kind == "constant"
+                        || matches!(init.source_kind.as_str(), "label" | "device")) =>
             {
-                ("A16", self.source(initial, "A16", "constant", None)?)
+                ("A16", self.source(initial, "A16", &init.source_kind, None)?)
             }
             ("operator", _)
                 if initial.kind == "binary"
@@ -122,11 +138,25 @@ impl Compiler<'_> {
             }
             _ => return Err("unsupported ST FOR initial transfer".into()),
         };
-        let stride = self.loop_stride(step)?;
+        let step_kind = match add.operand_kinds.as_slice() {
+            [control, kind] if control == "control_variable" => kind.as_str(),
+            _ => return Err("unsupported ST FOR increment".into()),
+        };
+        let (stride, operation) = match step_kind {
+            "constant" => {
+                let stride = self.loop_stride(step)?;
+                (Step::Constant(stride), if stride < 0 { "StGeOp" } else { "StLeOp" })
+            }
+            "label" | "device" => {
+                (Step::Value { value: self.source(step, "A16s", step_kind, None)?, kept: false }, "BitOrOp")
+            }
+            "temporary" => (Step::Value { value: self.source(step, "A16s", "label", None)?, kept: true }, "BitOrOp"),
+            _ => return Err("unsupported ST FOR increment".into()),
+        };
         if (compare.statement_start, compare.statement_end) != outer
             || compare.role != "for_limit"
             || compare.status != "bound"
-            || compare.operation != if stride < 0 { "StGeOp" } else { "StLeOp" }
+            || compare.operation != operation
             || compare.operand_types != ["A16s", "A16s", "Abl"]
             || compare.result != "temporary"
             || variable_kind != "control_variable"
@@ -140,7 +170,6 @@ impl Compiler<'_> {
             || add.operation != "StAddOp"
             || add.operand_types != ["A16s", "A16s", "A16s"]
             || add.result != "control_variable"
-            || add.operand_kinds != ["control_variable", "constant"]
         {
             return Err("unsupported ST FOR increment".into());
         }
@@ -234,7 +263,7 @@ mod tests {
                 control: Address::Shared(Arg::parse(key, "A16s", true).unwrap()),
                 first: Expression::Literal(Scalar::Int(0)),
                 last: Expression::Literal(Scalar::Int(last)),
-                step: 1,
+                step: Step::Constant(1),
                 body: StProgram::default(),
             };
             let mut memory = Memory::default();
@@ -259,7 +288,7 @@ mod tests {
                 control: Address::Shared(Arg::parse(key, "A16s", true).unwrap()),
                 first: Expression::Literal(Scalar::Int(first)),
                 last: Expression::Literal(Scalar::Int(1)),
-                step: -1,
+                step: Step::Constant(-1),
                 body: StProgram::default(),
             };
             let mut memory = Memory::default();
@@ -268,6 +297,42 @@ mod tests {
                 memory.load(&sequence.control).unwrap().integer().unwrap(),
                 expected
             );
+        }
+    }
+
+    /// `BY` with a label: the direction follows the value of every round. A step that was copied to a
+    /// temporary is not read again after the body.
+    #[test]
+    fn a_step_value_decides_the_direction_and_is_read_again_only_when_it_was_not_copied() {
+        let word = |key, code| Address::Shared(Arg::parse(key, code, true).unwrap());
+        for (first, last, step, kept, after_body, expected) in [
+            (1, 5, 2, false, 2, 7),
+            (5, 1, -2, false, -2, -1),
+            (1, 5, -2, false, -2, 1),
+            (1, 5, 2, false, 9, 10),
+            (1, 5, 2, true, 9, 12),
+        ] {
+            let mut memory = Memory::default();
+            memory
+                .write(&Arg::parse("_lid/20/3", "A16s", true).unwrap(), Scalar::Int(step))
+                .unwrap();
+            let sequence = WordLoop {
+                initial_target: word("_lid/20/2", "A16"),
+                control: word("_lid/20/2", "A16s"),
+                first: Expression::Literal(Scalar::Int(first)),
+                last: Expression::Literal(Scalar::Int(last)),
+                step: Step::Value { value: Expression::Address(word("_lid/20/3", "A16s")), kept },
+                body: StProgram {
+                    statements: vec![crate::st::Statement::Move(
+                        word("_lid/20/3", "A16s"),
+                        Expression::Literal(Scalar::Int(after_body)),
+                    )],
+                    ..Default::default()
+                },
+            };
+            sequence.run(&mut memory, &mut []).unwrap();
+            let control = memory.load(&sequence.control).unwrap().integer().unwrap();
+            assert_eq!(control, expected, "{first} TO {last} BY {step}, kept {kept}");
         }
     }
 }
