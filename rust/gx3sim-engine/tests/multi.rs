@@ -594,3 +594,90 @@ fn outage_holds_last_transmission_and_resumes_from_first_new_end_after_restore()
     assert_eq!(sent, [(0, 13), (70, 13), (350, 24), (420, 24)]);
     assert_eq!(received, [(0, 0), (150, 13), (300, 13), (450, 24)]);
 }
+
+#[test]
+fn one_station_loses_its_power_while_the_others_go_on() {
+    use gx3sim_ir::{Input, InputValue, LatchRange};
+
+    let doc = |period, latch: Option<(u32, u64)>| {
+        let mut doc: gx3sim_ir::TrialIr = serde_json::from_str(include_str!("fixtures/relay.json")).unwrap();
+        doc.trial.scan_ms = period;
+        doc.trial.timed_inputs.clear();
+        // SM213 reads the clock into SD210 to SD216 at every END.
+        doc.trial.inputs = vec![Input {
+            operand: "SM213".into(),
+            type_code: "Abl".into(),
+            value: InputValue::Bool(true),
+        }];
+        doc.latch_ranges =
+            latch.map(|(start, end)| vec![LatchRange { area: "D".into(), start, end }]);
+        doc
+    };
+    // D110 is latched, D111 is not. LW1100 carries D110 to the other station, LW1200 comes back to D1.
+    let docs = [doc(100.0, Some((110, 111))), doc(150.0, None)];
+    let ms = Duration::from_millis;
+    let mut back = route(LinkArea::Lw, "D", 1);
+    back.start = 0x1200;
+    (back.source.station, back.receivers[0].station) = (1, 0);
+    let networks = vec![network(1, 70, vec![route(LinkArea::Lw, "D", 110), back])];
+    let create = || {
+        MultiPlc::new(docs.iter().map(|doc| Engine::new(doc).unwrap()).collect())
+            .unwrap()
+            .with_networks(networks.clone())
+            .unwrap()
+    };
+    let read = |plc: &MultiPlc, station, start| {
+        let range = DeviceRange { area: "D".into(), start, points: 1, unit: AccessUnit::Word };
+        plc.observe_end(station, &[range]).unwrap()[0].as_ref().unwrap()[0]
+    };
+    let seconds = |plc: &MultiPlc| {
+        let range = DeviceRange { area: "SD".into(), start: 215, points: 1, unit: AccessUnit::Word };
+        plc.observe_end(0, &[range]).unwrap()[0].as_ref().unwrap()[0]
+    };
+    let write = |start, value| DeviceWrite { area: "D".into(), start, values: vec![value], unit: AccessUnit::Word };
+
+    let mut plc = create();
+    assert!(plc.cycle_power(0, &docs[0], ms(0)).unwrap_err().contains("確定時刻"));
+    plc.io(0).accept(&[write(110, 21), write(111, 22)]).unwrap();
+    plc.io(1).accept(&[write(1, 33)]).unwrap();
+    while plc.next_time().unwrap() <= ms(210) {
+        plc.step().unwrap();
+    }
+    assert_eq!([read(&plc, 0, 110), read(&plc, 0, 111), read(&plc, 0, 1)], [21, 22, 33]);
+    assert_eq!(plc.scan_number(0), 3);
+    assert!(plc.cycle_power(1, &docs[1], ms(210)).unwrap_err().contains("ラッチ範囲"));
+    assert!(plc.cycle_power(2, &docs[1], ms(210)).is_err());
+
+    let old = plc.io(0);
+    assert_eq!(plc.cycle_power(0, &docs[0], ms(2_410)), Ok(ms(2_500)));
+    assert!(plc.cycle_power(0, &docs[0], ms(2_410)).unwrap_err().contains("途中"));
+    assert!(old.accept(&[write(111, 1)]).is_err());
+    assert!(plc.checkpoint().unwrap_err().contains("電源"));
+
+    let (mut ends, mut sent, mut returned) = (Vec::new(), Vec::new(), Vec::new());
+    while let Some(now) = plc.next_time().filter(|&now| now <= ms(2_700)) {
+        let step = plc.step().unwrap();
+        for (station, end) in &step.ends {
+            if *station == 0 {
+                ends.push((now.as_millis(), end.scan));
+                returned.push([read(&plc, 0, 110), read(&plc, 0, 111), read(&plc, 0, 1)]);
+                if end.scan == 0 {
+                    // 2026-11-26 12:00:00 and 2.5 s, as on a PLC that never stopped.
+                    assert_eq!(seconds(&plc), 2);
+                }
+            } else {
+                // The value sent last stays while the sender is off.
+                assert_eq!(read(&plc, 1, 110), 21, "{now:?}");
+            }
+        }
+        sent.extend(step.transfers.iter().filter(|own| own.source == 0).map(|own| (now.as_millis(), own.values[0])));
+    }
+    assert_eq!(ends, [(2_500, 0), (2_600, 1), (2_700, 2)]);
+    assert_eq!(sent, [(2_520, 21), (2_590, 21), (2_660, 21)]);
+    // What the others sent arrives after the first scan, as at the start of a trial.
+    assert_eq!(returned, [[21, 0, 0], [21, 0, 33], [21, 0, 33]]);
+    assert_eq!(plc.scan_number(1), 19);
+
+    // Without a pause the next scan in its phase is the first one.
+    assert_eq!(plc.cycle_power(0, &docs[0], plc.last_time().unwrap()), Ok(ms(2_800)));
+}

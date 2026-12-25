@@ -68,6 +68,9 @@ impl MultiPlc {
         let time = self
             .last_time
             .ok_or("保存できる多局の確定時刻がありません")?;
+        if self.stations.iter().any(|station| station.power_cut) {
+            return Err("1局だけ電源を入れ直した後の多局状態は保存できません".into());
+        }
         let mut due = vec![Duration::ZERO; self.stations.len()];
         for &(next, index) in &self.due {
             due[index] = next;

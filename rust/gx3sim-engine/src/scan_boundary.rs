@@ -621,6 +621,11 @@ impl ScanRunner {
         self.engine.state.memory.retain_clock(&previous.engine.state.memory);
     }
 
+    /// The CPU clock runs on its battery while the power is off.
+    pub(crate) fn pass_time(&mut self, elapsed: std::time::Duration) -> Result<()> {
+        self.engine.state.memory.tick_clock(elapsed.as_secs_f64() * 1000.0)
+    }
+
     pub fn io(&self) -> ScanIo {
         self.io.clone()
     }

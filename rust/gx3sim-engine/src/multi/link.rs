@@ -135,6 +135,9 @@ impl CyclicNetwork {
 impl CyclicRoute {
     fn stage(&self, sample: Arc<[u16]>, stations: &mut [Station]) {
         for (endpoint, slot) in &self.receivers {
+            if stations[endpoint.station].starting() {
+                continue;
+            }
             stations[endpoint.station].refresh[*slot].sample = Arc::clone(&sample);
         }
     }

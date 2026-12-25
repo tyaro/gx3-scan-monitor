@@ -116,6 +116,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_slmp_reply_after_end.mjs rust/target/release/gx3sim
 
+      - name: Cut the power of one linked station while the other goes on
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_station_restart.mjs rust/target/release/gx3sim
+
       - name: Set the PLC clock through the sample circuit over SLMP
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_plc_clock_handshake.mjs rust/target/release/gx3sim

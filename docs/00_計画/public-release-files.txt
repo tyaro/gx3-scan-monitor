@@ -406,3 +406,5 @@ rust/gx3sim-reader/src/plcopen/globals/tests.rs
 samples/iec-globals/build.mjs
 tools/check_iec_globals.mjs
 samples/iec-globals.gx3
+rust/gx3sim/src/multi/power.rs
+tools/check_station_restart.mjs

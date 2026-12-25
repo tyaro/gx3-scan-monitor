@@ -24,6 +24,8 @@ struct Station {
     refresh: Vec<RefreshRange>,
     outages: Vec<(Duration, Duration)>,
     last_end: Option<Duration>,
+    /// The power was cut during the trial: until its first END this station neither sends nor receives.
+    power_cut: bool,
 }
 
 /// Suppress this station's scans and transmissions in [start, end).
@@ -41,8 +43,13 @@ impl Station {
             .any(|&(start, end)| start <= now && now < end)
     }
 
+    fn starting(&self) -> bool {
+        self.power_cut && self.last_end.is_none()
+    }
+
     fn can_transmit(&self, now: Duration) -> bool {
-        self.outages
+        !self.starting()
+            && self.outages
             .iter()
             .rev()
             .find(|&&(start, _)| start <= now)
@@ -81,6 +88,7 @@ impl MultiPlc {
                 refresh: Vec::new(),
                 outages: Vec::new(),
                 last_end: None,
+                power_cut: false,
             });
             due.insert((Duration::ZERO, station));
         }
@@ -122,6 +130,57 @@ impl MultiPlc {
             station.outages.push((outage.start, outage.end));
         }
         Ok(self)
+    }
+
+    /// Cut the power of one station at the current boundary and return it at `on`; the others go on.
+    /// Latched devices, retained labels and the clock survive as in `ScanRunner::restart`. Its scans
+    /// keep their phase: the first one, whose time is returned, is the first due at or after `on`.
+    /// `io` handles taken before this call stop; take a new one.
+    pub fn cycle_power(
+        &mut self,
+        station: usize,
+        doc: &gx3sim_ir::TrialIr,
+        on: Duration,
+    ) -> Result<Duration, String> {
+        if self.last_time.is_none() {
+            return Err("電源を入れ直せる確定時刻がありません".into());
+        }
+        let plc = self
+            .stations
+            .get_mut(station)
+            .ok_or_else(|| format!("PLC番号 {station} が未登録です"))?;
+        let last = match plc.last_end {
+            Some(last) => last,
+            None if plc.power_cut => return Err("電源を入れ直している途中です".into()),
+            None => return Err("最初のスキャンが終わってから電源を入れ直してください".into()),
+        };
+        let due = self
+            .due
+            .iter()
+            .find(|(_, index)| *index == station)
+            .map(|&(due, _)| due)
+            .ok_or("次のスキャンの時刻がありません")?;
+        // Every phase starts at zero, so a due time is a multiple of the period.
+        let first = due.max(
+            on.as_nanos()
+                .div_ceil(plc.period.as_nanos())
+                .checked_mul(plc.period.as_nanos())
+                .and_then(|nanos| u64::try_from(nanos).ok())
+                .map(Duration::from_nanos)
+                .ok_or("電源を入れる時刻が範囲を超えています")?,
+        );
+        let mut runner = plc.runner.restart(doc)?;
+        // The first scan reads the clock as it stands, without adding a period of its own.
+        runner.pass_time(first - last)?;
+        plc.runner = runner;
+        plc.last_end = None;
+        plc.power_cut = true;
+        for range in &mut plc.refresh {
+            range.sample = Default::default();
+        }
+        self.due.remove(&(due, station));
+        self.due.insert((first, station));
+        Ok(first)
     }
 
     /// Install the link configuration before starting the virtual timeline.
