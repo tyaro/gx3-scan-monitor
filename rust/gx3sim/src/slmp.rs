@@ -13,6 +13,8 @@ const COMMAND: u16 = 0xc059;
 const DEVICE: u16 = 0xc056;
 const LENGTH: u16 = 0xc061;
 const CONTENT: u16 = 0xc05c;
+/// The number of points of a random access in word units is out of range.
+const RANDOM_POINTS: u16 = 0xc054;
 // End codes of label access (041C/141B), measured on an R08ENCPU for both commands.
 /// The label does not exist, or lacks "Access from External Device".
 const LABEL: u16 = 0x40c0;
@@ -332,6 +334,11 @@ fn command(
         }
         _ => return Err(COMMAND),
     };
+    // Words and double words together, 1 or more. ZR counts twice on a High Performance model QCPU
+    // only, and the CPUs here are iQ-R. The manuals do not tell the code of no points at all.
+    if opcode == 0x0403 && !(1..=if extended { 96 } else { 192 }).contains(&items) {
+        return Err(RANDOM_POINTS);
+    }
     let mut writes = Vec::new();
     let mut reads = Vec::new();
     let mut reply_size = 0;
@@ -974,6 +981,59 @@ mod tests {
             query(&io, 0x0401, 1, &[0, 0, 0, 0x9c, 1, 0]),
             (0, vec![0x10])
         );
+    }
+
+    #[test]
+    fn random_read_mixes_bit_and_word_devices_in_the_requested_order() {
+        let runner = runner();
+        let io = runner.io();
+        // D0 = 1995H, D1500/D1501 = 4F4E/4C54H, M96 and M103, X20 and X2F, M1111 and M1142.
+        let words = [(0u16, 0x1995u16), (1500, 0x4f4e), (1501, 0x4c54)];
+        for (number, value) in words {
+            let (n, v) = (number.to_le_bytes(), value.to_le_bytes());
+            assert_eq!(query(&io, 0x1401, 0, &[n[0], n[1], 0, 0xa8, 1, 0, v[0], v[1]]).0, 0);
+        }
+        for (code, number) in [(0x90, 96u16), (0x90, 103), (0x9c, 0x20), (0x9c, 0x2f), (0x90, 1111), (0x90, 1142)] {
+            let n = number.to_le_bytes();
+            assert_eq!(query(&io, 0x1401, 1, &[n[0], n[1], 0, code, 1, 0, 0x10]).0, 0);
+        }
+        // Words M96, D0, X20, then double words M1111, D1500.
+        let devices = [(0x90u16, 96u32), (0xa8, 0), (0x9c, 0x20), (0x90, 1111), (0xa8, 1500)];
+        let mut q = vec![3, 2];
+        let mut iqr = q.clone();
+        for (code, number) in devices {
+            q.extend(&number.to_le_bytes()[..3]);
+            q.push(code as u8);
+            iqr.extend(number.to_le_bytes());
+            iqr.extend(code.to_le_bytes());
+        }
+        let expected = vec![
+            0x81, 0x00, 0x95, 0x19, 0x01, 0x80, // the first bit is the lowest
+            0x01, 0x00, 0x00, 0x80, 0x4e, 0x4f, 0x54, 0x4c, // the lower word first
+        ];
+        assert_eq!(query(&io, 0x0403, 0, &q), (0, expected.clone()));
+        assert_eq!(query(&io, 0x0403, 2, &iqr), (0, expected));
+    }
+
+    #[test]
+    fn random_read_refuses_more_points_than_the_cpu_takes() {
+        let runner = runner();
+        let io = runner.io();
+        for (sub, device, limit) in [(0, &[0, 0, 0, 0xa8][..], 192u8), (2, &[0, 0, 0, 0, 0xa8, 0][..], 96)] {
+            let read = |words: u8, doubles: u8| {
+                let mut data = vec![words, doubles];
+                data.extend(device.repeat(usize::from(words) + usize::from(doubles)));
+                let (end, reply) = query(&io, 0x0403, sub, &data);
+                (end, reply.len())
+            };
+            assert_eq!(read(limit, 0), (0, usize::from(limit) * 2));
+            assert_eq!(read(0, limit), (0, usize::from(limit) * 4));
+            assert_eq!(read(limit - 1, 1), (0, usize::from(limit) * 2 + 2));
+            // The points count, not the words they take.
+            for (words, doubles) in [(limit + 1, 0), (0, limit + 1), (limit, 1), (255, 255), (0, 0)] {
+                assert_eq!(read(words, doubles).0, 0xc054, "{sub} {words} {doubles}");
+            }
+        }
     }
 
     #[test]
