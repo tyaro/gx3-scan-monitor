@@ -134,7 +134,7 @@ STでは、`IF` のほかに `FOR`・`CASE` を使えます。
 - `EXIT`・`RETURN`・`WHILE`・`REPEAT` と、`<>`・`<=`・`>=`・`/`・`MOD` は未対応です。
 - これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
-[`tools/check_iec_st_control.mjs`](tools/check_iec_st_control.mjs) は、GX Works3のCPUシミュレータで値を確かめたGX3の見本（`st-for-range`・`st-case-label`・`st-nested-index`・`st-fb-index`）のSTを、読める形に直したXML（[`samples/iec-st-control/build.mjs`](samples/iec-st-control/build.mjs)）で試走し、同じ値になることを確かめます。直したのは、グローバルラベルをローカルラベルやデバイスに、定数ラベルを数字に、WORDをINTにした所などです。直した後のXMLは、GX Works3では動かしていません。
+[`tools/check_iec_st_control.mjs`](tools/check_iec_st_control.mjs) は、GX Works3のCPUシミュレータで値を確かめたGX3の見本（`st-for-range`・`st-case-label`・`st-nested-index`・`st-fb-index`）のSTを、読める形に直したXML（[`samples/iec-st-control/build.mjs`](samples/iec-st-control/build.mjs)）で試走し、同じ値になることを確かめます。直したのは、グローバルラベルをローカルラベルやデバイスに、定数ラベルを数字に、WORDをINTにした所などです。同じXMLをGX Works3に取り込んで全変換した [`samples/iec-st-control.gx3`](samples/iec-st-control.gx3)（R08EN）も、同じ期待値で試走します。直した後の見本は、GX Works3のCPUシミュレータでは動かしていません。
 
 GX3の試走でも、STのFBの引数に構造体を渡せます（添字は定数だけ）。同じ構造体や重なる部分を2つの `VAR_IN_OUT` に渡すと、GX Works3の値と比べていないため止めます。LD・FBDでの、構造体の中の構造体の配列（`Lanes[1].TRACK[2].PX`）は未対応です。
 

@@ -400,3 +400,4 @@ samples/iec-structs.gx3
 rust/gx3sim-reader/src/plcopen/structs/tests/control.rs
 samples/iec-st-control/build.mjs
 tools/check_iec_st_control.mjs
+samples/iec-st-control.gx3
