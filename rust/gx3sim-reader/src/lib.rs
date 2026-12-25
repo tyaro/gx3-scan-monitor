@@ -1,6 +1,7 @@
 //! Native GX Works3 standard-save reader and portable trial conversion.
 pub mod archive;
 mod callees;
+pub mod cpu_settings;
 mod database;
 pub mod device;
 pub mod device_comments;
@@ -193,6 +194,7 @@ fn convert_project(
         return Err("--dm-member には dm または latch の初期状態が必要です".into());
     }
     let archive = Archive::open(path)?;
+    archive.require_converted()?;
     let symbols = Symbols::open(&archive)?;
     let name = path
         .file_name()

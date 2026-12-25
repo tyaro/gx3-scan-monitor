@@ -38,6 +38,8 @@ CC-Link IE Control自動復元: gx3sim --multi 局1.gx3 [局1の試走設定] �
 PLCopen XML予約名検査: gx3sim --check-plcopen-names <PLCopen XML>
 ST図面試作: gx3sim --generate-st-diagrams <ST本文> <試走XML> <LD出力オフセット> <FBD出力オフセット>
 PLCopen XML本文生成: gx3sim --write-plcopen-bodies <PLCopen XML> <標準GX3> <圧縮GX3> <出力GX3>
+CPU設定の表示: gx3sim --show-cpu-settings <標準GX3>
+CPU設定の書込み: gx3sim --write-cpu-settings <設定JSON> <標準GX3> <出力GX3>
 PLCopen XML骨組み生成: gx3sim --build-plcopen-skeleton <PLCopen XML> <標準テンプレート> <圧縮テンプレート> <標準書式見本> <圧縮書式見本> <出力GX3>
 PLCopen XML照合: gx3sim --compare-plcopen <PLCopen XML> <全変換済み標準GX3> <対応する圧縮GX3> <試験定義.json>
 標準GX3: --export-ir <出力.json[.gz]> / --list-members / --mil-member <メンバー> / --dm-member <保存メモリ> / --gx3-order / --tree-from <対応する圧縮GX3> / --scans N / --scan-ms MS / --set D0=値 / --set-file <入力.txt> / --set-at 秒:X0=1 / --operation-error skip-zero|stop|skip / --initial zero|dm|dm+labels|latch|latch+labels";
@@ -136,6 +138,27 @@ fn run() -> Result<(), String> {
         let (bytes, report) =
             gx3sim_reader::plcopen::write_standard(&source, &standard, &compressed)?;
         return save_plcopen(&output, &bytes, &report);
+    }
+    if args.peek().is_some_and(|arg| arg == "--show-cpu-settings") {
+        args.next();
+        let paths = args.map(PathBuf::from).collect::<Vec<_>>();
+        let [project] = paths.as_slice() else {
+            return Err(USAGE.into());
+        };
+        let settings = gx3sim_reader::cpu_settings::read(project)?;
+        println!("{}", serde_json::to_string_pretty(&settings).map_err(|err| err.to_string())?);
+        return Ok(());
+    }
+    if args.peek().is_some_and(|arg| arg == "--write-cpu-settings") {
+        args.next();
+        let paths = args.map(PathBuf::from).collect::<Vec<_>>();
+        let [request, project, output] = paths.as_slice() else {
+            return Err(USAGE.into());
+        };
+        let request = std::fs::read(request).map_err(|err| format!("設定JSONを読み取れません: {err}"))?;
+        let request = serde_json::from_slice(&request).map_err(|err| format!("設定JSON: {err}"))?;
+        let (bytes, report) = gx3sim_reader::cpu_settings::write(project, &request)?;
+        return save_plcopen(output, &bytes, &report);
     }
     if args.peek().is_some_and(|arg| arg == "--build-plcopen-skeleton") {
         args.next();
