@@ -131,7 +131,7 @@ fn write_archive(
     }
     let stored = Stored::load(archive)?;
     let after = stored.plan(request)?;
-    stored.check_programs(request)?;
+    stored.check_programs(request, &after)?;
     if after == stored.settings {
         return Err("指定した設定は、元のGX3と同じです".into());
     }
@@ -453,22 +453,35 @@ impl Stored {
         Ok(after)
     }
 
+    /// The points of a device, where the project says them.
+    fn points_of(&self, area: &str, after: &CpuSettings) -> Result<Option<u32>> {
+        if let Some(points) = after.device_points.get(area) {
+            return Ok(Some(*points));
+        }
+        match area {
+            "SM" => Ok(Some(4096)),
+            "ZR" => Ok(after.file_register.as_ref().map(|own| own.words)),
+            _ => {
+                let code = parameters::AREAS.iter().find(|own| own.1 == area).map(|own| own.0);
+                self.devices.iter().find(|row| Some(row.code) == code).map(DeviceRow::points).transpose()
+            }
+        }
+    }
+
+    /// The device of a trigger whose points are not known, so nothing shows whether it exists.
+    fn unknown_points(&self, setting: &ProgramSetting, after: &CpuSettings) -> Result<Option<String>> {
+        let Trigger::BitOn { device, .. } = setting.trigger()? else { return Ok(None) };
+        let area = crate::device::parse(&device).ok_or("起動の条件のデバイスが不正です")?.area;
+        Ok(self.points_of(area, after)?.is_none().then(|| area.to_owned()))
+    }
+
     /// The bits that start programs have to be inside the device points.
     fn check_triggers(&self, after: &CpuSettings) -> Result<()> {
         for (name, program) in &after.programs {
             let StoredProgram::Triggered(setting) = program else { continue };
             let Trigger::BitOn { device, .. } = setting.trigger()? else { continue };
             let Some(device) = crate::device::parse(&device) else { continue };
-            let code = parameters::AREAS.iter().find(|own| own.1 == device.area).map(|own| own.0);
-            let points = match (device.area, after.device_points.get(device.area)) {
-                (_, Some(points)) => Some(*points),
-                ("SM", _) => Some(4096),
-                ("ZR", _) => after.file_register.as_ref().map(|own| own.words),
-                _ => {
-                    let row = self.devices.iter().find(|row| Some(row.code) == code);
-                    row.map(DeviceRow::points).transpose()?
-                }
-            };
+            let points = self.points_of(device.area, after)?;
             if let Some(points) = points.filter(|points| device.address >= *points) {
                 return Err(format!("{name}: 起動の条件 {} が、{}の点数 {points} を超えます", device.name(), device.area));
             }
@@ -478,10 +491,18 @@ impl Stored {
 
     /// Only a new interval or trigger for a program that already has one can be written. What
     /// else GX Works3 keeps for the execution type itself is unknown.
-    fn check_programs(&self, request: &CpuSettingsRequest) -> Result<()> {
+    fn check_programs(&self, request: &CpuSettingsRequest, after: &CpuSettings) -> Result<()> {
         for (name, setting) in &request.programs {
             let reason = match self.settings.programs.get(name) {
-                Some(StoredProgram::Triggered(own)) if own.fixed_scan() == setting.fixed_scan() => continue,
+                Some(StoredProgram::Triggered(own)) if own.fixed_scan() == setting.fixed_scan() => {
+                    // A device without a known code is refused where the trigger is encoded.
+                    let trigger = setting.trigger()?;
+                    parameters::encode_trigger(&trigger).map_err(|error| format!("{name}: {error}"))?;
+                    match self.unknown_points(setting, after)? {
+                        Some(area) => format!("{area}の点数を読み取れず、起動の条件が範囲の中かを確かめられません"),
+                        None => continue,
+                    }
+                }
                 Some(StoredProgram::Unreadable { unreadable, .. }) => {
                     format!("今の設定を読み取れないため、書き込めません（{unreadable}）")
                 }

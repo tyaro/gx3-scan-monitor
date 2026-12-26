@@ -531,6 +531,67 @@ fn the_guide_shows_the_dialogs_of_the_triggers() {
         ]
     );
     let text = guide.markdown();
-    assert!(text.contains("プログラム設定 → プログラム設定 → MAIN の「詳細設定情報」 → 定周期実行タイプ詳細設定"));
+    assert!(text.contains("プログラム設定 → プログラム設定 → プログラム設定 <詳細設定> → MAIN の「詳細設定情報」 → 定周期実行タイプ詳細設定"));
     assert!(!text.contains("ラッチ範囲設定"));
+}
+
+#[test]
+fn a_trigger_needs_a_device_whose_points_are_known() {
+    use guide::StepState::{CheckOnScreen, Verified};
+    let ask = |device: &str| request(&format!(r#"{{"programs": {{"ON_M50": {{"event": {{"bit_on": "{device}"}}}}}}}}"#));
+    // The sample has no file register.
+    let error = write_archive(&periodic(), &ask("ZR0.0")).unwrap_err();
+    assert!(error.contains("ZRの点数を読み取れず"), "{error}");
+    let register = request(r#"{"file_register": {"file_name": "FR", "words": 1024}}"#);
+    let (bytes, _) = write_archive(&periodic(), &register).unwrap();
+    let with_register = Archive::from_bytes(bytes).unwrap();
+    assert!(write_archive(&with_register, &ask("ZR1023.0")).is_ok());
+    let error = write_archive(&with_register, &ask("ZR1024.0")).unwrap_err();
+    assert!(error.contains("点数 1024 を超えます"), "{error}");
+    assert!(write_archive(&periodic(), &ask("SW0.0")).is_ok());
+
+    // Without the row of SW in the device points.
+    let mut stored = Stored::load(&periodic()).unwrap();
+    stored.devices.retain(|row| row.code != 0x31);
+    let asked = ask("SW0.0");
+    let after = stored.plan(&asked).unwrap();
+    assert!(stored.check_programs(&asked, &after).unwrap_err().contains("SWの点数を読み取れず"));
+
+    // A project that holds the trigger all the same: the screen has to show the rest.
+    let trigger = Trigger::BitOn { device: "ZR0".into(), bit: Some(0) };
+    let source = periodic();
+    let cpu = source.read("CPU.PRM").unwrap();
+    let new = BTreeMap::from([(3, parameters::encode_trigger(&trigger).unwrap())]);
+    let ([programs, events], item) = parameters::with_triggers(&source, &cpu, &new).unwrap();
+    let cpu = replace_records(&cpu, &BTreeMap::from([(PROGRAMS, programs), (EVENTS, events)])).unwrap();
+    let mut members = BTreeMap::from([("CPU.PRM".to_owned(), cpu)]);
+    for (name, data) in w3pa_members(&source).unwrap() {
+        let records = w3pa_records(&data).unwrap();
+        if records.iter().any(|own| own.0 == PROGRAM_ITEM) {
+            let own = |own: &(u32, &[u8])| if own.0 == PROGRAM_ITEM { item.clone() } else { own.1.to_vec() };
+            members.insert(name, records.iter().flat_map(own).collect());
+        }
+    }
+    let held = Archive::from_bytes(source.replace_sheet_members(&members).unwrap()).unwrap();
+    let (steps, _) = states(&held, r#"{"programs": {"ON_M50": {"event": {"bit_on": "ZR0.0"}}}}"#);
+    let steps: Vec<_> = steps.iter().map(|step| step.1).collect();
+    assert_eq!(steps, [Verified, Verified, CheckOnScreen, Verified]);
+}
+
+#[test]
+fn an_unreadable_setting_leaves_the_comparison_and_the_conversion_open() {
+    use guide::StepState::{CheckOnScreen, Verified};
+    let source = clears_outputs();
+    let points = source_points(&source);
+    let before = earlier(&source, r#"{"device_points": {"D": 20480}}"#, true);
+    let check = |json: &str| {
+        let guide = guide::from_archive(&source, Some(&before), &request(json)).unwrap();
+        let open = guide.markdown().contains("指定どおりかを確かめられません");
+        (guide.conversion, guide.only_requested_changes, open)
+    };
+    assert_eq!(check(&format!(r#"{{"device_points": {{"D": {points}}}}}"#)), (Verified, Some(true), false));
+    let event = r#""programs": {"ON_M50": {"event": {"bit_on": "M50"}}}"#;
+    assert_eq!(check(&format!(r#"{{"device_points": {{"D": {points}}}, {event}}}"#)), (CheckOnScreen, None, true));
+    // Another difference still shows.
+    assert_eq!(check(&format!("{{{event}}}")).1, Some(false));
 }
