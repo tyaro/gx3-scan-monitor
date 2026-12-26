@@ -1,7 +1,8 @@
 //! Steps for making the same settings by hand in GX Works3, compared with a saved project.
 //! The steps come from the request that `write` takes, so both always ask for the same values.
 use super::{
-    check_latches, latch_key, CpuSettings, CpuSettingsRequest, LatchRange, Stored, K, LATCHED, WRITABLE,
+    check_latches, latch_key, CpuSettings, CpuSettingsRequest, EventTrigger, LatchRange, ProgramSetting,
+    Stored, StoredProgram, K, LATCHED, WRITABLE,
 };
 use crate::archive::Archive;
 use crate::project::parameters::memory_setting_id;
@@ -170,6 +171,33 @@ pub(super) fn from_archive(
             }
         }
     }
+    let page = ["プログラム設定", "プログラム設定"];
+    let asked = |name: &String| match &target.programs[name] {
+        StoredProgram::Triggered(setting) => Ok(setting),
+        _ => Err(format!("{name}: programs の設定を読み取れません")),
+    };
+    for name in request.programs.keys() {
+        let kind = if asked(name)?.fixed_scan() { "定周期" } else { "イベント" };
+        let own = now.programs.get(name).map_or("プログラムがありません", execution_type);
+        add(&page, format!("{name} の「実行タイプ」の「種別」"), kind.into(), Some(own.into()));
+    }
+    for name in request.programs.keys() {
+        let setting = asked(name)?;
+        let dialog = if setting.fixed_scan() { "定周期実行タイプ詳細設定" } else { "イベント実行タイプ詳細設定" };
+        let row = format!("{name} の「詳細設定情報」");
+        let old = match now.programs.get(name) {
+            Some(StoredProgram::Triggered(own)) => Some(trigger_rows(own)),
+            Some(StoredProgram::Unreadable { .. }) => None,
+            _ => Some(vec![]),
+        };
+        for (item, value) in trigger_rows(setting) {
+            let current = old.as_ref().map(|old| {
+                let own = old.iter().find(|own| own.0 == item);
+                own.map_or("設定なし".into(), |own| own.1.clone())
+            });
+            add(&[page[0], page[1], &row, dialog], item.into(), value, current);
+        }
+    }
     if let Some(register) = &request.file_register {
         // GX Works3 keeps this range in step with the file register, and so does `write`.
         let show = |settings: &CpuSettings| latch_text(&settings.latch_ranges, "ZR", 2, false);
@@ -188,7 +216,13 @@ pub(super) fn from_archive(
     }
 
     let only_requested_changes = before.map(|_| {
-        let mut now = now.clone();
+        let (mut now, mut target) = (now.clone(), target);
+        // What cannot be read cannot be compared. Its steps ask to look at the screen.
+        for name in request.programs.keys() {
+            if let Some(own @ StoredProgram::Unreadable { .. }) = now.programs.get(name) {
+                target.programs.insert(name.clone(), own.clone());
+            }
+        }
         now.latch_ranges.sort_by_key(latch_key);
         now == target
     });
@@ -283,6 +317,36 @@ pub(super) fn target(mut stored: Stored, request: &CpuSettingsRequest) -> Result
     Ok(target)
 }
 
+fn execution_type(program: &StoredProgram) -> &'static str {
+    match program {
+        StoredProgram::Standby => "待機",
+        StoredProgram::Scan => "スキャン",
+        StoredProgram::Initial => "初期",
+        StoredProgram::Triggered(own) if own.fixed_scan() => "定周期",
+        StoredProgram::Triggered(_) => "イベント",
+        StoredProgram::Unreadable { execution_type, .. } => match *execution_type {
+            "fixed_scan" => "定周期",
+            "event" => "イベント",
+            _ => "読み取れません",
+        },
+    }
+}
+
+/// The rows of the dialog of a program: the name of the item and its value.
+fn trigger_rows(setting: &ProgramSetting) -> Vec<(&'static str, String)> {
+    let time = |text: &str| match text.strip_suffix("ms") {
+        Some(number) => format!("{number}（単位 ms）"),
+        None => format!("{}（単位 s）", text.trim_end_matches('s')),
+    };
+    let (kind, value) = match setting {
+        ProgramSetting::FixedScan(text) => return vec![("定周期間隔", time(text))],
+        ProgramSetting::Event(EventTrigger::BitOn(text)) => ("ビットデータのON(TRUE)", text.clone()),
+        ProgramSetting::Event(EventTrigger::Elapsed(text)) => ("時間経過", time(text)),
+        ProgramSetting::Event(EventTrigger::Interrupt(text)) => ("割込み発生", text.clone()),
+    };
+    vec![("トリガ種別", kind.into()), (kind, value), ("出力及びタイマの現在値をクリア", "クリアしない".into())]
+}
+
 fn k_words(words: u32) -> String {
     format!("{} Kワード", words / K)
 }
@@ -342,7 +406,13 @@ impl Guide {
             let cells = [step.item.as_str(), &step.value, current, step.state.label()];
             text += &format!("| {} |\n", cells.map(|cell| cell.replace('|', "\\|")).join(" | "));
         }
-        text += "\n「ラッチ範囲設定」は、デバイス設定の表で、そのデバイスのラッチの欄をダブルクリックすると開きます。ラッチ(1)・ラッチ(2)のタブを選び、空いている行でデバイスを選んで先頭と最終を入れ、「OK」を押します。ファイルレジスタ（ZR）の行は、ファイルレジスタを設定すると自動で入ります。値が違うときだけ直します。\n";
+        let opened = |name: &str| self.steps.iter().any(|step| step.screen.iter().any(|own| own.contains(name)));
+        if opened("詳細設定情報") {
+            text += "\nプログラム設定の表では、先に「種別」を合わせます。「詳細設定情報」の欄を選び、右端のボタンを押すと、そのプログラムの詳細設定が開きます。値を入れて「OK」を押します。イベントの「出力及びタイマの現在値をクリア」は、選んだトリガ種別の下の行です。プログラム設定の画面は、R08ENCPUだけで確かめています。\n";
+        }
+        if opened("ラッチ範囲設定") {
+            text += "\n「ラッチ範囲設定」は、デバイス設定の表で、そのデバイスのラッチの欄をダブルクリックすると開きます。ラッチ(1)・ラッチ(2)のタブを選び、空いている行でデバイスを選んで先頭と最終を入れ、「OK」を押します。ファイルレジスタ（ZR）の行は、ファイルレジスタを設定すると自動で入ります。値が違うときだけ直します。\n";
+        }
         text += &format!(
             "\n## 3. 反映して全変換する\n\n1. 「チェック」を押し、結果を確かめます。この道具は、GX3から読み取れないデバイスの点数や上限を検査していません。\n2. 画面の右下の「適用」を押します。\n3. メニューの「変換」→「全変換」を選び、「OK」を押します。\n4. 出力の画面で、エラーが0件であることを確かめます。\n5. プロジェクトを保存します。\n\n全変換の状態: {}\n",
             match self.conversion {

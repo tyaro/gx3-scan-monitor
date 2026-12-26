@@ -393,3 +393,144 @@ fn the_guide_covers_the_file_register_latch() {
     assert_eq!(last(&leftover, Some(&small)), (whole, old.clone(), ToSet));
     assert_eq!(last(&leftover, None), (old.clone(), old, CheckOnScreen));
 }
+
+fn periodic() -> Archive {
+    Archive::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/iec-periodic.gx3")).unwrap()
+}
+
+const SAVED: &str = include_str!("../../../../samples/iec-periodic/settings.json");
+
+/// Every kind of trigger in another place than GX Works3 saved it.
+const OTHERS: &str = r#"{"programs": {
+    "FAST": {"fixed_scan": "2000ms"},
+    "SLOW": {"fixed_scan": "0.5ms"},
+    "ON_M50": {"event": {"elapsed": "250ms"}},
+    "ON_WORD": {"event": {"elapsed": "65535s"}},
+    "EVERY_1S": {"event": {"bit_on": "w01a.f"}}
+}}"#;
+
+#[test]
+fn writes_triggers_and_returns_to_the_bytes_of_gx_works3() {
+    let source = periodic();
+    let (bytes, report) = write_archive(&source, &request(OTHERS)).unwrap();
+    assert_eq!(report.changed_records, ["CPU.PRM/0x3700", "CPU.PRM/0x3701", "W3PA/3601"]);
+    let changed = Archive::from_bytes(bytes).unwrap();
+    let settings = Stored::load(&changed).unwrap().settings;
+    let shown = serde_json::to_value(&settings.programs).unwrap();
+    assert_eq!(shown["MAIN"], "scan");
+    assert_eq!(shown["FAST"]["fixed_scan"], "2s");
+    assert_eq!(shown["SLOW"]["fixed_scan"], "0.5ms");
+    assert_eq!(shown["ON_M50"]["event"]["elapsed"], "250ms");
+    assert_eq!(shown["ON_WORD"]["event"]["elapsed"], "65535s");
+    assert_eq!(shown["EVERY_1S"]["event"]["bit_on"], "W1A.F");
+
+    // GX Works3 saved the settings of the sample, so writing them again shows that the bytes are its own.
+    let (bytes, _) = write_archive(&changed, &request(SAVED)).unwrap();
+    let undone = Archive::from_bytes(bytes).unwrap();
+    for member in source.members().iter().filter(|member| !member.is_dir) {
+        assert!(source.read(&member.name).unwrap() == undone.read(&member.name).unwrap(), "{}", member.name);
+    }
+}
+
+#[test]
+fn writes_only_the_records_of_the_triggers_that_change() {
+    let ask = |json: &str| write_archive(&periodic(), &request(json)).map(|(_, report)| report.changed_records);
+    let fixed = ask(r#"{"programs": {"FAST": {"fixed_scan": "10ms"}}}"#);
+    assert_eq!(fixed.unwrap(), ["CPU.PRM/0x3700", "W3PA/3601"]);
+    let event = ask(r#"{"programs": {"ON_M50": {"event": {"bit_on": "SM400"}}}}"#);
+    assert_eq!(event.unwrap(), ["CPU.PRM/0x3701", "W3PA/3601"]);
+    let both = ask(r#"{"device_points": {"D": 20480}, "programs": {"FAST": {"fixed_scan": "10ms"}}}"#);
+    assert_eq!(both.unwrap(), ["CPU.PRM/0x3401", "CPU.PRM/0x3700", "W3PA/2011", "W3PA/3601"]);
+    assert!(ask(SAVED).unwrap_err().contains("同じ"));
+    assert!(ask(r#"{"programs": {"EVERY_1S": {"event": {"elapsed": "1000ms"}}}}"#).unwrap_err().contains("同じ"));
+}
+
+#[test]
+fn refuses_triggers_it_cannot_write_safely() {
+    for (json, reason) in [
+        (r#"{"programs": {"NONE": {"fixed_scan": "10ms"}}}"#, "プログラム設定にありません"),
+        (r#"{"programs": {"MAIN": {"fixed_scan": "10ms"}}}"#, "種別が定周期ではありません"),
+        (r#"{"programs": {"FAST": {"event": {"bit_on": "M1"}}}}"#, "種別がイベントではありません"),
+        (r#"{"programs": {"FAST": {"fixed_scan": "61s"}}}"#, "0.5ms単位"),
+        (r#"{"programs": {"ON_M50": {"event": {"bit_on": "L50"}}}}"#, "L50 の書込みは未対応"),
+        (r#"{"programs": {"ON_M50": {"event": {"interrupt": "I50"}}}}"#, "割込みポインタ"),
+        (r#"{"programs": {"ON_M50": {"event": {"bit_on": "M999999"}}}}"#, "点数"),
+        (r#"{"programs": {"ON_M50": {"event": {"bit_on": "SM4096"}}}}"#, "点数"),
+        // The trigger that stays, with fewer points than it needs.
+        (r#"{"device_points": {"M": 1024}, "programs": {"ON_M50": {"event": {"bit_on": "M1024"}}}}"#, "点数"),
+    ] {
+        let error = write_archive(&periodic(), &request(json)).unwrap_err();
+        assert!(error.contains(reason), "{json}: {error}");
+    }
+}
+
+/// `periodic` as if ON_M50 cleared the outputs. No project saved by GX Works3 shows this so far.
+fn clears_outputs() -> Archive {
+    let source = periodic();
+    let (name, data) = w3pa_members(&source)
+        .unwrap()
+        .into_iter()
+        .find(|(_, data)| w3pa_records(data).unwrap().iter().any(|own| own.0 == PROGRAM_ITEM))
+        .unwrap();
+    // Row 3 (ON_M50), field 512, one byte.
+    let entry = [3, 0, 0, 2, 1, 0, 0, 0, 0];
+    let at = data.windows(entry.len()).position(|own| own == entry).unwrap();
+    let mut data = data;
+    data[at + 8] = 1;
+    Archive::from_bytes(source.replace_template_member(&name, &data).unwrap()).unwrap()
+}
+
+#[test]
+fn an_unreadable_trigger_is_shown_and_kept() {
+    let source = clears_outputs();
+    let shown = serde_json::to_value(Stored::load(&source).unwrap().settings.programs).unwrap();
+    assert_eq!(shown["ON_M50"]["execution_type"], "event");
+    assert!(shown["ON_M50"]["unreadable"].as_str().unwrap().contains("クリアする"));
+    let ask = |json: &str| write_archive(&source, &request(json));
+    let error = ask(r#"{"programs": {"ON_M50": {"event": {"bit_on": "M51"}}}}"#).unwrap_err();
+    assert!(error.contains("読み取れない"), "{error}");
+    // The other programs can still be written.
+    assert!(ask(r#"{"programs": {"EVERY_1S": {"event": {"bit_on": "M51"}}}}"#).is_ok());
+
+    let (steps, _) = states(&source, r#"{"programs": {"ON_M50": {"event": {"bit_on": "M50"}}}}"#);
+    use guide::StepState::{CheckOnScreen, Verified};
+    assert_eq!(steps[0], ("イベント".into(), Verified));
+    assert!(steps[1..].iter().all(|step| step.1 == CheckOnScreen), "{steps:?}");
+}
+
+#[test]
+fn the_guide_shows_the_dialogs_of_the_triggers() {
+    use guide::StepState::{ToSet, Verified, Written};
+    let source = periodic();
+    let (steps, _) = states(&source, SAVED);
+    assert_eq!(steps.len(), 5 + 2 + 3 * 3);
+    assert!(steps.iter().all(|step| step.1 == Verified), "{steps:?}");
+
+    let (bytes, _) = write_archive(&source, &request(OTHERS)).unwrap();
+    let written = Archive::from_bytes(bytes).unwrap();
+    assert!(states(&written, OTHERS).0.iter().all(|step| step.1 == Written));
+    let compared = guide::from_archive(&source, Some(&written), &request(SAVED)).unwrap();
+    assert_eq!(compared.only_requested_changes, Some(true));
+    let compared = guide::from_archive(&source, Some(&written), &request(r#"{"programs": {"FAST": {"fixed_scan": "50ms"}}}"#));
+    assert_eq!(compared.unwrap().only_requested_changes, Some(false));
+
+    // A change of the execution type, and a device that cannot be written: both by hand.
+    let json = r#"{"programs": {"MAIN": {"fixed_scan": "10ms"}, "ON_M50": {"event": {"bit_on": "L50"}}}}"#;
+    let guide = guide::from_archive(&source, None, &request(json)).unwrap();
+    let rows: Vec<_> =
+        guide.steps.iter().map(|step| (step.value.as_str(), step.current.as_deref().unwrap(), step.state)).collect();
+    assert_eq!(
+        rows,
+        [
+            ("定周期", "スキャン", ToSet),
+            ("イベント", "イベント", Verified),
+            ("10（単位 ms）", "設定なし", ToSet),
+            ("ビットデータのON(TRUE)", "ビットデータのON(TRUE)", Verified),
+            ("L50", "M50", ToSet),
+            ("クリアしない", "クリアしない", Verified),
+        ]
+    );
+    let text = guide.markdown();
+    assert!(text.contains("プログラム設定 → プログラム設定 → MAIN の「詳細設定情報」 → 定周期実行タイプ詳細設定"));
+    assert!(!text.contains("ラッチ範囲設定"));
+}

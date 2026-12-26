@@ -9,10 +9,11 @@
 //! a save without conversion cannot be told apart after changing only those.
 use crate::archive::Archive;
 use crate::project::parameters::{
-    cpu_records, memory_setting_id, next_cpu_record, take, u16le, u32le, utf16,
+    self, cpu_records, memory_setting_id, next_cpu_record, take, u16le, u32le, utf16,
 };
 use crate::Result;
-pub use programs::{EventTrigger, ProgramSetting};
+use gx3sim_ir::Trigger;
+pub use programs::{EventTrigger, ProgramSetting, StoredProgram};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -23,6 +24,9 @@ const MEMORY: u16 = 0x3400;
 const DEVICES: u16 = 0x3401;
 const LATCH: u16 = 0x3407;
 const FILE_REGISTER: u16 = 0x3300;
+const PROGRAMS: u16 = 0x3700;
+const EVENTS: u16 = 0x3701;
+const PROGRAM_ITEM: u32 = 3601;
 const USE_COMMON_FILE: u16 = 2;
 /// (device, area code, W3PA item) for the devices that can be written.
 const WRITABLE: [(&str, u16, u32); 4] =
@@ -45,6 +49,8 @@ pub struct CpuSettings {
     pub unassigned_words: u32,
     pub file_register: Option<FileRegister>,
     pub latch_ranges: Vec<LatchRange>,
+    /// By the name of the program file.
+    pub programs: BTreeMap<String, StoredProgram>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +89,7 @@ pub struct CpuSettingsRequest {
     pub file_register: Option<FileRegister>,
     /// Replaces every B, D and W range. The ZR range is kept.
     pub latch_ranges: Option<Vec<LatchRange>>,
-    /// By the name of the program file. Only the trial of an IEC XML uses them so far.
+    /// By the name of the program file. The execution type itself cannot be written.
     #[serde(default)]
     pub programs: BTreeMap<String, ProgramSetting>,
 }
@@ -125,10 +131,16 @@ fn write_archive(
     }
     let stored = Stored::load(archive)?;
     let after = stored.plan(request)?;
+    stored.check_programs(request)?;
     if after == stored.settings {
         return Err("指定した設定は、元のGX3と同じです".into());
     }
-    let (records, items) = stored.changes(&after)?;
+    let (mut records, mut items) = stored.changes(&after)?;
+    if after.programs != stored.settings.programs {
+        let (cpu, item) = stored.program_changes(archive, &after)?;
+        records.extend(cpu);
+        items.insert(PROGRAM_ITEM, item);
+    }
     let mut members = BTreeMap::new();
     members.insert("CPU.PRM".to_owned(), replace_records(&stored.cpu, &records)?);
     let mut left: BTreeSet<_> = items.keys().copied().collect();
@@ -204,6 +216,8 @@ struct Stored {
     settings: CpuSettings,
     total_words: u32,
     devices: Vec<DeviceRow>,
+    /// The programs in the order in which they run.
+    order: Vec<String>,
 }
 
 impl Stored {
@@ -287,14 +301,37 @@ impl Stored {
             let row = devices.iter().find(|row| row.code == code);
             device_points.insert(name.to_owned(), row.map_or(Ok(0), DeviceRow::points)?);
         }
+        let mut order = Vec::new();
+        let mut programs = BTreeMap::new();
+        for (index, (name, kind)) in parameters::settings(archive)?.into_iter().enumerate() {
+            let own = match kind {
+                0 => StoredProgram::Standby,
+                1 => StoredProgram::Scan,
+                2 => StoredProgram::Initial,
+                4 | 5 => match parameters::trigger(archive, index) {
+                    Ok(trigger) => StoredProgram::Triggered((&trigger).into()),
+                    Err(unreadable) => StoredProgram::Unreadable {
+                        execution_type: if kind == 4 { "fixed_scan" } else { "event" },
+                        unreadable,
+                    },
+                },
+                _ => StoredProgram::Unreadable {
+                    execution_type: "unknown",
+                    unreadable: format!("実行タイプ {kind} は未対応です"),
+                },
+            };
+            programs.insert(name.clone(), own);
+            order.push(name);
+        }
         let settings = CpuSettings {
             device_points,
             memory_words: MemoryWords { device, label, latch_label, file_storage },
             unassigned_words,
             file_register,
             latch_ranges,
+            programs,
         };
-        let stored = Self { cpu: cpu.clone(), settings, total_words, devices };
+        let stored = Self { cpu: cpu.clone(), settings, total_words, devices, order };
         stored.check_w3pa(archive)?;
         Ok(stored)
     }
@@ -321,9 +358,6 @@ impl Stored {
     }
 
     fn plan(&self, request: &CpuSettingsRequest) -> Result<CpuSettings> {
-        if !request.programs.is_empty() {
-            return Err("programs（定周期・イベントの設定）は、IEC XMLの試走だけで使えます。GX3への書込みと手順の表示には未対応です".into());
-        }
         let mut after = self.settings.clone();
         if let Some(memory) = request.memory_words {
             let areas = [memory.device, memory.label, memory.latch_label, memory.file_storage];
@@ -392,6 +426,14 @@ impl Stored {
             written.append(&mut after.latch_ranges);
             after.latch_ranges = written;
         }
+        for (name, setting) in &request.programs {
+            let Some(own) = after.programs.get_mut(name) else {
+                return Err(format!("{name}: programs のプログラムが、CPUパラメータのプログラム設定にありません"));
+            };
+            let trigger = setting.trigger().map_err(|error| format!("{name}: {error}"))?;
+            *own = StoredProgram::Triggered((&trigger).into());
+        }
+        self.check_triggers(&after)?;
         check_latches(&after)?;
         let needed = self.minimum_device_words(&after.device_points)?;
         if needed > u64::from(after.memory_words.device) {
@@ -409,6 +451,70 @@ impl Stored {
             }
         }
         Ok(after)
+    }
+
+    /// The bits that start programs have to be inside the device points.
+    fn check_triggers(&self, after: &CpuSettings) -> Result<()> {
+        for (name, program) in &after.programs {
+            let StoredProgram::Triggered(setting) = program else { continue };
+            let Trigger::BitOn { device, .. } = setting.trigger()? else { continue };
+            let Some(device) = crate::device::parse(&device) else { continue };
+            let code = parameters::AREAS.iter().find(|own| own.1 == device.area).map(|own| own.0);
+            let points = match (device.area, after.device_points.get(device.area)) {
+                (_, Some(points)) => Some(*points),
+                ("SM", _) => Some(4096),
+                ("ZR", _) => after.file_register.as_ref().map(|own| own.words),
+                _ => {
+                    let row = self.devices.iter().find(|row| Some(row.code) == code);
+                    row.map(DeviceRow::points).transpose()?
+                }
+            };
+            if let Some(points) = points.filter(|points| device.address >= *points) {
+                return Err(format!("{name}: 起動の条件 {} が、{}の点数 {points} を超えます", device.name(), device.area));
+            }
+        }
+        Ok(())
+    }
+
+    /// Only a new interval or trigger for a program that already has one can be written. What
+    /// else GX Works3 keeps for the execution type itself is unknown.
+    fn check_programs(&self, request: &CpuSettingsRequest) -> Result<()> {
+        for (name, setting) in &request.programs {
+            let reason = match self.settings.programs.get(name) {
+                Some(StoredProgram::Triggered(own)) if own.fixed_scan() == setting.fixed_scan() => continue,
+                Some(StoredProgram::Unreadable { unreadable, .. }) => {
+                    format!("今の設定を読み取れないため、書き込めません（{unreadable}）")
+                }
+                _ => format!(
+                    "実行タイプの種別が{}ではありません。種別の変更の書込みは未対応です",
+                    if setting.fixed_scan() { "定周期" } else { "イベント" }
+                ),
+            };
+            return Err(format!("{name}: {reason}。GX Works3の画面で設定してください"));
+        }
+        Ok(())
+    }
+
+    fn program_changes(&self, archive: &Archive, after: &CpuSettings) -> Result<(CpuRecords, Vec<u8>)> {
+        let mut triggers = BTreeMap::new();
+        for (index, name) in self.order.iter().enumerate() {
+            let own = &after.programs[name];
+            if let (true, StoredProgram::Triggered(own)) = (*own != self.settings.programs[name], own) {
+                triggers.insert(index, parameters::encode_trigger(&own.trigger()?)?);
+            }
+        }
+        let (new, item) = parameters::with_triggers(archive, &self.cpu, &triggers)?;
+        let mut records = CpuRecords::new();
+        // Records that stay the same are left out: an empty one would be removed.
+        let mut rest = cpu_records(&self.cpu)?;
+        while let Some((key, value)) = next_cpu_record(&mut rest)? {
+            for (own, new) in [PROGRAMS, EVENTS].into_iter().zip(&new) {
+                if key == own && value != new.as_slice() {
+                    records.insert(key, new.clone());
+                }
+            }
+        }
+        Ok((records, item))
     }
 
     /// A lower bound: only bit and word devices are counted. GX Works3 checks the exact total.

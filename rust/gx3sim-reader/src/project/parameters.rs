@@ -357,8 +357,148 @@ fn decode_trigger(fields: &Fields, cpu: &[u8; 14], event: Option<&[u8]>) -> Resu
     }
 }
 
+/// What GX Works3 stores for a trigger: the reverse of `decode_trigger`.
+pub(crate) struct StoredTrigger {
+    cpu: [u8; 14],
+    event: Option<Vec<u8>>,
+    fields: BTreeMap<u16, Vec<u8>>,
+}
+
+pub(crate) fn encode_trigger(trigger: &Trigger) -> Result<StoredTrigger, String> {
+    let mut cpu = [0; 14];
+    // The fields of the triggers that are not in use hold these.
+    let mut fields = BTreeMap::from([
+        (8, vec![0; 8]),
+        (9, vec![5, 0]),
+        (256, vec![1, 0]),
+        (768, vec![0; 2]),
+        (1024, vec![0; 8]),
+        (1280, vec![6, 0]),
+    ]);
+    // The unit s is kept wherever it can be, as in the settings that are read.
+    let time = |ms: f64, code: u16, per_ms: f64| {
+        let (number, unit, count) =
+            if ms % 1000.0 == 0.0 { (ms / 1000.0, 9, ms / 1000.0) } else { (ms, code, ms * per_ms) };
+        let raw = u32::from(unit) << 28 | count as u32;
+        (number.to_le_bytes().to_vec(), unit.to_le_bytes().to_vec(), raw.to_le_bytes())
+    };
+    let event = match trigger {
+        Trigger::FixedScan { ms } => {
+            let (number, unit, raw) = time(*ms, 5, 10.0);
+            fields.extend([(8, number), (9, unit)]);
+            cpu[0] = 4;
+            cpu[4..8].copy_from_slice(&raw);
+            None
+        }
+        Trigger::BitOn { device, bit } => {
+            let own = crate::device::parse(device).ok_or("起動の条件のデバイスが不正です")?;
+            let code = AREAS.iter().find(|area| area.1 == own.area).map(|area| area.0).ok_or_else(|| {
+                format!("起動の条件 {device} の書込みは未対応です。GX Works3の画面で設定してください")
+            })?;
+            let text = bit.map_or_else(|| own.name(), |bit| format!("{}.{bit:X}", own.name()));
+            fields.insert(768, text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect());
+            let (part, last) = bit.map_or((0_u16, 0), |bit| (4, u32::from(bit)));
+            let mut event = 1_u32.to_le_bytes().to_vec();
+            event.extend(code.to_le_bytes());
+            event.extend(own.address.to_le_bytes());
+            event.extend([0; 4]);
+            event.extend(part.to_le_bytes());
+            event.extend(last.to_le_bytes());
+            Some(event)
+        }
+        Trigger::Elapsed { ms } => {
+            let (number, unit, raw) = time(*ms, 6, 1.0);
+            fields.extend([(256, vec![3, 0]), (1024, number), (1280, unit)]);
+            Some([3_u32.to_le_bytes(), raw].concat())
+        }
+    };
+    if event.is_some() {
+        cpu[0] = 5;
+        cpu[1..].copy_from_slice(&EVENT);
+    }
+    Ok(StoredTrigger { cpu, event, fields })
+}
+
+/// Records 3700h and 3701h of `cpu` and the item 3601 of `archive` with other triggers for the
+/// programs at these positions. Their execution types have to be the same as before.
+pub(crate) fn with_triggers(
+    archive: &Archive,
+    cpu: &[u8],
+    triggers: &BTreeMap<usize, StoredTrigger>,
+) -> Result<([Vec<u8>; 2], Vec<u8>), String> {
+    let mut programs = None;
+    let mut records = cpu_records(cpu)?;
+    while let Some((key, value)) = next_cpu_record(&mut records)? {
+        if key == 0x3700 {
+            programs = Some(value.to_vec());
+        }
+    }
+    let mut programs = programs.ok_or("missing CPU program table")?;
+    let mut events: BTreeMap<_, _> =
+        cpu_events(cpu)?.into_iter().map(|(position, own)| (position, own.to_vec())).collect();
+    let mut at = 2;
+    for (index, (name, own)) in cpu_rows(cpu)?.into_iter().enumerate() {
+        // Two lengths, then the name with its terminator, then the 14 bytes.
+        at += 4 + 2 * (name.encode_utf16().count() + 1);
+        let row = programs.get_mut(at..at + 14).filter(|row| **row == own).ok_or("CPU program table")?;
+        at += 14;
+        let Some(new) = triggers.get(&index) else { continue };
+        let position = u16::try_from(index + 1).map_err(|error| error.to_string())?;
+        if new.cpu[0] != own[0] || new.event.is_some() != events.contains_key(&position) {
+            return Err(format!("{name}: 実行タイプの種別を変える書込みは未対応です"));
+        }
+        row.copy_from_slice(&new.cpu);
+        if let Some(event) = &new.event {
+            events.insert(position, event.clone());
+        }
+    }
+    let mut rows = Vec::new();
+    if !events.is_empty() {
+        rows.extend((events.len() as u32).to_le_bytes());
+    }
+    for (position, event) in &events {
+        rows.extend((((event.len() + 4) / 2) as u16).to_le_bytes());
+        rows.extend(position.to_le_bytes());
+        rows.extend_from_slice(event);
+    }
+    if !rows.len().is_multiple_of(4) {
+        rows.extend([255; 2]);
+    }
+    let item = find_item(archive, 3601, |record| with_fields(record, triggers))?.ok_or("missing item 3601")?;
+    Ok(([programs, rows], item))
+}
+
+/// Item 3601 with other values for the fields that say when a program runs.
+fn with_fields(record: &[u8], triggers: &BTreeMap<usize, StoredTrigger>) -> Result<Vec<u8>, String> {
+    let found = table_fields(record)?;
+    for (index, new) in triggers {
+        let own = found.get(*index).ok_or("missing item 3601 program")?;
+        if new.fields.keys().any(|field| !own.contains_key(field)) {
+            return Err("W3PA項目 3601 の形式が未対応です".into());
+        }
+    }
+    let (body, trailer) = record.split_at(record.len() - 56);
+    let mut output = body[..24].to_vec();
+    let mut b = &body[24..];
+    while !b.is_empty() {
+        let head = take(&mut b, 8)?;
+        let size = u32le(&mut b)? as usize;
+        let own = take(&mut b, size)?;
+        let (row, field) = (u16::from_le_bytes([head[4], head[5]]), u16::from_le_bytes([head[6], head[7]]));
+        let new = triggers.get(&usize::from(row)).and_then(|new| new.fields.get(&field));
+        let value = new.map_or(own, Vec::as_slice);
+        output.extend_from_slice(head);
+        output.extend((value.len() as u32).to_le_bytes());
+        output.extend_from_slice(value);
+    }
+    output.extend_from_slice(trailer);
+    let size = output.len() as u32;
+    output[..4].copy_from_slice(&size.to_le_bytes());
+    Ok(output)
+}
+
 /// The codes of devices in CPU.PRM, as far as saved projects show them.
-const AREAS: [(u16, &str); 7] =
+pub(crate) const AREAS: [(u16, &str); 7] =
     [(1, "M"), (2, "SM"), (0x14, "B"), (0x20, "D"), (0x28, "ZR"), (0x30, "W"), (0x31, "SW")];
 
 /// Of an event program after its execution type: the unit without an interval.

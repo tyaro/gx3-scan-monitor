@@ -2,9 +2,23 @@
 //! "Program Setting" in the CPU parameters.
 use super::Result;
 use gx3sim_ir::Trigger;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// The execution type of a program in a project, with the trigger where it has one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredProgram {
+    Standby,
+    Scan,
+    Initial,
+    #[serde(untagged)]
+    Triggered(ProgramSetting),
+    /// The execution type is known, but not when the program runs: the reason.
+    #[serde(untagged)]
+    Unreadable { execution_type: &'static str, unreadable: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProgramSetting {
     /// The interval, such as `0.5ms` or `10s`.
@@ -12,7 +26,7 @@ pub enum ProgramSetting {
     Event(EventTrigger),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventTrigger {
     /// A bit device or a bit of a word device, such as `M50` or `D10.F`.
@@ -20,6 +34,24 @@ pub enum EventTrigger {
     Elapsed(String),
     /// Read only to say that it is not supported.
     Interrupt(String),
+}
+
+/// One text for each trigger, so that `1000ms` and `1s` compare equal.
+impl From<&Trigger> for ProgramSetting {
+    fn from(trigger: &Trigger) -> Self {
+        let time = |ms: f64| if ms % 1000.0 == 0.0 { format!("{}s", ms / 1000.0) } else { format!("{ms}ms") };
+        match trigger {
+            Trigger::FixedScan { ms } => Self::FixedScan(time(*ms)),
+            Trigger::Elapsed { ms } => Self::Event(EventTrigger::Elapsed(time(*ms))),
+            Trigger::BitOn { device, bit } => {
+                let device = crate::device::parse(device).map_or_else(|| device.clone(), |own| own.name());
+                Self::Event(EventTrigger::BitOn(match bit {
+                    Some(bit) => format!("{device}.{bit:X}"),
+                    None => device,
+                }))
+            }
+        }
+    }
 }
 
 impl ProgramSetting {
