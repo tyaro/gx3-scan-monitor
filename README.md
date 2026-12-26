@@ -43,6 +43,8 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 
 [`samples/st-fb-index.gx3`](samples/st-fb-index.gx3)（同じく R08EN）は、FB と計算した添字の見本です。FB の本文の `配列[Pos + 1 + Cnt]`・`STORE[No + 1].COUNT`・`STORE[No].SLOT[3 - Cnt]` と、FB の呼出しの入力・出力・入出力（`VAR_IN_OUT`）の引数に書いた `配列[Base + 1]`・`STORE[Base + 1].ID`、文字列の配列の要素へ出す引数を、[`tools/check_st_index.mjs`](tools/check_st_index.mjs) で確かめています。出力と入出力の引数の計算した添字は、保存された回路のとおり、FB を呼ぶ前の値を使います。計算の無い添字（`配列[Base]`）は、FB の本文で変わると、書戻しの先も変わります。1 回の呼出しで、計算した添字の入出力引数とほかの入出力引数が同じ要素を指すと、GX Works3 の CPU シミュレータと値が合わないため、`fb_in_out_overlap` を出して止まります。計算の無い書き方どうし（ただのラベルや定数の添字）では止まらず、値が違うことがあります。
 
+[`samples/macro-fb.gx3`](samples/macro-fb.gx3)（同じく R08EN）は、マクロ型のFBの引数の見本です。GX Works3はマクロ型のFBを呼出しごとに展開するので、変数を1つ書いた引数（デバイス、ラベル、添字が数字か定数ラベルの要素、構造体のメンバー、ワードのビット）は写さず、本文から直に読み書きします。書かない出力は実引数の値が残り、本文が引数と同じ変数を書き換えれば引数にも見えます。`Z` で修飾した引数は、本文が `Z` を書き換えると、指す先も変わります。式、添字が変数の要素、停電保持の出力（`VAR_OUTPUT RETAIN`）は、サブルーチン型と同じく呼出しの前後で写します。STからSTのFBを呼ぶ形を、もう1つの見本 [`samples/macro-fb-members.gx3`](samples/macro-fb-members.gx3) と合わせて、[`tools/check_macro_fb.mjs`](tools/check_macro_fb.mjs) でGX Works3のCPUシミュレータの値と確かめています。FBの種別は、GX Works3が変換で残した記録から読みます。写さない引数の値は、FBのインスタンスのメンバーには入りません。GX Works3と同じく、前に写した値か初期値のまま残るので、モニタでは引数に書いた変数の方を見てください。次の形はGX Works3と比べていないため、マクロ型でも写します：LD・FBDからの呼出し、LD・FBDの本文、`STRING`・配列全体・構造体の引数。
+
 [`samples/st-multi-dim.gx3`](samples/st-multi-dim.gx3)（同じく R08EN）は、多次元配列の見本です。`Grid[Row, Col]`・`Grid[Row + 1, Col - 1]`・`Cube[Row, Col, 0]`・`Grid[0, 0].4` の読み書きと、FB の引数、行をまたぐ `BMOV`・`FMOV` を、同じ `check_st_index.mjs` で確かめています。添字は次元ごとに範囲を確かめ、外れると止まります。FB の出力と入出力の引数では、変数の添字（`Grid[Row, Col]`）が呼出しの間に変わって別の要素を指すようになると、`fb_argument_moved` で止まります。計算した添字と、変数か要素の添字を一緒に書いた引数（`Grid[Row + 1, Col]`）は、読込みで止まります。**ウォッチリスト** には `Grid[1,2]` のように登録できます。LD・FBD の多次元配列、ファンクションの中の多次元配列、多次元配列の全体の代入、多次元配列のメンバーの監視、SLMP のラベル名での読み書きには未対応です。
 
 試走中に ST の添字が配列の範囲を外れるなどして止まったときは、エラーの前に、止まった文の POU 名と行を付けます。FB の中なら `ST_STORE 1行目: FB_STORE 3行目: index_out_of_range: …` のように、呼んだ側、FB の順です。何行かに分けて書いた文は、最初の行を示します。
@@ -169,7 +171,7 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 - グローバルラベルと同じ名前のローカルラベルがあると止めます。
 - FUNの中では、グローバルラベルもグローバルの定数も使えません（GX Works3も変換エラーにします）。引数で渡します。
 - `VAR_IN_OUT` に渡したグローバルラベルやデバイスを、そのFB（中のFBや、呼ぶFUNも含む）の本文でも直に使う呼出しと、同じ場所を2つの `VAR_IN_OUT` に渡す呼出しは止めます。名前が違っても、番地が重なれば止めます。書いた値がどちらになるかを、GX Works3とまだ比べていないためです。
-- 分かっている違い：FBの入力と出力は、呼出しの前後に写して試走します。GX Works3のマクロ型のFBは、変数を1つ書いた引数（添字が変数の配列の要素と式は除く）を写さず、本文から直に読み書きします。FBの本文が引数と同じ変数や、その番地を修飾する `Z` を書き換えるとき、書かれない出力があるとき、本文が自分の出力を読むときは、値が違うことがあります。この違いはGX3の試走にもあります。サブルーチン型のFBは、確かめた範囲で一致しました。
+- 分かっている違い：FBの入力と出力は、呼出しの前後に写して試走します。GX Works3のマクロ型のFBは、変数を1つ書いた引数（添字が変数の配列の要素と式は除く）を写さず、本文から直に読み書きします。FBの本文が引数と同じ変数や、その番地を修飾する `Z` を書き換えるとき、書かれない出力があるとき、本文が自分の出力を読むときは、値が違うことがあります。GX3の試走では直しました。サブルーチン型のFBは、確かめた範囲で一致しました。
 - これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
 見本は [`samples/iec-globals/build.mjs`](samples/iec-globals/build.mjs) で作れます。それをGX Works3に取り込んで全変換した [`samples/iec-globals.gx3`](samples/iec-globals.gx3) もあり、[`tools/check_iec_globals.mjs`](tools/check_iec_globals.mjs) が両方を同じ期待値と比べます。`FOR`・`CASE` の3つのプログラムは、GX Works3のCPUシミュレータで値を確かめた見本（`st-case-label`）と同じ値になります。ほかの値は手で決めたもので、CPUシミュレータの値とはまだ比べていません。番地の割付の見本は [`samples/iec-addresses/build.mjs`](samples/iec-addresses/build.mjs) で、それをGX Works3に取り込んで全変換した [`samples/iec-addresses.gx3`](samples/iec-addresses.gx3)（R08EN）と両方を、[`tools/check_iec_addresses.mjs`](tools/check_iec_addresses.mjs) が同じ期待値と比べます。`TYPES` と `SHOW` のほかは、CPUシミュレータで値を確かめた見本（`st-case-label`・`st-fb-index`）の本文と割付です。

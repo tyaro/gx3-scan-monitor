@@ -363,6 +363,20 @@ pub(crate) struct PouBody {
 }
 
 impl Symbols {
+    /// Whether the FB is of the macro type. GX Works3 then marks the steps of its body with the FB's
+    /// own ID; it marks none of them in an FB of the subroutine type.
+    pub fn is_macro_fb(&self, archive: &Archive, id: &str) -> Result<bool> {
+        let Some(step) = unique_member(archive, &format!("{id}_StepInfo.db"))? else {
+            return Ok(false);
+        };
+        let own = id.parse::<u64>().map_err(|_| format!("POU IDが不正 {id}"))? as i64;
+        let rows = Database::member(archive, step)?.query_params(
+            "SELECT 1 FROM T_Step WHERE ElementIDMacroFB=? LIMIT 1",
+            &[crate::database::Value::Integer(own)],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
     pub fn pou_language(&self, archive: &Archive, id: &str) -> Result<crate::project::Language> {
         if let Some(language) = self.languages.borrow().get(id) {
             return Ok(*language);

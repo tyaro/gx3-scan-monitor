@@ -438,6 +438,9 @@ rust/gx3sim-reader/src/plcopen/structs/tests/names.rs
 samples/iec-japanese-names/build.mjs
 tools/check_iec_japanese_names.mjs
 samples/iec-japanese-names.gx3
+samples/macro-fb.gx3
+samples/macro-fb/build.mjs
+tools/check_macro_fb.mjs
 samples/iec-index-register/build.mjs
 tools/check_iec_index_register.mjs
 samples/iec-latch-address/build.mjs
@@ -446,3 +449,5 @@ tools/check_iec_latch_address.mjs
 rust/gx3sim-reader/src/plcopen/structs/tests/indexed.rs
 samples/iec-index-register.gx3
 samples/iec-latch-address.gx3
+samples/macro-fb-members.gx3
+samples/macro-fb-members/build.mjs

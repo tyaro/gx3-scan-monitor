@@ -987,6 +987,22 @@ impl Arg {
         Self { place: Place::WordBit(Box::new(self), bit), code: Code::Bool }
     }
 
+    /// The operand as another saved operand holds it, such as the base of a word bit.
+    pub(crate) fn as_base(raw: &str) -> Option<String> {
+        if raw.starts_with("_lid/") || raw.starts_with("I{") {
+            return Some(format!("l{{id={raw}}}"));
+        }
+        if raw.contains('{') {
+            return Some(raw.into());
+        }
+        match Self::parse(raw, "A16", false).or_else(|_| Self::parse(raw, "Abl", false)).ok()?.place {
+            Place::Word((area, address)) | Place::Bit((area, address)) => {
+                Some(format!("d{{s={area}:a={address}:vt=nn}}"))
+            }
+            _ => None,
+        }
+    }
+
     /// The label cell this operand names directly, if any (not an indexed or device access).
     pub(crate) fn label_name(&self) -> Option<&str> {
         match &self.place {

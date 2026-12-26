@@ -209,6 +209,10 @@ impl Callees {
                         captured.push(saved);
                     }
                     if is_fb {
+                        let mut value = value;
+                        if symbols.is_macro_fb(archive, &id)? {
+                            value["macro_type"] = json!(true);
+                        }
                         self.st_fbs.insert(name.clone(), value);
                     } else {
                         self.st_function_sources.insert(
