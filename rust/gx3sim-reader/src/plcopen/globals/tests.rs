@@ -180,6 +180,8 @@ fn unsupported_declarations_are_refused() {
         (plain("Swap INT"), "同じ名前のPOU"),
         (fixed("LAST INT 40000"), "読めません"),
         (fixed("LAST REAL inf"), "読めません"),
+        (fixed("LAST REAL 1.0E-99"), "読めません"),
+        (fixed("LAST REAL 1.0E-999"), "読めません"),
         (fixed("LAST BOOL 2"), "読めません"),
         (fixed("LAST Spot 1"), "未対応です"),
         (globals(&format!(r#"<GlobalVars constant="true">{}</GlobalVars>"#, variables("LAST INT"))), "初期値がありません"),

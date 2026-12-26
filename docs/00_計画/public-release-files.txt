@@ -454,3 +454,7 @@ tools/check_iec_macro_fb.mjs
 samples/macro-fb-members.gx3
 samples/macro-fb-members/build.mjs
 samples/iec-slmp-labels/build.mjs
+samples/iec-real/build.mjs
+tools/check_iec_real.mjs
+samples/iec-real.gx3
+rust/gx3sim-ir/src/real_constant.rs

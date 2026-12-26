@@ -193,7 +193,7 @@ pub(super) fn read_constant(var: &Node) -> Result<(String, Expr)> {
         Type::Int => raw.parse().ok().map(Expr::Int),
         Type::Word => syntax::number(raw).and_then(|value| value.try_into().ok()).map(Expr::Word),
         Type::Dint => raw.parse().ok().map(Expr::Dint),
-        Type::Real => raw.parse().ok().filter(|value: &f32| value.is_finite()).map(Expr::Real),
+        Type::Real => gx3sim_ir::real_constant(raw).map(Expr::Real),
     };
     let value = value.ok_or_else(|| format!("定数 {name}: {ty:?} の初期値 {raw} は読めません"))?;
     Ok((name, value))

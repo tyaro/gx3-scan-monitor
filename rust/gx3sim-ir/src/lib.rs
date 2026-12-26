@@ -86,6 +86,8 @@ pub mod plcopen;
 pub mod services;
 pub mod sfc;
 pub mod st;
+mod real_constant;
+pub use real_constant::real_constant;
 mod validate;
 
 pub type Key = (String, String);

@@ -73,7 +73,13 @@ impl PreparedLabels {
         let leaf = label_path(raw)
             .or_else(|| label_key(raw))
             .or_else(|| instance_member(raw).map(|(_, leaf)| leaf))?;
-        parse_value(lookup(&self.constants, leaf)?, code)
+        let text = lookup(&self.constants, leaf)?;
+        if code == Code::Real32 {
+            // GX Works3 rounds a REAL constant to seven digits.
+            let value = gx3sim_ir::real_constant(&decimal_text(text.trim())?)?;
+            return Some(Scalar::Float(Real32::new(f64::from(value)).ok()?));
+        }
+        parse_value(text, code)
     }
 
     pub(crate) fn resolve(&self, raw: &str, code: Code) -> Option<Scalar> {
@@ -309,6 +315,27 @@ mod tests {
             assert_eq!(labels.resolve(raw, Code::Word), Some(Scalar::Int(200)));
         }
         assert_eq!(labels.resolve("_lid/01/3", Code::Word), None);
+    }
+
+    #[test]
+    fn a_real_constant_label_has_seven_digits() {
+        // Read from the CPU simulator of GX Works3.
+        let texts = ["16777217.0", "0.12345678", "2.045871607", "1.0E-99", "1.0E-999"];
+        let constants: Vec<_> = (1..).zip(texts).map(|(row, text)| (("9".to_owned(), row), text.to_owned())).collect();
+        let labels = PreparedLabels::new(&InitialLabels {
+            declarations: vec![],
+            individual: vec![],
+            ambiguous: vec![],
+            device_assigned: vec![],
+        })
+        .with_constants(&constants);
+        for (row, bits) in [(1, 0x4b80_0002_u32), (2, 0x3dfc_d6eb), (3, 0x4002_ef8d)] {
+            let value = Scalar::Float(Real32::from_bits(bits).unwrap());
+            assert_eq!(labels.resolve(&format!("_lid/9/{row}"), Code::Real32), Some(value));
+        }
+        for row in [4, 5] {
+            assert_eq!(labels.resolve(&format!("_lid/9/{row}"), Code::Real32), None);
+        }
     }
 
     #[test]
