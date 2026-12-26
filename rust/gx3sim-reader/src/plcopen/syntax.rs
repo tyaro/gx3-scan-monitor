@@ -73,9 +73,9 @@ pub(super) fn trial_only(body: &[Statement]) -> bool {
                     || element(right)
             }
             Expr::Call(_, args) => arguments(args),
-            Expr::Convert(..) | Expr::Word(_) => true,
+            Expr::Convert(..) | Expr::Word(_) | Expr::Real(_) => true,
             Expr::Number { value, hex } => *hex || i16::try_from(*value).is_err(),
-            Expr::Bool(_) | Expr::Int(_) | Expr::Dint(_) | Expr::Real(_) | Expr::Name(_) => false,
+            Expr::Bool(_) | Expr::Int(_) | Expr::Dint(_) | Expr::Name(_) => false,
         }
     }
     fn arguments(args: &[Argument]) -> bool {
@@ -112,6 +112,36 @@ pub(super) fn number(token: &str) -> Option<i64> {
     // A sign is not a part of the digits.
     digits.as_bytes().first().filter(|byte| byte.is_ascii_alphanumeric())?;
     u32::from_str_radix(digits, radix).ok().map(i64::from)
+}
+
+/// The length of `1.5` or `1.5E-3` at the start of the text. A letter that follows is a part of it, for the message.
+fn real_length(text: &str) -> Option<usize> {
+    let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+    let whole = digits(text);
+    let fraction = text[whole..].strip_prefix('.').map(digits)?;
+    if whole == 0 || fraction == 0 {
+        return None;
+    }
+    let mut end = whole + 1 + fraction;
+    if let Some(power) = text[end..].strip_prefix(['E', 'e']) {
+        let signed = power.strip_prefix(['+', '-']).unwrap_or(power);
+        if digits(signed) > 0 {
+            end += 1 + power.len() - signed.len();
+        }
+    }
+    Some(end + text[end..].find(|c| !name_char(c)).unwrap_or(text.len() - end))
+}
+
+/// `1.5` or `1.5E-3` as REAL.
+fn real(token: &str) -> Result<f32> {
+    let value: f32 = token.parse().map_err(|_| format!("不正な実数の定数 {token}"))?;
+    let digits = token.split(['E', 'e']).next().unwrap_or(token);
+    let zero = digits.bytes().all(|byte| matches!(byte, b'0' | b'.'));
+    if value.is_normal() || zero {
+        Ok(value)
+    } else {
+        Err(format!("実数の定数 {token} は REAL の範囲にありません"))
+    }
 }
 
 pub(super) fn diagram_operator(name: &str) -> Option<(Binary, Type)> {
@@ -154,6 +184,9 @@ impl<'a> Parser<'a> {
                 2
             } else if let Some(digits) = text.strip_prefix("16#") {
                 3 + digits.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count()
+            } else if let Some(length) = real_length(text).filter(|_| tokens.last() != Some(&".")) {
+                // After a point, `0.1` is not a number: `Label.0.1`.
+                length
             } else if text.starts_with(name_char) {
                 text.find(|c| !name_char(c)).unwrap_or(text.len())
             } else if "(),;:+-*/=<>[].".contains(text.as_bytes()[0] as char) {
@@ -303,6 +336,10 @@ impl<'a> Parser<'a> {
         let negative = self.take("-");
         let token = self.next()?;
         if negative || token.as_bytes()[0].is_ascii_digit() {
+            if token.contains('.') && token != "." {
+                let value = real(token)?;
+                return Ok(Expr::Real(if negative { -value } else { value }));
+            }
             let value = number(token).ok_or_else(|| format!("不正な整数の定数 {token}"))?;
             let hex = token.contains('#');
             if hex && negative {

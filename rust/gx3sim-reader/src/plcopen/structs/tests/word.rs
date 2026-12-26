@@ -149,7 +149,68 @@ fn the_gx3_side_refuses_words_and_the_new_operators() {
         ("Count INT, Flag BOOL", "Count := 16#10;"),
         ("Flag BOOL, Now ARRAY[0..6] OF INT", "DATERD(Flag, Now);"),
         ("Count INT, Flag BOOL", "D0 := 40000;"),
+        ("Rate REAL, Flag BOOL", "Rate := 1.5;"),
+        ("Rate REAL, Flag BOOL", "Flag := Rate > -0.5;"),
     ] {
         assert!(read(own, st).unwrap_err().contains("未対応です"), "{st}");
+    }
+}
+
+#[test]
+fn a_number_with_a_point_is_a_real() {
+    let vars = "Count INT, Rate REAL, Flag BOOL, List ARRAY[0..3] OF INT, Unit Swap";
+    let value = |st: &str| {
+        let steps = steps(TYPES, vars, st).unwrap_or_else(|error| panic!("{st}: {error}"));
+        let [Step::Assign { value: Value::Real(value), .. }] = steps[..] else { panic!("{st}: {steps:?}") };
+        value.to_bits()
+    };
+    for (text, expected) in [
+        ("1.5", 1.5f32),
+        ("-1.5", -1.5),
+        ("- 0.25", -0.25),
+        ("0.0", 0.0),
+        ("0.0E5", 0.0),
+        ("0.1", 0.1),
+        ("1.5E3", 1500.0),
+        ("1.5e+3", 1500.0),
+        ("1.5E-3", 0.0015),
+        ("007.50", 7.5),
+        ("16777217.0", 16777216.0),
+        ("3.4028235E+38", f32::MAX),
+        ("1.17549435E-38", f32::MIN_POSITIVE),
+    ] {
+        assert_eq!(value(&format!("Rate := {text};")), expected.to_bits(), "{text}");
+    }
+    // The sign is an operator here, and a bit, a range and a step keep their points.
+    for st in [
+        "Rate := Rate-1.5;",
+        "Rate := (Rate + 1.5E-3)*2.0;",
+        "Flag := Rate>=1.5;",
+        "Flag := Count.3;",
+        "Flag := List[1].3;",
+        "CASE Count OF 1..5: Flag := TRUE; END_CASE;",
+    ] {
+        steps(TYPES, vars, st).unwrap_or_else(|error| panic!("{st}: {error}"));
+    }
+    for (st, part) in [
+        ("Rate := 1.5E39;", "REAL の範囲"),
+        ("Rate := 1.0E-39;", "REAL の範囲"),
+        ("Rate := 1.0E-99;", "REAL の範囲"),
+        ("Rate := 1.5E;", "不正な実数の定数 1.5E"),
+        ("Rate := 1.5E+;", "不正な実数の定数 1.5E"),
+        ("Rate := 1.5F;", "不正な実数の定数 1.5F"),
+        ("Rate := 1_0.5;", "不正な整数の定数 1_0"),
+        ("Rate := 1.;", "必要です"),
+        ("Rate := .5;", "識別子"),
+        ("Count := 1.5;", "型が一致しません"),
+        ("Flag := Count > 1.5;", "型"),
+        ("Rate := 1;", "型が一致しません"),
+        ("Count := List[1.5];", "整数定数"),
+        ("Flag := Count.0.1;", "COUNT"),
+        ("CASE Count OF 1.5: Flag := TRUE; END_CASE;", "整数定数"),
+        ("FOR Count := 0 TO 1.5 DO Flag := TRUE; END_FOR;", "FOR"),
+    ] {
+        let error = steps(TYPES, vars, st).err().unwrap_or_else(|| panic!("accepted {st}"));
+        assert!(error.contains(part), "{st}: {error}");
     }
 }
