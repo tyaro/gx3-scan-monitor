@@ -232,6 +232,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_for_limit.mjs rust/target/release/gx3sim.exe
 
+      - name: Verify macro type FB arguments against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_macro_fb.mjs rust/target/release/gx3sim.exe
+
       - name: Verify ST CASE labels against GX Works3 values
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_case_label.mjs rust/target/release/gx3sim.exe

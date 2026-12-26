@@ -41,6 +41,9 @@ pub struct StBody {
     /// The character offset of each source line, to name a line in an error.
     #[serde(default)]
     pub lines: Vec<i64>,
+    /// An FB of the macro type: GX Works3 expands this body at each call, on the arguments themselves.
+    #[serde(default)]
+    pub macro_type: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,6 +124,7 @@ impl crate::fbd::StContext {
             string32_labels: Vec::new(),
             string_limits: definition.string_limits,
             lines: definition.lines,
+            macro_type: false,
         };
         body.validate()?;
         Ok(body)

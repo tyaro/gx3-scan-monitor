@@ -712,6 +712,41 @@ pub(crate) fn bind_instruction(
     Ok(bound)
 }
 
+/// The same in the body of a macro type FB, where `arguments` gives the operand of the call for each
+/// declaration row that stands for it.
+pub(crate) fn bind_macro_operand(
+    raw: &str,
+    table: &str,
+    instance: &str,
+    arguments: &BTreeMap<i64, String>,
+) -> Result<String> {
+    let argument = |own: &str| {
+        let row = own.strip_prefix("_lid/")?.strip_prefix(table)?.strip_prefix('/')?;
+        arguments.get(&row.parse().ok()?)
+    };
+    if let Some(actual) = argument(raw) {
+        return Ok(actual.clone());
+    }
+    let mut bound = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(index) = rest.find("l{id=") {
+        let (before, label) = rest.split_at(index);
+        let end = label.find('}').ok_or("instance_operand_unobserved")?;
+        bound.push_str(before);
+        match argument(&label[5..end]) {
+            Some(actual) if !before.ends_with(":m=") && !before.ends_with('p') => {
+                bound.push_str(&crate::memory::Arg::as_base(actual).ok_or_else(|| {
+                    format!("unsupported use of the macro FB argument {actual} in {raw}")
+                })?);
+            }
+            _ => bound.push_str(&label[..=end]),
+        }
+        rest = &label[end + 1..];
+    }
+    bound.push_str(rest);
+    bind_operand(&bound, table, instance)
+}
+
 pub(crate) fn bind_operand(raw: &str, table: &str, instance: &str) -> Result<String> {
     let prefix = format!("_lid/{table}/");
     let member = |own: &str| format!("I{{b=l{{id={instance}}}:m=l{{id={own}}}}}");
@@ -753,6 +788,31 @@ mod tests {
     use super::*;
     use gx3sim_ir::fbd::FbBody;
     use std::path::Path;
+
+    #[test]
+    fn a_macro_body_uses_the_operands_of_the_call() {
+        let arguments = BTreeMap::from([
+            (1, "D105".to_owned()),
+            (2, "_lid/7/3".to_owned()),
+            (3, "I{b=l{id=_lid/7/4}:m=l{id=_lid/8/1}}".to_owned()),
+            (4, "W1A".to_owned()),
+        ]);
+        let bind = |raw: &str| bind_macro_operand(raw, "9", "_lid/5/1", &arguments).unwrap();
+        let bit = |base: &str| format!("M{{b={base}:m=c{{s=Dots:v=3}}}}");
+        let own = |row: i64| bit(&format!("l{{id=_lid/9/{row}}}"));
+        assert_eq!(bind("_lid/9/1"), "D105");
+        assert_eq!(bind(&own(1)), bit("d{s=D:a=105:vt=nn}"));
+        assert_eq!(bind(&own(2)), bit("l{id=_lid/7/3}"));
+        assert_eq!(bind(&own(3)), bit("l{id=I{b=l{id=_lid/7/4}:m=l{id=_lid/8/1}}}"));
+        assert_eq!(bind(&own(4)), bit("d{s=W:a=26:vt=nn}"));
+        for raw in [own(1), own(2), own(3), own(4)] {
+            crate::memory::Arg::parse(&bind(&raw), "Abl", true).unwrap();
+        }
+        // The other rows belong to the instance, and other tables are left alone.
+        assert_eq!(bind("_lid/9/6"), bind_operand("_lid/9/6", "9", "_lid/5/1").unwrap());
+        assert_eq!(bind(&own(6)), bind_operand(&own(6), "9", "_lid/5/1").unwrap());
+        assert_eq!(bind("_lid/90/1"), "_lid/90/1");
+    }
 
     #[test]
     fn ld_function_reads_current_formals_without_edge_state() {

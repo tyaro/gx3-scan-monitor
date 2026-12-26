@@ -448,3 +448,6 @@ samples/iec-index-register.gx3
 samples/iec-latch-address.gx3
 samples/iec-macro-fb/build.mjs
 tools/check_iec_macro_fb.mjs
+samples/macro-fb.gx3
+samples/macro-fb/build.mjs
+tools/check_macro_fb.mjs

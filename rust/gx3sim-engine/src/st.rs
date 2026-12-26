@@ -575,6 +575,8 @@ pub(crate) struct Compiler<'a> {
     transfers: HashMap<Span, &'a gx3sim_ir::st::StControlTransfer>,
     constructs: HashMap<Span, &'a gx3sim_ir::st::StConstructBinding>,
     instance: Option<(&'a str, &'a str)>,
+    /// In the body of a macro type FB, the operands of the call by declaration row.
+    arguments: BTreeMap<i64, String>,
     next_edge: Option<usize>,
     /// Where the innermost statement that could not be compiled begins.
     failed: Option<i64>,
@@ -619,6 +621,7 @@ impl<'a> Compiler<'a> {
             transfers: HashMap::new(),
             constructs: HashMap::new(),
             instance: None,
+            arguments: BTreeMap::new(),
             next_edge: None,
             failed: None,
             labels,
@@ -1525,6 +1528,9 @@ impl<'a> Compiler<'a> {
 
     fn bound_label(&self, raw: &str) -> Result<String> {
         match self.instance {
+            Some((instance, table)) if !self.arguments.is_empty() => {
+                crate::fb::bind_macro_operand(raw, table, instance, &self.arguments)
+            }
             Some((instance, table)) => bind_operand(raw, table, instance),
             None => Ok(raw.to_owned()),
         }
@@ -1773,6 +1779,7 @@ mod tests {
             transfers: HashMap::new(),
             constructs: HashMap::new(),
             instance: None,
+            arguments: BTreeMap::new(),
             next_edge: None,
             failed: None,
             labels: &shapes,
@@ -1898,6 +1905,7 @@ mod tests {
             transfers: HashMap::new(),
             constructs: HashMap::new(),
             instance: None,
+            arguments: BTreeMap::new(),
             next_edge: None,
             failed: None,
             labels: &shapes,
