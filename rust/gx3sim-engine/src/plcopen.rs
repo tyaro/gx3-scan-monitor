@@ -194,6 +194,7 @@ enum Operation {
     For(Box<Loop>),
     Case(Expr, Vec<(Vec<(i16, i16)>, Program)>, Program),
     Interrupts(Expr, bool),
+    ReadClock(Expr, Box<[Arg; 7]>),
 }
 
 /// Passes of an outermost FOR and all the loops inside it.
@@ -281,6 +282,14 @@ impl Program {
                     Step::Interrupts { condition, enable } if condition.ty()? == Type::Bool => {
                         Operation::Interrupts(Expr::compile(condition)?, *enable)
                     }
+                    Step::ReadClock { condition, words }
+                        if condition.ty()? == Type::Bool
+                            && words.iter().all(|word| matches!(word.ty, Type::Int | Type::Word)) =>
+                    {
+                        let words = words.iter().map(|word| operand(word, true)).collect::<Result<Vec<_>>>()?;
+                        let words = words.try_into().map_err(|_| "PLCopen XML: DATERD には 7 ワードが必要です")?;
+                        Operation::ReadClock(Expr::compile(condition)?, Box::new(words))
+                    }
                     _ => return Err("PLCopen XML: 代入先または条件の型が不正です".into()),
                 })
             })
@@ -318,6 +327,11 @@ impl Program {
                             .run_nested(memory, passes.as_deref_mut()),
                         Err(error) => Err(error),
                     }
+                }
+                Operation::ReadClock(condition, words) => {
+                    condition.read(memory).and_then(Scalar::bit).and_then(|on| {
+                        if on { memory.clock_transfer(true, words) } else { Ok(()) }
+                    })
                 }
                 Operation::Interrupts(condition, enable) => {
                     condition.read(memory).and_then(Scalar::bit).map(|on| {

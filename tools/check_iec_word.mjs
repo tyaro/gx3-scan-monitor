@@ -1,5 +1,5 @@
-// WORD, <>, <=, >=, /, MOD, XOR, conversions such as WORD_TO_INT and 16# constants in the ST of a
-// PLCopen XML that runs without a GX3:
+// WORD, <>, <=, >=, /, MOD, XOR, conversions such as WORD_TO_INT, 16# constants and DATERD in the ST
+// of a PLCopen XML that runs without a GX3:
 //   samples/st-operation-order/build.mjs  the import XML of a GX3 sample. The expected values were read
 //                                         from the CPU simulator of GX Works3 (check_st_operation_order.mjs)
 //   samples/iec-word/build.mjs            division, signs, DINT and the other conversions. The expected
@@ -20,8 +20,9 @@ const bits = (text) => [...text.replaceAll(' ', '')].map((bit) => bit === '1');
 const long = (values) => values.flatMap((value) => [value & 0xffff, (value >>> 16) & 0xffff]);
 
 async function check(project) {
-  await withMonitor(executable, project, [], async ({ command, read }) => {
-    for (let scan = 1; scan <= 2; scan += 1) {
+  // Two seconds a scan, from the time the CPU has at power-on: Thursday 2026-11-26 12:00:00.
+  await withMonitor(executable, project, ['--scan-ms', '2000'], async ({ command, read }) => {
+    for (let scan = 1; scan <= 3; scan += 1) {
       await command('step');
       // Division cuts toward zero, and the remainder has the sign of the dividend.
       await checkDevices(read, 'signed_word', 'D', 100, [3, 1, -3, -1, -3, 1, 11, 7, 87]);
@@ -36,6 +37,10 @@ async function check(project) {
       await checkDevices(read, 'auto', 'M', 100, bits('011100 100101 010011'.repeat(3)));
       await checkDevices(read, 'auto', 'M', 154, bits('1111'));
       await checkDevices(read, 'auto', 'M', 170, bits('111000'));
+      const clock = (scan) => [2026, 11, 26, 12, 0, (scan - 1) * 2, 4];
+      await checkDevices(read, 'word', 'D', 210, clock(scan));
+      // Read in the second scan only.
+      await checkDevices(read, 'word', 'D', 220, [...(scan === 1 ? Array(7).fill(0) : clock(2)), 99]);
     }
   });
 }

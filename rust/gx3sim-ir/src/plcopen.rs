@@ -147,6 +147,11 @@ pub enum Step {
         condition: Value,
         enable: bool,
     },
+    /// DATERD: year, month, day, hour, minute, second and weekday, when the condition is TRUE.
+    ReadClock {
+        condition: Value,
+        words: Vec<Place>,
+    },
 }
 
 impl Step {
@@ -159,7 +164,7 @@ impl Step {
             Self::Case { arms, otherwise, .. } => {
                 arms.iter().any(|(_, body)| Self::enables_interrupts(body)) || Self::enables_interrupts(otherwise)
             }
-            Self::Assign { .. } | Self::AssignElement { .. } => false,
+            Self::Assign { .. } | Self::AssignElement { .. } | Self::ReadClock { .. } => false,
         })
     }
 }

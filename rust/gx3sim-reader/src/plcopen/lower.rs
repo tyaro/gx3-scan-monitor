@@ -779,6 +779,34 @@ impl<'a> Lower<'a> {
             steps.push(Step::Interrupts { condition, enable: target == "EI" });
             return Ok(None);
         }
+        if target == "DATERD" && !self.pous.contains_key(target) && !caller.instances.contains_key(target) {
+            let shape = "DATERD は DATERD(条件, 配列のラベル); の形で書いてください";
+            let [Argument::Input(None, condition), Argument::Input(None, Expr::Name(name))] = args else {
+                return Err(shape.into());
+            };
+            if expression {
+                return Err(shape.into());
+            }
+            // As in the ST of a GX3.
+            if self.active.last().is_some_and(|name| self.pous[*name].kind == Kind::Function) {
+                return Err("ファンクションの中の DATERD は未対応です".into());
+            }
+            let words = Self::part(caller, name)?.filter(|_| !name.contains(['[', '.']));
+            let (words, ty) = match words.as_ref().map(|own| (own, &own.shape)) {
+                Some((own, Shape::Array { element, count: 7.., .. })) => match **element {
+                    Shape::Scalar(ty @ (Type::Int | Type::Word)) => (own.clone(), ty),
+                    _ => return Err(format!("DATERD の {name} には INT か WORD の配列が必要です")),
+                },
+                _ => return Err(format!("DATERD の {name} には、要素が 7 つ以上の 1 次元の配列のラベルが必要です")),
+            };
+            let words = Self::fixed(name, words);
+            let condition = self.value(condition, caller, steps)?;
+            if condition.ty()? != Type::Bool {
+                return Err("DATERD の条件には BOOL が必要です".into());
+            }
+            steps.push(Step::ReadClock { condition, words: (0..7).map(|row| words.place(row, ty)).collect() });
+            return Ok(None);
+        }
         let ty = caller
             .instances
             .get(target)

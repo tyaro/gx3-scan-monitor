@@ -90,6 +90,31 @@ fn a_constant_keeps_its_own_type() {
 }
 
 #[test]
+fn the_clock_goes_to_the_first_seven_words_of_an_array() {
+    let vars = "Now ARRAY[1..8] OF WORD, Few ARRAY[0..5] OF INT, Longs ARRAY[0..7] OF DINT, Spots ARRAY[0..7] OF Spot, Flag BOOL, Count INT";
+    let found = steps(TYPES, vars, "DATERD(Flag, Now);").unwrap();
+    let [Step::ReadClock { condition: Value::Read(_), words }] = found.as_slice() else { panic!("{found:?}") };
+    let names: Vec<_> = words.iter().map(|word| word.name.as_str()).collect();
+    // Six declarations, then the elements.
+    assert_eq!(names, ["_lid/1/7", "_lid/1/8", "_lid/1/9", "_lid/1/10", "_lid/1/11", "_lid/1/12", "_lid/1/13"]);
+    assert!(words.iter().all(|word| word.ty == Type::Word));
+    for (st, part) in [
+        ("DATERD(TRUE, Few);", "7 つ以上"),
+        ("DATERD(TRUE, Count);", "7 つ以上"),
+        ("DATERD(TRUE, D0);", "7 つ以上"),
+        ("DATERD(TRUE, Now[1]);", "7 つ以上"),
+        ("DATERD(TRUE, Longs);", "INT か WORD"),
+        ("DATERD(TRUE, Spots);", "INT か WORD"),
+        ("DATERD(Count, Now);", "BOOL が必要"),
+        ("DATERD(Now);", "形で書いて"),
+        ("Flag := DATERD(TRUE, Now);", "形で書いて"),
+    ] {
+        let error = steps(TYPES, vars, st).err().unwrap_or_else(|| panic!("accepted {st}"));
+        assert!(error.contains(part), "{st}: {error}");
+    }
+}
+
+#[test]
 fn the_gx3_side_refuses_words_and_the_new_operators() {
     let read = |own: &str, st: &str| {
         let source = super::project(TYPES, VARS, st);
@@ -110,6 +135,7 @@ fn the_gx3_side_refuses_words_and_the_new_operators() {
         ("Count INT, Flag BOOL", "IF Flag THEN Count := 1 + Count / 2; END_IF;"),
         ("Count INT, Flag BOOL", "Count := BOOL_TO_INT(Flag);"),
         ("Count INT, Flag BOOL", "Count := 16#10;"),
+        ("Flag BOOL, Now ARRAY[0..6] OF INT", "DATERD(Flag, Now);"),
         ("Count INT, Flag BOOL", "D0 := 40000;"),
     ] {
         assert!(read(own, st).unwrap_err().contains("未対応です"), "{st}");

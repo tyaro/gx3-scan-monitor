@@ -1,12 +1,12 @@
-// ST の WORD 型・<>・<=・>=・/・MOD・XOR・型変換・16 進の定数を使う IEC 61131-10 XML を作る。gx3sim でそのまま試走できる。
+// ST の WORD 型・<>・<=・>=・/・MOD・XOR・型変換・16 進の定数・DATERD を使う IEC 61131-10 XML を作る。gx3sim でそのまま試走できる。
 // 使い方: node samples/iec-word/build.mjs 出力.xml [プログラム名...]
-// 結果は、番地を割り付けたグローバルラベル（Ints=D100〜、Words=D120〜、Longs=D160〜、Reals=D190〜、Bits=M100〜）に残す。
+// 結果は、番地を割り付けたグローバルラベル（Ints=D100〜、Words=D120〜、Longs=D160〜、Reals=D190〜、Bits=M100〜、Now=D210〜、Later=D220〜）に残す。
 import { writeProject } from '../st-import-xml.mjs';
 
 const globals = [{
   name: 'G_RESULT',
   vars: [['Ints', 'ARRAY[0..19] OF INT', '', 'D100'], ['Words', 'ARRAY[0..29] OF WORD', '', 'D120'], ['Longs', 'ARRAY[0..14] OF DINT', '', 'D160'],
-    ['Reals', 'ARRAY[0..4] OF REAL', '', 'D190'], ['Bits', 'ARRAY[0..79] OF BOOL', '', 'M100']],
+    ['Reals', 'ARRAY[0..4] OF REAL', '', 'D190'], ['Now', 'ARRAY[0..6] OF INT', '', 'D210'], ['Later', 'ARRAY[1..8] OF WORD', '', 'D220'], ['Bits', 'ARRAY[0..79] OF BOOL', '', 'M100']],
 }];
 const functions = [
   { name: 'F_PART', result: 'WORD', inputs: [['Total', 'WORD'], ['Parts', 'WORD']], text: 'F_PART := Total / Parts;' },
@@ -109,6 +109,14 @@ LongA := 0;
 Bits[73] := INT_TO_BOOL(IntA);
 Bits[74] := WORD_TO_BOOL(WordA);
 Bits[75] := DINT_TO_BOOL(LongA);`,
+  },
+  // 時計は毎スキャン、Later は 2 スキャン目だけ読む。8 番目の要素は変わらない。
+  CLOCK: {
+    locals: [['Scans', 'INT']],
+    text: `Scans := Scans + 1;
+Later[8] := 99;
+DATERD(TRUE, Now);
+DATERD(Scans = 2, Later);`,
   },
   COMPARE: {
     locals: [['IntA', 'INT'], ['IntB', 'INT'], ['WordA', 'WORD'], ['WordB', 'WORD'], ['LongA', 'DINT'], ['LongB', 'DINT'], ['FlagA', 'BOOL']],

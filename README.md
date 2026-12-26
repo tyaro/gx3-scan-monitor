@@ -146,10 +146,12 @@ STの式では、次の型と演算を使えます。
 - 数字（`100`・`-5`・`16#FFFD`）は、使う所の型に合わせます。型の範囲を超える数字は止めます。定数のラベルは、宣言した型のままです。`2#`・`8#`・`INT#5`・小数を本文に直に書く形は未対応です。
 - `D0` のようなワードデバイスは、相手に合わせて `INT` か `WORD` として読み書きします。`DINT`・`REAL` には、番地を割り付けたグローバルラベルを使います。
 - 0で割ると `division_by_zero`（演算エラーで続ける設定なら、その文を飛ばして続けます）、`DINT_TO_INT` で `INT` に入らない値は `conversion_out_of_range` で止まります。
-- ワードのビット（`Label.3`）と `DATERD` は未対応です。
+- ワードのビット（`Label.3`）は未対応です。
 - LD・FBDの端子に、これらの演算と型変換は書けません。`WORD` の変数や、これらの演算を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
-[`tools/check_iec_word.mjs`](tools/check_iec_word.mjs) は、2つのXMLを試走して確かめます。1つは上の `st-operation-order` の取込み用XMLで、期待値はGX Works3のCPUシミュレータで読んだ値です（`WORD` の四則と比較、`<>`、`XOR`、`WORD_TO_INT`・`INT_TO_WORD`、16進の定数）。もう1つの [`samples/iec-word/build.mjs`](samples/iec-word/build.mjs) は、符号の付いた割り算と余り、`DINT`・`REAL`、残りの型変換の見本です。こちらの期待値は試走の前に手で計算したもので、GX Works3とはまだ比べていません。
+CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX3のSTと同じ](#plcの時計をplcの回路で合わせる)で、`d` は要素が7つ以上ある1次元の `INT` か `WORD` の配列ラベルです。デバイス（`D0`）と配列の途中は指定できず、ファンクションの中では使えません。
+
+[`tools/check_iec_word.mjs`](tools/check_iec_word.mjs) は、2つのXMLを試走して確かめます。1つは上の `st-operation-order` の取込み用XMLで、期待値はGX Works3のCPUシミュレータで読んだ値です（`WORD` の四則と比較、`<>`、`XOR`、`WORD_TO_INT`・`INT_TO_WORD`、16進の定数）。もう1つの [`samples/iec-word/build.mjs`](samples/iec-word/build.mjs) は、符号の付いた割り算と余り、`DINT`・`REAL`、残りの型変換、`DATERD` の見本です。こちらの期待値は試走の前に手で計算したもので、GX Works3とはまだ比べていません。
 
 グローバルラベルと定数も使えます。
 
