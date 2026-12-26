@@ -117,8 +117,11 @@ impl Cells {
         own.windows(2).any(|pair| overlap(&pair[0], &pair[1]))
     }
 
-    pub(super) fn same_label(&self, other: &Self) -> bool {
-        matches!((self, other), (Self::Leaves(one), Self::Leaves(two)) if Rc::ptr_eq(one, two))
+    /// Whether these are the cells of one label without shared devices. Two parts of it with the same shape
+    /// are the same or apart.
+    pub(super) fn same_or_apart(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Leaves(one), Self::Leaves(two))
+            if Rc::ptr_eq(one, two) && !self.shares_devices(0, one.len() as u32))
     }
 }
 

@@ -384,7 +384,7 @@ fn with_members(assigned: &[(&str, &str)], text: &str) -> String {
             }
         })
         .collect();
-    let outside = variables("Go BOOL, In Spot, Row ARRAY[1..3] OF DINT").replace("<Variable", "<Member").replace("</Variable", "</Member");
+    let outside = variables("Go BOOL, In Spot, Row ARRAY[1..3] OF DINT, Next Spot, Only ARRAY[0..0] OF BOOL").replace("<Variable", "<Member").replace("</Variable", "</Member");
     project(&format!("<GlobalVars>{labels}</GlobalVars>"), &format!(r#"<BodyContent xsi:type="ST"><ST>{text}</ST></BodyContent>"#)).replace(
         r#"<FunctionBlock name="Swap">"#,
         &format!(r#"<DataTypeDecl name="Outside"><UserDefinedTypeSpec xsi:type="StructTypeSpec">{outside}</UserDefinedTypeSpec></DataTypeDecl><FunctionBlock name="Swap">"#),
@@ -506,6 +506,29 @@ fn members_on_one_device_are_copied_in_their_order() {
 }
 
 #[test]
+fn parts_of_one_label_can_lie_across_each_other() {
+    let nested = |first: [&str; 2], second: [&str; 2]| {
+        let spot = |name: &str, [px, py]: [&str; 2]| {
+            format!(r#"<Member name="{name}"><Struct><Member name="PX" address="{px}"/><Member name="PY" address="{py}"/></Struct></Member>"#)
+        };
+        with_members(&[("Nested", &(spot("In", first) + &spot("Next", second)))], "Nested.Next := Nested.In;")
+    };
+    // The write to D11 would change what is read next.
+    refused(&nested(["D10", "D11"], ["D11", "D12"]), "番地が一部重なる");
+    refused(&nested(["D10", "D11"], ["D11", "D10"]), "番地が一部重なる");
+    for (first, second) in [
+        (["D10", "D11"], ["D12", "D13"]),
+        (["D10", "D11"], ["D10", "D11"]),
+        // Each on one device, but apart from the other.
+        (["D10", "D10"], ["D12", "D12"]),
+    ] {
+        assert_eq!(lowered(&nested(first, second)).unwrap().len(), 2, "{first:?} {second:?}");
+    }
+    let only = ("Nested", r#"<Member name="Only" address="D10.5"/>"#);
+    refused(&with_members(&[only], ";"), "配列でない BOOL だけ");
+}
+
+#[test]
 fn hexadecimal_constants_can_start_with_h() {
     let value = |text: &str| assigned(&with_addresses("Total INT", text));
     assert!(matches!(value("Count := H0f;"), Value::Int(15)));
@@ -538,7 +561,7 @@ fn retained_members_have_to_lie_in_the_latch_ranges() {
     assert!(globals.check_latched(&[]).unwrap_err().contains("LONE の D50 が"));
     let retained = Lower::new(&pous, &globals).unwrap().retained;
     // Lone.PY, Twin, Nested, Pair and Total.
-    assert_eq!(retained.len(), 1 + 2 + 6 + 4 + 1);
+    assert_eq!(retained.len(), 1 + 2 + 9 + 4 + 1);
 }
 
 #[test]
@@ -605,8 +628,9 @@ fn addresses_that_do_not_fit_the_label_are_refused() {
         ("Mark BOOL @D10.10", "番地 D10.10 は未対応"),
         ("Mark BOOL @M10.5", "番地 M10.5 は未対応"),
         ("Mark BOOL @Z0.5", "番地 Z0.5 は未対応"),
-        ("Word INT @D10.5", "1 つの BOOL だけ"),
-        ("Marks ARRAY[0..1] OF BOOL @D10.0", "1 つの BOOL だけ"),
+        ("Word INT @D10.5", "配列でない BOOL だけ"),
+        ("Marks ARRAY[0..1] OF BOOL @D10.0", "配列でない BOOL だけ"),
+        ("Marks ARRAY[0..0] OF BOOL @D10.0", "配列でない BOOL だけ"),
         ("Word INT @K4M0", "番地 K4M0 は未対応"),
         ("Word INT @%MW0", "番地 %MW0 は未対応"),
         ("Word INT @Z0", "番地 Z0 は未対応"),

@@ -52,8 +52,7 @@ impl Located {
 
     /// Whether a copy between the two, which have the same shape, would read what it has written.
     fn lies_across(&self, other: &Self) -> bool {
-        // Two parts of one label with the same shape are the same or apart.
-        if self.cells.internal() || other.cells.internal() || self.cells.same_label(&other.cells) {
+        if self.cells.internal() || other.cells.internal() || self.cells.same_or_apart(&other.cells) {
             return false;
         }
         let same = self.indexes.is_empty()

@@ -103,7 +103,7 @@ impl Globals {
                 DeclType::Scalar(ty) | DeclType::Array { element: ty, .. } => ty,
                 _ => return Err("構造体の番地は、メンバーごとに割り付けてください".into()),
             };
-            let count = if let DeclType::Array { count, .. } = decl.ty { count } else { 1 };
+            let count = if let DeclType::Array { count, .. } = decl.ty { Some(count) } else { None };
             Assigned::Whole(read_address(address.attr("address")?, ty, count)?, points(ty))
         } else {
             let leaves = member_addresses(&members, &decl.ty)?;
@@ -169,8 +169,8 @@ impl Globals {
     }
 }
 
-/// The devices of `count` values from the address `raw`.
-fn read_address(raw: &str, ty: Type, count: u32) -> Result<Address> {
+/// The devices from the address `raw` of one value, or of an array with `count` of them.
+fn read_address(raw: &str, ty: Type, count: Option<u32>) -> Result<Address> {
     let raw = raw.trim();
     let name = raw.to_ascii_uppercase();
     let word_bit = name.split_once('.').and_then(|(word, bit)| {
@@ -178,8 +178,9 @@ fn read_address(raw: &str, ty: Type, count: u32) -> Result<Address> {
         Some((device::parse(word).filter(|word| !word.bit && word.area != "Z")?, bit))
     });
     if let Some((word, bit)) = word_bit {
-        if ty != Type::Bool || count != 1 {
-            return Err(format!("ワードのビット {raw} に割り付けられるのは、1 つの BOOL だけです"));
+        // An array of one BOOL is an array too.
+        if ty != Type::Bool || count.is_some() {
+            return Err(format!("ワードのビット {raw} に割り付けられるのは、配列でない BOOL だけです"));
         }
         return Ok(Address { area: word.area.to_owned(), first: word.address.into(), points: 1, bit: Some(bit) });
     }
@@ -190,7 +191,7 @@ fn read_address(raw: &str, ty: Type, count: u32) -> Result<Address> {
         let need = if ty == Type::Bool { "ビット" } else { "ワード" };
         return Err(format!("{ty:?} の番地 {raw} には{need}デバイスが必要です"));
     }
-    let points = i64::from(count) * points(ty);
+    let points = i64::from(count.unwrap_or(1)) * points(ty);
     if i64::from(first.address) + points - 1 > i64::from(u32::MAX) {
         return Err(format!("番地 {raw} からの割付が表現できる範囲にありません"));
     }
@@ -241,15 +242,15 @@ fn assign_members(node: &Node, shape: &Shape, row: u32, path: &str, leaves: &mut
         }
         let Some(raw) = address else { continue };
         let (ty, count) = match shape {
-            Shape::Scalar(ty) => (*ty, 1),
+            Shape::Scalar(ty) => (*ty, None),
             Shape::Array { element, count, .. } => match **element {
-                Shape::Scalar(ty) => (ty, *count),
+                Shape::Scalar(ty) => (ty, Some(*count)),
                 _ => return Err(format!("{path}{declared}: 構造体の配列への番地の割付は未対応です")),
             },
             Shape::Struct(_) => return Err(format!("{path}{declared}: 構造体の番地は、メンバーごとに割り付けてください")),
         };
         let own = read_address(raw, ty, count).map_err(|error| format!("{path}{declared}: {error}"))?;
-        for offset in 0..count {
+        for offset in 0..count.unwrap_or(1) {
             let first = own.first + i64::from(offset) * points(ty);
             let leaf = Address { area: own.area.clone(), first, points: points(ty), bit: own.bit };
             if leaves[(row + offset) as usize].replace(leaf).is_some() {
