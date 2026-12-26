@@ -529,8 +529,10 @@ impl Engine {
         let started = Instant::now();
         self.advance_socket()?;
         self.program.apply_clock_and_inputs(&mut self.state, None)?;
+        // The fixed scan programs that were due ran in there, and are charged below.
+        let due = self.state.triggers.iter().map(|own| own.spent).sum();
         let mut profile = ScanProfile {
-            clock_and_inputs: started.elapsed(),
+            clock_and_inputs: started.elapsed().saturating_sub(due),
             programs: BTreeMap::new(),
         };
         let mut skipped = None;
@@ -550,6 +552,11 @@ impl Engine {
             start = end;
         }
         self.program.end_programs(&mut self.state)?;
+        for (index, own) in self.state.triggers.iter().enumerate() {
+            if let Some(step) = self.program.schedule.iter().find(|step| step.trigger == Some(index)) {
+                *profile.programs.entry(step.profile_key()).or_default() += own.spent;
+            }
+        }
         self.submit_socket()?;
         self.finish_scan();
         Ok(profile)

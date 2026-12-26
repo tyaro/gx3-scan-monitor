@@ -5,6 +5,7 @@
 use crate::{Arg, CpuState, ProgramImage, Result, Scalar};
 use gx3sim_ir::{Trigger, TrialIr};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 /// Runs of fixed scan programs between two scans.
 const LIMIT: u64 = 100_000;
@@ -27,6 +28,9 @@ pub(crate) struct State {
     /// Whether the event program runs in this scan, decided in its turn.
     #[serde(skip)]
     runs: Option<bool>,
+    /// Wall time of the runs outside the schedule of the current scan, for `scan_profiled`.
+    #[serde(skip)]
+    pub(crate) spent: Duration,
 }
 
 /// The triggers in the order of the program settings, with the name of each program.
@@ -60,6 +64,7 @@ impl ProgramImage {
     pub(crate) fn run_due(&self, state: &mut CpuState) -> Result<()> {
         for own in &mut state.triggers {
             own.runs = None;
+            own.spent = Duration::ZERO;
         }
         let Some(previous) = state.number.checked_sub(1) else {
             return Ok(());
@@ -120,10 +125,12 @@ impl ProgramImage {
     }
 
     fn run_program(&self, state: &mut CpuState, index: usize) -> Result<()> {
+        let started = Instant::now();
         let mut skipped = None;
         for step in self.schedule.iter().filter(|step| step.trigger == Some(index)) {
             self.run_step(state, step, &mut skipped)?;
         }
+        state.triggers[index].spent += started.elapsed();
         Ok(())
     }
 }
@@ -165,6 +172,19 @@ mod tests {
             assert_eq!(cpu.state.triggers[0].since_ms, since, "{scan}");
             cpu = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn the_profile_charges_a_fixed_scan_program_for_its_own_runs() {
+        let doc = relay(Trigger::FixedScan { ms: 0.5 }, 1000.0);
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.state.memory.interrupts_enabled = true;
+        cpu.scan().unwrap();
+        let profile = cpu.scan_profiled().unwrap();
+        // 2000 runs before the scan.
+        let spent = cpu.state.triggers[0].spent;
+        assert!(!spent.is_zero());
+        assert!(profile.programs.values().sum::<Duration>() >= spent);
     }
 
     #[test]
