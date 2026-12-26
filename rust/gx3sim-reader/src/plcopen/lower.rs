@@ -976,6 +976,12 @@ impl<'a> Lower<'a> {
         let mut input_values = Vec::new();
         let mut aggregate_ports = Vec::new();
         let mut inout_rows = Vec::new();
+        // The body of a macro type FB works on an argument that is one variable, not on a copy. Only a
+        // call from ST to ST has been compared with GX Works3.
+        let expanded = pou.macro_type
+            && pou.language == "ST"
+            && self.active.last().is_some_and(|name| self.pous[*name].language == "ST");
+        let mut direct = Vec::new();
         for arg in args {
             match arg {
                 Argument::Input(pin, value) | Argument::InOut(pin, value) => {
@@ -1027,7 +1033,9 @@ impl<'a> Lower<'a> {
                             }
                             (place_rows(&place), place_rows(&place))
                         };
-                        self.check_direct_use(pou, target, &decl.name, actual, &whole)?;
+                        if !expanded || callee.aggregates.contains_key(&decl.name) {
+                            self.check_direct_use(pou, target, &decl.name, actual, &whole)?;
+                        }
                         reserve(&mut inout_rows, own, target, &decl.name, actual)?;
                         if let Some(formal) = callee.aggregates.get(&decl.name) {
                             let part = part.ok_or_else(|| {
@@ -1068,6 +1076,11 @@ impl<'a> Lower<'a> {
                         let ty = Self::place(&callee, &decl.name)?.ty;
                         self.typed(value, ty, caller, steps)?
                     };
+                    if let (true, Argument::Input(_, Expr::Name(_)) | Argument::InOut(_, Expr::Name(_)), Value::Read(place)) =
+                        (expanded, arg, &value)
+                    {
+                        direct.push((decl.name.as_str(), place.clone()));
+                    }
                     let value = self.capture(value, steps)?;
                     input_values.push((&decl.name, value));
                 }
@@ -1083,7 +1096,20 @@ impl<'a> Lower<'a> {
                         Expr::Name(name) if Self::indexed(caller, name).is_some() => {
                             return Err(format!("{target}: 出力ピン {pin} に、Z で修飾したデバイス {name} は渡せません"));
                         }
-                        Expr::Name(name) => Destination::Name(name),
+                        Expr::Name(name) => {
+                            // A retained output stays in the instance: a CPU restart can clear the argument.
+                            let decl = pou.declarations.iter().find(|decl| decl.name == pin && !decl.retain);
+                            if let (true, Some(DeclType::Scalar(ty))) = (expanded, decl.map(|decl| &decl.ty)) {
+                                let mut place = Self::place(caller, name)?;
+                                if *ty == Type::Word && Self::loose_device(caller, name) {
+                                    place.ty = *ty;
+                                }
+                                if place.ty == *ty {
+                                    direct.push((pin, place));
+                                }
+                            }
+                            Destination::Name(name)
+                        }
                         Expr::Element(element) => {
                             Destination::Element(self.written_element(target, element, caller, steps)?)
                         }
@@ -1124,6 +1150,11 @@ impl<'a> Lower<'a> {
         for (actual, formal) in &aggregate_ports {
             self.copy(actual, formal, steps)?;
         }
+        let mut members = BTreeMap::new();
+        for (name, place) in direct {
+            let own = callee.variables.insert(name.to_owned(), place);
+            members.insert(name, own.ok_or_else(|| format!("{target}: 端子 {name} の変数がありません"))?);
+        }
         self.body(pou, &mut callee, steps)?;
         for (actual, formal) in &aggregate_ports {
             self.copy(formal, actual, steps)?;
@@ -1133,10 +1164,16 @@ impl<'a> Lower<'a> {
             .into_iter()
             .map(|(pin, actual)| {
                 let value = self.capture(Value::Read(Self::place(&callee, pin)?), steps)?;
-                Ok((actual, value))
+                Ok((actual, members.get(pin), value))
             })
             .collect::<Result<Vec<_>>>()?;
-        for ((destination, wired_type), value) in output_values {
+        for ((destination, wired_type), member, value) in output_values {
+            if let Some(own) = member {
+                // The body has written the argument. Its own variable only shows the value.
+                self.tick()?;
+                steps.push(Step::Assign { target: own.clone(), value });
+                continue;
+            }
             let actual = match destination {
                 Destination::Name(name) => name,
                 Destination::Element(target) => {

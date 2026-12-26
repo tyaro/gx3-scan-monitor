@@ -125,6 +125,7 @@ impl Node {
 
 fn xml(raw: &[u8]) -> Result<Node> {
     let attributes = [
+        "functionBlockType",
         "name",
         "typeName",
         "xsi:type",
@@ -267,7 +268,29 @@ struct Pou {
     declarations: Vec<Decl>,
     /// Whether it declares constants. The body already has their values.
     constants: bool,
+    /// An FB of the macro type: GX Works3 expands the body at each call, on the arguments themselves.
+    macro_type: bool,
     body: Vec<Statement>,
+}
+
+/// What GX Works3 keeps in its own section `name` of a node.
+fn vendor_data<'n>(node: &'n Node, name: &str) -> impl Iterator<Item = &'n Node> {
+    let uri = format!("http://www.mitsubishielectric.com/xml/{name}");
+    node.all("AddData")
+        .flat_map(|section| section.all("Data"))
+        .filter(move |data| data.attrs.get("name") == Some(&uri))
+        .flat_map(|data| data.children.iter())
+}
+
+/// Whether the file that holds the FB gives it the macro type. Without a file, or without a type, it does not.
+fn is_macro_fb(namespace: &Node, fb: &Node) -> bool {
+    let Some(file) = vendor_data(fb, "FbPouFile").find_map(|file| file.attrs.get("name")) else {
+        return false;
+    };
+    vendor_data(namespace, "FbFiles").flat_map(|files| files.all("FbFile")).any(|own| {
+        own.attrs.get("name").is_some_and(|name| name.eq_ignore_ascii_case(file))
+            && own.attrs.get("functionBlockType").is_some_and(|ty| ty == "macro")
+    })
 }
 
 fn elementary(value: &str) -> Option<Type> {
@@ -420,6 +443,7 @@ fn parse_pou(
         language,
         declarations,
         constants,
+        macro_type: false,
         body,
     })
 }
@@ -647,7 +671,8 @@ fn parse_project(root: &Node, parse_body: bool) -> Result<(BTreeMap<String, Pou>
             tag => return Err(format!("未対応のPOU定義 {tag}")),
         };
         let name = node.attr("name")?;
-        let pou = parse_pou(node, kind, parse_body, &structs, &globals).map_err(|error| format!("{name}: {error}"))?;
+        let mut pou = parse_pou(node, kind, parse_body, &structs, &globals).map_err(|error| format!("{name}: {error}"))?;
+        pou.macro_type = kind == Kind::Fb && is_macro_fb(namespace, node);
         if structs.contains(&pou.name) || pous.insert(pou.name.clone(), pou).is_some() {
             return Err(format!("POU名 {name} が重複しています"));
         }

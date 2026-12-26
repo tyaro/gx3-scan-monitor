@@ -208,6 +208,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_index_register.mjs rust/target/release/gx3sim
 
+      - name: Verify both types of FB in IEC XML against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_iec_macro_fb.mjs rust/target/release/gx3sim
+
       - name: Check latched labels with addresses in PLCopen XML trials
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_latch_address.mjs rust/target/release/gx3sim

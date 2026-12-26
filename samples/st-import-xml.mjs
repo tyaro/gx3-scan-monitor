@@ -37,7 +37,7 @@ function functionPou({ name, result, inputs = [], locals: own = [], text }) {
 
 /** struct は 1 つか、使う順の配列。programs は { 名前: 本文 } か { 名前: { locals, retained, constants, text } }。
  * 別のプログラムファイルに置くものには file と execution（initial・scan・fixedScan・event・standby・noExecution）も書く。省くと resource の scan。 */
-export function writeProject({ name: project, resource, struct, globals = [], functionBlocks = [], functions = [], programs }) {
+export function writeProject({ name: project, resource, struct, globals = [], functionBlocks = [], functionBlockType = 'macro', functions = [], programs }) {
   const only = process.argv.slice(3);
   const chosen = Object.entries(programs).filter(([name]) => !only.length || only.includes(name));
   const files = new Map([[resource, { type: 'scan', names: [] }]]);
@@ -50,7 +50,7 @@ export function writeProject({ name: project, resource, struct, globals = [], fu
 <FileHeader companyName="GX3 Simulator" productName="GX Works3" productVersion="1.130"/>
 <ContentHeader name="${project}" creationDateTime="2026-12-17T00:00:00Z"/>
 <Types><GlobalNamespace>${functionBlocks.length || functions.length ? `
-<AddData>${functionBlocks.length ? data('FbFiles', '<FbFiles><FbFile name="FBFILE" functionBlockType="macro"/></FbFiles>') : ''}${functions.length ? data('FunFiles', '<FunFiles><FunFile name="FUNFILE"/></FunFiles>') : ''}</AddData>` : ''}
+<AddData>${functionBlocks.length ? data('FbFiles', `<FbFiles><FbFile name="FBFILE" functionBlockType="${functionBlockType}"/></FbFiles>`) : ''}${functions.length ? data('FunFiles', '<FunFiles><FunFile name="FUNFILE"/></FunFiles>') : ''}</AddData>` : ''}
 ${[struct].flat().map(({ name, members }) => `<DataTypeDecl name="${name}"><UserDefinedTypeSpec xsi:type="StructTypeSpec">${members.map((m, i) => variable(m, i + 1, 'Member')).join('\n')}</UserDefinedTypeSpec></DataTypeDecl>`).join('\n')}
 ${[...functions.map(functionPou), ...functionBlocks.map(functionBlock), ...chosen.map(([name, program]) => `<Program name="${name}">${locals(program.locals)}${locals(program.retained, (program.locals?.length ?? 0) + 1, true)}${locals(program.constants, (program.locals?.length ?? 0) + (program.retained?.length ?? 0) + 1, false, 'private', true)}${mainBody(program.text ?? program)}</Program>`)].join('\n')}
 </GlobalNamespace></Types>
