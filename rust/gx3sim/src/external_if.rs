@@ -254,6 +254,10 @@ fn operand_target<'a>(ir: &'a TrialIr, operand: &'a str) -> Option<addressing::A
     addressing::written(operand)
         .or_else(|| addressing::mil_word_bit(operand))
         .or_else(|| {
+            let (area, start, bit) = gx3sim_ir::alias::assigned(&ir.label_bit_aliases, operand)?;
+            Some(addressing::Address { area, start: *start, word_bit: Some(*bit) })
+        })
+        .or_else(|| {
             let (area, start) = device_operand(ir, operand)?;
             Some(addressing::Address {
                 area,
@@ -1112,6 +1116,12 @@ mod tests {
         assert_eq!(overlap["findings"][0]["status"], "type_conflict");
         assert_eq!(overlap["findings"][0]["uses"][0]["end"], 17);
         assert!(overlap["read_only_tags"].is_null());
+
+        // A BOOL member on a bit of a word is that bit of that word.
+        let member = "I{b=l{id=_lid/1/1}:m=pl{id=_lid/2/1}}";
+        ir.label_bit_aliases.insert(member.into(), ("W".into(), 16, 5));
+        let (target, end) = fixed_target(&ir, member, "Abl").unwrap();
+        assert_eq!((target.area, target.start, target.word_bit, end), ("W", 16, Some(5), 16));
     }
 
     fn push_ld(

@@ -5281,6 +5281,11 @@ mod tests {
         memory.write(&arg("W1F", "A16s"), Scalar::Int(1)).unwrap();
         assert_eq!(memory.read(&arg(&flag, "Abl")), Ok(Scalar::Bool(false)));
         assert!(memory.read(&arg(&flag, "A16s")).is_err());
+
+        // Writing the word from outside releases an input on the bit, also without a label on the word.
+        memory.label_device_aliases.clear();
+        assert_eq!(memory.held_devices(&arg(&flag, "Abl")), Some(("W".into(), 0x1F, 0x1F)));
+        assert_eq!(memory.input_slot(&arg(&flag, "Abl"), &flag).unwrap(), "W1F.F");
     }
 
     #[test]

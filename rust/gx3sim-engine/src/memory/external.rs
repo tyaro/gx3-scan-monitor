@@ -210,7 +210,14 @@ impl Memory {
     /// Only inputs resolved to an ordinary device have a releasable range.
     pub(crate) fn held_devices(&self, arg: &Arg) -> Option<(String, u32, u32)> {
         let (key, extra) = match &arg.place {
-            Place::Label(_) => return self.held_devices(&self.device_alias(arg).ok()??),
+            Place::Label(_) => {
+                let device = self.device_alias(arg).ok()??;
+                // A BOOL on a bit of a word: the word, also when no label is that word.
+                if let Place::WordBit(word, _) = &device.place {
+                    return self.held_devices(word);
+                }
+                return self.held_devices(&device);
+            }
             Place::WordBit(_, _) => {
                 let ((area, n), _) = self.alias_input_cell(arg).ok()??;
                 return Some((area, n, n));

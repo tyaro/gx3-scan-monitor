@@ -57,6 +57,15 @@ pub fn assigned<'a, T>(assignments: &'a BTreeMap<String, T>, raw: &str) -> Optio
     assignments.get(&label_path_key(&label_path(id)?))
 }
 
+impl crate::TrialIr {
+    /// The first device of a label or member. For one on a bit of a word, that is the word.
+    pub fn assigned_device(&self, raw: &str) -> Option<(&str, u32)> {
+        assigned(&self.label_device_aliases, raw)
+            .map(|(area, address)| (area.as_str(), *address))
+            .or_else(|| assigned(&self.label_bit_aliases, raw).map(|(area, word, _)| (area.as_str(), *word)))
+    }
+}
+
 /// A bit of a word that a BOOL can be assigned to.
 pub fn valid_bit_alias(area: &str, kind: Option<i64>, dims: &[(i64, i64)], bit: u8) -> bool {
     kind == Some(1) && dims.is_empty() && bit < 16 && matches!(area, "D" | "W" | "R" | "ZR" | "SW" | "SD")
