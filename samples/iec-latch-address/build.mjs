@@ -2,7 +2,7 @@
 // CPU 再起動の後も値が残るのは、デバイスがラッチ範囲に入っているから。XML にラッチ範囲は無いので、settings.json で渡す。
 // 使い方: node samples/iec-latch-address/build.mjs 出力.xml
 //         gx3sim --monitor 出力.xml --initial latch --cpu-settings samples/iec-latch-address/settings.json
-// GX3 は、この XML を GX Works3 に取り込む前に、CPU パラメータのラッチ範囲を settings.json と同じにして作る。
+// samples/iec-latch-address.gx3 は、CPU パラメータのラッチ範囲を settings.json と同じにした新規プロジェクトへ、この XML を取り込んで変換したもの。
 // KeepDone が 0 のとき（最初の 1 回）だけ値を書く。再起動の後は書かないので、残った値だけが見える。
 import { writeProject } from '../st-import-xml.mjs';
 
@@ -40,4 +40,4 @@ LoseCount := LoseCount + 1;
 D1210 := OwnCount;`,
   },
 };
-writeProject({ name: 'IecLatchAddress', resource: 'KEEP', struct: [], globals, programs });
+writeProject({ name: 'IecLatchAddress', resource: 'MAIN', struct: [], globals, programs });

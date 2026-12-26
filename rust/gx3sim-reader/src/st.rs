@@ -430,6 +430,8 @@ impl Span<'_> {
             };
             if saved != format!("c{{s={tag}:v={value}:si=s}}")
                 && saved != format!("c{{s={tag}:v={value}:si=u}}")
+                // 16#FFF0 for an INT is stored as -16.
+                && !(word && saved == format!("c{{s={tag}:v={}:si=s}}", value as u16 as i16))
             {
                 return Err(format!("ST十六進定数 {ordinary} とMIL {saved} が不一致"));
             }
@@ -1056,6 +1058,8 @@ mod tests {
         for (source, operand, code, value) in [
             ("DINT#-2147483648", "c{s=K_2:v=-2147483648:si=s}", "A32", "-2147483648"),
             ("DWORD#16#FFFFFFFF", "c{s=H_2:v=4294967295:si=u}", "A32", "4294967295"),
+            ("16#FFF0", "c{s=H_1:v=-16:si=s}", "A16", "FFF0"),
+            ("16#FFF0", "c{s=H_1:v=65520:si=u}", "A16", "FFF0"),
             ("T#1s500ms", "c{s=K_2:v=1500:si=s}", "A32", "1500"),
             ("\"温度\"", "c{s=String:v=温度}", "Asd", "温度"),
         ] {

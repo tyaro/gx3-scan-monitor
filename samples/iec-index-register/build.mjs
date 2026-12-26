@@ -5,7 +5,7 @@ import { writeProject } from '../st-import-xml.mjs';
 
 const functionBlocks = [{
   name: 'FB_MOVE', inputs: [['Given', 'INT']], outputs: [['Rest', 'INT']],
-  text: 'Z0 := 1;\nRest := Given + D210Z0;',
+  text: 'Rest := Given + 2;\nZ0 := 1;',
 }];
 const functions = [{ name: 'FC_TWICE', result: 'INT', inputs: [['Given', 'INT']], text: 'FC_TWICE := Given * 2;' }];
 const programs = {
@@ -64,4 +64,4 @@ ELSE
 END_CASE;`,
   },
 };
-writeProject({ name: 'IecIndexRegister', resource: 'IDX', struct: [], functionBlocks, functions, programs });
+writeProject({ name: 'IecIndexRegister', resource: 'MAIN', struct: [], functionBlocks, functions, programs });

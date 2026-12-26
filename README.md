@@ -157,7 +157,7 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 
 [`tools/check_iec_word_bits.mjs`](tools/check_iec_word_bits.mjs) は、ワードのビットを確かめます。`st-for-limit`・`st-nested-index`・`st-data-access` の取込み用XMLのうちビットを使うプログラムは、期待値がGX Works3のCPUシミュレータで読んだ値です。デバイスのビット、FBの中のビット、数字だけの計算の [`samples/iec-word-bits/build.mjs`](samples/iec-word-bits/build.mjs) は、試走の前に手で計算した値で、XMLをGX Works3に取り込んで全変換し（エラー0・警告0）、CPUシミュレータで読んだ値とも一致しました。そのプロジェクト [`samples/iec-word-bits.gx3`](samples/iec-word-bits.gx3)（R08EN）も同じ期待値で試走します。実機では確かめていません。
 
-[`tools/check_iec_index_register.mjs`](tools/check_iec_index_register.mjs) は、`Z` で修飾したデバイスの見本 [`samples/iec-index-register/build.mjs`](samples/iec-index-register/build.mjs) を確かめます。期待値は手で計算したもので、GX Works3とはまだ比べていません。
+[`tools/check_iec_index_register.mjs`](tools/check_iec_index_register.mjs) は、`Z` で修飾したデバイスの見本 [`samples/iec-index-register/build.mjs`](samples/iec-index-register/build.mjs) を確かめます。GX Works3 1.130で変換した [`samples/iec-index-register.gx3`](samples/iec-index-register.gx3) も同じ期待値で確かめます。`D` と `M` の値は、GX Works3のCPUシミュレータとも一致しました（`B` と `W` は読んでいません）。
 
 日本語の名前の見本は [`samples/iec-japanese-names`](samples/iec-japanese-names/build.mjs) と、それをGX Works3（R08EN）に取り込んで全変換した [`samples/iec-japanese-names.gx3`](samples/iec-japanese-names.gx3) です。どちらも [`tools/check_iec_japanese_names.mjs`](tools/check_iec_japanese_names.mjs) で、GX Works3のCPUシミュレータの値と比べています。GX Works3では `カウンタ`・`タイマ`・`ポインタ`・`ビット`・`文字列`・`時間` なども予約語で、ラベルの名前に使うと変換エラーになります。`--check-plcopen-names` は、確かめた11語をプログラム・FBとその変数の名前で見つけます。試走では止めません。
 
@@ -169,6 +169,7 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 - グローバルラベルと同じ名前のローカルラベルがあると止めます。
 - FUNの中では、グローバルラベルもグローバルの定数も使えません（GX Works3も変換エラーにします）。引数で渡します。
 - `VAR_IN_OUT` に渡したグローバルラベルやデバイスを、そのFB（中のFBや、呼ぶFUNも含む）の本文でも直に使う呼出しと、同じ場所を2つの `VAR_IN_OUT` に渡す呼出しは止めます。名前が違っても、番地が重なれば止めます。書いた値がどちらになるかを、GX Works3とまだ比べていないためです。
+- 分かっている違い：FBの入力と出力は、呼出しの前後に写して試走します。GX Works3のマクロ型のFBは、変数を1つ書いた引数（添字が変数の配列の要素と式は除く）を写さず、本文から直に読み書きします。FBの本文が引数と同じ変数や、その番地を修飾する `Z` を書き換えるとき、書かれない出力があるとき、本文が自分の出力を読むときは、値が違うことがあります。この違いはGX3の試走にもあります。サブルーチン型のFBは、確かめた範囲で一致しました。
 - これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
 見本は [`samples/iec-globals/build.mjs`](samples/iec-globals/build.mjs) で作れます。それをGX Works3に取り込んで全変換した [`samples/iec-globals.gx3`](samples/iec-globals.gx3) もあり、[`tools/check_iec_globals.mjs`](tools/check_iec_globals.mjs) が両方を同じ期待値と比べます。`FOR`・`CASE` の3つのプログラムは、GX Works3のCPUシミュレータで値を確かめた見本（`st-case-label`）と同じ値になります。ほかの値は手で決めたもので、CPUシミュレータの値とはまだ比べていません。番地の割付の見本は [`samples/iec-addresses/build.mjs`](samples/iec-addresses/build.mjs) で、それをGX Works3に取り込んで全変換した [`samples/iec-addresses.gx3`](samples/iec-addresses.gx3)（R08EN）と両方を、[`tools/check_iec_addresses.mjs`](tools/check_iec_addresses.mjs) が同じ期待値と比べます。`TYPES` と `SHOW` のほかは、CPUシミュレータで値を確かめた見本（`st-case-label`・`st-fb-index`）の本文と割付です。
@@ -185,7 +186,7 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 
 見本は [`samples/iec-retain/build.mjs`](samples/iec-retain/build.mjs) で作れます。[`tools/check_iec_retain.mjs`](tools/check_iec_retain.mjs) は、その再起動の前後の値を、GX Works3のCPUシミュレータで値を確かめたGX3の見本（`retain-local.gx3`）と比べます。同じXMLをGX Works3に取り込んで全変換した [`samples/iec-retain.gx3`](samples/iec-retain.gx3)（R08EN）も、同じ期待値と比べます。期待値は、このGX3をGX Works3のCPUシミュレータで STOP → RESET → RUN した前後の値と一致しています（`BOOL`・`INT`・`DINT`・`REAL`、構造体の配列、変数の添字で書いた要素を含む）。
 
-番地を割り付けた停電保持のラベルの見本は [`samples/iec-latch-address/build.mjs`](samples/iec-latch-address/build.mjs) と、ラッチ範囲の [`settings.json`](samples/iec-latch-address/settings.json) です。[`tools/check_iec_latch_address.mjs`](tools/check_iec_latch_address.mjs) は、再起動の前後の値を手で決めた期待値と比べます。GX Works3とはまだ比べていません。
+番地を割り付けた停電保持のラベルの見本は [`samples/iec-latch-address/build.mjs`](samples/iec-latch-address/build.mjs) と、ラッチ範囲の [`settings.json`](samples/iec-latch-address/settings.json) です。[`tools/check_iec_latch_address.mjs`](tools/check_iec_latch_address.mjs) は、XMLと、GX Works3 1.130で変換した [`samples/iec-latch-address.gx3`](samples/iec-latch-address.gx3) の、再起動の前後の値を確かめます。残る値と消える値は、GX Works3のCPUシミュレータで STOP → RESET → RUN した前後とも一致しました。
 
 ```powershell
 .\gx3sim.exe --monitor project.xml --initial latch --cpu-settings settings.json

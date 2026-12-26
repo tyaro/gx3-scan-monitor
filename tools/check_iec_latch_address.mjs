@@ -1,5 +1,7 @@
 // Retained global labels with addresses in an IEC XML: the latch ranges of --cpu-settings keep them over a CPU
-// restart, together with every other device of the ranges. The expected values were worked out by hand.
+// restart, together with every other device of the ranges. samples/iec-latch-address.gx3 is the same XML converted by GX Works3 1.130
+// with the same ranges in its CPU parameters. The expected values were worked out by hand. What STOP, RESET and RUN keep and
+// clear is also what the CPU simulator of GX Works3 keeps and clears.
 // Usage: node tools/check_iec_latch_address.mjs <gx3sim>
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -54,6 +56,7 @@ try {
   const xml = join(directory, 'latch.xml');
   execFileSync(process.execPath, [file('../samples/iec-latch-address/build.mjs'), xml]);
   await check(xml, ['--initial', 'latch', '--cpu-settings', settings], true);
+  await check(file('../samples/iec-latch-address.gx3'), ['--initial', 'latch'], true);
   await check(xml, [], false);
   await check(xml, ['--cpu-settings', settings], false);
   refused([xml, '--initial', 'latch'], 'KEEPLIST の D1000 が、ラッチ範囲に入っていません');
