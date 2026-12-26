@@ -1087,6 +1087,10 @@ impl<'a> Lower<'a> {
                         let ty = Self::place(&callee, &decl.name)?.ty;
                         self.typed(value, ty, caller, steps)?
                     };
+                    // The direct ones below are not stored, and so not compared there.
+                    if Self::place(&callee, &decl.name)?.ty != value.ty()? {
+                        return Err(format!("{}: 代入先と値の型が一致しません", decl.name));
+                    }
                     if let (true, Argument::Input(_, Expr::Name(_)) | Argument::InOut(_, Expr::Name(_)), Value::Read(place)) =
                         (expanded, arg, &value)
                     {

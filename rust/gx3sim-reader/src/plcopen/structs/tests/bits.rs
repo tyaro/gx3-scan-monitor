@@ -111,3 +111,70 @@ fn the_gx3_side_refuses_bits() {
     assert!(refused(&ladder("Count.3", "M0")) && refused(&ladder("Count.A", "M0")) && refused(&ladder("M0", "D10.F")));
     assert!(!refused(&ladder("M1", "M0")));
 }
+
+/// One FB for each type of argument, whose body does not use the argument.
+fn call(macro_type: bool, st: &str) -> crate::Result<Vec<Step>> {
+    let fb = |name: &str, section: &str, ty: &str| {
+        format!(
+            r#"<FunctionBlock name="{name}"><Parameters><{section}>{}</{section}></Parameters><MainBody><BodyContent xsi:type="ST"><ST>D9 := 1;</ST></BodyContent></MainBody></FunctionBlock>"#,
+            super::variables("Variable", &format!("Port {ty}"))
+        )
+    };
+    let blocks: String = ["BOOL", "INT", "WORD", "DINT"]
+        .map(|ty| fb(&format!("In{ty}"), "InputVars", ty) + &fb(&format!("Io{ty}"), "InoutVars", ty))
+        .concat();
+    let vars = "Count INT, Mark WORD, Long DINT, Flag BOOL, Marks ARRAY[0..3] OF WORD, InB InBOOL, InI InINT, InW InWORD, InD InDINT, IoB IoBOOL, IoI IoINT, IoW IoWORD, IoD IoDINT";
+    let source = super::project(TYPES, vars, st).replace("<Program ", &(blocks + "<Program "));
+    let (mut pous, globals) = parse_project(&xml(source.as_bytes())?, true)?;
+    for pou in pous.values_mut() {
+        pou.macro_type = macro_type && !pou.name.eq_ignore_ascii_case("Trial");
+    }
+    Lower::new(&pous, &globals).unwrap().program(&pous["TRIAL"])
+}
+
+#[test]
+fn either_type_of_fb_compares_the_types_of_unused_arguments() {
+    for macro_type in [false, true] {
+        for st in [
+            "InB(Port := Flag);",
+            "InB(Port := M0);",
+            "InB(Port := Mark.3);",
+            "InB(Port := D10.F);",
+            "InI(Port := Count);",
+            "InI(Port := D10);",
+            "InI(Port := D10Z0);",
+            "InW(Port := Mark);",
+            "InW(Port := Marks[2]);",
+            "InW(Port := D10);",
+            "InW(Port := D10Z0);",
+            "InD(Port := Long);",
+            "IoB(Port := Flag);",
+            "IoI(Port := D10);",
+            "IoW(Port := D10);",
+            "IoW(Port := Marks[2]);",
+        ] {
+            call(macro_type, st).unwrap_or_else(|error| panic!("{macro_type} {st}: {error}"));
+        }
+        for st in [
+            "InB(Port := Count);",
+            "InB(Port := D10);",
+            "InB(Port := D10Z0);",
+            "InI(Port := Flag);",
+            "InI(Port := M0);",
+            "InI(Port := Mark);",
+            "InI(Port := Mark.3);",
+            "InI(Port := Marks[2]);",
+            "InW(Port := Count);",
+            "InW(Port := D10.F);",
+            "InD(Port := Count);",
+            "InD(Port := D10);",
+            "IoB(Port := Count);",
+            "IoI(Port := Flag);",
+            "IoI(Port := Mark);",
+            "IoD(Port := Count);",
+        ] {
+            let error = call(macro_type, st).err().unwrap_or_else(|| panic!("accepted {macro_type} {st}"));
+            assert!(error.contains("型が一致しません"), "{macro_type} {st}: {error}");
+        }
+    }
+}
