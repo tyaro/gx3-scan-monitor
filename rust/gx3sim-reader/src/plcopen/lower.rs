@@ -702,6 +702,20 @@ impl<'a> Lower<'a> {
         {
             return self.builtin(target, args, caller, steps, expression);
         }
+        if matches!(target, "EI" | "DI") && !self.pous.contains_key(target) && !caller.instances.contains_key(target) {
+            let [Argument::Input(pin, condition)] = args else {
+                return Err(format!("{target} は {target}(条件); の形で書いてください"));
+            };
+            if expression || pin.as_ref().is_some_and(|pin| pin != "EN") {
+                return Err(format!("{target} は {target}(条件); の形で書いてください"));
+            }
+            let condition = self.value(condition, caller, steps)?;
+            if condition.ty()? != Type::Bool {
+                return Err(format!("{target} の条件には BOOL が必要です"));
+            }
+            steps.push(Step::Interrupts { condition, enable: target == "EI" });
+            return Ok(None);
+        }
         let ty = caller
             .instances
             .get(target)

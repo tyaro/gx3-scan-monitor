@@ -93,6 +93,7 @@ pub(crate) fn setting(options: &mut Options, flag: &str, value: &str) -> Result<
             options.initial = value.to_owned();
         }
         "--set" => options.inputs.push(input(value)?),
+        "--cpu-settings" => options.programs = read_cpu_settings(Path::new(value))?.programs,
         "--set-file" => read_inputs(options, Path::new(value))?,
         "--set-at" => {
             let (time, assignment) = value.split_once(':').ok_or("--set-at は 秒:デバイス=値")?;
@@ -107,6 +108,13 @@ pub(crate) fn setting(options: &mut Options, flag: &str, value: &str) -> Result<
         _ => return Err(format!("GX3の試走設定が未対応 {flag}")),
     }
     Ok(())
+}
+
+pub(crate) fn read_cpu_settings(
+    path: &Path,
+) -> Result<gx3sim_reader::cpu_settings::CpuSettingsRequest, String> {
+    let request = std::fs::read(path).map_err(|err| format!("設定JSONを読み取れません: {err}"))?;
+    serde_json::from_slice(&request).map_err(|err| format!("設定JSON: {err}"))
 }
 
 pub(crate) fn read_inputs(options: &mut Options, path: &Path) -> Result<(), String> {
@@ -135,6 +143,9 @@ pub(crate) fn convert(
     if is_plcopen(path) {
         return gx3sim_reader::plcopen::convert(path, &options)
             .map_err(|error| format!("{}: {error}", path.display()));
+    }
+    if !options.programs.is_empty() {
+        return Err("--cpu-settings の programs は、IEC XMLの試走だけで使えます".into());
     }
     resolve_labels(path, &mut options)?;
     gx3sim_reader::convert(path, &options).map_err(|error| format!("{}: {error}", path.display()))

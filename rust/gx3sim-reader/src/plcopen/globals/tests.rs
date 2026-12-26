@@ -265,6 +265,8 @@ fn execution_types_are_told_apart_and_the_gx3_side_takes_scan_only() {
         ("scan", Execution::Scan),
         ("standby", Execution::Standby),
         ("noExecution", Execution::None),
+        ("fixedScan", Execution::FixedScan),
+        ("event", Execution::Event),
     ] {
         let root = file(kind);
         let read = executions(&root).unwrap();
@@ -272,11 +274,19 @@ fn execution_types_are_told_apart_and_the_gx3_side_takes_scan_only() {
         assert_eq!(read[1].file, "OTHER");
         assert_eq!(schedule(&root).is_ok(), kind == "scan", "{kind}");
     }
-    for (kind, part) in [("fixedScan", "周期がありません"), ("event", "起動の条件がありません"), ("other", "実行種別 other")] {
-        assert!(executions(&file(kind)).err().unwrap().contains(part), "{kind}");
-    }
+    assert!(executions(&file("other")).err().unwrap().contains("実行種別 other"));
     let only_initial = xml(scan.replace(r#"type="scan""#, r#"type="initial""#).as_bytes()).unwrap();
     assert!(executions(&only_initial).err().unwrap().contains("スキャン実行する ProgramInstance がありません"));
+}
+
+#[test]
+fn ei_and_di_are_told_apart_from_functions() {
+    let steps = lowered(&st("EI(Flag); IF Flag THEN DI(EN := TRUE); END_IF;")).unwrap();
+    assert!(matches!(steps[0], Step::Interrupts { condition: Value::Read(_), enable: true }));
+    assert!(Step::enables_interrupts(&steps) && !Step::enables_interrupts(&steps[1..]));
+    for text in ["EI();", "EI(Count);", "EI(Flag, Flag);", "DI(IN := Flag);", "Flag := EI(Flag);"] {
+        assert!(lowered(&st(text)).is_err(), "{text}");
+    }
 }
 
 #[test]

@@ -43,7 +43,8 @@ CPU設定の書込み: gx3sim --write-cpu-settings <設定JSON> <標準GX3> <出
 CPU設定を画面で行う手順: gx3sim --cpu-settings-guide <設定JSON> <標準GX3> [出力Markdown] [--before <設定前の標準GX3>]
 PLCopen XML骨組み生成: gx3sim --build-plcopen-skeleton <PLCopen XML> <標準テンプレート> <圧縮テンプレート> <標準書式見本> <圧縮書式見本> <出力GX3>
 PLCopen XML照合: gx3sim --compare-plcopen <PLCopen XML> <全変換済み標準GX3> <対応する圧縮GX3> <試験定義.json>
-標準GX3: --export-ir <出力.json[.gz]> / --list-members / --mil-member <メンバー> / --dm-member <保存メモリ> / --gx3-order / --tree-from <対応する圧縮GX3> / --scans N / --scan-ms MS / --set D0=値 / --set-file <入力.txt> / --set-at 秒:X0=1 / --operation-error skip-zero|stop|skip / --initial zero|dm|dm+labels|latch|latch+labels";
+標準GX3: --export-ir <出力.json[.gz]> / --list-members / --mil-member <メンバー> / --dm-member <保存メモリ> / --gx3-order / --tree-from <対応する圧縮GX3> / --scans N / --scan-ms MS / --set D0=値 / --set-file <入力.txt> / --set-at 秒:X0=1 / --operation-error skip-zero|stop|skip / --initial zero|dm|dm+labels|latch|latch+labels
+PLCopen XMLの定周期・イベント: --cpu-settings <設定JSON>（programs に周期・起動の条件）";
 
 fn run() -> Result<(), String> {
     let mut path = None;
@@ -168,7 +169,7 @@ fn run() -> Result<(), String> {
         let guide = gx3sim_reader::cpu_settings::guide::guide(
             project,
             before.as_deref(),
-            &read_cpu_request(request)?,
+            &project_input::read_cpu_settings(request)?,
         )?;
         if let Some(output) = output {
             return save_plcopen(output, guide.markdown().as_bytes(), &guide);
@@ -182,7 +183,7 @@ fn run() -> Result<(), String> {
         let [request, project, output] = paths.as_slice() else {
             return Err(USAGE.into());
         };
-        let request = read_cpu_request(request)?;
+        let request = project_input::read_cpu_settings(request)?;
         let (bytes, report) = gx3sim_reader::cpu_settings::write(project, &request)
             .map_err(|err| format!("{err}\n画面で設定する手順は --cpu-settings-guide で出せます"))?;
         return save_plcopen(output, &bytes, &report);
@@ -305,6 +306,7 @@ fn run() -> Result<(), String> {
                     | "--set-file"
                     | "--set-at"
                     | "--initial"
+                    | "--cpu-settings"
                     | "--dm-member"
             )
         ) {
@@ -598,13 +600,6 @@ fn run() -> Result<(), String> {
     }
     println!("試走 {scans} スキャン完了");
     Ok(())
-}
-
-fn read_cpu_request(
-    path: &std::path::Path,
-) -> Result<gx3sim_reader::cpu_settings::CpuSettingsRequest, String> {
-    let request = std::fs::read(path).map_err(|err| format!("設定JSONを読み取れません: {err}"))?;
-    serde_json::from_slice(&request).map_err(|err| format!("設定JSON: {err}"))
 }
 
 fn save_plcopen(

@@ -420,3 +420,8 @@ samples/iec-execution/build.mjs
 tools/check_iec_execution.mjs
 samples/iec-execution.gx3
 samples/iec-retain.gx3
+rust/gx3sim-engine/src/triggers.rs
+rust/gx3sim-reader/src/cpu_settings/programs.rs
+samples/iec-periodic/build.mjs
+samples/iec-periodic/settings.json
+tools/check_iec_periodic.mjs

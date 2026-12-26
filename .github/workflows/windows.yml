@@ -268,6 +268,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_execution.mjs rust/target/release/gx3sim.exe
 
+      - name: Verify the fixed scan and event programs of an IEC XML trial
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_iec_periodic.mjs rust/target/release/gx3sim.exe
+
       - name: Verify SLMP label read and write
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_slmp_labels.mjs rust/target/release/gx3sim.exe

@@ -296,6 +296,19 @@ impl TrialIr {
             "invalid initial execution program",
         )?;
         check(
+            self.plan.triggers.iter().all(|(name, trigger)| {
+                self.plan.sheets.iter().any(|sheet| sheet.program_name.as_ref() == Some(name))
+                    && !self.plan.initial.contains(name)
+                    && !self.plan.standby_ld.contains(name)
+                    && match trigger {
+                        crate::Trigger::FixedScan { ms } => (0.5..=60_000.0).contains(ms) && (ms * 2.0).fract() == 0.0,
+                        crate::Trigger::Elapsed { ms } => (1.0..=65_535_000.0).contains(ms),
+                        crate::Trigger::BitOn { bit, .. } => bit.is_none_or(|bit| bit < 16),
+                    }
+            }) && (self.plan.triggers.is_empty() || self.sfc.is_none()),
+            "invalid fixed scan or event execution program",
+        )?;
+        check(
             unique(self.plan.sheets.iter().map(|s| (&s.language, &s.key))),
             "duplicate planned sheet",
         )?;

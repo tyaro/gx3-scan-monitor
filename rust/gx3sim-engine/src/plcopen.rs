@@ -153,6 +153,7 @@ enum Operation {
     AssignElement(Element, Expr),
     For(Box<Loop>),
     Case(Expr, Vec<(Vec<(i16, i16)>, Program)>, Program),
+    Interrupts(Expr, bool),
 }
 
 /// Passes of an outermost FOR and all the loops inside it.
@@ -237,6 +238,9 @@ impl Program {
                             Self::compile(otherwise)?,
                         )
                     }
+                    Step::Interrupts { condition, enable } if condition.ty()? == Type::Bool => {
+                        Operation::Interrupts(Expr::compile(condition)?, *enable)
+                    }
                     _ => return Err("PLCopen XML: 代入先または条件の型が不正です".into()),
                 })
             })
@@ -274,6 +278,13 @@ impl Program {
                             .run_nested(memory, passes.as_deref_mut()),
                         Err(error) => Err(error),
                     }
+                }
+                Operation::Interrupts(condition, enable) => {
+                    condition.read(memory).and_then(Scalar::bit).map(|on| {
+                        if on {
+                            memory.interrupts_enabled = *enable;
+                        }
+                    })
                 }
                 Operation::If(condition, yes, no) => {
                     match condition.read(memory).and_then(Scalar::bit) {
