@@ -326,10 +326,15 @@ fn decode_trigger(fields: &Fields, cpu: &[u8; 14], event: Option<&[u8]>) -> Resu
                         // The device code, the number, zeros, and 4 with the bit of a word device.
                         let (part, last) = bit.map_or((0, 0), |bit| (4, u32::from(bit)));
                         let code = u16le(&mut event)?;
-                        // Of the other devices, the code is not known: it only cannot be one of these.
-                        let known = AREAS.iter().find(|own| own.0 == code || Some(own.1) == area);
-                        if known.is_some_and(|own| (own.0, Some(own.1)) != (code, area)) {
-                            return Err(differs());
+                        match AREAS.iter().find(|own| own.0 == code || Some(own.1) == area) {
+                            Some(own) if (own.0, Some(own.1)) == (code, area) => {}
+                            Some(_) => return Err(differs()),
+                            None => {
+                                return Err(format!(
+                                    "起動の条件 {text} は未対応です（{} で起動する設定は、CPU.PRM と W3PA 3601 が一致するかを確かめられません）",
+                                    area.unwrap_or(device)
+                                ));
+                            }
                         }
                         let own = (u32le(&mut event)?, u32le(&mut event)?, u16le(&mut event)?, u32le(&mut event)?);
                         if (Some(own.0), own.1, own.2, own.3) != (number, 0, part, last) || !event.is_empty() {
@@ -454,11 +459,9 @@ mod tests {
             });
             assert!(error.unwrap_err().contains("一致しません"), "{device}");
         }
-        let other = changed("ON_M50", |fields, _, event| {
-            fields.insert(768, "L50".encode_utf16().flat_map(u16::to_le_bytes).collect());
-            event[4] = 3;
-        });
-        assert_eq!(other.unwrap(), Trigger::BitOn { device: "L50".into(), bit: None });
+        // A code that is not known, for a device whose code is.
+        let error = changed("ON_M50", |_, _, event| event[4..6].copy_from_slice(&[0xff; 2])).unwrap_err();
+        assert!(error.contains("一致しません"), "{error}");
         let error = changed("ON_M50", |_, _, event| event.clear()).unwrap_err();
         assert!(error.contains("一致しません"), "{error}");
         let error = changed("FAST", |fields, _, _| {
@@ -473,6 +476,14 @@ mod tests {
             fields.insert(512, vec![1]);
         });
         assert!(error.unwrap_err().contains("クリアする"));
+        // Neither the device nor the code is known, so nothing shows whether they are the same.
+        for code in [[3, 0], [0xff, 0xff]] {
+            let error = changed("ON_M50", |fields, _, event| {
+                fields.insert(768, "L50".encode_utf16().flat_map(u16::to_le_bytes).collect());
+                event[4..6].copy_from_slice(&code);
+            });
+            assert!(error.unwrap_err().contains("起動の条件 L50 は未対応"), "{code:?}");
+        }
         let error = changed("ON_M50", |fields, _, event| {
             fields.insert(256, vec![2, 0]);
             event[0] = 2;
