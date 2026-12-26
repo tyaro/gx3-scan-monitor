@@ -1,4 +1,5 @@
 //! Read the supported IEC 61131-10 source subset without opening a GX3.
+mod cells;
 mod diagram;
 mod globals;
 mod gx3_write;

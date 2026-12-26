@@ -368,6 +368,122 @@ fn addressed_labels_are_their_devices() {
     refused(&with_addresses(ADDRESSED, "Near := List;"), "番地が一部重なる");
 }
 
+/// The global labels Lone and Twin (Spot), Nested (Outside, which has a Spot and an array) and List,
+/// with `members` as the addresses of `label`.
+fn with_members(assigned: &[(&str, &str)], text: &str) -> String {
+    let labels: String = ["Lone Spot", "Twin Spot", "Nested Outside", "Pair ARRAY[0..1] OF Spot", "Total INT"]
+        .iter()
+        .map(|own| {
+            let name = own.split(' ').next().unwrap();
+            let var = variables(own);
+            match assigned.iter().find(|(label, _)| *label == name) {
+                Some((_, members)) => var.replace("<Type>", &format!(
+                    r#"<AddData><Data name="http://www.mitsubishielectric.com/xml/VariableStructDeviceAssignment"><VariableStructDeviceAssignment>{members}</VariableStructDeviceAssignment></Data></AddData><Type>"#
+                )),
+                None => var,
+            }
+        })
+        .collect();
+    let outside = variables("Go BOOL, In Spot, Row ARRAY[1..3] OF DINT").replace("<Variable", "<Member").replace("</Variable", "</Member");
+    project(&format!("<GlobalVars>{labels}</GlobalVars>"), &format!(r#"<BodyContent xsi:type="ST"><ST>{text}</ST></BodyContent>"#)).replace(
+        r#"<FunctionBlock name="Swap">"#,
+        &format!(r#"<DataTypeDecl name="Outside"><UserDefinedTypeSpec xsi:type="StructTypeSpec">{outside}</UserDefinedTypeSpec></DataTypeDecl><FunctionBlock name="Swap">"#),
+    )
+}
+
+const LONE: (&str, &str) = ("Lone", r#"<Member name="PX" address="D50"/><Member name="py" address="W1F"/>"#);
+const NESTED: (&str, &str) = ("Nested", r#"<Member name="Go" address="M7"/><Member name="In"><Struct><Member name="PX" address="D60"/><Member name="PY" address="D70"/></Struct></Member><Member name="Row" address="D80"/>"#);
+
+#[test]
+fn members_with_addresses_are_their_devices() {
+    let steps = |text: &str| lowered(&with_members(&[LONE, NESTED], text)).unwrap();
+    let copied = |text: &str| {
+        let own = steps(text).into_iter().map(|step| match step {
+            Step::Assign { target, value: Value::Read(from) } => format!("{}={}", target.name, from.name),
+            other => panic!("{other:?}"),
+        });
+        own.collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(copied("Lone.PX := Lone.PY;"), "D50=W1F");
+    assert_eq!(copied("Nested.Go := Flag;").split('=').next(), Some("M7"));
+    assert_eq!(copied("Nested.Row[3] := Nested.Row[1];"), "D84=D80");
+    // The whole of one, and the part of one.
+    assert_eq!(copied("Nested.In := Lone;"), "D60=D50 D70=W1F");
+    let twin = copied("Twin := Nested.In;");
+    assert!(twin.starts_with("_lid/1/") && twin.contains("=D60 ") && twin.ends_with("=D70"), "{twin}");
+    let Step::AssignElement { target, .. } = steps("Nested.Row[Count] := Long;").remove(0) else { panic!() };
+    assert_eq!((target.table.as_str(), target.first_row, target.indexes[0].stride), ("D", 80, 2));
+}
+
+#[test]
+fn an_fb_does_not_get_a_member_it_also_reaches_another_way() {
+    let nest = |body: &str, text: &str| {
+        with_members(&[LONE, NESTED], text).replace("<ST>Io := Io + 1;</ST>", &format!("<ST>{body}</ST>"))
+    };
+    for (body, text) in [
+        ("Io := D70;", "Nest(Io := Nested.In.PY);"),
+        ("Io := Nested.In.PY;", "Nest(Io := D70);"),
+        ("Io := W1F;", "Nest(Io := Lone.PY);"),
+    ] {
+        refused(&nest(body, text), "として直に使う呼出しは未対応です");
+    }
+    // Between the members, not in them.
+    lowered(&nest("Io := D65;", "Nest(Io := D71);")).unwrap();
+    // Two labels that share one device of two.
+    let twin = ("Twin", r#"<Member name="PX" address="W1F"/><Member name="PY" address="D90"/>"#);
+    refused(&with_members(&[LONE, twin], "Lone := Twin;"), "番地が一部重なる");
+    lowered(&with_members(&[LONE, ("Twin", LONE.1)], "Lone := Twin;")).unwrap();
+}
+
+#[test]
+fn member_addresses_that_do_not_fit_are_refused() {
+    for (label, members, part) in [
+        ("Lone", r#"<Member name="PX" address="M0"/><Member name="PY" address="D1"/>"#, "PX: Int の番地 M0 にはワードデバイス"),
+        ("Lone", r#"<Member name="PX" address="D1"/><Member name="PY" address="D1"/>"#, "メンバー PX と PY の番地 D1 が重なる"),
+        ("Lone", r#"<Member name="PX" address="D1"/><Member name="PX" address="D2"/>"#, "番地が重複"),
+        ("Lone", r#"<Member name="PZ" address="D1"/>"#, "メンバー PZ がありません"),
+        ("Nested", r#"<Member name="In" address="D1"/>"#, "In: 構造体の番地は、メンバーごとに"),
+        ("Nested", r#"<Member name="Go"><Struct><Member name="PX" address="D1"/></Struct></Member>"#, "Go"),
+        ("Pair", r#"<Member name="PX" address="D1"/>"#, "構造体の配列"),
+        ("Total", r#"<Member name="PX" address="D1"/>"#, "構造体でないラベル"),
+    ] {
+        refused(&with_members(&[(label, members)], "Count := 1;"), part);
+    }
+    // Members without an address stay label cells, also next to one with an address.
+    let part = |text: &str| lowered(&with_members(&[("Nested", r#"<Member name="In"><Struct><Member name="PY" address="D70"/></Struct></Member>"#)], text)).unwrap().remove(0);
+    let name = |text: &str| match part(text) {
+        Step::Assign { target, .. } => target.name,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(name("Nested.In.PY := 1;"), "D70");
+    let cell = |text: &str| name(text).strip_prefix("_lid/1/").unwrap().parse::<i64>().unwrap();
+    let first = cell("Nested.Go := TRUE;");
+    assert_eq!(cell("Nested.In.PX := 1;"), first + 1);
+    assert_eq!(cell("Nested.Row[3] := 1;"), first + 5);
+    let Step::AssignElement { target, .. } = part("Nested.Row[Count] := 1;") else { panic!() };
+    assert_eq!((target.table.as_str(), target.first_row, target.indexes[0].stride), ("_lid/1", first + 3, 1));
+    let none = with_members(&[("Lone", r#"<Member name="PX"/><Member name="PY" address=""/>"#)], "Lone.PX := 1;");
+    let Step::Assign { target, .. } = lowered(&none).unwrap().remove(0) else { panic!() };
+    assert!(target.name.starts_with("_lid/1/"), "{}", target.name);
+}
+
+#[test]
+fn retained_members_have_to_lie_in_the_latch_ranges() {
+    let source = with_members(&[LONE], ";").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#);
+    let (_, globals) = parse_project(&xml(source.as_bytes()).unwrap(), true).unwrap();
+    let range = |area: &str, start, end| gx3sim_ir::LatchRange { area: area.into(), start, end };
+    globals.check_latched(&[range("D", 50, 51), range("W", 0, 100)]).unwrap();
+    assert!(globals.check_latched(&[range("D", 50, 51)]).unwrap_err().contains("LONE の W1F が"));
+    // One member in the latch range, the other in the retained label memory.
+    let source = with_members(&[("Lone", r#"<Member name="PX" address="D50"/>"#)], ";").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#);
+    let (pous, globals) = parse_project(&xml(source.as_bytes()).unwrap(), true).unwrap();
+    globals.check_latched(&[range("D", 50, 51)]).unwrap();
+    assert!(globals.check_latched(&[]).unwrap_err().contains("LONE の D50 が"));
+    let retained = Lower::new(&pous, &globals).unwrap().retained;
+    // Lone.PY, Twin, Nested, Pair and Total.
+    assert_eq!(retained.len(), 1 + 2 + 6 + 4 + 1);
+}
+
 #[test]
 fn latched_labels_have_to_lie_in_the_latch_ranges() {
     let source = with_addresses("Row ARRAY[0..3] OF DINT @D10, Bit BOOL @L5", ";").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#);

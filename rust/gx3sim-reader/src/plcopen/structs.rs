@@ -25,7 +25,7 @@ pub(super) enum Shape {
 
 pub(super) struct StructType {
     name: String,
-    members: Vec<(String, u32, Shape)>,
+    pub(super) members: Vec<(String, u32, Shape)>,
     /// The names of the members as declared, in the same order.
     declared: Vec<String>,
     size: u32,

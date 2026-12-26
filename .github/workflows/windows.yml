@@ -264,6 +264,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_addresses.mjs rust/target/release/gx3sim.exe
 
+      - name: Verify device addresses of structure members in an IEC XML trial
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_iec_struct_addresses.mjs rust/target/release/gx3sim.exe
+
       - name: Verify retained variables in an IEC XML trial
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_retain.mjs rust/target/release/gx3sim.exe
