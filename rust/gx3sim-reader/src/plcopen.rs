@@ -428,6 +428,12 @@ fn parse_pou(
             if !source.children.is_empty() {
                 return Err("ST 本文に未対応の子要素があります".into());
             }
+            // A label with such a name stays a label.
+            for (name, value) in syntax::hexadecimal(&source.text) {
+                if !declarations.iter().chain(&visible.declarations).any(|decl| decl.name == name) {
+                    own_constants.entry(name).or_insert(value);
+                }
+            }
             syntax::st(&source.text, &own_constants)?
         }
         (true, _) => diagram::parse(content, language, declarations.iter().chain(&visible.declarations), &own_constants)?,

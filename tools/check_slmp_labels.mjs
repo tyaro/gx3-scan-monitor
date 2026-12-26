@@ -353,4 +353,13 @@ await withMonitor(xml, '番号ａ', async ({ client, readOne }) => {
   const [written] = await client.writeLabels([['番号ａ', int16(6)]]);
   assert.equal(written, 0, `番号ａ write end code 0x${written.toString(16)}`);
 });
+// A label on bit 3 of D40, which nothing in the circuit writes.
+await withMonitor(xml, 'MARK', async ({ client, step, readOne }) => {
+  assert.equal(await readOne('MARK'), hex(Buffer.concat([u16(1), item(1, u16(0))])));
+  const [written] = await client.writeLabels([['MARK', u16(1)]]);
+  assert.equal(written, 0, `MARK write end code 0x${written.toString(16)}`);
+  await step(2);
+  assert.equal(await readOne('MARK'), hex(Buffer.concat([u16(1), item(1, u16(1))])));
+  assert.deepEqual(await client.readD(40, 1), [8], 'D40 (MARK is its bit 3)');
+});
 console.log(`SLMP labels passed without --monitor and with a Japanese name on ${process.platform}.`);
