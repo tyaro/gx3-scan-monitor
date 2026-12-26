@@ -4,7 +4,7 @@ mod chain;
 mod conditional;
 mod expression;
 mod inline;
-mod path;
+pub(crate) mod path;
 #[cfg(all(test, gx3sim_private_regressions))]
 pub(crate) use inline::inline_worksheets;
 pub(crate) use inline::inline_worksheets_scoped;
@@ -419,7 +419,11 @@ impl Span<'_> {
                 | ("T" | "TIME", "A32" | "A32s"))
         });
         let digits_or_literal = typed.map_or(canonical.as_str(), |(_, value)| value);
-        if let Some(digits) = digits_or_literal.strip_prefix("16#").filter(|_| matches!(code, "A16" | "A16u" | "A32" | "A32u")) {
+        // H100 is another spelling of 16#100.
+        let hexadecimal = digits_or_literal
+            .strip_prefix("16#")
+            .or_else(|| canonical.strip_prefix('H'));
+        if let Some(digits) = hexadecimal.filter(|_| matches!(code, "A16" | "A16u" | "A32" | "A32u")) {
             let value = u32::from_str_radix(digits, 16).map_err(|_| "invalid ST hexadecimal literal")?;
             let word = matches!(code, "A16" | "A16u");
             let tag = if word {
@@ -1064,6 +1068,9 @@ mod tests {
             ("DINT#-2147483648", "c{s=K_2:v=-2147483648:si=s}", "A32", "-2147483648"),
             ("DWORD#16#FFFFFFFF", "c{s=H_2:v=4294967295:si=u}", "A32", "4294967295"),
             ("16#FFF0", "c{s=H_1:v=-16:si=s}", "A16", "FFF0"),
+            ("H100", "c{s=H_1:v=256:si=u}", "A16", "100"),
+            ("h0F", "c{s=H_1:v=15:si=u}", "A16u", "0F"),
+            ("H12345", "c{s=H_2:v=74565:si=u}", "A32", "74565"),
             ("16#FFF0", "c{s=H_1:v=65520:si=u}", "A16", "FFF0"),
             ("T#1s500ms", "c{s=K_2:v=1500:si=s}", "A32", "1500"),
             ("\"温度\"", "c{s=String:v=温度}", "Asd", "温度"),
