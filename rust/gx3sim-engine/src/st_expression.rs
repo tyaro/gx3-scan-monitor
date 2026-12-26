@@ -840,6 +840,7 @@ impl Expression {
                 && !(matches!(unary, UnaryCall::NotBool | UnaryCall::NotWord | UnaryCall::NotDouble)
                     && (matches!(operand_kind.as_str(), "device" | "temporary")
                         || source_kind == "condition"))
+                && !(matches!(unary, UnaryCall::NotWord | UnaryCall::NotDouble) && operand_kind == "constant")
             {
                 return Err("invalid ST negation operand".into());
             }

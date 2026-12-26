@@ -5,7 +5,7 @@ use super::{
     Class, Decl, DeclType, Kind, Pou,
 };
 use crate::{device, Result};
-use gx3sim_ir::plcopen::{row_name, Element, Index, Place, Step, Type, Value};
+use gx3sim_ir::plcopen::{row_name, Binary, Element, Index, Place, Step, Type, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -754,10 +754,14 @@ impl<'a> Lower<'a> {
             }
             Expr::Not(value) if Self::loose(frame, value) => {
                 self.tick()?;
+                bit_operands(&[value])?;
                 Value::Not(Box::new(self.typed(value, ty, frame, steps)?))
             }
             Expr::Binary(op, left, right) if Self::loose(frame, source) => {
                 self.tick()?;
+                if matches!(op, Binary::And | Binary::Or | Binary::Xor) {
+                    bit_operands(&[left, right])?;
+                }
                 let left = self.typed(left, ty, frame, steps)?;
                 Value::Binary(*op, Box::new(left), Box::new(self.typed(right, ty, frame, steps)?))
             }
@@ -808,8 +812,14 @@ impl<'a> Lower<'a> {
                 };
                 located.read(0, ty)
             }
-            Expr::Not(value) => Value::Not(Box::new(self.value(value, frame, steps)?)),
+            Expr::Not(value) => {
+                bit_operands(&[value])?;
+                Value::Not(Box::new(self.value(value, frame, steps)?))
+            }
             Expr::Binary(op, left, right) => {
+                if matches!(op, Binary::And | Binary::Or | Binary::Xor) {
+                    bit_operands(&[left, right])?;
+                }
                 let mut later = Vec::new();
                 let (left, after) = if Self::loose(frame, left) && !Self::loose(frame, right) {
                     let after = self.value(right, frame, &mut later)?;
@@ -1291,6 +1301,22 @@ fn reserve(used: &mut Vec<Rows>, rows: Rows, target: &str, pin: &str, actual: &s
         return Err(format!("{target}: VAR_IN_OUT {pin} の {actual} は、ほかのVAR_IN_OUTと重なっています"));
     }
     used.push(rows);
+    Ok(())
+}
+
+/// Operands of AND, OR, XOR and NOT. GX Works3 does not take `(16#FFFF - 16#00FF)` as a WORD there.
+fn bit_operands(operands: &[&Expr]) -> Result<()> {
+    fn calculated(expr: &Expr) -> bool {
+        match expr {
+            Expr::Binary(Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide | Binary::Remainder, left, right) => {
+                [left, right].into_iter().all(|side| matches!(**side, Expr::Number { .. }) || calculated(side))
+            }
+            _ => false,
+        }
+    }
+    if operands.iter().any(|operand| calculated(operand)) {
+        return Err("AND・OR・XOR・NOT に、数字だけの四則は書けません（GX Works3 も変換エラーにします）".into());
+    }
     Ok(())
 }
 
