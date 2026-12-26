@@ -1,6 +1,6 @@
 use super::{
     cells::{any_overlap, overlap, Cells, Rows},
-    globals::{points, Globals},
+    globals::{points, Assigned, Globals},
     structs::Shape,
     syntax::{self, Argument, Expr, Statement},
     Class, Decl, DeclType, Kind, Pou,
@@ -125,12 +125,17 @@ impl<'a> Lower<'a> {
         // The first scope, but only when there are global labels.
         let scope = usize::from(!globals.declarations.is_empty());
         let mut shared = Self::scope(scope, &globals.declarations, |name| Err(format!("未対応の型 {name}")))?;
-        for (name, cells) in &globals.addresses {
+        for (name, assigned) in &globals.addresses {
+            let cells = match (assigned, shared.aggregates.get(name)) {
+                (Assigned::Whole(own, step), _) => Cells::Run { table: own.area.clone(), first: own.first, step: *step },
+                (Assigned::Members(members), Some(own)) => own.cells.assigned(members),
+                _ => return Err(format!("{name}: 番地の割付が不正です")),
+            };
             if let Some(place) = shared.variables.get_mut(name) {
                 place.name = cells.name(0);
             }
             if let Some(own) = shared.aggregates.get_mut(name) {
-                own.cells = cells.clone();
+                own.cells = cells;
             }
         }
         let mut retained = Vec::new();
@@ -1374,14 +1379,18 @@ impl<'a> Lower<'a> {
 /// Add the rows of the retained declarations of scope `id`.
 fn retain(rows: &mut Vec<gx3sim_ir::LabelKey>, id: usize, declarations: &[Decl], scope: &Scope) -> Result<()> {
     for (index, decl) in declarations.iter().enumerate().filter(|(_, decl)| decl.retain) {
+        let table = format!("_lid/{id}");
+        // The latch ranges keep the members of a structure that have devices.
         let own = match scope.aggregates.get(&decl.name) {
-            Some(own) => own.cells.at(0).1..own.cells.at(0).1 + i64::from(own.shape.size()),
-            None => index as i64 + 1..index as i64 + 2,
+            Some(own) => own.rows(),
+            None => vec![(table.clone(), index as i64 + 1..index as i64 + 2)],
         };
-        if rows.len() as u64 + (own.end - own.start) as u64 > MAX_RETAINED {
-            return Err(format!("{}: 停電保持の変数が大きすぎます", decl.name));
+        for (_, own) in own.into_iter().filter(|(own, _)| *own == table) {
+            if rows.len() as u64 + (own.end - own.start) as u64 > MAX_RETAINED {
+                return Err(format!("{}: 停電保持の変数が大きすぎます", decl.name));
+            }
+            rows.extend(own.map(|row| (id.to_string(), row)));
         }
-        rows.extend(own.map(|row| (id.to_string(), row)));
     }
     Ok(())
 }

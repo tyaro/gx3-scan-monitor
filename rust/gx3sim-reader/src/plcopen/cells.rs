@@ -24,7 +24,7 @@ impl Address {
 pub(super) enum Cells {
     /// Consecutive rows of `_lid/1` or of a device area, `step` from one value to the next.
     Run { table: String, first: i64, step: i64 },
-    /// A structure whose members have addresses of their own.
+    /// A structure whose members have addresses of their own. The others keep their label cells.
     Leaves(Rc<Vec<Address>>),
 }
 
@@ -59,6 +59,17 @@ impl Cells {
     /// Whether only the trial has these cells, so that no other label can lie across them.
     pub(super) fn internal(&self) -> bool {
         matches!(self, Self::Run { table, .. } if table.starts_with('_'))
+    }
+
+    /// The cells of a structure with the devices of `members`, where it has them.
+    pub(super) fn assigned(&self, members: &[Option<Address>]) -> Self {
+        let own = |(row, member): (usize, &Option<Address>)| {
+            member.clone().unwrap_or_else(|| {
+                let (table, first) = self.at(row as i64);
+                Address { area: table.to_owned(), first, points: 1 }
+            })
+        };
+        Self::Leaves(Rc::new(members.iter().enumerate().map(own).collect()))
     }
 
     pub(super) fn same_label(&self, other: &Self) -> bool {

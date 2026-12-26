@@ -458,3 +458,6 @@ samples/iec-real/build.mjs
 tools/check_iec_real.mjs
 samples/iec-real.gx3
 rust/gx3sim-ir/src/real_constant.rs
+samples/iec-struct-addresses/build.mjs
+tools/check_iec_struct_addresses.mjs
+rust/gx3sim-reader/src/plcopen/cells.rs

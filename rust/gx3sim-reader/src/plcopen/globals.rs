@@ -1,8 +1,8 @@
 //! Global labels and constants of the PLCopen XML.
-use super::{cells::{Address, Cells}, declaration, declared, elementary, structs::{Shape, Structs}, syntax, vendor_data, Class, Decl, DeclType, Node};
+use super::{cells::Address, declaration, declared, elementary, structs::{Shape, Structs}, syntax, vendor_data, Class, Decl, DeclType, Node};
 use crate::{device, Result};
 use gx3sim_ir::{plcopen::{row_name, Type}, LatchRange};
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 use syntax::Expr;
 
 /// The literal that each constant stands for.
@@ -14,12 +14,20 @@ pub(super) struct Globals {
     pub(super) declarations: Vec<Decl>,
     pub(super) constants: Constants,
     /// The devices of each label that has them.
-    pub(super) addresses: BTreeMap<String, Cells>,
+    pub(super) addresses: BTreeMap<String, Assigned>,
     /// Retained labels with an address, and their devices. The latch ranges of the CPU keep them,
     /// not the label.
     pub(super) latched: Vec<(String, Address)>,
     /// Labels with "Access from External Device", and their names as declared.
     pub(super) external: BTreeMap<String, String>,
+}
+
+/// The devices of one label.
+pub(super) enum Assigned {
+    /// An elementary value or an array of them, with the points of one.
+    Whole(Address, i64),
+    /// The elementary values of a structure, in row order.
+    Members(Vec<Option<Address>>),
 }
 
 /// Device points one value takes.
@@ -87,7 +95,7 @@ impl Globals {
                 self.external.insert(decl.name.clone(), var.attr("name")?.to_owned());
             }
         }
-        let (cells, own) = if let Some(address) = address {
+        let assigned = if let Some(address) = address {
             if !members.is_empty() {
                 return Err("ラベルとメンバーの両方に番地があります".into());
             }
@@ -96,25 +104,29 @@ impl Globals {
                 _ => return Err("構造体の番地は、メンバーごとに割り付けてください".into()),
             };
             let count = if let DeclType::Array { count, .. } = decl.ty { count } else { 1 };
-            let own = read_address(address.attr("address")?, ty, count)?;
-            (Cells::Run { table: own.area.clone(), first: own.first, step: points(ty) }, vec![own])
+            Assigned::Whole(read_address(address.attr("address")?, ty, count)?, points(ty))
         } else {
             let leaves = member_addresses(&members, &decl.ty)?;
             if leaves.is_empty() {
                 self.declarations.push(decl.retained(retain)?);
                 return Ok(());
             }
-            (Cells::Leaves(Rc::new(leaves.clone())), leaves)
+            Assigned::Members(leaves)
+        };
+        let (own, partly): (Vec<&Address>, bool) = match &assigned {
+            Assigned::Whole(own, _) => (vec![own], false),
+            Assigned::Members(leaves) => (leaves.iter().flatten().collect(), leaves.contains(&None)),
         };
         if retain {
             if let Some(own) = own.iter().find(|own| !matches!(own.area.as_str(), "B" | "D" | "W" | "L" | "R" | "ZR")) {
                 let device = row_name(&own.area, own.first);
                 return Err(format!("停電保持のラベルの番地 {device} は未対応です（B・D・W・L・R・ZR だけに割り付けられます）"));
             }
-            self.latched.extend(own.into_iter().map(|own| (decl.name.clone(), own)));
+            self.latched.extend(own.into_iter().map(|own| (decl.name.clone(), own.clone())));
         }
-        self.addresses.insert(decl.name.clone(), cells);
-        self.declarations.push(decl);
+        self.addresses.insert(decl.name.clone(), assigned);
+        // The members without an address are kept like any label.
+        self.declarations.push(if partly { decl.retained(retain)? } else { decl });
         Ok(())
     }
 
@@ -172,8 +184,8 @@ fn read_address(raw: &str, ty: Type, count: u32) -> Result<Address> {
     Ok(Address { area: first.area.to_owned(), first: first.address.into(), points })
 }
 
-/// The device of every elementary value of a structure, in row order. Empty: no member has one.
-fn member_addresses(sections: &[&Node], ty: &DeclType) -> Result<Vec<Address>> {
+/// The devices of the elementary values of a structure, in row order. Empty: no member has one.
+fn member_addresses(sections: &[&Node], ty: &DeclType) -> Result<Vec<Option<Address>>> {
     let mut leaves = Vec::new();
     for section in sections {
         let DeclType::Struct(shape) = ty else {
@@ -186,19 +198,18 @@ fn member_addresses(sections: &[&Node], ty: &DeclType) -> Result<Vec<Address>> {
         return Ok(Vec::new());
     }
     let DeclType::Struct(shape) = ty else { unreachable!("checked above") };
-    let leaves = leaves.into_iter().collect::<Option<Vec<Address>>>();
-    let leaves = leaves.ok_or("番地のあるメンバーと無いメンバーが混ざった構造体は未対応です")?;
-    let mut order: Vec<usize> = (0..leaves.len()).collect();
-    order.sort_by_key(|&row| (&leaves[row].area, leaves[row].first));
+    let mut order: Vec<(usize, &Address)> =
+        leaves.iter().enumerate().filter_map(|(row, own): (usize, &Option<Address>)| Some((row, own.as_ref()?))).collect();
+    order.sort_by_key(|(_, own)| (&own.area, own.first));
     for pair in order.windows(2) {
-        let (one, two) = (&leaves[pair[0]], &leaves[pair[1]]);
+        let ((first, one), (second, two)) = (pair[0], pair[1]);
         if one.area == two.area && two.first < one.first + one.points {
             let mut names = Vec::new();
             shape.named_leaves(String::new(), 0, &mut names);
             let name = |row: usize| names[row].0.trim_start_matches('.');
             return Err(format!(
                 "メンバー {} と {} の番地 {} が重なる構造体は未対応です",
-                name(pair[0]), name(pair[1]), row_name(&two.area, two.first)
+                name(first), name(second), row_name(&two.area, two.first)
             ));
         }
     }

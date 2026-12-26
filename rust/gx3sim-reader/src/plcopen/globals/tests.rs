@@ -439,8 +439,6 @@ fn an_fb_does_not_get_a_member_it_also_reaches_another_way() {
 fn member_addresses_that_do_not_fit_are_refused() {
     for (label, members, part) in [
         ("Lone", r#"<Member name="PX" address="M0"/><Member name="PY" address="D1"/>"#, "PX: Int の番地 M0 にはワードデバイス"),
-        ("Lone", r#"<Member name="PX" address="D1"/>"#, "番地のあるメンバーと無いメンバー"),
-        ("Lone", r#"<Member name="PX" address="D1"/><Member name="PY"/>"#, "番地のあるメンバーと無いメンバー"),
         ("Lone", r#"<Member name="PX" address="D1"/><Member name="PY" address="D1"/>"#, "メンバー PX と PY の番地 D1 が重なる"),
         ("Lone", r#"<Member name="PX" address="D1"/><Member name="PX" address="D2"/>"#, "番地が重複"),
         ("Lone", r#"<Member name="PZ" address="D1"/>"#, "メンバー PZ がありません"),
@@ -451,7 +449,19 @@ fn member_addresses_that_do_not_fit_are_refused() {
     ] {
         refused(&with_members(&[(label, members)], "Count := 1;"), part);
     }
-    // Members without an address stay label cells.
+    // Members without an address stay label cells, also next to one with an address.
+    let part = |text: &str| lowered(&with_members(&[("Nested", r#"<Member name="In"><Struct><Member name="PY" address="D70"/></Struct></Member>"#)], text)).unwrap().remove(0);
+    let name = |text: &str| match part(text) {
+        Step::Assign { target, .. } => target.name,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(name("Nested.In.PY := 1;"), "D70");
+    let cell = |text: &str| name(text).strip_prefix("_lid/1/").unwrap().parse::<i64>().unwrap();
+    let first = cell("Nested.Go := TRUE;");
+    assert_eq!(cell("Nested.In.PX := 1;"), first + 1);
+    assert_eq!(cell("Nested.Row[3] := 1;"), first + 5);
+    let Step::AssignElement { target, .. } = part("Nested.Row[Count] := 1;") else { panic!() };
+    assert_eq!((target.table.as_str(), target.first_row, target.indexes[0].stride), ("_lid/1", first + 3, 1));
     let none = with_members(&[("Lone", r#"<Member name="PX"/><Member name="PY" address=""/>"#)], "Lone.PX := 1;");
     let Step::Assign { target, .. } = lowered(&none).unwrap().remove(0) else { panic!() };
     assert!(target.name.starts_with("_lid/1/"), "{}", target.name);
@@ -464,6 +474,14 @@ fn retained_members_have_to_lie_in_the_latch_ranges() {
     let range = |area: &str, start, end| gx3sim_ir::LatchRange { area: area.into(), start, end };
     globals.check_latched(&[range("D", 50, 51), range("W", 0, 100)]).unwrap();
     assert!(globals.check_latched(&[range("D", 50, 51)]).unwrap_err().contains("LONE の W1F が"));
+    // One member in the latch range, the other in the retained label memory.
+    let source = with_members(&[("Lone", r#"<Member name="PX" address="D50"/>"#)], ";").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#);
+    let (pous, globals) = parse_project(&xml(source.as_bytes()).unwrap(), true).unwrap();
+    globals.check_latched(&[range("D", 50, 51)]).unwrap();
+    assert!(globals.check_latched(&[]).unwrap_err().contains("LONE の D50 が"));
+    let retained = Lower::new(&pous, &globals).unwrap().retained;
+    // Lone.PY, Twin, Nested, Pair and Total.
+    assert_eq!(retained.len(), 1 + 2 + 6 + 4 + 1);
 }
 
 #[test]
