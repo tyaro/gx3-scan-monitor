@@ -5,7 +5,7 @@ use super::{
     Class, Decl, DeclType, Kind, Pou,
 };
 use crate::{device, Result};
-use gx3sim_ir::plcopen::{row_name, Element, Index, Place, Step, Type, Value};
+use gx3sim_ir::plcopen::{row_name, Binary, Element, Index, Place, Step, Type, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -252,6 +252,10 @@ impl<'a> Lower<'a> {
         for statement in source {
             self.tick()?;
             match statement {
+                Statement::Assign(name, source) if Self::bit(frame, name).is_some() => {
+                    let target = self.value(&Expr::Name(name.clone()), frame, steps)?;
+                    self.assign_bit(name, target, source, frame, steps)?;
+                }
                 Statement::Assign(name, source) => {
                     let target = Self::whole(frame, name)?.map(|part| Self::fixed(name, part));
                     if !self.assign_whole(name, target, source, frame, steps)? {
@@ -270,6 +274,11 @@ impl<'a> Lower<'a> {
                             "{}: 計算した添字の要素に、関数の呼出しを含む値は代入できません",
                             element.path
                         ));
+                    }
+                    if Self::bit(frame, &element.path).is_some() {
+                        let target = self.value(&Expr::Element(element.clone()), frame, steps)?;
+                        self.assign_bit(&element.path, target, source, frame, steps)?;
+                        continue;
                     }
                     let target = self.locate(element, frame)?;
                     let Shape::Scalar(ty) = target.shape else {
@@ -337,6 +346,10 @@ impl<'a> Lower<'a> {
                         _ => self.value(expr, frame, steps)?,
                     };
                     self.store(frame, wire, value, steps)?;
+                }
+                Statement::DiagramSink(name, expr) if Self::bit(frame, name).is_some() => {
+                    let target = self.value(&Expr::Name(name.clone()), frame, steps)?;
+                    self.assign_bit(name, target, expr, frame, steps)?;
                 }
                 Statement::DiagramSink(name, expr) => {
                     let value = self.value(expr, frame, steps)?;
@@ -460,8 +473,50 @@ impl<'a> Lower<'a> {
         Ok(place)
     }
 
+    /// `LABEL.3`, `LANES[?].ID.F` or `D0.3` as the word and its bit. A member can have the name `F`,
+    /// so it is a bit only after an elementary value.
+    fn bit<'n>(frame: &Scope, name: &'n str) -> Option<(&'n str, u8)> {
+        let (word, bit) = name.rsplit_once('.')?;
+        let bit = u8::from_str_radix(Some(bit).filter(|bit| bit.len() == 1)?, 16).ok()?;
+        let elementary = || {
+            let (label, path) = word.split_at(word.find(['[', '.']).unwrap_or(word.len()));
+            let root = frame.aggregates.get(label)?;
+            root.shape.follow(word, path).ok().filter(|(_, shape, _)| matches!(shape, Shape::Scalar(_)))
+        };
+        (frame.variables.contains_key(word) || device::parse(word).is_some() || elementary().is_some())
+            .then_some((word, bit))
+    }
+
+    /// A bit of `word`, which was read from `name`.
+    fn bit_of(name: &str, word: Value, bit: u8) -> Result<Value> {
+        let index = matches!(&word, Value::Read(place) if place.name.starts_with('Z') && !place.name.starts_with("ZR"));
+        if index || !matches!(word.ty()?, Type::Int | Type::Word) {
+            return Err(format!("{name}: ビットを指定できるのは、INT・WORD の変数とワードデバイス（Z を除く）です"));
+        }
+        Ok(Value::Bit(Box::new(word), bit))
+    }
+
+    fn assign_bit(
+        &mut self,
+        name: &str,
+        target: Value,
+        source: &Expr,
+        frame: &mut Scope,
+        steps: &mut Vec<Step>,
+    ) -> Result<()> {
+        let value = self.value(source, frame, steps)?;
+        if value.ty()? != Type::Bool {
+            return Err(format!("{name}: 代入先と値の型が一致しません"));
+        }
+        steps.push(Step::AssignBit { target, value });
+        Ok(())
+    }
+
     /// The rows of `LABEL[1].MEMBER`. None: not an array or a structure.
     fn part(frame: &Scope, name: &str) -> Result<Option<Aggregate>> {
+        if Self::bit(frame, name).is_some() {
+            return Ok(None);
+        }
         let (label, path) = name.split_at(name.find(['[', '.']).unwrap_or(name.len()));
         let Some(root) = frame.aggregates.get(label) else {
             return if path.is_empty() {
@@ -548,7 +603,7 @@ impl<'a> Lower<'a> {
     ) -> Result<bool> {
         let from = match source {
             Expr::Name(name) => Self::whole(frame, name)?.map(|part| Self::fixed(name, part)),
-            Expr::Element(element) => {
+            Expr::Element(element) if Self::bit(frame, &element.path).is_none() => {
                 Some(self.locate(element, frame)?).filter(|from| !matches!(from.shape, Shape::Scalar(_)))
             }
             _ => None,
@@ -585,6 +640,9 @@ impl<'a> Lower<'a> {
         steps: &mut Vec<Step>,
     ) -> Result<Element> {
         let name = &element.path;
+        if Self::bit(frame, name).is_some() {
+            return Err(format!("{target}: 出力とVAR_IN_OUTに、ワードのビット {name} は渡せません"));
+        }
         let plain = element.indexes.iter().all(|index| {
             matches!(index, Expr::Name(name) if frame.variables.contains_key(name) || device::parse(name).is_some())
         });
@@ -609,6 +667,9 @@ impl<'a> Lower<'a> {
     fn place(frame: &Scope, name: &str) -> Result<Place> {
         if let Some(place) = frame.variables.get(name) {
             return Ok(place.clone());
+        }
+        if Self::bit(frame, name).is_some() {
+            return Err(format!("{name}: ワードのビットは、式の中と代入先だけに書けます（FBの出力とVAR_IN_OUTには渡せません）"));
         }
         if let Some(part) = Self::part(frame, name)? {
             let Shape::Scalar(ty) = part.shape else {
@@ -693,10 +754,14 @@ impl<'a> Lower<'a> {
             }
             Expr::Not(value) if Self::loose(frame, value) => {
                 self.tick()?;
+                bit_operands(&[value])?;
                 Value::Not(Box::new(self.typed(value, ty, frame, steps)?))
             }
             Expr::Binary(op, left, right) if Self::loose(frame, source) => {
                 self.tick()?;
+                if matches!(op, Binary::And | Binary::Or | Binary::Xor) {
+                    bit_operands(&[left, right])?;
+                }
                 let left = self.typed(left, ty, frame, steps)?;
                 Value::Binary(*op, Box::new(left), Box::new(self.typed(right, ty, frame, steps)?))
             }
@@ -731,16 +796,30 @@ impl<'a> Lower<'a> {
             Expr::Word(value) => Value::Word(*value),
             Expr::Dint(value) => Value::Dint(*value),
             Expr::Real(value) => Value::Real(*value),
-            Expr::Name(name) => Value::Read(Self::place(frame, name)?),
+            Expr::Name(name) => match Self::bit(frame, name) {
+                Some((word, bit)) => Self::bit_of(name, Value::Read(Self::place(frame, word)?), bit)?,
+                None => Value::Read(Self::place(frame, name)?),
+            },
             Expr::Element(element) => {
+                if let Some((word, bit)) = Self::bit(frame, &element.path) {
+                    let word = syntax::Element { path: word.into(), indexes: element.indexes.clone() };
+                    let word = self.value(&Expr::Element(word), frame, steps)?;
+                    return Self::bit_of(&element.path, word, bit);
+                }
                 let located = self.locate(element, frame)?;
                 let Shape::Scalar(ty) = located.shape else {
                     return Err(format!("{}: 配列・構造体の全体はここでは使えません", element.path));
                 };
                 located.read(0, ty)
             }
-            Expr::Not(value) => Value::Not(Box::new(self.value(value, frame, steps)?)),
+            Expr::Not(value) => {
+                bit_operands(&[value])?;
+                Value::Not(Box::new(self.value(value, frame, steps)?))
+            }
             Expr::Binary(op, left, right) => {
+                if matches!(op, Binary::And | Binary::Or | Binary::Xor) {
+                    bit_operands(&[left, right])?;
+                }
                 let mut later = Vec::new();
                 let (left, after) = if Self::loose(frame, left) && !Self::loose(frame, right) {
                     let after = self.value(right, frame, &mut later)?;
@@ -1222,6 +1301,22 @@ fn reserve(used: &mut Vec<Rows>, rows: Rows, target: &str, pin: &str, actual: &s
         return Err(format!("{target}: VAR_IN_OUT {pin} の {actual} は、ほかのVAR_IN_OUTと重なっています"));
     }
     used.push(rows);
+    Ok(())
+}
+
+/// Operands of AND, OR, XOR and NOT. GX Works3 does not take `(16#FFFF - 16#00FF)` as a WORD there.
+fn bit_operands(operands: &[&Expr]) -> Result<()> {
+    fn calculated(expr: &Expr) -> bool {
+        match expr {
+            Expr::Binary(Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide | Binary::Remainder, left, right) => {
+                [left, right].into_iter().all(|side| matches!(**side, Expr::Number { .. }) || calculated(side))
+            }
+            _ => false,
+        }
+    }
+    if operands.iter().any(|operand| calculated(operand)) {
+        return Err("AND・OR・XOR・NOT に、数字だけの四則は書けません（GX Works3 も変換エラーにします）".into());
+    }
     Ok(())
 }
 

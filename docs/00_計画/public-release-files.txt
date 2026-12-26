@@ -430,3 +430,7 @@ rust/gx3sim-reader/src/plcopen/structs/tests/word.rs
 samples/iec-word/build.mjs
 tools/check_iec_word.mjs
 samples/iec-word.gx3
+rust/gx3sim-reader/src/plcopen/structs/tests/bits.rs
+samples/iec-word-bits/build.mjs
+tools/check_iec_word_bits.mjs
+samples/iec-word-bits.gx3

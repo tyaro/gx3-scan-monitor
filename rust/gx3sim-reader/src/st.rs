@@ -247,7 +247,35 @@ impl Span<'_> {
                 ));
             }
         }
+        if let Some((word, bit)) = self.raw.rsplit_once('.') {
+            return self.device_bit(word, bit, saved, code, bindings);
+        }
         Ok((self.device(saved, code, bindings)?, "device"))
+    }
+
+    /// `D104.F`: a bit of a word device.
+    fn device_bit(
+        &self,
+        word: &str,
+        bit: &str,
+        saved: &str,
+        code: &str,
+        bindings: &mut Bindings<'_>,
+    ) -> Result<(Value, &'static str)> {
+        let name = word.to_ascii_uppercase();
+        let device = crate::device::parse(&name)
+            .filter(|device| !device.bit && device.area != "Z")
+            .ok_or_else(|| format!("STの直接デバイスが未対応 {}", self.raw))?;
+        let bit = Some(bit)
+            .filter(|bit| bit.len() == 1)
+            .and_then(|bit| u8::from_str_radix(bit, 16).ok())
+            .ok_or_else(|| format!("STのビット指定が不正 {}", self.raw))?;
+        let expected = format!("M{{b=d{{s={}:a={}:vt=nn}}:m=c{{s=Dots:v={bit}}}}}", device.area, device.address);
+        if code != "Abl" || saved != expected {
+            return Err(format!("STデバイス {} とMIL {saved} ({code}) が不一致", self.raw));
+        }
+        bindings.devices.insert((self.start, self.end(), expected));
+        Ok((node("name", self.start, self.end(), self.raw, vec![]), "device"))
     }
 
     fn unit_bit(&self, saved: &str, code: &str, bindings: &mut Bindings<'_>) -> Result<(Value, &'static str)> {

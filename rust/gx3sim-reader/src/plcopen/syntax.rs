@@ -232,11 +232,17 @@ impl<'a> Parser<'a> {
             if self.peek() == Some("[") {
                 path = self.indexed_name(path, &mut indexes)?;
             } else if self.peek() == Some(".") {
-                if crate::device::parse(&path).is_some() {
-                    return Err(format!("ST: デバイス {path} のビット指定は未対応です"));
-                }
                 self.expect(".")?;
-                path = format!("{path}.{}", self.name()?);
+                // `.0` to `.9` is a bit of a word. `.A` to `.F` can also be a member: `Lower::bit`.
+                let bit = self.peek().filter(|token| matches!(token.as_bytes(), [b'0'..=b'9']));
+                let part = match bit {
+                    Some(bit) => {
+                        self.at += 1;
+                        bit.to_owned()
+                    }
+                    None => self.name()?,
+                };
+                path = format!("{path}.{part}");
             } else if indexes.is_empty() {
                 return Ok(Expr::Name(path));
             } else {
@@ -556,10 +562,13 @@ pub(super) fn expression(source: &str, constants: &Constants) -> Result<Expr> {
 pub(super) struct Named<'s> {
     pub(super) labels: BTreeSet<&'s str>,
     pub(super) calls: BTreeSet<&'s str>,
+    /// Whether one of them has a member or a bit.
+    pub(super) members: bool,
 }
 
 pub(super) fn named<'s>(body: &'s [Statement], found: &mut Named<'s>) {
     fn name<'s>(path: &'s str, found: &mut Named<'s>) {
+        found.members |= path.contains('.');
         found.labels.insert(path.split(['[', '.']).next().unwrap_or(path));
     }
     fn element<'s>(element: &'s Element, found: &mut Named<'s>) {
