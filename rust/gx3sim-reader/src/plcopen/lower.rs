@@ -1080,6 +1080,7 @@ impl<'a> Lower<'a> {
                         (expanded, arg, &value)
                     {
                         direct.push((decl.name.as_str(), place.clone()));
+                        continue;
                     }
                     let value = self.capture(value, steps)?;
                     input_values.push((&decl.name, value));
@@ -1150,10 +1151,12 @@ impl<'a> Lower<'a> {
         for (actual, formal) in &aggregate_ports {
             self.copy(actual, formal, steps)?;
         }
-        let mut members = BTreeMap::new();
+        // The body has the argument itself for these, and the call leaves their members as they were.
         for (name, place) in direct {
-            let own = callee.variables.insert(name.to_owned(), place);
-            members.insert(name, own.ok_or_else(|| format!("{target}: 端子 {name} の変数がありません"))?);
+            outputs.remove(name);
+            if callee.variables.insert(name.to_owned(), place).is_none() {
+                return Err(format!("{target}: 端子 {name} の変数がありません"));
+            }
         }
         self.body(pou, &mut callee, steps)?;
         for (actual, formal) in &aggregate_ports {
@@ -1164,16 +1167,10 @@ impl<'a> Lower<'a> {
             .into_iter()
             .map(|(pin, actual)| {
                 let value = self.capture(Value::Read(Self::place(&callee, pin)?), steps)?;
-                Ok((actual, members.get(pin), value))
+                Ok((actual, value))
             })
             .collect::<Result<Vec<_>>>()?;
-        for ((destination, wired_type), member, value) in output_values {
-            if let Some(own) = member {
-                // The body has written the argument. Its own variable only shows the value.
-                self.tick()?;
-                steps.push(Step::Assign { target: own.clone(), value });
-                continue;
-            }
+        for ((destination, wired_type), value) in output_values {
             let actual = match destination {
                 Destination::Name(name) => name,
                 Destination::Element(target) => {
