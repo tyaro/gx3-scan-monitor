@@ -5,7 +5,7 @@ use super::{
     Stored, StoredProgram, K, LATCHED, WRITABLE,
 };
 use crate::archive::Archive;
-use crate::project::parameters::memory_setting_id;
+use crate::project::parameters::{memory_setting_id, raw_trigger};
 use crate::Result;
 use serde::Serialize;
 use std::path::Path;
@@ -233,10 +233,16 @@ pub(super) fn from_archive(
 
     // What cannot be read cannot be compared: another difference shows, but not that there is none.
     let mut unreadable = false;
-    for name in request.programs.keys() {
-        if let Some(own @ StoredProgram::Unreadable { .. }) = now.programs.get(name) {
+    for (name, own) in &now.programs {
+        if !matches!(own, StoredProgram::Unreadable { .. }) {
+            continue;
+        }
+        if request.programs.contains_key(name) {
             target.programs.insert(name.clone(), own.clone());
             unreadable = true;
+        } else if let Some(before) = before.filter(|_| target.programs.get(name) == Some(own)) {
+            // The same reason does not mean the same setting.
+            unreadable |= raw_trigger(before, name)? != raw_trigger(archive, name)?;
         }
     }
     let only_requested_changes = before.and_then(|_| {

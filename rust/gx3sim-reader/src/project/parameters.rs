@@ -291,6 +291,23 @@ pub(crate) fn trigger(archive: &Archive, index: usize) -> Result<Trigger, String
     .map_err(|error| format!("{name}: {error}"))
 }
 
+/// All that both stores hold about when the program `name` runs, read or not.
+pub(crate) fn raw_trigger(archive: &Archive, name: &str) -> Result<Vec<Vec<u8>>, String> {
+    let data = archive.read("CPU.PRM")?;
+    let rows = cpu_rows(&data)?;
+    let index = rows.iter().position(|own| own.0 == name).ok_or("missing CPU program")?;
+    let mut raw = vec![rows[index].1.to_vec()];
+    let position = u16::try_from(index + 1).map_err(|error| error.to_string())?;
+    raw.extend(cpu_events(&data)?.get(&position).map(|own| own.to_vec()));
+    let fields = find_item(archive, 3601, |record| {
+        let rows = table_fields(record)?;
+        let own = rows.get(index).ok_or("missing item 3601 program")?;
+        Ok(own.iter().map(|(field, own)| [&field.to_le_bytes(), *own].concat()).collect::<Vec<_>>())
+    })?;
+    raw.extend(fields.ok_or("missing item 3601")?);
+    Ok(raw)
+}
+
 fn decode_trigger(fields: &Fields, cpu: &[u8; 14], event: Option<&[u8]>) -> Result<Trigger, String> {
     let differs = || "CPU.PRM と W3PA 3601 で、周期か起動の条件が一致しません".to_owned();
     match short(fields, 2)? {

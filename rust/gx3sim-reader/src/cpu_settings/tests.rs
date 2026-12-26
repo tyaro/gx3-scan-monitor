@@ -466,8 +466,11 @@ fn refuses_triggers_it_cannot_write_safely() {
 
 /// `periodic` as if ON_M50 cleared the outputs. No project saved by GX Works3 shows this so far.
 fn clears_outputs() -> Archive {
-    let source = periodic();
-    let (name, data) = w3pa_members(&source)
+    clears_outputs_of(&periodic())
+}
+
+fn clears_outputs_of(source: &Archive) -> Archive {
+    let (name, data) = w3pa_members(source)
         .unwrap()
         .into_iter()
         .find(|(_, data)| w3pa_records(data).unwrap().iter().any(|own| own.0 == PROGRAM_ITEM))
@@ -592,6 +595,13 @@ fn an_unreadable_setting_leaves_the_comparison_and_the_conversion_open() {
     assert_eq!(check(&format!(r#"{{"device_points": {{"D": {points}}}}}"#)), (Verified, Some(true), false));
     let event = r#""programs": {"ON_M50": {"event": {"bit_on": "M50"}}}"#;
     assert_eq!(check(&format!(r#"{{"device_points": {{"D": {points}}}, {event}}}"#)), (CheckOnScreen, None, true));
+    // A setting that was not asked for, that cannot be read, and that is another one than before.
+    let (bytes, _) = write_archive(&periodic(), &request(r#"{"programs": {"ON_M50": {"event": {"bit_on": "M51"}}}}"#)).unwrap();
+    let other = clears_outputs_of(&Archive::from_bytes(bytes).unwrap());
+    let other = earlier(&other, r#"{"device_points": {"D": 20480}}"#, true);
+    let points = format!(r#"{{"device_points": {{"D": {points}}}}}"#);
+    let guide = guide::from_archive(&source, Some(&other), &request(&points)).unwrap();
+    assert_eq!((guide.conversion, guide.only_requested_changes), (CheckOnScreen, None));
     // Another difference still shows.
     assert_eq!(check(&format!("{{{event}}}")).1, Some(false));
 }
