@@ -30,4 +30,4 @@ try {
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
-console.log('IEC index registers passed: words and bits of an XML and of its GX3 move with Z as in GX Works3.');
+console.log('IEC index registers passed: words and bits of an XML and of its GX3 move with Z (D and M compared with GX Works3).');
