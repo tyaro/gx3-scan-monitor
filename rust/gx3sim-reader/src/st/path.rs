@@ -143,6 +143,16 @@ pub(crate) fn copies_whole(body: &serde_json::Value) -> bool {
     body["operators"]["assignments"].as_array().is_some_and(|items| items.iter().any(codes))
 }
 
+#[cfg(test)]
+#[test]
+fn copies_of_a_whole_structure_or_array_need_the_declarations() {
+    let body = |code: &str| serde_json::json!({"operators":{"assignments":[
+        {"operand_types":["A16","A16"]}, {"operand_types":[code,code]}]}});
+    for (code, whole) in [("Ast", true), ("Awa", true), ("Aba", true), ("Abl", false), ("A32", false)] {
+        assert_eq!(copies_whole(&body(code)), whole, "{code}");
+    }
+}
+
 impl Span<'_> {
     /// The index written after a bracket or a comma at `start`, checked against its saved operand.
     pub(super) fn bind_index(

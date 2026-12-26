@@ -439,7 +439,6 @@ fn an_fb_does_not_get_a_member_it_also_reaches_another_way() {
 fn member_addresses_that_do_not_fit_are_refused() {
     for (label, members, part) in [
         ("Lone", r#"<Member name="PX" address="M0"/><Member name="PY" address="D1"/>"#, "PX: Int の番地 M0 にはワードデバイス"),
-        ("Lone", r#"<Member name="PX" address="D1"/><Member name="PY" address="D1"/>"#, "メンバー PX と PY の番地 D1 が重なる"),
         ("Lone", r#"<Member name="PX" address="D1"/><Member name="PX" address="D2"/>"#, "番地が重複"),
         ("Lone", r#"<Member name="PZ" address="D1"/>"#, "メンバー PZ がありません"),
         ("Nested", r#"<Member name="In" address="D1"/>"#, "In: 構造体の番地は、メンバーごとに"),
@@ -465,6 +464,64 @@ fn member_addresses_that_do_not_fit_are_refused() {
     let none = with_members(&[("Lone", r#"<Member name="PX"/><Member name="PY" address=""/>"#)], "Lone.PX := 1;");
     let Step::Assign { target, .. } = lowered(&none).unwrap().remove(0) else { panic!() };
     assert!(target.name.starts_with("_lid/1/"), "{}", target.name);
+}
+
+#[test]
+fn labels_on_bits_of_a_word() {
+    let labels = "Mark BOOL @w1f.a, Next BOOL @W1F.B, Word INT @W1F, Far INT @W20";
+    let steps = lowered(&with_addresses(&format!("Total INT, {labels}"), "Mark := Next;")).unwrap();
+    let [Step::Assign { target, value: Value::Read(from) }] = steps.as_slice() else { panic!("{steps:?}") };
+    assert_eq!((target.name.as_str(), target.ty, from.name.as_str()), ("M{b=d{s=W:a=31:vt=nn}:m=c{s=Dots:v=10}}", Type::Bool, "M{b=d{s=W:a=31:vt=nn}:m=c{s=Dots:v=11}}"));
+
+    // An FB that has one bit cannot reach it, or its word, another way. The next bit is apart.
+    let nest = |body: &str| {
+        with_addresses(&format!("Total INT, {labels}"), "Nest(Io := Mark);")
+            .replace(r#"<Variable name="Io" orderWithinParamSet="0"><Type><TypeName>INT"#, r#"<Variable name="Io" orderWithinParamSet="0"><Type><TypeName>BOOL"#)
+            .replace("<ST>Io := Io + 1;</ST>", &format!("<ST>{body}</ST>"))
+    };
+    for body in ["Io := Mark;", "Word := 1;", "W1F := 1;"] {
+        refused(&nest(body), "として直に使う呼出しは未対応です");
+    }
+    for body in ["Io := Next;", "Far := 1;"] {
+        lowered(&nest(body)).unwrap();
+    }
+    let retained = with_addresses("Total INT, Mark BOOL @D10.5", ";").replace("<GlobalVars", r#"<GlobalVars retain="true""#);
+    refused(&retained, "停電保持のラベルの番地 D10.5 は未対応");
+}
+
+#[test]
+fn members_on_one_device_are_copied_in_their_order() {
+    let twin = ("Twin", r#"<Member name="PX" address="D1"/><Member name="PY" address="D1"/>"#);
+    let steps = lowered(&with_members(&[LONE, twin], "Twin := Lone;")).unwrap();
+    let written: Vec<_> = steps
+        .iter()
+        .map(|step| match step {
+            Step::Assign { target, .. } => target.name.as_str(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(written, ["D1", "D1"]);
+    // What an FB does with them has not been compared with GX Works3.
+    refused(&with_members(&[LONE, twin], "Unit(One := Twin, Two := Lone);"), "メンバーどうしの番地が重なる");
+}
+
+#[test]
+fn hexadecimal_constants_can_start_with_h() {
+    let value = |text: &str| assigned(&with_addresses("Total INT", text));
+    assert!(matches!(value("Count := H0f;"), Value::Int(15)));
+    assert!(matches!(value("Long := h12345;"), Value::Dint(0x12345)));
+    refused(&with_addresses("Total INT", "H1 := 1;"), "定数 H1 には書けません");
+    refused(&with_addresses("Total INT", "Count := HFF;"), "未宣言の変数またはデバイス HFF");
+    // A label with the name stays a label.
+    let Value::Read(from) = assigned(&with_addresses("Total INT, H1 INT @D7", "Count := H1;")) else { panic!() };
+    assert_eq!(from.name, "D7");
+}
+
+fn assigned(source: &str) -> Value {
+    match lowered(source).unwrap().remove(0) {
+        Step::Assign { value, .. } => value,
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -544,7 +601,12 @@ fn addresses_that_do_not_fit_the_label_are_refused() {
     for (labels, part) in [
         ("Word INT @M10", "ワードデバイス"),
         ("Mark BOOL @D10", "ビットデバイス"),
-        ("Mark BOOL @D10.5", "番地 D10.5 は未対応"),
+        ("Mark BOOL @D10.G", "番地 D10.G は未対応"),
+        ("Mark BOOL @D10.10", "番地 D10.10 は未対応"),
+        ("Mark BOOL @M10.5", "番地 M10.5 は未対応"),
+        ("Mark BOOL @Z0.5", "番地 Z0.5 は未対応"),
+        ("Word INT @D10.5", "1 つの BOOL だけ"),
+        ("Marks ARRAY[0..1] OF BOOL @D10.0", "1 つの BOOL だけ"),
         ("Word INT @K4M0", "番地 K4M0 は未対応"),
         ("Word INT @%MW0", "番地 %MW0 は未対応"),
         ("Word INT @Z0", "番地 Z0 は未対応"),

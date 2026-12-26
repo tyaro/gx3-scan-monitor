@@ -1,5 +1,5 @@
 use super::{
-    cells::{any_overlap, overlap, Cells, Rows},
+    cells::{any_overlap, operand_bit, overlap, whole_rows, Cells, Rows},
     globals::{points, Assigned, Globals},
     structs::Shape,
     syntax::{self, Argument, Expr, Statement},
@@ -58,7 +58,7 @@ impl Located {
         }
         let same = self.indexes.is_empty()
             && other.indexes.is_empty()
-            && (0..i64::from(self.shape.size())).all(|row| self.cells.at(self.row + row) == other.cells.at(other.row + row));
+            && (0..i64::from(self.shape.size())).all(|row| self.cells.name(self.row + row) == other.cells.name(other.row + row));
         !same && any_overlap(&self.reach(), &other.reach())
     }
 
@@ -132,7 +132,7 @@ impl<'a> Lower<'a> {
                 _ => return Err(format!("{name}: 番地の割付が不正です")),
             };
             if let Some(place) = shared.variables.get_mut(name) {
-                place.name = cells.name(0);
+                place.name = if let Assigned::Whole(own, _) = assigned { own.operand() } else { cells.name(0) };
             }
             if let Some(own) = shared.aggregates.get_mut(name) {
                 own.cells = cells;
@@ -1079,6 +1079,9 @@ impl<'a> Lower<'a> {
                             if part.shape != formal.shape {
                                 return Err(format!("{target}: VAR_IN_OUT {} と {actual} の要素型・添字範囲が一致しません", decl.name));
                             }
+                            if part.cells.shares_devices(part.row, part.shape.size()) {
+                                return Err(format!("{target}: VAR_IN_OUT {} に、メンバーどうしの番地が重なる {actual} は渡せません", decl.name));
+                            }
                             aggregate_ports.push((
                                 Self::fixed(actual, part),
                                 Self::fixed(&decl.name, formal.clone()),
@@ -1266,11 +1269,11 @@ impl<'a> Lower<'a> {
                     // A pin of a diagram can take two words at a device.
                     let wide = pou.language != "ST" && !device.bit;
                     let first = i64::from(device.address);
-                    vec![(device.area.to_owned(), first..first + if wide { 2 } else { 1 })]
+                    vec![whole_rows(device.area, first, if wide { 2 } else { 1 })]
                 } else if let Some((base, register)) = device::indexed(name) {
                     // Where it points shows only when it runs. It reads its register, too.
                     let register = i64::from(register);
-                    vec![("Z".to_owned(), register..register + 1), (base.area.to_owned(), 0..i64::MAX)]
+                    vec![whole_rows("Z", register, 1), (base.area.to_owned(), 0..i64::MAX)]
                 } else {
                     continue;
                 };
@@ -1383,9 +1386,10 @@ fn retain(rows: &mut Vec<gx3sim_ir::LabelKey>, id: usize, declarations: &[Decl],
         // The latch ranges keep the members of a structure that have devices.
         let own = match scope.aggregates.get(&decl.name) {
             Some(own) => own.rows(),
-            None => vec![(table.clone(), index as i64 + 1..index as i64 + 2)],
+            None => vec![whole_rows(&table, index as i64 + 1, 1)],
         };
         for (_, own) in own.into_iter().filter(|(own, _)| *own == table) {
+            let own = own.start / 16..own.end / 16;
             if rows.len() as u64 + (own.end - own.start) as u64 > MAX_RETAINED {
                 return Err(format!("{}: 停電保持の変数が大きすぎます", decl.name));
             }
@@ -1398,18 +1402,20 @@ fn retain(rows: &mut Vec<gx3sim_ir::LabelKey>, id: usize, declarations: &[Decl],
 fn place_rows(place: &Place) -> Rows {
     if let Some(device) = device::parse(&place.name) {
         let first = i64::from(device.address);
-        return (device.area.to_owned(), first..first + points(place.ty));
+        return whole_rows(device.area, first, points(place.ty));
+    }
+    if let Some(rows) = operand_bit(&place.name) {
+        return rows;
     }
     let (table, row) = place.name.rsplit_once('/').unwrap_or((&place.name, "0"));
-    let row = row.parse().unwrap_or(0);
-    (table.to_owned(), row..row + 1)
+    whole_rows(table, row.parse().unwrap_or(0), 1)
 }
 
 /// Every row the indexes of an element can reach.
 fn element_rows(element: &Element) -> Rows {
     let last: i64 = element.indexes.iter().map(|index| (i64::from(index.count) - 1) * i64::from(index.stride)).sum();
     let own = if element.table.starts_with('_') { 1 } else { points(element.ty) };
-    (element.table.clone(), element.first_row..element.first_row + last + own)
+    whole_rows(&element.table, element.first_row, last + own)
 }
 
 /// Two VAR_IN_OUT must not share rows: the last one written back would undo the other.
