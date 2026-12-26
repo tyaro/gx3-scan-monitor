@@ -28,7 +28,7 @@ Half(Given := 5.0, Rest => Shown[9]);
 Shown[10] := FC_PLUS(0.25);
 IF Rate > 1.25 THEN Shown[11] := 3.5; ELSE Shown[11] := 4.5; END_IF;
 Shown[12] := 3.4028235E+38;
-Shown[13] := 1.17549435E-38;
+Shown[13] := 1.18E-38;
 Shown[14] := 0.3 - 0.1;
 Shown[15] := 0.0;
 Same[0] := Rate = C_RATE;

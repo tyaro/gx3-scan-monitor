@@ -479,9 +479,7 @@ impl Span<'_> {
                 .ok()
                 .zip(saved_value.parse::<i64>().ok())
                 .is_some_and(|(a, b)| a == b),
-            "Ar32" if saved_kind == "E_2n" => value
-                .parse::<f32>()
-                .ok()
+            "Ar32" if matches!(saved_kind, "E_2n" | "E_2e") => gx3sim_ir::real_constant(value)
                 .zip(u32::from_str_radix(saved_value, 16).ok())
                 .is_some_and(|(a, b)| a.to_bits() == b),
             "Ar64" if saved_kind == "E_4n" => value
@@ -940,7 +938,7 @@ fn worksheet_body(
     }
     if let Some(entry) = mil.next() {
         if !matches!(entry, MilEntry::Instruction { operation, operands, .. } if operation == "END" && operands.is_empty())
-            || mil.next().is_some()
+            || !mil.all(|entry| rounded_constant_warning(&entry))
         {
             return Err("STソースに対応しないMILがある".into());
         }
@@ -959,6 +957,13 @@ fn worksheet_body(
         body["string_limits"] = json!(bindings.string_limits);
     }
     Ok(body)
+}
+
+/// GX Works3 rounded a constant with more digits: seven digits for REAL, 15 for LREAL. It saves this after END.
+fn rounded_constant_warning(entry: &MilEntry) -> bool {
+    let MilEntry::Annotation { key, parameters, .. } = entry else { return false };
+    let has = |key: &str, value: &str| parameters.iter().any(|(k, v)| k == key && v == value);
+    key == "@BE/ERROR" && has("CODE", "286140681") && has("TOKEN1", "7") && has("TOKEN2", "15")
 }
 
 #[cfg(test)]
@@ -1291,6 +1296,37 @@ mod tests {
         }
         // Not seen in a saved project.
         assert!(bind("M3 := NOT (D0 < D1);", &single("StGeOp")).is_err());
+    }
+
+    #[test]
+    fn a_real_constant_is_saved_with_seven_digits_and_may_leave_a_warning() {
+        let bind = |source: &str, saved: &str, after: &str| {
+            let mil = format!(
+                "V1:0:ms{{el=[mc{{op=lct{{op=A:lt=l:ct=a:as=[as{{vt=Abl}}]}}:as=[SM400]}}:\
+                 mc{{op=cl{{op=MOV:ct=a:as=[as{{vt=Ar32}}:as{{vt=Ar32}}]}}:as=[{saved}:d{{s=D:a=0:vt=r}}]}}:\
+                 mc{{op=cl{{op=END:ct=a}}}}{after}]}}"
+            );
+            worksheet("real", source, &mil, "", None)
+        };
+        // As GX Works3 saved them (samples/iec-real.gx3 and a project with more digits).
+        for (text, saved) in [
+            ("16777217.0", "c{s=E_2n:v=4B800002}"),
+            ("2.045871607", "c{s=E_2n:v=4002EF8D}"),
+            ("1.5E3", "c{s=E_2e:v=44BB8000}"),
+        ] {
+            bind(&format!("D0:E := {text};"), saved, "").unwrap();
+        }
+        let source = "D0:E := 2.045871607;";
+        assert!(bind(source, "c{s=E_2n:v=4002EF8E}", "").is_err());
+
+        let warning = |code: &str, digits: &str| {
+            format!(":ma{{k=@BE/ERROR:ps=[p{{k=CODE:v={code}}}:p{{k=TOKEN1:v={digits}}}:p{{k=TOKEN2:v=15}}]}}")
+        };
+        let saved = "c{s=E_2n:v=4002EF8D}";
+        bind(source, saved, &warning("286140681", "7").repeat(2)).unwrap();
+        for other in [warning("286140682", "7"), warning("286140681", "8"), ":mc{op=cl{op=END:ct=a}}".into()] {
+            assert!(bind(source, saved, &other).is_err(), "{other}");
+        }
     }
 
     #[test]

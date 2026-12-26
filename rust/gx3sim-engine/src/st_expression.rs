@@ -980,12 +980,13 @@ impl Expression {
                 } else {
                     node.value.as_str()
                 };
-                let value = raw
-                    .replace('_', "")
-                    .parse()
-                    .map_err(|_| format!("invalid ST real literal {}", node.value))?;
+                let raw = raw.replace('_', "");
+                let value = raw.parse().map_err(|_| format!("invalid ST real literal {}", node.value))?;
                 Ok(Self::Literal(if code == "Ar32" {
-                    Scalar::Float(Real32::new(value)?)
+                    Real32::new(value)?;
+                    let value = gx3sim_ir::real_constant(&raw)
+                        .ok_or_else(|| format!("ST real literal {} is out of range", node.value))?;
+                    Scalar::Float(Real32::new(f64::from(value))?)
                 } else {
                     finite(value)?
                 }))

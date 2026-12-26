@@ -134,14 +134,10 @@ fn real_length(text: &str) -> Option<usize> {
 
 /// `1.5` or `1.5E-3` as REAL.
 fn real(token: &str) -> Result<f32> {
-    let value: f32 = token.parse().map_err(|_| format!("不正な実数の定数 {token}"))?;
-    let digits = token.split(['E', 'e']).next().unwrap_or(token);
-    let zero = digits.bytes().all(|byte| matches!(byte, b'0' | b'.'));
-    if value.is_normal() || zero {
-        Ok(value)
-    } else {
-        Err(format!("実数の定数 {token} は REAL の範囲にありません"))
+    if token.parse::<f64>().is_err() {
+        return Err(format!("不正な実数の定数 {token}"));
     }
+    gx3sim_ir::real_constant(token).ok_or_else(|| format!("実数の定数 {token} は REAL の範囲にありません"))
 }
 
 pub(super) fn diagram_operator(name: &str) -> Option<(Binary, Type)> {
