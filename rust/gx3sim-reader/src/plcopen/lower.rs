@@ -1,52 +1,65 @@
 use super::{
+    cells::{any_overlap, overlap, Cells, Rows},
     globals::{points, Globals},
     structs::Shape,
     syntax::{self, Argument, Expr, Statement},
     Class, Decl, DeclType, Kind, Pou,
 };
 use crate::{device, Result};
-use gx3sim_ir::plcopen::{row_name, Binary, Element, Index, Place, Step, Type, Value};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-};
+use gx3sim_ir::plcopen::{Binary, Element, Index, Place, Step, Type, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
-/// An array, a structure, or a part of one: rows of consecutive label cells.
+/// An array, a structure, or a part of one.
 #[derive(Clone)]
 struct Aggregate {
-    /// `_lid/1`, or the device area of a label with an address.
-    table: String,
-    /// Rows of the table from one value to the next.
-    step: i64,
+    cells: Cells,
     shape: Shape,
-    first_row: i64,
+    /// Its first value in the label.
+    row: i64,
 }
 
-/// An operand of a scope: an elementary value, an array or a structure. With `indexes`, the rows
-/// are those of the first elements, and each index moves them.
+/// An operand of a scope: an elementary value, an array or a structure. With `indexes`, `row`
+/// is that of the first elements, and each index moves it by its stride.
 #[derive(Clone)]
 struct Located {
     name: String,
-    table: String,
-    step: i64,
+    cells: Cells,
     shape: Shape,
-    first_row: i64,
+    row: i64,
     indexes: Vec<Index>,
 }
 
 impl Located {
     fn element(&self, offset: i64, ty: Type) -> Element {
-        Element {
-            name: self.name.clone(),
-            table: self.table.clone(),
-            first_row: self.first_row + offset * self.step,
-            ty,
-            indexes: self.indexes.clone(),
+        let row = self.row + offset;
+        let (table, first_row) = self.cells.at(row);
+        // The members of a structure can lie different distances apart from one element to the next.
+        let stride = |index: &Index| match index.count {
+            0 | 1 => 0,
+            _ => (self.cells.at(row + i64::from(index.stride)).1 - first_row) as u32,
+        };
+        let indexes = self.indexes.iter().map(|index| Index { stride: stride(index), ..index.clone() }).collect();
+        Element { name: self.name.clone(), table: table.to_owned(), first_row, ty, indexes }
+    }
+
+    /// Every row it can name.
+    fn reach(&self) -> Vec<Rows> {
+        match &self.cells {
+            Cells::Leaves(leaves) if !self.indexes.is_empty() => self.cells.rows(0, leaves.len() as u32),
+            _ => self.cells.rows(self.row, self.shape.size()),
         }
     }
 
-    fn rows(&self) -> Rows {
-        (self.table.clone(), self.first_row..self.first_row + i64::from(self.shape.size()) * self.step)
+    /// Whether a copy between the two, which have the same shape, would read what it has written.
+    fn lies_across(&self, other: &Self) -> bool {
+        // Two parts of one label with the same shape are the same or apart.
+        if self.cells.internal() || other.cells.internal() || self.cells.same_label(&other.cells) {
+            return false;
+        }
+        let same = self.indexes.is_empty()
+            && other.indexes.is_empty()
+            && (0..i64::from(self.shape.size())).all(|row| self.cells.at(self.row + row) == other.cells.at(other.row + row));
+        !same && any_overlap(&self.reach(), &other.reach())
     }
 
     fn read(&self, offset: i64, ty: Type) -> Value {
@@ -66,13 +79,13 @@ impl Located {
     }
 
     fn place(&self, offset: i64, ty: Type) -> Place {
-        Place { name: row_name(&self.table, self.first_row + offset * self.step), ty }
+        Place { name: self.cells.name(self.row + offset), ty }
     }
 }
 
 impl Aggregate {
-    fn rows(&self) -> Rows {
-        (self.table.clone(), self.first_row..self.first_row + i64::from(self.shape.size()) * self.step)
+    fn rows(&self) -> Vec<Rows> {
+        self.cells.rows(self.row, self.shape.size())
     }
 }
 
@@ -112,18 +125,12 @@ impl<'a> Lower<'a> {
         // The first scope, but only when there are global labels.
         let scope = usize::from(!globals.declarations.is_empty());
         let mut shared = Self::scope(scope, &globals.declarations, |name| Err(format!("未対応の型 {name}")))?;
-        for (name, address) in &globals.addresses {
+        for (name, cells) in &globals.addresses {
             if let Some(place) = shared.variables.get_mut(name) {
-                place.name = row_name(&address.area, address.first);
+                place.name = cells.name(0);
             }
             if let Some(own) = shared.aggregates.get_mut(name) {
-                let Shape::Array { element, .. } = &own.shape else {
-                    return Err(format!("{name}: 番地の割付が不正です"));
-                };
-                let Shape::Scalar(ty) = **element else {
-                    return Err(format!("{name}: 番地の割付が不正です"));
-                };
-                (own.table, own.first_row, own.step) = (address.area.clone(), address.first, points(ty));
+                own.cells = cells.clone();
             }
         }
         let mut retained = Vec::new();
@@ -151,7 +158,7 @@ impl<'a> Lower<'a> {
                 let mut rows = Vec::new();
                 own.shape.named_leaves(declared.clone(), 0, &mut rows);
                 leaves.extend(rows.into_iter().map(|(name, row, ty)| {
-                    (name, Place { name: row_name(&own.table, own.first_row + i64::from(row) * own.step), ty })
+                    (name, Place { name: own.cells.name(i64::from(row)), ty })
                 }));
             }
         }
@@ -213,9 +220,9 @@ impl<'a> Lower<'a> {
                 }
                 DeclType::Array { .. } | DeclType::Struct(_) => {
                     let shape = Shape::of(&decl.ty).ok_or("配列か構造体が必要です")?;
-                    let first_row = next_array_row;
+                    let cells = Cells::Run { table: format!("_lid/{id}"), first: next_array_row, step: 1 };
                     next_array_row += i64::from(shape.size());
-                    frame.aggregates.insert(decl.name.clone(), Aggregate { table: format!("_lid/{id}"), step: 1, shape, first_row });
+                    frame.aggregates.insert(decl.name.clone(), Aggregate { cells, shape, row: 0 });
                 }
                 DeclType::Fb(name) => {
                     check_fb(name)?;
@@ -572,10 +579,9 @@ impl<'a> Lower<'a> {
             return Err(format!("{name}: 変数の添字はここでは使えません"));
         }
         Ok(Some(Aggregate {
-            table: root.table.clone(),
-            step: root.step,
+            cells: root.cells.clone(),
             shape: shape.clone(),
-            first_row: root.first_row + i64::from(row) * root.step,
+            row: root.row + i64::from(row),
         }))
     }
 
@@ -587,10 +593,9 @@ impl<'a> Lower<'a> {
     fn fixed(name: &str, part: Aggregate) -> Located {
         Located {
             name: name.into(),
-            table: part.table,
-            step: part.step,
+            cells: part.cells,
             shape: part.shape,
-            first_row: part.first_row,
+            row: part.row,
             indexes: Vec::new(),
         }
     }
@@ -606,10 +611,10 @@ impl<'a> Lower<'a> {
 
     fn locate(&mut self, element: &syntax::Element, frame: &mut Scope) -> Result<Located> {
         let name = &element.path;
-        let (row, shape, spans, start, table, step) = {
+        let (row, shape, spans, cells) = {
             let root = Self::root(frame, name)?;
             let (row, shape, spans) = root.shape.follow(name, &name[name.find(['[', '.']).unwrap_or(name.len())..])?;
-            (row, shape.clone(), spans, root.first_row, root.table.clone(), root.step)
+            (root.row + i64::from(row), shape.clone(), spans, root.cells.clone())
         };
         let mut indexes = Vec::new();
         for (span, source) in spans.into_iter().zip(&element.indexes) {
@@ -620,10 +625,9 @@ impl<'a> Lower<'a> {
             if !matches!(value.ty()?, Type::Int | Type::Word | Type::Dint) {
                 return Err(format!("{name}: 添字には INT・WORD・DINT が必要です"));
             }
-            let stride = span.stride * step as u32;
-            indexes.push(Index { value, lower: span.lower, count: span.count, stride });
+            indexes.push(Index { value, lower: span.lower, count: span.count, stride: span.stride });
         }
-        Ok(Located { name: name.clone(), table, step, shape, first_row: start + i64::from(row) * step, indexes })
+        Ok(Located { name: name.clone(), cells, shape, row, indexes })
     }
 
     /// Keep the place an operand names now.
@@ -654,11 +658,8 @@ impl<'a> Lower<'a> {
             (None, None) => Ok(false),
             (Some(target), Some(from)) if target.shape == from.shape => {
                 // Only labels with addresses can lie across each other.
-                if target.first_row != from.first_row
-                    && !target.table.starts_with('_')
-                    && overlap(&target.rows(), &from.rows())
-                {
-                    return Err(format!("{name}: 番地が一部重なる配列の代入は未対応です"));
+                if target.lies_across(&from) {
+                    return Err(format!("{name}: 番地が一部重なる配列・構造体の代入は未対応です"));
                 }
                 let from = self.pin(from, steps)?;
                 let target = self.pin(target, steps)?;
@@ -721,7 +722,7 @@ impl<'a> Lower<'a> {
                 return Err(format!("{name}: 配列・構造体の全体はここでは使えません"));
             };
             return Ok(Place {
-                name: row_name(&part.table, part.first_row),
+                name: part.cells.name(part.row),
                 ty,
             });
         }
@@ -1060,7 +1061,7 @@ impl<'a> Lower<'a> {
                             if let DeclType::Scalar(ty) = decl.ty {
                                 place.ty = ty;
                             }
-                            (place_rows(&place), place_rows(&place))
+                            (vec![place_rows(&place)], vec![place_rows(&place)])
                         };
                         if !expanded || callee.aggregates.contains_key(&decl.name) {
                             self.check_direct_use(pou, target, &decl.name, actual, &whole)?;
@@ -1240,7 +1241,7 @@ impl<'a> Lower<'a> {
 
     /// A VAR_IN_OUT is written back after the body, over what the body wrote to the same global label
     /// or device itself. GX Works3 has not been compared, so such a call is refused.
-    fn check_direct_use(&self, pou: &'a Pou, target: &str, pin: &str, actual: &str, rows: &Rows) -> Result<()> {
+    fn check_direct_use(&self, pou: &'a Pou, target: &str, pin: &str, actual: &str, rows: &[Rows]) -> Result<()> {
         let (mut seen, mut pending) = (BTreeSet::new(), vec![pou]);
         while let Some(pou) = pending.pop() {
             if !seen.insert(pou.name.as_str()) {
@@ -1255,24 +1256,20 @@ impl<'a> Lower<'a> {
                 let used = if let Some(own) = self.globals.aggregates.get(name) {
                     own.rows()
                 } else if let Some(place) = self.globals.variables.get(name) {
-                    place_rows(place)
+                    vec![place_rows(place)]
                 } else if let Some(device) = device::parse(name) {
                     // A pin of a diagram can take two words at a device.
                     let wide = pou.language != "ST" && !device.bit;
                     let first = i64::from(device.address);
-                    (device.area.to_owned(), first..first + if wide { 2 } else { 1 })
+                    vec![(device.area.to_owned(), first..first + if wide { 2 } else { 1 })]
                 } else if let Some((base, register)) = device::indexed(name) {
                     // Where it points shows only when it runs. It reads its register, too.
                     let register = i64::from(register);
-                    if overlap(&("Z".to_owned(), register..register + 1), rows) {
-                        (rows.0.clone(), rows.1.clone())
-                    } else {
-                        (base.area.to_owned(), 0..i64::MAX)
-                    }
+                    vec![("Z".to_owned(), register..register + 1), (base.area.to_owned(), 0..i64::MAX)]
                 } else {
                     continue;
                 };
-                if overlap(&used, rows) {
+                if any_overlap(&used, rows) {
                     return Err(format!(
                         "{target}: VAR_IN_OUT {pin} に渡す {actual} を、FBの本文でも {name} として直に使う呼出しは未対応です"
                     ));
@@ -1374,14 +1371,11 @@ impl<'a> Lower<'a> {
     }
 }
 
-/// Rows of one label table or device area.
-type Rows = (String, Range<i64>);
-
 /// Add the rows of the retained declarations of scope `id`.
 fn retain(rows: &mut Vec<gx3sim_ir::LabelKey>, id: usize, declarations: &[Decl], scope: &Scope) -> Result<()> {
     for (index, decl) in declarations.iter().enumerate().filter(|(_, decl)| decl.retain) {
         let own = match scope.aggregates.get(&decl.name) {
-            Some(own) => own.first_row..own.first_row + i64::from(own.shape.size()),
+            Some(own) => own.cells.at(0).1..own.cells.at(0).1 + i64::from(own.shape.size()),
             None => index as i64 + 1..index as i64 + 2,
         };
         if rows.len() as u64 + (own.end - own.start) as u64 > MAX_RETAINED {
@@ -1390,10 +1384,6 @@ fn retain(rows: &mut Vec<gx3sim_ir::LabelKey>, id: usize, declarations: &[Decl],
         rows.extend(own.map(|row| (id.to_string(), row)));
     }
     Ok(())
-}
-
-fn overlap(one: &Rows, two: &Rows) -> bool {
-    one.0 == two.0 && one.1.start < two.1.end && two.1.start < one.1.end
 }
 
 fn place_rows(place: &Place) -> Rows {
@@ -1414,11 +1404,11 @@ fn element_rows(element: &Element) -> Rows {
 }
 
 /// Two VAR_IN_OUT must not share rows: the last one written back would undo the other.
-fn reserve(used: &mut Vec<Rows>, rows: Rows, target: &str, pin: &str, actual: &str) -> Result<()> {
-    if used.iter().any(|own| overlap(own, &rows)) {
+fn reserve(used: &mut Vec<Rows>, rows: Vec<Rows>, target: &str, pin: &str, actual: &str) -> Result<()> {
+    if any_overlap(used, &rows) {
         return Err(format!("{target}: VAR_IN_OUT {pin} の {actual} は、ほかのVAR_IN_OUTと重なっています"));
     }
-    used.push(rows);
+    used.extend(rows);
     Ok(())
 }
 
