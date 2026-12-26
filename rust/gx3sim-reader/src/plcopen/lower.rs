@@ -87,6 +87,8 @@ struct Scope {
     variables: BTreeMap<String, Place>,
     aggregates: BTreeMap<String, Aggregate>,
     instances: BTreeMap<String, String>,
+    /// The inputs of a macro type FB whose argument is a bit of a word: the word and its bit.
+    bits: BTreeMap<String, (Place, u8)>,
 }
 
 pub(super) struct Lower<'a> {
@@ -176,6 +178,7 @@ impl<'a> Lower<'a> {
             id,
             variables: BTreeMap::new(),
             aggregates: BTreeMap::new(),
+            bits: BTreeMap::new(),
             instances: BTreeMap::new(),
         };
         let mut next_array_row = declarations.len() as i64 + 1;
@@ -686,6 +689,9 @@ impl<'a> Lower<'a> {
     }
 
     fn place(frame: &Scope, name: &str) -> Result<Place> {
+        if frame.bits.contains_key(name) {
+            return Err(format!("{name}: ワードのビットを渡した入力は、マクロ型のFBの本文では、式の中だけに書けます"));
+        }
         if let Some(place) = frame.variables.get(name) {
             return Ok(place.clone());
         }
@@ -826,6 +832,10 @@ impl<'a> Lower<'a> {
             Expr::Word(value) => Value::Word(*value),
             Expr::Dint(value) => Value::Dint(*value),
             Expr::Real(value) => Value::Real(*value),
+            Expr::Name(name) if frame.bits.contains_key(name) => {
+                let (word, bit) = frame.bits[name].clone();
+                Value::Bit(Box::new(Value::Read(word)), bit)
+            }
             Expr::Name(name) => match Self::bit(frame, name) {
                 Some((word, bit)) => Self::bit_of(name, Value::Read(Self::place(frame, word)?), bit)?,
                 None => Value::Read(Self::place(frame, name)?),
@@ -982,6 +992,7 @@ impl<'a> Lower<'a> {
             && pou.language == "ST"
             && self.active.last().is_some_and(|name| self.pous[*name].language == "ST");
         let mut direct = Vec::new();
+        let mut bits = BTreeMap::new();
         for arg in args {
             match arg {
                 Argument::Input(pin, value) | Argument::InOut(pin, value) => {
@@ -1082,6 +1093,12 @@ impl<'a> Lower<'a> {
                         direct.push((decl.name.as_str(), place.clone()));
                         continue;
                     }
+                    if let (true, Argument::Input(_, Expr::Name(_)), Value::Bit(word, bit)) = (expanded, arg, &value) {
+                        if let Value::Read(word) = &**word {
+                            bits.insert(decl.name.clone(), (word.clone(), *bit));
+                            continue;
+                        }
+                    }
                     let value = self.capture(value, steps)?;
                     input_values.push((&decl.name, value));
                 }
@@ -1158,6 +1175,7 @@ impl<'a> Lower<'a> {
                 return Err(format!("{target}: 端子 {name} の変数がありません"));
             }
         }
+        callee.bits = bits;
         self.body(pou, &mut callee, steps)?;
         for (actual, formal) in &aggregate_ports {
             self.copy(formal, actual, steps)?;
