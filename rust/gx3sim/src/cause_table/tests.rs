@@ -394,6 +394,10 @@ fn cause_label_operand_resolves_through_its_device_alias() {
     let y = &result["outputs"][0];
     assert_eq!(y["mode"], "out");
     assert_eq!(text(y, "start"), "X20");
+    // A label on a bit of a word.
+    ir.label_device_aliases.remove("_lid/9/1");
+    ir.label_bit_aliases.insert("_lid/9/1".into(), ("D".into(), 10, 15));
+    assert_eq!(text(&analyse_ir(&ir, &["Y30"])["outputs"][0], "start"), "D10.F");
     assert_eq!(label_id("l{id=_lid/9/1}"), "_lid/9/1");
     assert_eq!(label_id("_lid/9/1"), "_lid/9/1");
 }

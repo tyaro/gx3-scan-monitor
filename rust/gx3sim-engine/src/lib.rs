@@ -166,6 +166,8 @@ impl Engine {
         memory.skip_zero_only = doc.trial.operation_error == "skip-zero";
         memory.load_member_layout(&doc.labels);
         memory.label_device_aliases = doc.label_device_aliases.clone();
+        memory.label_bit_aliases =
+            doc.label_bit_aliases.iter().map(|(key, (area, word, bit))| (key.clone(), ((area.clone(), *word), *bit))).collect();
         if let Some(limits) = &doc.timer_limits {
             memory.long_timer_unit_ms = Some(
                 limits

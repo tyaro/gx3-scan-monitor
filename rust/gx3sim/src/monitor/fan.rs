@@ -257,6 +257,17 @@ mod tests {
             );
         }
         assert!(Definition::parse(&config.replace("D104:E", "D103:E")).is_err());
+
+        // Trial inputs on labels, here a member of a structure on a bit of a word.
+        let mut doc: TrialIr =
+            serde_json::from_str(include_str!("../../../gx3sim-engine/tests/fixtures/relay.json")).unwrap();
+        let member = "I{b=l{id=_lid/1/1}:m=pl{id=_lid/2/1}}";
+        let input: gx3sim_ir::Input =
+            serde_json::from_value(serde_json::json!({ "operand": member, "type": "Abl", "value": 1 })).unwrap();
+        for (word, free) in [(101, true), (103, false), (105, false), (106, true)] {
+            doc.label_bit_aliases = [(member.to_owned(), ("D".to_owned(), word, 5))].into();
+            assert_eq!(fan.check_trial_input(&doc, &input).is_ok(), free, "D{word}.5");
+        }
     }
 
     const TWO_ANSWERS: &str = r#"{"version":1,"command":"Y70","feedback":"X50","delay_ms":400,
@@ -529,8 +540,8 @@ impl Fan {
         if let Ok(point) = Point::parse(operand) {
             return self.check_input_range(&point.range.area, point.range.start, count);
         }
-        if let Some((area, address)) = doc.label_device_aliases.get(operand) {
-            return self.check_input_range(area, *address, count);
+        if let Some((area, address)) = doc.assigned_device(operand) {
+            return self.check_input_range(area, address, count);
         }
         if doc.labels.declarations.contains_key(operand) {
             return Ok(());

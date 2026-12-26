@@ -340,6 +340,7 @@ fn convert_schedule(
     let settings::Labels {
         shapes: labels,
         aliases: label_device_aliases,
+        bit_aliases: label_bit_aliases,
         constants: label_constants,
         retained: retained_labels,
         unsupported: unsupported_labels,
@@ -540,6 +541,9 @@ fn convert_schedule(
     }
     if !label_device_aliases.is_empty() {
         doc["label_device_aliases"] = json!(label_device_aliases);
+    }
+    if !label_bit_aliases.is_empty() {
+        doc["label_bit_aliases"] = json!(label_bit_aliases);
     }
     if !label_constants.is_empty() {
         doc["label_constants"] = json!(label_constants);

@@ -127,6 +127,7 @@ fn label_key(columns: &[Value]) -> Result<String> {
 
 type Shapes = BTreeMap<String, (Option<i64>, Vec<(i64, i64)>)>;
 type DeviceAliases = BTreeMap<String, (String, u32)>;
+type BitAliases = BTreeMap<String, (String, u32, u8)>;
 /// A label and what the trial cannot honour about it. It stops the conversion
 /// only when a circuit uses the label.
 pub(crate) type Unsupported = (String, String);
@@ -134,6 +135,7 @@ pub(crate) type Unsupported = (String, String);
 pub(crate) struct Labels {
     pub shapes: Json,
     pub aliases: DeviceAliases,
+    pub bit_aliases: BitAliases,
     pub constants: Vec<((String, i64), String)>,
     pub retained: Vec<(String, i64)>,
     pub unsupported: Vec<Unsupported>,
@@ -246,6 +248,7 @@ pub(crate) fn check_used(unsupported: &[Unsupported], names: impl Fn(&str) -> St
 fn device_aliases(
     db: &Database,
     declarations: &Shapes,
+    bits: &mut BitAliases,
     unsupported: &mut Vec<Unsupported>,
 ) -> Result<DeviceAliases> {
     let columns = db.query("PRAGMA table_info(DeviceAssignTbl)")?;
@@ -286,6 +289,9 @@ fn device_aliases(
                     && gx3sim_ir::valid_dimensions_device_alias(device.area, *kind, dims, device.address)
             })
             .map(|device| (device.area.to_owned(), device.address));
+        if let Some(bit) = word_bit(&written, *kind, dims).filter(|_| row[3].integer() == Some(0)) {
+            bits.insert(key.clone(), bit);
+        }
         // The trial would otherwise keep such an array apart from its devices.
         if assignment.is_none() && !dims.is_empty() && row[4].integer() == Some(1) && !written.is_empty() {
             unsupported.push((key.clone(), format!("配列ラベルのデバイス割付 {written}")));
@@ -305,46 +311,84 @@ fn device_aliases(
         .collect())
 }
 
-// A member of a global structure can have a direct device assignment even
-// though its FBD operand names the instance and member rather than the device.
-fn real_member_aliases(db: &Database, declarations: &Shapes) -> Result<DeviceAliases> {
-    let mut candidates = BTreeMap::<String, Option<(String, u32)>>::new();
-    for row in db.query(
-        "SELECT a.LabelID,a.RowID,a.RelatedLabelID,a.RelatedRowID,a.MELSECDevice,a.UseBit
+/// Members of global structures have assignments of their own, at any depth.
+fn member_aliases(
+    db: &Database,
+    declarations: &Shapes,
+    aliases: &mut DeviceAliases,
+    bits: &mut BitAliases,
+    unsupported: &mut Vec<Unsupported>,
+) -> Result<()> {
+    let columns = db.query("PRAGMA table_info(DeviceAssignTbl)")?;
+    let manual = if columns.iter().any(|row| row[1].text() == Some("ManualSet")) { "a.ManualSet" } else { "0" };
+    // GV and the like are places in label memory that GX Works3 chose.
+    let rows = db.query(&format!(
+        "SELECT a.InstanceID,a.MELSECDevice,a.UseBit,{manual},a.LabelID,a.RowID
          FROM DeviceAssignTbl a JOIN LabelTbl scope ON a.LabelID=scope.LabelID
-         JOIN InstanceLayerTbl child ON child.InstanceID=a.InstanceID
-         JOIN InstanceLayerTbl parent ON child.ParentInstanceID=parent.InstanceID
          WHERE scope.LabelTypeID=5122 AND a.RowID>0 AND a.RelatedRowID>0
-           AND parent.ParentInstanceID=-1
-           AND parent.LabelID=a.LabelID AND parent.RowID=a.RowID
-           AND child.LabelID=a.RelatedLabelID AND child.RowID=a.RelatedRowID",
-    )? {
-        let owner = label_key(&row)?;
-        let member = label_key(&row[2..])?;
-        if !declarations.get(&member).is_some_and(|(kind, dimensions)| {
-            *kind == Some(6) && dimensions.is_empty()
-        }) || !declarations.get(&owner).is_some_and(|(kind, dimensions)| {
-            *kind == Some(99) && dimensions.is_empty()
-        }) {
-            continue;
-        }
-        let name = row[4].text().unwrap_or_default().to_ascii_uppercase();
-        let assignment = crate::device::parse(&name)
-            .filter(|device| {
-                row[5].integer() == Some(0) && device.area == "D" && device.address < u32::MAX
-            })
-            .map(|device| (device.area.to_owned(), device.address));
-        let key = format!("I{{b=l{{id={owner}}}:m=pl{{id={member}}}}}");
-        candidates
-            .entry(key)
-            .and_modify(|previous| {
-                if *previous != assignment {
-                    *previous = None;
-                }
-            })
-            .or_insert(assignment);
+           AND (a.LabelID<>a.RelatedLabelID OR a.RowID<>a.RelatedRowID)
+           AND a.MELSECDevice<>'' AND a.MELSECDevice NOT LIKE 'GV:%'",
+    ))?;
+    if rows.is_empty() {
+        return Ok(());
     }
-    Ok(candidates.into_iter().filter_map(|(key, value)| value.map(|device| (key, device))).collect())
+    let mut layers = BTreeMap::new();
+    for row in db.query("SELECT InstanceID,ParentInstanceID,LabelID,RowID FROM InstanceLayerTbl")? {
+        if let Some((id, parent)) = row[0].integer().zip(row[1].integer()) {
+            layers.insert(id, (parent, label_key(&row[2..])?));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let root = label_key(&row[4..])?;
+        let Some(mut path) = row[0].integer().and_then(|id| {
+            let mut path = Vec::new();
+            let mut next = id;
+            // A structure cannot contain itself. The limit is for a damaged file.
+            while next != -1 && path.len() < 32 {
+                let (parent, key) = layers.get(&next)?;
+                path.push(key.as_str());
+                next = *parent;
+            }
+            (next == -1 && path.len() > 1).then_some(path)
+        }) else {
+            continue;
+        };
+        path.reverse();
+        let written = row[1].text().unwrap_or_default().to_ascii_uppercase();
+        let (leaf, owners) = path.split_last().ok_or("構造体のメンバーの割付が不正")?;
+        let Some((kind, dims)) = declarations.get(*leaf) else {
+            continue;
+        };
+        let is_manual = row[3].integer() == Some(1);
+        let of_structures = path[0] == root
+            && owners.iter().all(|id| {
+                declarations.get(*id).is_some_and(|(kind, dims)| *kind == Some(99) && dims.is_empty())
+            });
+        let key = gx3sim_ir::alias::label_path_key(&path);
+        let fits = of_structures && row[2].integer() == Some(0) && seen.insert(key.clone());
+        let device = crate::device::parse(&written).filter(|device| {
+            (dims.is_empty() || is_manual)
+                && gx3sim_ir::valid_dimensions_device_alias(device.area, *kind, dims, device.address)
+        });
+        if let Some(device) = device.filter(|_| fits) {
+            aliases.insert(key, (device.area.to_owned(), device.address));
+        } else if let Some(bit) = word_bit(&written, *kind, dims).filter(|_| fits) {
+            bits.insert(key, bit);
+        } else if is_manual {
+            // The trial would otherwise keep the member apart from its device.
+            unsupported.push((root, format!("構造体のメンバーのデバイス割付 {written}")));
+        }
+    }
+    Ok(())
+}
+
+/// The word and the bit of `D10.5`, for a BOOL.
+fn word_bit(written: &str, kind: Option<i64>, dims: &[(i64, i64)]) -> Option<(String, u32, u8)> {
+    let (word, bit) = written.split_once('.')?;
+    let bit = (bit.len() == 1).then(|| u8::from_str_radix(bit, 16).ok())??;
+    let word = crate::device::parse(word)?;
+    gx3sim_ir::alias::valid_bit_alias(word.area, kind, dims, bit).then(|| (word.area.to_owned(), word.address, bit))
 }
 
 pub(crate) fn labels(archive: &Archive) -> Result<Labels> {
@@ -353,6 +397,7 @@ pub(crate) fn labels(archive: &Archive) -> Result<Labels> {
     let mut member_locations = Vec::new();
     let mut member_at = Vec::new();
     let mut aliases = DeviceAliases::new();
+    let mut bit_aliases = BitAliases::new();
     let mut constants = Vec::new();
     let mut retained = Vec::new();
     let mut unsupported = Vec::new();
@@ -392,13 +437,13 @@ pub(crate) fn labels(archive: &Archive) -> Result<Labels> {
         constants = label_constants(&db, &declarations, &mut unsupported)?;
         retained = retained_labels(&db)?;
         if has("labeltbl") && has("deviceassigntbl") {
-            aliases = device_aliases(&db, &declarations, &mut unsupported)?;
+            aliases = device_aliases(&db, &declarations, &mut bit_aliases, &mut unsupported)?;
             if has("instancelayertbl") {
                 let columns = db.query("PRAGMA table_info(DeviceAssignTbl)")?;
                 if ["InstanceID", "RelatedLabelID", "RelatedRowID", "UseBit", "MELSECDevice"]
                     .iter().all(|name| columns.iter().any(|row| row[1].text() == Some(*name)))
                 {
-                    aliases.extend(real_member_aliases(&db, &declarations)?);
+                    member_aliases(&db, &declarations, &mut aliases, &mut bit_aliases, &mut unsupported)?;
                 }
             }
         }
@@ -465,6 +510,7 @@ pub(crate) fn labels(archive: &Archive) -> Result<Labels> {
         shapes: json!({ "declarations": declarations, "fb_tables": fb_tables,
         "member_locations": member_locations, "member_at": member_at }),
         aliases,
+        bit_aliases,
         constants,
         retained,
         unsupported,
@@ -577,7 +623,7 @@ mod special_device_tests {
         let db = Database::open(data, "LabelData.db").unwrap();
         let key = "_lid/669554587792821562/6";
         let declarations = Shapes::from([(key.to_owned(), (Some(kind), Vec::new()))]);
-        device_aliases(&db, &declarations, &mut Vec::new()).unwrap().remove(key)
+        device_aliases(&db, &declarations, &mut BitAliases::new(), &mut Vec::new()).unwrap().remove(key)
     }
 
     #[test]
@@ -586,6 +632,61 @@ mod special_device_tests {
         assert_eq!(alias("SM52", 1), Some(("SM".into(), 52)));
         assert_eq!(alias("SD20", 4), Some(("SD".into(), 20)));
         assert_eq!(alias("SM52", 4), None);
+        assert_eq!(alias("D2.0", 1), None);
+    }
+
+    /// The members of samples/iec-struct-addresses.gx3, with Tank.Go moved from M100 to `device` (four letters).
+    fn members(device: &str) -> (DeviceAliases, BitAliases, Vec<Unsupported>) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/iec-struct-addresses.gx3");
+        let archive = Archive::open(&path).unwrap();
+        let declarations = serde_json::from_value(labels(&archive).unwrap().shapes["declarations"].clone()).unwrap();
+        let mut data = archive.read("LabelData.db").unwrap();
+        let wide = |text: &str| -> Vec<Vec<u8>> {
+            let units = || text.encode_utf16();
+            vec![units().flat_map(u16::to_be_bytes).collect(), units().flat_map(u16::to_le_bytes).collect(), text.into()]
+        };
+        for (from, to) in wide("M100").into_iter().zip(wide(device)) {
+            for at in 0..data.len() - from.len() {
+                if data[at..].starts_with(&from) {
+                    data[at..at + to.len()].copy_from_slice(&to);
+                }
+            }
+        }
+        let db = Database::open(data, "LabelData.db").unwrap();
+        let (mut aliases, mut bits, mut unsupported) = (DeviceAliases::new(), BitAliases::new(), Vec::new());
+        member_aliases(&db, &declarations, &mut aliases, &mut bits, &mut unsupported).unwrap();
+        (aliases, bits, unsupported)
+    }
+
+    #[test]
+    fn members_of_every_type_and_depth_keep_their_devices() {
+        let (aliases, bits, unsupported) = members("M100");
+        assert!(bits.is_empty() && unsupported.is_empty());
+        let mut devices: Vec<_> = aliases.values().map(|(area, address)| (area.as_str(), *address)).collect();
+        devices.sort_unstable();
+        assert_eq!(devices, [
+            ("B", 0x1F), ("D", 100), ("D", 104), ("D", 110), ("D", 120), ("D", 130), ("D", 140), ("D", 141),
+            ("D", 200), ("D", 204), ("D", 210), ("D", 211), ("D", 220), ("D", 230), ("D", 240), ("D", 241),
+            ("D", 250), ("D", 260), ("D", 264), ("M", 100), ("M", 110), ("M", 200), ("M", 210), ("M", 220), ("W", 0x1F),
+        ]);
+        // Tank.Inner.PY
+        let nested = aliases.iter().find(|(_, device)| device.1 == 140).unwrap().0;
+        assert_eq!(gx3sim_ir::alias::label_path(nested).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_member_on_a_bit_of_a_word_is_that_bit_and_others_that_do_not_fit_are_refused() {
+        let (aliases, bits, unsupported) = members("D1.F");
+        assert_eq!(aliases.len(), 24);
+        assert_eq!(bits.values().collect::<Vec<_>>(), [&("D".to_owned(), 1, 15)]);
+        assert!(unsupported.is_empty());
+        // A BOOL cannot be a whole word.
+        for device in ["D100", "M1.F", "U0.1"] {
+            let (aliases, bits, unsupported) = members(device);
+            assert_eq!((aliases.len(), bits.len()), (24, 0), "{device}");
+            assert_eq!(unsupported.len(), 1, "{device}");
+            assert!(unsupported[0].1.contains(device), "{:?}", unsupported[0]);
+        }
     }
 }
 

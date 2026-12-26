@@ -150,7 +150,7 @@ impl Memory {
     /// An assigned scalar and its physical spelling occupy the same trial input slot.
     /// A word-bit input still holds only that bit. Indexed inputs can move each scan.
     fn alias_input_cell(&self, arg: &Arg) -> Result<Option<(Device, Option<u8>)>> {
-        if self.label_device_aliases.is_empty() {
+        if self.label_device_aliases.is_empty() && self.label_bit_aliases.is_empty() {
             return Ok(None);
         }
         let (base, bit) = match &arg.place {
@@ -171,6 +171,10 @@ impl Memory {
         };
         let alias = self.device_alias(base)?;
         let key = match &alias.as_ref().unwrap_or(base).place {
+            Place::WordBit(word, bit) if alias.is_some() => {
+                let Place::Word(key) = &word.place else { return Ok(None) };
+                return Ok(Some((key.clone(), Some(*bit))));
+            }
             Place::Word(key) | Place::Bit(key)
                 if alias.is_some()
                     || self.label_device_aliases.values().any(|cell| cell == key) =>
@@ -206,7 +210,14 @@ impl Memory {
     /// Only inputs resolved to an ordinary device have a releasable range.
     pub(crate) fn held_devices(&self, arg: &Arg) -> Option<(String, u32, u32)> {
         let (key, extra) = match &arg.place {
-            Place::Label(_) => return self.held_devices(&self.device_alias(arg).ok()??),
+            Place::Label(_) => {
+                let device = self.device_alias(arg).ok()??;
+                // A BOOL on a bit of a word: the word, also when no label is that word.
+                if let Place::WordBit(word, _) = &device.place {
+                    return self.held_devices(word);
+                }
+                return self.held_devices(&device);
+            }
             Place::WordBit(_, _) => {
                 let ((area, n), _) = self.alias_input_cell(arg).ok()??;
                 return Some((area, n, n));
