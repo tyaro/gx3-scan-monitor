@@ -145,7 +145,7 @@ pub(crate) fn convert(
             .map_err(|error| format!("{}: {error}", path.display()));
     }
     if !options.programs.is_empty() {
-        return Err("--cpu-settings の programs は、IEC XMLの試走だけで使えます".into());
+        return Err("GX3の試走では、GX3に保存された周期と起動の条件を使います。--cpu-settings の programs は、IEC XMLの試走で使います（GX3へは --write-cpu-settings で書き込みます）".into());
     }
     resolve_labels(path, &mut options)?;
     gx3sim_reader::convert(path, &options).map_err(|error| format!("{}: {error}", path.display()))

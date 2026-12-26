@@ -74,8 +74,28 @@ try {
   fails({ ...all, ON_M50: all.FAST }, 'ON_M50: XMLではイベント実行ですが');
   fails({ ...all, SPARE: all.FAST }, 'programs の SPARE は');
   fails({ ...all, ON_M50: { event: { interrupt: 'I50' } } }, '割込みポインタ');
-  fails({ FAST: all.FAST }, 'programs は、IEC XMLの試走だけで使えます',
+  fails({ FAST: all.FAST }, 'GX3に保存された周期と起動の条件を使います',
     fileURLToPath(new URL('../samples/iec-execution.gx3', import.meta.url)));
+
+  // The same settings go into a GX3 file: only into another file, which waits for GX Works3 to convert it.
+  const written = join(directory, 'written.gx3');
+  writeFileSync(own, JSON.stringify({ programs: { FAST: { fixed_scan: '10ms' }, ON_M50: { event: { elapsed: '5s' } } } }));
+  execFileSync(executable, ['--write-cpu-settings', own, saved, written], { encoding: 'utf8' });
+  const shown = JSON.parse(execFileSync(executable, ['--show-cpu-settings', written], { encoding: 'utf8' })).programs;
+  assert.deepEqual(shown, {
+    ...all, MAIN: 'scan', LATER: 'scan', FAST: { fixed_scan: '10ms' }, ON_M50: { event: { elapsed: '5s' } },
+  });
+  const trial = spawnSync(executable, [written, '--scans', '1'], { encoding: 'utf8' });
+  assert.notEqual(trial.status, 0);
+  assert.match(trial.stderr, /まだ変換していないGX3/);
+  const guide = (project) => {
+    const text = execFileSync(executable, ['--cpu-settings-guide', own, project], { encoding: 'utf8' });
+    return JSON.parse(text).steps.map(({ value, state }) => `${value} ${state}`);
+  };
+  assert.deepEqual(guide(saved), [
+    '定周期 verified', 'イベント verified', '10（単位 ms） to_set', '時間経過 to_set', '5（単位 s） to_set', 'クリアしない verified',
+  ]);
+  assert.ok(guide(written).every((step) => step.endsWith(' written')));
 
   // Without EI in another program, the CPU never runs the fixed scan programs. That is said, not stopped.
   const alone = join(directory, 'alone.xml');
@@ -90,4 +110,4 @@ try {
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
-console.log('IEC fixed scan and event programs passed: intervals, EI and DI, and both triggers follow the CPU manual.');
+console.log('IEC fixed scan and event programs passed: intervals, EI and DI, and both triggers follow the CPU manual, and GX3 files take them.');
