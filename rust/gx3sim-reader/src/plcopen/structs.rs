@@ -206,6 +206,12 @@ pub(super) fn parse_pous_for_gx3(root: &Node, parse_body: bool) -> Result<BTreeM
         return Err("グローバルラベル・定数を含むPLCopen XMLは、GX3への書込みと照合に未対応です".into());
     }
     for pou in pous.values() {
+        if let Some(name) = std::iter::once(&pou.name)
+            .chain(pou.declarations.iter().map(|decl| &decl.name))
+            .find(|name| !name.is_ascii())
+        {
+            return Err(format!("{}: 英数字以外の名前 {name} を含むPLCopen XMLは、GX3への書込みと照合に未対応です", pou.name));
+        }
         if pou.declarations.iter().any(|decl| decl.retain) {
             return Err(format!("{}: 停電保持を含むPLCopen XMLは、GX3への書込みと照合に未対応です", pou.name));
         }

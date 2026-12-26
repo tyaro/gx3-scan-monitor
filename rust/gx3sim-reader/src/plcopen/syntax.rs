@@ -154,10 +154,8 @@ impl<'a> Parser<'a> {
                 2
             } else if let Some(digits) = text.strip_prefix("16#") {
                 3 + digits.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count()
-            } else if text.as_bytes()[0].is_ascii_alphanumeric() || text.starts_with('_') {
-                text.bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                    .count()
+            } else if text.starts_with(name_char) {
+                text.find(|c| !name_char(c)).unwrap_or(text.len())
             } else if "(),;:+-*/=<>[].".contains(text.as_bytes()[0] as char) {
                 1
             } else {
@@ -515,13 +513,14 @@ fn binary(token: &str) -> Option<(Binary, u8)> {
     })
 }
 
+/// Letters and digits of any script: GX Works3 takes Japanese names of labels and types.
+fn name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Only ASCII letters are folded: `ａ` and `Ａ` stay two names.
 pub(super) fn ident(name: &str) -> Result<String> {
-    let mut bytes = name.bytes();
-    if !bytes
-        .next()
-        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if !name.starts_with(|c: char| c.is_alphabetic() || c == '_') || !name.chars().all(name_char) {
         return Err(format!("不正な識別子 {name:?}"));
     }
     Ok(name.to_ascii_uppercase())
