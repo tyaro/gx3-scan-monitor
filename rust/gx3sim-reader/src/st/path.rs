@@ -135,6 +135,14 @@ pub(super) fn is_whole(code: &str) -> bool {
     matches!(code, "Ast" | "Awa" | "Aba")
 }
 
+/// Whether an ST body copies a whole structure or array. The engine then needs their declarations.
+pub(crate) fn copies_whole(body: &serde_json::Value) -> bool {
+    let codes = |item: &serde_json::Value| {
+        item["operand_types"].as_array().is_some_and(|codes| codes.iter().filter_map(|code| code.as_str()).any(is_whole))
+    };
+    body["operators"]["assignments"].as_array().is_some_and(|items| items.iter().any(codes))
+}
+
 impl Span<'_> {
     /// The index written after a bracket or a comma at `start`, checked against its saved operand.
     pub(super) fn bind_index(

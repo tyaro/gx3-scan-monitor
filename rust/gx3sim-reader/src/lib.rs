@@ -459,7 +459,8 @@ fn convert_schedule(
     if !st_sheets.is_empty() {
         plan.versions.insert(gx3sim_ir::st::BODY_VERSION);
     }
-    let has_fbd = has_fbd || callees.has_references();
+    let copies_whole = st_sheets.iter().any(|sheet| st::path::copies_whole(&sheet["body"]));
+    let has_fbd = has_fbd || callees.has_references() || copies_whole;
     let fbd_json = if has_fbd {
         callees.load(archive, symbols, &mut fbd, &mut plan, mixed_mil)?;
         fbd.verify_temporaries()?;

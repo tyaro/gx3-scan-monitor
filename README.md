@@ -29,7 +29,7 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 - WORD と DWORD（符号なし）の四則・`MOD`・比較・`AND`・`OR`・`XOR`・`NOT`、配列の要素とワードデバイスのビット（`Arr[2].0`・`D104.F`）
 - `BMOV`・`FMOV`（デバイスと配列の要素）
 
-標準GX3で構造体のメンバーごとに割り付けたデバイスも、中の構造体・配列のメンバーを含めて、デバイスと同じ値を共有します（[`tools/check_iec_struct_addresses.mjs`](tools/check_iec_struct_addresses.mjs) で、GX Works3のCPUシミュレータで読んだ値と比べています）。`BOOL` のラベルとメンバーは、ワードのビット（`D10.5`）への割付も読みます。こちらの値は、CPUシミュレータとまだ比べていません。構造体の配列のメンバーなど、つなげられない割付は、その構造体を使う回路があれば止めます。
+標準GX3で構造体のメンバーごとに割り付けたデバイスも、中の構造体・配列のメンバーを含めて、デバイスと同じ値を共有します（[`tools/check_iec_struct_addresses.mjs`](tools/check_iec_struct_addresses.mjs) で、GX Works3のCPUシミュレータで読んだ値と比べています）。`BOOL` のラベルとメンバーは、ワードのビット（`D10.5`）への割付も読み、2つのメンバーを同じ番地に割り付けた形も読みます（[`tools/check_label_word_bits.mjs`](tools/check_label_word_bits.mjs) で、同じようにCPUシミュレータの値と比べています）。構造体の配列のメンバーなど、つなげられない割付は、その構造体を使う回路があれば止めます。
 
 [`samples/st-dword.gx3`](samples/st-dword.gx3)（同じく R08EN）は、DWORD の演算の見本です。ラベル・配列の要素・構造体のメンバー・`DWORD#16#…` の定数・`D156:UD` の演算と比較を、桁あふれと 0 を下回る引き算、型変換の結果を使う式、FB の入力に書いた式も含めて、[`tools/check_st_dword.mjs`](tools/check_st_dword.mjs) で GX Works3 の CPU シミュレータの値と比べています。
 

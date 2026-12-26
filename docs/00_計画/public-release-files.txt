@@ -463,3 +463,6 @@ tools/check_iec_struct_addresses.mjs
 rust/gx3sim-reader/src/plcopen/cells.rs
 samples/iec-struct-addresses.gx3
 rust/gx3sim-ir/src/alias.rs
+samples/label-word-bits/build.mjs
+samples/label-word-bits.gx3
+tools/check_label_word_bits.mjs
