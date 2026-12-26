@@ -657,11 +657,19 @@ impl<'a> Lower<'a> {
             && device::parse(name).is_some_and(|device| !device.bit)
     }
 
-    /// Whether what it is used with decides the type of an operand.
+    /// Whether what it is used with decides the type of an operand: numbers, word devices and
+    /// calculations of nothing else, such as `(1 + 2)`.
     fn loose(frame: &Scope, source: &Expr) -> bool {
         match source {
             Expr::Number { .. } => true,
             Expr::Name(name) => Self::loose_device(frame, name),
+            Expr::Not(value) => Self::loose(frame, value),
+            Expr::Binary(op, left, right) => {
+                use gx3sim_ir::plcopen::Binary::*;
+                !matches!(op, Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual)
+                    && Self::loose(frame, left)
+                    && Self::loose(frame, right)
+            }
             _ => false,
         }
     }
@@ -682,6 +690,15 @@ impl<'a> Lower<'a> {
             Expr::Name(name) if ty == Type::Word && Self::loose_device(frame, name) => {
                 self.tick()?;
                 Value::Read(Self::wired_place(frame, name, ty)?)
+            }
+            Expr::Not(value) if Self::loose(frame, value) => {
+                self.tick()?;
+                Value::Not(Box::new(self.typed(value, ty, frame, steps)?))
+            }
+            Expr::Binary(op, left, right) if Self::loose(frame, source) => {
+                self.tick()?;
+                let left = self.typed(left, ty, frame, steps)?;
+                Value::Binary(*op, Box::new(left), Box::new(self.typed(right, ty, frame, steps)?))
             }
             _ => self.value(source, frame, steps)?,
         })

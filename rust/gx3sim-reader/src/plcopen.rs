@@ -839,6 +839,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diagram_constants_stay_decimal_int() {
+        generate_st_diagrams("D0 := D1 + 32767;", 10, 20).unwrap();
+        for source in ["D0 := D1 + 32768;", "D0 := D1 + 16#10;", "M0 := D1 > 40000;"] {
+            assert!(generate_st_diagrams(source, 10, 20).is_err(), "{source}");
+        }
+    }
+
+    #[test]
     fn rejects_set_and_reset_coils_in_direct_trial() {
         let ordinary = generate_st_diagrams("M110 := M100 AND M101;", 10, 20).unwrap();
         assert!(parse_project(&xml(ordinary.as_bytes()).unwrap(), true).is_ok());

@@ -97,7 +97,7 @@ impl Network<'_> {
             Expr::Name(name) if address(name)?.0 == area => {
                 Ok(self.remap.get(&address(name)?).unwrap_or(name).clone())
             }
-            Expr::Number { value, .. } if area == 'D' => Ok(value.to_string()),
+            Expr::Number { .. } if area == 'D' => Ok(int_constant(expr)?.to_string()),
             _ => Err(format!("単体の{area}デバイスまたは対応する定数が必要です")),
         }
     }
@@ -264,9 +264,18 @@ fn visit_operands(expr: &Expr, visit: &mut impl FnMut(&str) -> Result<()>) -> Re
             visit_operands(left, visit)?;
             visit_operands(right, visit)
         }
-        Expr::Number { .. } => Ok(()),
+        Expr::Number { .. } => int_constant(expr).map(|_| ()),
         _ => Err("試作で未対応のST式です".into()),
     }
+}
+
+/// The diagrams take decimal INT constants only.
+fn int_constant(expr: &Expr) -> Result<i16> {
+    match expr {
+        Expr::Number { value, hex: false } => i16::try_from(*value).ok(),
+        _ => None,
+    }
+    .ok_or_else(|| "図面にできる定数は、INT の範囲の10進数だけです".into())
 }
 
 fn branch_add(statements: &[Statement]) -> Result<(&String, &Expr)> {
