@@ -192,6 +192,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_label_word_bits.mjs rust/target/release/gx3sim
 
+      - name: Verify bit arguments of FBs and whole copies
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_bit_args.mjs rust/target/release/gx3sim
+
       - name: Verify retained variables in an IEC XML trial
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_retain.mjs rust/target/release/gx3sim

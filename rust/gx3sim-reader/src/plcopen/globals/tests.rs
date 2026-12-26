@@ -365,7 +365,18 @@ fn addressed_labels_are_their_devices() {
     assert_eq!(gx3sim_ir::plcopen::row_name("W", 32), "W20");
     // The same place twice is a copy to itself; one shifted by a word is not.
     lowered(&with_addresses(ADDRESSED, "Same := List;")).unwrap();
-    refused(&with_addresses(ADDRESSED, "Near := List;"), "番地が一部重なる");
+    // An array that lies across the other is read as a whole first: three reads, then three writes.
+    let steps = lowered(&with_addresses(ADDRESSED, "Near := List;")).unwrap();
+    let written: Vec<_> = steps
+        .iter()
+        .map(|step| match step {
+            Step::Assign { target, .. } => target.name.as_str(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(written[..3].iter().all(|name| name.starts_with('_')), "{written:?}");
+    assert_eq!(written[3..], ["D22", "D23", "D24"]);
+    refused(&with_addresses("Total INT, LowA ARRAY[0..2] OF DINT @D10, HighA ARRAY[0..2] OF DINT @D12", "HighA := LowA;"), "番地が一部重なる");
 }
 
 /// The global labels Lone and Twin (Spot), Nested (Outside, which has a Spot and an array) and List,
@@ -431,7 +442,7 @@ fn an_fb_does_not_get_a_member_it_also_reaches_another_way() {
     lowered(&nest("Io := D65;", "Nest(Io := D71);")).unwrap();
     // Two labels that share one device of two.
     let twin = ("Twin", r#"<Member name="PX" address="W1F"/><Member name="PY" address="D90"/>"#);
-    refused(&with_members(&[LONE, twin], "Lone := Twin;"), "番地が一部重なる");
+    assert_eq!(lowered(&with_members(&[LONE, twin], "Lone := Twin;")).unwrap().len(), 2);
     lowered(&with_members(&[LONE, ("Twin", LONE.1)], "Lone := Twin;")).unwrap();
 }
 
@@ -501,8 +512,27 @@ fn members_on_one_device_are_copied_in_their_order() {
         })
         .collect();
     assert_eq!(written, ["D1", "D1"]);
-    // What an FB does with them has not been compared with GX Works3.
-    refused(&with_members(&[LONE, twin], "Unit(One := Twin, Two := Lone);"), "メンバーどうしの番地が重なる");
+    lowered(&with_members(&[LONE, twin], "Unit(One := Twin, Two := Lone);")).unwrap();
+}
+
+fn with_again(members: &str) -> String {
+    variables("Again Outside").replace("<Type>", &format!(
+        r#"<AddData><Data name="http://www.mitsubishielectric.com/xml/VariableStructDeviceAssignment"><VariableStructDeviceAssignment>{members}</VariableStructDeviceAssignment></Data></AddData><Type>"#
+    ))
+}
+
+#[test]
+fn a_macro_type_fb_works_on_the_structure_itself() {
+    let source = with_members(&[LONE, NESTED], "Unit(One := Nested.In, Two := Pair[1]);");
+    let steps = |macro_type: bool| {
+        let (mut pous, globals) = parse_project(&xml(source.as_bytes()).unwrap(), true).unwrap();
+        pous.values_mut().filter(|pou| pou.name.eq_ignore_ascii_case("Swap")).for_each(|pou| pou.macro_type = macro_type);
+        format!("{:?}", Lower::new(&pous, &globals).unwrap().program(&pous["TRIAL"]).unwrap())
+    };
+    let (copied, itself) = (steps(false), steps(true));
+    // The body writes One.PX only, and nothing copies PY at D70.
+    assert!(copied.contains("D70"), "{copied}");
+    assert!(itself.contains("target: Place { name: \"D60\"") && !itself.contains("D70"), "{itself}");
 }
 
 #[test]
@@ -513,9 +543,20 @@ fn parts_of_one_label_can_lie_across_each_other() {
         };
         with_members(&[("Nested", &(spot("In", first) + &spot("Next", second)))], "Nested.Next := Nested.In;")
     };
-    // The write to D11 would change what is read next.
-    refused(&nested(["D10", "D11"], ["D11", "D12"]), "番地が一部重なる");
-    refused(&nested(["D10", "D11"], ["D11", "D10"]), "番地が一部重なる");
+    // The write to D11 changes what is read next, as in GX Works3.
+    for second in [["D11", "D12"], ["D11", "D10"]] {
+        let copied = lowered(&nested(["D10", "D11"], second)).unwrap().into_iter().map(|step| match step {
+            Step::Assign { target, value: Value::Read(from) } => format!("{}={}", target.name, from.name),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(copied.collect::<Vec<_>>(), [format!("{}=D10", second[0]), format!("{}=D11", second[1])]);
+    }
+    // One with an array in it has not been compared.
+    let row = |at: &str| format!(r#"<Member name="Row" address="{at}"/>"#);
+    let text = "Nested := Again;";
+    let two = with_members(&[("Nested", &row("D80"))], text)
+        .replace("</GlobalVars>", &(with_again(&row("D81")) + "</GlobalVars>"));
+    refused(&two, "番地が一部重なる");
     for (first, second) in [
         (["D10", "D11"], ["D12", "D13"]),
         (["D10", "D11"], ["D10", "D11"]),

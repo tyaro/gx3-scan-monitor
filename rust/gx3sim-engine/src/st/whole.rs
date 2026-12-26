@@ -17,6 +17,8 @@ struct Leaf {
     before: String,
     after: String,
     code: &'static str,
+    /// The same for the elements of one array, which are copied at once.
+    block: usize,
 }
 
 enum Side {
@@ -50,25 +52,24 @@ impl WholeCells {
 
 impl WholeMove {
     pub(super) fn run(&self, memory: &mut impl StMemory) -> Result<()> {
-        let values = self.values(memory)?;
-        self.store(memory, values)
+        let source = self.source.cells(&self.leaves, memory)?;
+        let target = self.target.cells(&self.leaves, memory)?;
+        let mut first = 0;
+        // Member by member: one can lie on the device of a later one.
+        for block in self.leaves.chunk_by(|one, next| one.block == next.block) {
+            let cells = first..first + block.len();
+            first = cells.end;
+            let values = source[cells.clone()].iter().map(|cell| memory.load_cell(cell)).collect::<Result<Vec<_>>>()?;
+            target[cells].iter().zip(values).try_for_each(|(cell, value)| memory.store_cell(cell, value))?;
+        }
+        Ok(())
     }
 
     /// Copy an argument of the caller to the input of a function.
     pub(super) fn pass(&self, caller: &mut impl StMemory, function: &mut impl StMemory) -> Result<()> {
-        let values = self.values(caller)?;
-        self.store(function, values)
-    }
-
-    /// Read everything first: the two sides may be the same label.
-    fn values(&self, memory: &mut impl StMemory) -> Result<Vec<crate::memory::TransferValue>> {
-        let cells = self.source.cells(&self.leaves, memory)?;
-        cells.iter().map(|cell| memory.load_cell(cell)).collect()
-    }
-
-    fn store(&self, memory: &mut impl StMemory, values: Vec<crate::memory::TransferValue>) -> Result<()> {
-        let cells = self.target.cells(&self.leaves, memory)?;
-        cells.iter().zip(values).try_for_each(|(cell, value)| memory.store_cell(cell, value))
+        let source = self.source.cells(&self.leaves, caller)?;
+        let target = self.target.cells(&self.leaves, function)?;
+        source.iter().zip(target.iter()).try_for_each(|(from, to)| function.store_cell(to, caller.load_cell(from)?))
     }
 }
 
@@ -96,6 +97,7 @@ impl Leaf {
 fn leaves(
     key: &str,
     indexed: bool,
+    block: Option<usize>,
     before: String,
     after: String,
     shapes: &Aggregates,
@@ -108,10 +110,11 @@ fn leaves(
         let [(first, count)] = dims.as_slice() else {
             return Err(format!("aggregate_shape_unresolved: {key} has several indexes"));
         };
+        let block = (*kind != Some(99)).then_some(found.len());
         for index in *first..first.saturating_add(*count) {
             let before = format!("A{{a={before}");
             let after = format!("{after}:i=[c{{s=K_1:v={index}:t={index}:si=s}}]}}");
-            leaves(key, true, before, after, shapes, depth, found)?;
+            leaves(key, true, block, before, after, shapes, depth, found)?;
         }
         return Ok(());
     }
@@ -130,13 +133,14 @@ fn leaves(
             for member in shapes.structures.get(table).ok_or_else(unknown)? {
                 let member = format!("_lid/{table}/{member}");
                 let (before, after) = (format!("I{{b={before}"), format!("{after}:m=pl{{id={member}}}}}"));
-                leaves(&member, false, before, after, shapes, depth - 1, found)?;
+                leaves(&member, false, None, before, after, shapes, depth - 1, found)?;
             }
             return Ok(());
         }
         _ => return Err(format!("aggregate_member_type_unmodelled: {key}")),
     };
-    found.push(Leaf { before, after, code });
+    let block = block.unwrap_or(found.len());
+    found.push(Leaf { before, after, code, block });
     Ok(())
 }
 
@@ -216,7 +220,7 @@ impl<'a> Compiler<'a> {
         }
         let (key, indexed) = self.whole_shape(to);
         let mut found = Vec::new();
-        leaves(key, indexed, String::new(), String::new(), shapes, 16, &mut found)?;
+        leaves(key, indexed, None, String::new(), String::new(), shapes, 16, &mut found)?;
         for leaf in &found {
             // Refuse a type or a nesting that memory has no cell for before the trial starts.
             leaf.of("l{id=_lid/1/1}")?;
@@ -274,6 +278,22 @@ impl<'a> Compiler<'a> {
         ))
     }
 
+    /// The operand of one structure for the body of a macro type FB, or nothing for an array of them.
+    /// The indexes are constant. An element goes by its own key, which differs from the saved text.
+    pub(super) fn structure_key(&mut self, node: &StNode) -> Result<Option<String>> {
+        let (raw, address) = self.whole_operand(node)?;
+        let (key, indexed) = self.whole_shape(raw);
+        if !indexed && self.aggregates()?.declarations.get(key).is_none_or(|(_, dims, _)| !dims.is_empty()) {
+            return Ok(None);
+        }
+        let Some(address) = address else {
+            return self.bound_label(raw).map(Some);
+        };
+        let element = address.cell(&mut crate::memory::Memory::default())?;
+        let name = element.label_name().ok_or("ST structure element is not a label")?;
+        Ok(Some(name.to_owned()))
+    }
+
     pub(super) fn whole_assignment(&mut self, target: &StNode, source: &StNode, code: &str) -> Result<WholeMove> {
         let from = self.whole_operand(source)?;
         let to = self.whole_operand(target)?;
@@ -313,9 +333,11 @@ mod tests {
             structures: [("4".into(), vec![1, 2])].into(),
         };
         let mut found = Vec::new();
-        leaves("_lid/1/1", false, String::new(), String::new(), &shapes, 16, &mut found).unwrap();
+        leaves("_lid/1/1", false, None, String::new(), String::new(), &shapes, 16, &mut found).unwrap();
         // Two elements of ID and FLAG[5..8].
         assert_eq!(found.len(), 10);
+        let blocks: Vec<_> = found.iter().map(|leaf| leaf.block).collect();
+        assert_eq!(blocks, [0, 1, 1, 1, 1, 5, 6, 6, 6, 6]);
         let index = |n: i32| format!("c{{s=K_1:v={n}:t={n}:si=s}}");
         let cell = found[9].of("l{id=_lid/1/1}").unwrap();
         assert_eq!(found[9].code, "Abl");
@@ -327,7 +349,7 @@ mod tests {
             ).as_str())
         );
         let mut one = Vec::new();
-        leaves("_lid/1/1", true, String::new(), String::new(), &shapes, 16, &mut one).unwrap();
+        leaves("_lid/1/1", true, None, String::new(), String::new(), &shapes, 16, &mut one).unwrap();
         assert_eq!(one.len(), 5);
     }
 }

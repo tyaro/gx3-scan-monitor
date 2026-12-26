@@ -14,8 +14,10 @@ const variable = ([name, type, init, at, external], line, tag, order) => `<${tag
 const mainBody = (text) => `<MainBody><AddData>${data('BodyProperties', '<BodyProperties orderWithinBodyProperties="1" workSheetName="STSheet" executeOrder="1"/>')}</AddData><BodyContent xsi:type="ST"><ST>${esc(text)}</ST></BodyContent></MainBody>`;
 const locals = (vars = [], start = 1, retain = false, access = 'private', constant = false) => vars.length
   ? `<Vars constant="${constant}" retain="${retain}" accessSpecifier="${access}">${vars.map((v, i) => variable(v, start + i, 'Variable')).join('\n')}</Vars>` : '';
-// マクロ型の FB。{ name, inouts, inputs, outputs, retainedOutputs, locals, retained, publics, retainedPublics, constants, text }
-function functionBlock({ name, text, ...own }) {
+// FB のファイルは型ごとに分ける
+const fbFile = (type) => type ? `FB_${type.slice(0, 3).toUpperCase()}` : 'FBFILE';
+// FB。type（macro・subroutine）を書かなければ functionBlockType。{ name, type, inouts, inputs, outputs, retainedOutputs, locals, retained, publics, retainedPublics, constants, text }
+function functionBlock({ name, type, text, ...own }) {
   let line = 1;
   const next = (key, make) => {
     const vars = own[key] ?? [];
@@ -26,7 +28,7 @@ function functionBlock({ name, text, ...own }) {
   const ports = (key, tag, retain) => next(key, (vars, start) =>
     `<${tag}${retain ? ' retain="true"' : ''}>${vars.map((v, i) => variable(v, start + i, 'Variable', true)).join('\n')}</${tag}>`);
   const inner = (key, retain, access, constant) => next(key, (vars, start) => locals(vars, start, retain, access, constant));
-  return `<FunctionBlock name="${name}"><AddData>${data('FbPouFile', '<FbPouFile name="FBFILE"/>')}</AddData>`
+  return `<FunctionBlock name="${name}"><AddData>${data('FbPouFile', `<FbPouFile name="${fbFile(type)}"/>`)}</AddData>`
     + `<Parameters>${ports('inouts', 'InoutVars')}${ports('inputs', 'InputVars')}${ports('outputs', 'OutputVars')}${ports('retainedOutputs', 'OutputVars', true)}</Parameters>`
     + `${inner('locals')}${inner('retained', true)}${inner('publics', false, 'public')}${inner('retainedPublics', true, 'public')}${inner('constants', false, 'private', true)}${mainBody(text)}</FunctionBlock>`;
 }
@@ -54,7 +56,7 @@ export function writeProject({ name: project, resource, struct, globals = [], fu
 <FileHeader companyName="GX3 Simulator" productName="GX Works3" productVersion="1.130"/>
 <ContentHeader name="${project}" creationDateTime="2026-12-17T00:00:00Z"/>
 <Types><GlobalNamespace>${functionBlocks.length || functions.length ? `
-<AddData>${functionBlocks.length ? data('FbFiles', `<FbFiles><FbFile name="FBFILE" functionBlockType="${functionBlockType}"/></FbFiles>`) : ''}${functions.length ? data('FunFiles', '<FunFiles><FunFile name="FUNFILE"/></FunFiles>') : ''}</AddData>` : ''}
+<AddData>${functionBlocks.length ? data('FbFiles', `<FbFiles>${[...new Set(functionBlocks.map(({ type }) => type))].map((type) => `<FbFile name="${fbFile(type)}" functionBlockType="${type ?? functionBlockType}"/>`).join('')}</FbFiles>`) : ''}${functions.length ? data('FunFiles', '<FunFiles><FunFile name="FUNFILE"/></FunFiles>') : ''}</AddData>` : ''}
 ${[struct].flat().map(({ name, members }) => `<DataTypeDecl name="${name}"><UserDefinedTypeSpec xsi:type="StructTypeSpec">${members.map((m, i) => variable(m, i + 1, 'Member')).join('\n')}</UserDefinedTypeSpec></DataTypeDecl>`).join('\n')}
 ${[...functions.map(functionPou), ...functionBlocks.map(functionBlock), ...chosen.map(([name, program]) => `<Program name="${name}">${locals(program.locals)}${locals(program.retained, (program.locals?.length ?? 0) + 1, true)}${locals(program.constants, (program.locals?.length ?? 0) + (program.retained?.length ?? 0) + 1, false, 'private', true)}${mainBody(program.text ?? program)}</Program>`)].join('\n')}
 </GlobalNamespace></Types>
