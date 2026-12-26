@@ -52,6 +52,8 @@ pub struct Options {
     pub inputs: Vec<Value>,
     pub timed_inputs: Vec<Value>,
     pub tree_from: Option<PathBuf>,
+    /// When the fixed scan and event programs of an IEC XML run, by the name of the program file.
+    pub programs: std::collections::BTreeMap<String, cpu_settings::ProgramSetting>,
 }
 
 impl Default for Options {
@@ -65,6 +67,7 @@ impl Default for Options {
             inputs: vec![],
             timed_inputs: vec![],
             tree_from: None,
+            programs: Default::default(),
         }
     }
 }

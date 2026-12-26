@@ -523,6 +523,8 @@ fn declared(node: &Node, class: Class, structs: &Structs) -> Result<Decl> {
 enum Execution {
     Initial,
     Scan,
+    FixedScan,
+    Event,
     Standby,
     None,
 }
@@ -574,8 +576,8 @@ fn executions(root: &Node) -> Result<Vec<Scheduled<'_>>> {
             "scan" => Execution::Scan,
             "standby" => Execution::Standby,
             "noExecution" => Execution::None,
-            "fixedScan" => return Err(format!("{name}: 定周期実行は未対応です（XMLに周期がありません）")),
-            "event" => return Err(format!("{name}: イベント実行は未対応です（XMLに起動の条件がありません）")),
+            "fixedScan" => Execution::FixedScan,
+            "event" => Execution::Event,
             other => return Err(format!("{name}: 実行種別 {other} は未対応です")),
         };
         let mut programs = resource
@@ -694,7 +696,7 @@ fn drop_unused_programs(root: &mut Node) -> Result<()> {
     let (mut running, mut unused) = (BTreeSet::new(), BTreeSet::new());
     for Scheduled { program, execution, .. } in executions(root)? {
         match execution {
-            Execution::Scan | Execution::Initial => running.insert(program),
+            Execution::Scan | Execution::Initial | Execution::FixedScan | Execution::Event => running.insert(program),
             Execution::Standby | Execution::None => unused.insert(program),
         };
     }
@@ -720,6 +722,23 @@ fn drop_unused_programs(root: &mut Node) -> Result<()> {
     Ok(())
 }
 
+/// When a fixed scan or an event program runs. The XML does not say it, so the settings have to.
+fn trigger(file: &str, execution: Execution, options: &Options) -> Result<gx3sim_ir::Trigger> {
+    let fixed = execution == Execution::FixedScan;
+    let (own, missing, example) = if fixed {
+        ("定周期", "周期", r#"{"fixed_scan":"10ms"}"#)
+    } else {
+        ("イベント", "起動の条件", r#"{"event":{"bit_on":"M50"}}"#)
+    };
+    let setting = options.programs.get(file).ok_or_else(|| {
+        format!("{file}: {own}実行のプログラムですが、XMLに{missing}がありません。--cpu-settings のJSONの programs に \"{file}\": {example} のように書いてください")
+    })?;
+    if setting.fixed_scan() != fixed {
+        return Err(format!("{file}: XMLでは{own}実行ですが、programs の設定は別の実行種別です"));
+    }
+    setting.trigger().map_err(|error| format!("{file}: {error}"))
+}
+
 pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::TrialIr)> {
     let latch = options.initial == "latch";
     if !(latch || options.initial == "zero") || options.dm_member.is_some() || options.tree_from.is_some() {
@@ -735,12 +754,16 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
     let mut plan = Vec::new();
     let mut sheets = Vec::new();
     let mut initial = BTreeSet::new();
+    let mut triggers = BTreeMap::new();
     let mut skipped = Vec::new();
     for (index, Scheduled { file: resource, program: name, execution }) in executions(&root)?.into_iter().enumerate() {
         match execution {
             Execution::Scan => {}
             Execution::Initial => {
                 initial.insert(resource);
+            }
+            Execution::FixedScan | Execution::Event => {
+                triggers.insert(resource, trigger(resource, execution, options)?);
             }
             // No instruction of the trial can start these.
             Execution::Standby => {
@@ -766,6 +789,20 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
             .map_err(|error| format!("{resource}/{name}: {error}"))?;
         sheets.push(gx3sim_ir::plcopen::Sheet { key, steps });
     }
+    if let Some(name) = options.programs.keys().find(|name| !triggers.contains_key(name.as_str())) {
+        return Err(format!("programs の {name} は、XMLの定周期・イベントのプログラムにありません"));
+    }
+    let fixed = |name: &str| matches!(triggers.get(name), Some(gx3sim_ir::Trigger::FixedScan { .. }));
+    if !sheets.iter().any(|sheet| !fixed(&sheet.key.0) && gx3sim_ir::plcopen::Step::enables_interrupts(&sheet.steps)) {
+        // The CPU starts with interrupts disabled, so these never run.
+        for (index, own) in executions(&root)?.iter().enumerate().filter(|(_, own)| fixed(own.file)) {
+            skipped.push((index + 1, own.file, "fixed_scan (no EI)"));
+        }
+        plan.retain(|sheet| !sheet["program_name"].as_str().is_some_and(fixed));
+        sheets.retain(|sheet| !fixed(&sheet.key.0));
+        triggers.retain(|_, trigger| !matches!(trigger, gx3sim_ir::Trigger::FixedScan { .. }));
+        skipped.sort_by_key(|(position, ..)| *position);
+    }
     let mut doc = json!({
         "format": "gx3reader.trial", "version": 2, "model_versions": [],
         "source": {"name":path.file_name().and_then(|name| name.to_str()).ok_or("XMLファイル名が不正です")?,
@@ -778,6 +815,10 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
         "initial_state":{"words":[],"bits":[],"labels":null,"timers":[]},
         "rows":[], "plcopen":sheets
     });
+    if !triggers.is_empty() {
+        // Left out otherwise, so that saved states of other projects still fit.
+        doc["plan"]["triggers"] = json!(triggers);
+    }
     if !lower.retained.is_empty() {
         doc["retained_labels"] = json!(lower.retained);
     }

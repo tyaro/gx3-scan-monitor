@@ -13,6 +13,7 @@ mod fbd_aggregate;
 mod fc_memory;
 pub mod fc_trace;
 mod initial;
+mod triggers;
 mod ld;
 pub use ld::redundancy::RedundantPair;
 mod library_fb;
@@ -80,6 +81,8 @@ struct Scheduled {
     program_name: Option<String>,
     /// Of an initial execution type program.
     initial: bool,
+    /// Of a fixed scan or an event execution type program: its place in `ProgramImage::triggers`.
+    trigger: Option<usize>,
     block: BlockKey,
     source_sheet: Option<gx3sim_ir::Key>,
     action: Action,
@@ -108,6 +111,7 @@ pub struct ScanProfile {
 struct ProgramImage {
     /// Whether the first scan belongs to the initial execution type programs.
     initial_scan: bool,
+    triggers: Vec<(String, triggers::Kind)>,
     cpu_model: Option<std::sync::Arc<str>>,
     sfc: Option<ld::sfc::Program>,
     blocks: Vec<Vec<Row>>,
@@ -124,6 +128,7 @@ struct CpuState {
     memory: Memory,
     edges: Vec<bool>,
     number: usize,
+    triggers: Vec<triggers::State>,
     active_inputs: Vec<Option<usize>>,
     input_writes: Vec<(usize, Scalar)>,
 }
@@ -137,7 +142,8 @@ pub struct Engine {
 impl Engine {
     pub fn new(doc: &TrialIr) -> Result<Self> {
         let mut memory = Memory::default();
-        memory.interrupts_enabled = true;
+        let triggers = triggers::compile(doc)?;
+        memory.interrupts_enabled = !ProgramImage::starts_disabled(&triggers);
         memory.control.configure(&doc.plan);
         memory.qdr = doc
             .register_file
@@ -385,6 +391,7 @@ impl Engine {
                 action,
                 program_name: sheet.program_name.clone(),
                 initial: sheet.program_name.as_ref().is_some_and(|name| doc.plan.initial.contains(name)),
+                trigger: triggers.iter().position(|(name, _)| sheet.program_name.as_ref() == Some(name)),
             });
         }
         let mut inputs = Vec::new();
@@ -426,7 +433,9 @@ impl Engine {
             add_input(&i.input, Some(i.start_ms))?;
         }
         memory.install_label_slots(fb.label_slots);
+        let trigger_states = vec![triggers::State::default(); triggers.len()];
         let program = ProgramImage {
+            triggers,
             initial_scan: !doc.plan.initial.is_empty(),
             cpu_model: doc.source.cpu_model.as_deref().map(Into::into),
             blocks: main_blocks,
@@ -442,6 +451,7 @@ impl Engine {
             memory,
             edges: vec![false; next_edge],
             number: 0,
+            triggers: trigger_states,
             active_inputs: vec![None; slots.len()],
             input_writes: Vec::with_capacity(slots.len()),
         };
@@ -579,6 +589,7 @@ impl ProgramImage {
     }
 
     fn end_programs(&self, state: &mut CpuState) -> Result<()> {
+        self.run_pending(state)?;
         if let Some(sfc) = &self.sfc {
             sfc.scan(&mut state.memory, &mut state.edges)?;
         }
@@ -606,6 +617,7 @@ impl ProgramImage {
         state.memory.operation_warnings = OperationWarnings::default();
         let now = state.number as f64 * self.scan_ms;
         state.memory.now_ms = now;
+        self.run_due(state)?;
         let elapsed = if state.number == 0 { 0.0 } else { self.scan_ms };
         if state.number != 0 {
             state.memory.tick_clock(elapsed)?;
@@ -662,45 +674,55 @@ impl ProgramImage {
         range: Range<usize>,
         skipped: &mut Option<BlockKey>,
     ) -> Result<()> {
-        let trace_addresses = address_trace::active();
         for step in &self.schedule[range] {
-            if *skipped == Some(step.block) {
-                continue;
-            }
             if step.initial != (self.initial_scan && state.number == 0) {
                 continue;
             }
-            *skipped = None;
-            if trace_addresses {
-                address_trace::enter_block(step.block, step.source_sheet.as_ref());
-            }
-            match &step.action {
-                Action::Ld(index) => {
-                    let mode = state.memory.control.mode(step.program_name.as_ref());
-                    if mode != ld::control::Mode::Standby {
-                        self.subroutines.run(
-                            &self.blocks[*index],
-                            &mut state.memory,
-                            &mut state.edges,
-                            mode == ld::control::Mode::OutputOff,
-                        )?;
-                    }
+            if let Some(index) = step.trigger {
+                if !self.turn(state, index)? {
+                    continue;
                 }
-                Action::Fbd {
-                    row,
-                    trace_key,
-                    return_to_next_block,
-                } => {
-                    if row.run_scheduled(&mut state.memory, &mut state.edges, trace_key)? {
-                        if !return_to_next_block {
-                            return Err("return_destination_unresolved".into());
-                        }
-                        *skipped = Some(step.block);
-                    }
-                }
-                Action::St(program) => program.run(&mut state.memory, &mut state.edges)?,
-                Action::PlcOpen(program, _) => program.run(&mut state.memory)?,
             }
+            self.run_step(state, step, skipped)?;
+        }
+        Ok(())
+    }
+
+    /// `skipped`: the block that a RETURN left, whose other sheets do not run.
+    fn run_step(&self, state: &mut CpuState, step: &Scheduled, skipped: &mut Option<BlockKey>) -> Result<()> {
+        if *skipped == Some(step.block) {
+            return Ok(());
+        }
+        *skipped = None;
+        if address_trace::active() {
+            address_trace::enter_block(step.block, step.source_sheet.as_ref());
+        }
+        match &step.action {
+            Action::Ld(index) => {
+                let mode = state.memory.control.mode(step.program_name.as_ref());
+                if mode != ld::control::Mode::Standby {
+                    self.subroutines.run(
+                        &self.blocks[*index],
+                        &mut state.memory,
+                        &mut state.edges,
+                        mode == ld::control::Mode::OutputOff,
+                    )?;
+                }
+            }
+            Action::Fbd {
+                row,
+                trace_key,
+                return_to_next_block,
+            } => {
+                if row.run_scheduled(&mut state.memory, &mut state.edges, trace_key)? {
+                    if !return_to_next_block {
+                        return Err("return_destination_unresolved".into());
+                    }
+                    *skipped = Some(step.block);
+                }
+            }
+            Action::St(program) => program.run(&mut state.memory, &mut state.edges)?,
+            Action::PlcOpen(program, _) => program.run(&mut state.memory)?,
         }
         Ok(())
     }

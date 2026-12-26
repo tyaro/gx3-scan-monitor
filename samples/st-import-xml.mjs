@@ -36,7 +36,7 @@ function functionPou({ name, result, inputs = [], locals: own = [], text }) {
 }
 
 /** struct は 1 つか、使う順の配列。programs は { 名前: 本文 } か { 名前: { locals, retained, constants, text } }。
- * 別のプログラムファイルに置くものには file と execution（initial・scan・standby・noExecution）も書く。省くと resource の scan。 */
+ * 別のプログラムファイルに置くものには file と execution（initial・scan・fixedScan・event・standby・noExecution）も書く。省くと resource の scan。 */
 export function writeProject({ name: project, resource, struct, globals = [], functionBlocks = [], functions = [], programs }) {
   const only = process.argv.slice(3);
   const chosen = Object.entries(programs).filter(([name]) => !only.length || only.includes(name));

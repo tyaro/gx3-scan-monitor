@@ -42,7 +42,7 @@ use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::StreamExt;
 
-const USAGE: &str = "使い方: gx3sim --monitor 標準GX3 [--tree-from 圧縮GX3] [--initial 初期化方式] [--dm-member 保存メモリ] [--operation-error skip-zero|stop|skip] [--scan-ms 周期] [--set-file 入力] [--watch 番地] [--manual-input 番地] [--layout レイアウトJSON] [--assets 配信ディレクトリ] [--state-file 保存先.gx3state] [--resume 保存済み.gx3state] [--scan-timing] [--end-digests] [--slmp [IPアドレス:]ポート [--slmp-write 番地|先頭-末尾]... [--slmp-label-write ラベル名]... [--slmp-remote-control] [--slmp-reply-after-end]] [--listen [IPアドレス:]ポート] [--allow-host ホスト名]...\n       gx3sim --monitor --open --assets 配信ディレクトリ [--state-file 保存先.gx3state]";
+const USAGE: &str = "使い方: gx3sim --monitor 標準GX3 [--tree-from 圧縮GX3] [--initial 初期化方式] [--dm-member 保存メモリ] [--operation-error skip-zero|stop|skip] [--scan-ms 周期] [--set-file 入力] [--cpu-settings 設定JSON（IEC XML）] [--watch 番地] [--manual-input 番地] [--layout レイアウトJSON] [--assets 配信ディレクトリ] [--state-file 保存先.gx3state] [--resume 保存済み.gx3state] [--scan-timing] [--end-digests] [--slmp [IPアドレス:]ポート [--slmp-write 番地|先頭-末尾]... [--slmp-label-write ラベル名]... [--slmp-remote-control] [--slmp-reply-after-end]] [--listen [IPアドレス:]ポート] [--allow-host ホスト名]...\n       gx3sim --monitor --open --assets 配信ディレクトリ [--state-file 保存先.gx3state]";
 
 const EQUIPMENT_USAGE: &str = "設備の追加: gx3sim --monitor 標準GX3 --fan-model 設備設定.json [監視オプション...]\n       gx3sim --monitor --demo-fan --assets 配信ディレクトリ [--fan-analog] [--fan-delay-ms 始動遅れ] [--resume 保存済み.gx3state] [--slmp ポート [--slmp-write 番地]...]";
 type LoopbackSocket = (u32, u16, SocketAddr);
@@ -246,7 +246,7 @@ impl Config {
                         flag == "--manual-input",
                     )?;
                 }
-                "--initial" | "--dm-member" | "--scan-ms" | "--operation-error" | "--set"
+                "--cpu-settings" | "--initial" | "--dm-member" | "--scan-ms" | "--operation-error" | "--set"
                 | "--set-file" | "--set-at" => {
                     let value = project_input::argument(flag, &mut args)?;
                     project_input::setting(&mut config.options, flag, &value)?;
@@ -399,7 +399,7 @@ fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Pre
         .filter(|(_, _, mode)| {
             !matches!(
                 mode.as_str(),
-                "standby" | "standby (unsupported executable body)" | "no_execution_type" | "fixed_scan" | "event"
+                "standby" | "standby (unsupported executable body)" | "no_execution_type" | "fixed_scan" | "fixed_scan (no EI)" | "event"
             )
         })
         .map(|(position, name, mode)| {
@@ -465,6 +465,7 @@ fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Pre
         .map(|(position, name, mode)| {
             let mode = match mode.as_str() {
                 "fixed_scan" | "event" => format!("{mode}（保存本文・MILともにENDのみ）"),
+                "fixed_scan (no EI)" => "fixed_scan（割込みを許可する EI が無いため動きません）".to_owned(),
                 other => other.to_owned(),
             };
             format!(

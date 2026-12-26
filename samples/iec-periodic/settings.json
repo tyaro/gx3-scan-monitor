@@ -1,0 +1,9 @@
+{
+  "programs": {
+    "FAST": { "fixed_scan": "50ms" },
+    "SLOW": { "fixed_scan": "500ms" },
+    "ON_M50": { "event": { "bit_on": "M50" } },
+    "ON_WORD": { "event": { "bit_on": "D10.3" } },
+    "EVERY_1S": { "event": { "elapsed": "1s" } }
+  }
+}

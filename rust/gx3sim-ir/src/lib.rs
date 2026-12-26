@@ -190,10 +190,24 @@ pub struct Plan {
     /// Programs that run in the first scan only, alone: the others start with the scan after it.
     #[serde(default)]
     pub initial: Vec<String>,
+    /// When the fixed scan and event execution type programs run.
+    #[serde(default)]
+    pub triggers: BTreeMap<String, Trigger>,
     pub sheets: Vec<Sheet>,
     pub not_run: Vec<(Key, String)>,
     pub other_languages: BTreeMap<String, u64>,
     pub skipped_programs: Vec<(i64, Option<String>, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Trigger {
+    /// Interrupts the others at every interval, while interrupts are enabled.
+    FixedScan { ms: f64 },
+    /// Runs in its turn when the bit, or bit `bit` of the word, is ON.
+    BitOn { device: String, bit: Option<u8> },
+    /// Runs in its turn when the time has passed since it last ran.
+    Elapsed { ms: f64 },
 }
 
 #[derive(Debug, Deserialize)]

@@ -247,6 +247,7 @@ pub(super) fn target(mut stored: Stored, request: &CpuSettingsRequest) -> Result
     }
     // The part that can be written is checked the same way as when it is written.
     let writable = CpuSettingsRequest {
+        programs: request.programs.clone(),
         device_points: request
             .device_points
             .iter()

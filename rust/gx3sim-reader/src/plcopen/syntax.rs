@@ -73,7 +73,7 @@ pub(super) fn trial_only(body: &[Statement]) -> bool {
         Statement::Assign(_, value) | Statement::DiagramSource(_, value) | Statement::DiagramSink(_, value) => {
             element(value)
         }
-        Statement::Call(_, args) => arguments(args),
+        Statement::Call(target, args) => matches!(target.as_str(), "EI" | "DI") || arguments(args),
         Statement::BlockType(..) => false,
         Statement::If(condition, yes, no) => element(condition) || trial_only(yes) || trial_only(no),
     })

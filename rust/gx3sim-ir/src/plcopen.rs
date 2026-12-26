@@ -123,6 +123,26 @@ pub enum Step {
         arms: Vec<Arm>,
         otherwise: Vec<Step>,
     },
+    /// EI or DI, when the condition is TRUE.
+    Interrupts {
+        condition: Value,
+        enable: bool,
+    },
+}
+
+impl Step {
+    /// Whether one of the steps, at any depth, is EI.
+    pub fn enables_interrupts(steps: &[Step]) -> bool {
+        steps.iter().any(|step| match step {
+            Self::Interrupts { enable, .. } => *enable,
+            Self::If { yes, no, .. } => Self::enables_interrupts(yes) || Self::enables_interrupts(no),
+            Self::For { body, .. } => Self::enables_interrupts(body),
+            Self::Case { arms, otherwise, .. } => {
+                arms.iter().any(|(_, body)| Self::enables_interrupts(body)) || Self::enables_interrupts(otherwise)
+            }
+            Self::Assign { .. } | Self::AssignElement { .. } => false,
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug)]

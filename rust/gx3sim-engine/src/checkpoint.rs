@@ -30,7 +30,12 @@ impl Engine {
             codec().serialize_into(
                 &mut bytes,
                 &(self.state.number, &self.state.edges, &self.state.memory),
-            )
+            )?;
+            // Only with such programs, so that older checkpoints of the others stay readable.
+            if !self.state.triggers.is_empty() {
+                codec().serialize_into(&mut bytes, &self.state.triggers)?;
+            }
+            Ok(())
         })?;
         Ok(bytes)
     }
@@ -42,13 +47,21 @@ impl Engine {
         if data.len() as u64 > MAX_BYTES {
             return Err("engine checkpoint exceeds size limit".into());
         }
-        let (number, edges, mut memory): (usize, Vec<bool>, Memory) =
-            with_origins(|| codec().deserialize(data))?;
         let mut engine = Self::new(doc)?;
+        let (number, edges, mut memory, triggers): (usize, Vec<bool>, Memory, Vec<_>) = with_origins(|| {
+            if engine.state.triggers.is_empty() {
+                let (number, edges, memory) = codec().deserialize(data)?;
+                Ok((number, edges, memory, Vec::new()))
+            } else {
+                // Laid out as the three above and then the triggers.
+                codec().deserialize(data)
+            }
+        })?;
         if number == 0
             || number == usize::MAX
             || memory.scan_number != number - 1
             || edges.len() != engine.state.edges.len()
+            || triggers.len() != engine.state.triggers.len()
         {
             return Err("inconsistent engine checkpoint".into());
         }
@@ -59,6 +72,7 @@ impl Engine {
         engine.state.memory = memory;
         engine.state.edges = edges;
         engine.state.number = number;
+        engine.state.triggers = triggers;
         Ok(engine)
     }
 }

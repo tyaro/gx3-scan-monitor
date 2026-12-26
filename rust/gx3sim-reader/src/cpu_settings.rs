@@ -12,6 +12,7 @@ use crate::project::parameters::{
     cpu_records, memory_setting_id, next_cpu_record, take, u16le, u32le, utf16,
 };
 use crate::Result;
+pub use programs::ProgramSetting;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -82,6 +83,9 @@ pub struct CpuSettingsRequest {
     pub file_register: Option<FileRegister>,
     /// Replaces every B, D and W range. The ZR range is kept.
     pub latch_ranges: Option<Vec<LatchRange>>,
+    /// By the name of the program file. Only the trial of an IEC XML uses them so far.
+    #[serde(default)]
+    pub programs: BTreeMap<String, ProgramSetting>,
 }
 
 #[derive(Debug, Serialize)]
@@ -317,6 +321,9 @@ impl Stored {
     }
 
     fn plan(&self, request: &CpuSettingsRequest) -> Result<CpuSettings> {
+        if !request.programs.is_empty() {
+            return Err("programs（定周期・イベントの設定）は、IEC XMLの試走だけで使えます。GX3への書込みと手順の表示には未対応です".into());
+        }
         let mut after = self.settings.clone();
         if let Some(memory) = request.memory_words {
             let areas = [memory.device, memory.label, memory.latch_label, memory.file_storage];
@@ -733,5 +740,6 @@ fn record_version(cpu: &[u8], wanted: u16) -> Result<[u8; 2]> {
 }
 
 pub mod guide;
+mod programs;
 #[cfg(test)]
 mod tests;
