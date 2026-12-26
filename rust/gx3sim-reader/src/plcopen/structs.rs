@@ -77,6 +77,20 @@ impl Shape {
         }
     }
 
+    /// The name, the row and the type of every elementary value of the label `name`, in row order.
+    pub(super) fn named_leaves(&self, name: String, row: u32, into: &mut Vec<(String, u32, Type)>) {
+        match self {
+            Self::Scalar(ty) => into.push((name, row, *ty)),
+            Self::Array { element, lower, count } => (0..*count).for_each(|offset| {
+                let index = i64::from(*lower) + i64::from(offset);
+                element.named_leaves(format!("{name}[{index}]"), row + offset * element.size(), into);
+            }),
+            Self::Struct(ty) => ty.members.iter().for_each(|(member, offset, shape)| {
+                shape.named_leaves(format!("{name}.{member}"), row + offset, into);
+            }),
+        }
+    }
+
     /// Follow `[1].MEMBER[2]` from this label. `name` is the whole operand, for messages. A `[?]`
     /// stays at the first element and is returned.
     pub(super) fn follow(&self, name: &str, mut path: &str) -> Result<(u32, &Self, Vec<Span>)> {

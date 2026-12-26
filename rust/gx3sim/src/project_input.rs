@@ -157,6 +157,14 @@ pub(crate) fn convert(
     gx3sim_reader::convert(path, &options).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// The labels that SLMP can name: see [`gx3sim_reader::input_labels::InputLabels::external_leaves`].
+pub(crate) fn external_labels(path: &Path) -> Result<Vec<(String, String, &'static str)>, String> {
+    if is_plcopen(path) {
+        return gx3sim_reader::plcopen::external_leaves(path).map(|(_, leaves)| leaves);
+    }
+    gx3sim_reader::input_labels::InputLabels::open(path).map(|labels| labels.external_leaves())
+}
+
 pub(crate) fn is_plcopen(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("xml"))
 }

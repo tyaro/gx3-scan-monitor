@@ -471,3 +471,32 @@ fn an_fb_does_not_get_a_device_that_a_function_it_calls_names() {
     }
     lowered(&project("D11 := No; Deep := No;", through, "Nest(Io := Word);")).unwrap();
 }
+
+#[test]
+fn only_marked_labels_are_open_to_external_devices() {
+    let access = |value: &str| {
+        format!(r#"<AddData><Data name="http://www.mitsubishielectric.com/xml/VariableExternalDeviceAccess"><VariableExternalDeviceAccess isAccess="{value}"/></Data></AddData>"#)
+    };
+    let label = |name: &str, access: &str, ty: &str, address: &str| {
+        format!(r#"<Variable name="{name}">{access}<Type><TypeName>{ty}</TypeName></Type>{address}</Variable>"#)
+    };
+    let globals = [
+        label("Plain", "", "INT", ""),
+        label("Shut", &access("false"), "INT", ""),
+        label("Own", &access("true"), "Spot", ""),
+        label("Pair", &access("true"), "ARRAY[-1..0] OF Spot", ""),
+        label("Far", &access("true"), "ARRAY[1..2] OF DINT", r#"<Address address="W1E"/>"#),
+        label("Lamp", &access("true"), "BOOL", r#"<Address address="M5"/>"#),
+    ];
+    let source = project(&format!("<GlobalVars>{}</GlobalVars>", globals.concat()), r#"<BodyContent xsi:type="ST"><ST>Count := 1;</ST></BodyContent>"#);
+    let path = std::env::temp_dir().join(format!("gx3sim-external-labels-{}.xml", std::process::id()));
+    std::fs::write(&path, source).unwrap();
+    let found = crate::plcopen::external_leaves(&path);
+    std::fs::remove_file(&path).unwrap();
+    let found: Vec<_> = found.unwrap().1.into_iter().map(|(name, operand, code)| format!("{name} {operand} {code}")).collect();
+    // Six declarations, then the rows of Own and Pair.
+    assert_eq!(found, [
+        "FAR[1] W1E A32s", "FAR[2] W20 A32s", "LAMP M5 Abl", "OWN.PX _lid/1/7 A16s", "OWN.PY _lid/1/8 A16s",
+        "PAIR[-1].PX _lid/1/9 A16s", "PAIR[-1].PY _lid/1/10 A16s", "PAIR[0].PX _lid/1/11 A16s", "PAIR[0].PY _lid/1/12 A16s",
+    ]);
+}

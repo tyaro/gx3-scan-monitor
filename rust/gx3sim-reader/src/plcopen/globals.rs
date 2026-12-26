@@ -1,8 +1,8 @@
 //! Global labels and constants of the PLCopen XML.
-use super::{declaration, declared, elementary, structs::Structs, syntax, Class, Decl, DeclType, Node};
+use super::{declaration, declared, elementary, structs::Structs, syntax, vendor_data, Class, Decl, DeclType, Node};
 use crate::{device, Result};
 use gx3sim_ir::{plcopen::{row_name, Type}, LatchRange};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use syntax::Expr;
 
 /// The literal that each constant stands for.
@@ -18,6 +18,8 @@ pub(super) struct Globals {
     /// Retained labels with an address, and the first row after them. The latch ranges of the CPU
     /// keep them, not the label.
     pub(super) latched: Vec<(String, i64)>,
+    /// Labels with "Access from External Device".
+    pub(super) external: BTreeSet<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -84,6 +86,11 @@ impl Globals {
         };
         if let DeclType::Fb(ty) = &decl.ty {
             return Err(format!("型 {ty} は未対応です"));
+        }
+        for access in vendor_data(var, "VariableExternalDeviceAccess") {
+            if access.flag("isAccess")? {
+                self.external.insert(decl.name.clone());
+            }
         }
         if let Some(address) = address {
             let raw = address.attr("address")?.trim();

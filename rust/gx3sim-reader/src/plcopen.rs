@@ -126,6 +126,7 @@ impl Node {
 fn xml(raw: &[u8]) -> Result<Node> {
     let attributes = [
         "functionBlockType",
+        "isAccess",
         "name",
         "typeName",
         "xsi:type",
@@ -862,6 +863,31 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
     }
     let decoded = crate::decode(&doc)?;
     Ok((doc, decoded))
+}
+
+/// The SHA-256 of an XML, and every value that an external device can name in its trial: `(name, operand,
+/// type code)`, as [`crate::input_labels::InputLabels::external_leaves`] gives for a GX3.
+pub fn external_leaves(path: &Path) -> Result<(String, Vec<(String, String, &'static str)>)> {
+    let (root, raw) = read_xml(path)?;
+    let structs = Structs::read(root.required("Types")?.required("GlobalNamespace")?)?;
+    let globals = Globals::read(&root, &structs)?;
+    // The rows of the global labels do not depend on the POUs.
+    let pous = BTreeMap::new();
+    let leaves = lower::Lower::new(&pous, &globals)?
+        .global_leaves(&globals.external)
+        .into_iter()
+        .map(|(name, place)| {
+            let code = match place.ty {
+                Type::Bool => "Abl",
+                Type::Int => "A16s",
+                Type::Word => "A16",
+                Type::Dint => "A32s",
+                Type::Real => "Ar32",
+            };
+            (name, place.name, code)
+        })
+        .collect();
+    Ok((hex::encode(Sha256::digest(&raw)), leaves))
 }
 
 #[cfg(test)]

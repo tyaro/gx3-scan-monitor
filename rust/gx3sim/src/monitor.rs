@@ -569,7 +569,7 @@ fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Pre
     }
     session.load_device_limits(&config.path);
     if config.slmp_port.is_some() {
-        session.enable_slmp_labels()?;
+        session.enable_slmp_labels(&config.path)?;
     }
     if let Some(path) = config.resume {
         session.restore_checkpoint(0, &checkpoint::read_file(&path)?)?;
@@ -1402,15 +1402,14 @@ async fn file(root: Option<&Path>, name: &str) -> Response {
     }
 }
 
-/// Each `--slmp-label-write` entry must name an external-access label of the GX3,
+/// Each `--slmp-label-write` entry must name an external-access label of the project,
 /// or a structure or array element above one.
 fn slmp_label_writes(path: &Path, names: &[String]) -> Result<Vec<String>, String> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let leaves = gx3sim_reader::input_labels::InputLabels::open(path)
-        .map_err(|error| format!("--slmp-label-write のラベルを原本から読めません: {error}"))?
-        .external_leaves();
+    let leaves = crate::project_input::external_labels(path)
+        .map_err(|error| format!("--slmp-label-write のラベルを原本から読めません: {error}"))?;
     for name in names {
         if !leaves.iter().any(|(leaf, _, _)| crate::slmp::label_covers(name, &leaf.to_ascii_uppercase())) {
             return Err(format!(
