@@ -333,22 +333,24 @@ fn program(moves: BTreeMap<i64, (Span, Statement)>) -> StProgram {
 }
 
 /// The operand that the body of a macro type FB uses in place of the argument: one variable, at a place
-/// that does not depend on another. The other arguments are copied, as in an FB of the subroutine type.
+/// that depends on no other variable but `Z`. The other arguments are copied, as in an FB of the
+/// subroutine type.
 /// So is a retained output: its instance keeps the value over a CPU restart that clears the argument.
-/// So is a bit of a word, which has not been compared with GX Works3.
 fn direct(scope: &Compiler<'_>, node: &StNode, code: &str, port: &StArgumentBinding) -> Result<Option<String>> {
+    let written = with_constant_indexes(scope, node);
+    let constant = written.is_some();
+    let node = written.as_ref().unwrap_or(node);
     if port.formal_class == "VAR_OUTPUT_RETAIN"
         || !matches!(port.actual_source, ActualSource::Empty(_))
         || !matches!(node.kind.as_str(), "name" | "index" | "member" | "device_type")
         || chained::all_index_nodes(node)
             .is_some_and(|indexes| indexes.iter().any(|index| index.kind != "number"))
         || port.actual_operand.starts_with("c{")
-        || port.actual_operand.contains("c{s=Dots")
     {
         return Ok(None);
     }
     // A label cell goes by its own key, which differs from the saved text of a constant index.
-    let cell = match scope.address(node, code, false, Some(&port.actual_operand))?.0 {
+    let cell = match scope.address(node, code, false, (!constant).then_some(port.actual_operand.as_str()))?.0 {
         Address::Shared(actual) => Some(actual),
         Address::Chained(actual) => Some(actual.element(&mut crate::memory::Memory::default(), 0)?),
         _ => None,
@@ -356,7 +358,34 @@ fn direct(scope: &Compiler<'_>, node: &StNode, code: &str, port: &StArgumentBind
     if let Some(name) = cell.as_ref().and_then(Arg::label_name) {
         return Ok(Some(name.into()));
     }
+    if constant {
+        return Ok(None);
+    }
     scope.bound_label(&port.actual_operand).map(Some)
+}
+
+/// The reference with its constant labels between brackets replaced by their values, if it has any.
+fn with_constant_indexes(scope: &Compiler<'_>, node: &StNode) -> Option<StNode> {
+    let labels = &scope.functions.section?.st.constant_labels;
+    let [base, indexes @ ..] = node.children.as_slice() else {
+        return None;
+    };
+    let mut written = node.clone();
+    let mut found = false;
+    if let Some(base) = with_constant_indexes(scope, base) {
+        written.children[0] = base;
+        found = true;
+    }
+    for (index, written) in indexes.iter().zip(&mut written.children[1..]) {
+        if node.kind != "index" || index.kind != "name" {
+            continue;
+        }
+        if let Some(value) = scope.name_binding(index).ok().and_then(|(label, _)| labels.get(label)) {
+            (written.kind, written.value) = ("number".into(), value.clone());
+            found = true;
+        }
+    }
+    found.then_some(written)
 }
 
 /// Whether the body may change what this index reads before the argument is copied back.
@@ -471,6 +500,14 @@ impl Call {
             } else {
                 None
             };
+            if let Some(actual) = direct {
+                // The call leaves the member of the instance as it was.
+                if inout {
+                    in_outs.elements.push((None, scope.address(node, code, true, Some(&port.actual_operand))?.0));
+                }
+                arguments.insert(port.formal_row, actual);
+                continue;
+            }
             let transfer_out = |actual: Address, member: Address| -> Result<Statement> {
                 if code == "Ass" {
                     Ok(Statement::TextMove(
@@ -553,17 +590,7 @@ impl Call {
                     writebacks.push((port.move_position, Calculated { span: (port.start, port.end), transfer }));
                     continue;
                 }
-                if let Some(actual) = direct {
-                    // The body has written the argument. The member only shows its value.
-                    let shown = transfer_out(
-                        Address::Shared(Arg::parse(&member, code, true)?),
-                        Address::Shared(Arg::parse(&actual, code, false)?),
-                    )?;
-                    arguments.insert(port.formal_row, actual);
-                    (shown, None)
-                } else {
-                    (transfer_out(actual, formal)?, None)
-                }
+                (transfer_out(actual, formal)?, None)
             } else {
                 if inout && code == "Ass" {
                     return Err("ST FB STRING IN_OUT is unsupported".into());
@@ -632,13 +659,7 @@ impl Call {
                 } else {
                     Statement::Move(Address::Shared(formal), source)
                 };
-                let reverse = if let Some(actual) = direct.as_ref().filter(|_| inout) {
-                    in_outs.elements.push((None, scope.address(node, code, true, Some(&port.actual_operand))?.0));
-                    Some(transfer_out(
-                        Address::Shared(Arg::parse(&member, code, true)?),
-                        Address::Shared(Arg::parse(actual, code, false)?),
-                    )?)
-                } else if inout {
+                let reverse = if inout {
                     let actual = || scope.address(node, code, true, Some(&port.actual_operand));
                     in_outs.elements.push((None, actual()?.0));
                     let actual = actual()?.0;
@@ -654,9 +675,6 @@ impl Call {
                 } else {
                     None
                 };
-                if let Some(actual) = direct {
-                    arguments.insert(port.formal_row, actual);
-                }
                 (transfer, reverse)
             };
             let moves = if output { &mut after } else { &mut before };
