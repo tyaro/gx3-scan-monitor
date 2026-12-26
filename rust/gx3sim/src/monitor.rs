@@ -369,7 +369,7 @@ fn prepare(mut config: Config, name: &str, layout: Option<&Value>) -> Result<Pre
             };
             if let Ok(point) = Point::parse(&input.operand) {
                 valve.check_input(&point.range.area, point.range.start, count)?;
-            } else if let Some((area, address)) = doc.label_device_aliases.get(&input.operand) {
+            } else if let Some((area, address)) = gx3sim_ir::alias::assigned(&doc.label_device_aliases, &input.operand) {
                 valve.check_input(area, *address, count)?;
             } else if !doc.labels.declarations.contains_key(&input.operand) {
                 return Err(format!("バルブと入力の割付を照合できません: {}", input.operand));

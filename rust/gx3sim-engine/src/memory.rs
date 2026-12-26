@@ -867,11 +867,7 @@ fn alias_storage(shape: &gx3sim_ir::LabelShape) -> Option<Code> {
 }
 
 fn assigned_device<'a>(aliases: &'a BTreeMap<String, Device>, id: &str) -> Option<&'a Device> {
-    aliases.get(id).or_else(|| {
-        let (owner, member) = member_fields(id)?;
-        let key = format!("I{{b=l{{id={owner}}}:m=pl{{id={member}}}}}");
-        aliases.get(&key)
-    })
+    gx3sim_ir::alias::assigned(aliases, id)
 }
 
 /// Bounds and element storage of an array that can be assigned to devices.
@@ -891,14 +887,21 @@ fn alias_array(shape: &gx3sim_ir::LabelShape) -> Option<AliasArray> {
     (!shape.1.is_empty() && shape.1.iter().all(bounded)).then(|| (shape.1.clone(), storage))
 }
 
+/// The declaration of a label or, for a member in any spelling, of the member.
+fn declared_id(id: &str) -> &str {
+    structure_member(id).unwrap_or(id)
+}
+
+/// `locate` gets the declaration of the array, which may be a member of a structure.
 fn assigned_element(
     aliases: &BTreeMap<String, Device>,
     key: &str,
     locate: impl FnOnce(&str, &[i32]) -> Option<(u32, Option<Code>)>,
 ) -> Option<(Device, Option<Code>)> {
-    let (base, indexes) = constant_element(key)?;
-    let (area, start) = aliases.get(base)?;
-    let (offset, storage) = locate(base, &indexes)?;
+    let (base, indexes) = array_fields(key)?;
+    let (area, start) = assigned_device(aliases, base)?;
+    let base = base.strip_prefix("l{id=").and_then(|id| id.strip_suffix('}')).unwrap_or(base);
+    let (offset, storage) = locate(declared_id(base), &constant_array_indexes(indexes)?)?;
     let width = match storage {
         None => 1,
         Some(Code::Real64) => 4,
@@ -1084,12 +1087,16 @@ impl Arg {
                     return;
                 }
                 if let Some(device) = assigned_device(&doc.label_device_aliases, id) {
-                    let storage = doc.labels.declarations.get(structure_member(id).unwrap_or(id))
+                    let storage = doc.labels.declarations.get(declared_id(id))
                         .and_then(alias_storage);
                     key.binding = Some(Arc::new(LabelBinding::Alias {
                         device: device.clone(),
                         storage,
                     }));
+                    return;
+                }
+                if let Some((area, word, bit)) = gx3sim_ir::alias::assigned(&doc.label_bit_aliases, id) {
+                    key.binding = Some(Arc::new(LabelBinding::Bit((area.clone(), *word), *bit)));
                     return;
                 }
                 // This spelling may span two allocated WORD cells if accessed as a DWORD.
@@ -2080,6 +2087,8 @@ pub(crate) struct Memory {
     #[serde(skip)]
     pub(crate) label_device_aliases: BTreeMap<String, Device>,
     #[serde(skip)]
+    pub(crate) label_bit_aliases: BTreeMap<String, (Device, u8)>,
+    #[serde(skip)]
     declared_word_arrays: BTreeMap<String, WordArray>,
     #[serde(skip)]
     declared_real_arrays: BTreeMap<String, WordArray>,
@@ -2191,6 +2200,7 @@ impl Memory {
         self.skip_zero_only = initial.skip_zero_only;
         self.install_label_slots(initial.labels.into_slots());
         self.label_device_aliases = initial.label_device_aliases;
+        self.label_bit_aliases = initial.label_bit_aliases;
         self.declared_word_arrays = initial.declared_word_arrays;
         self.declared_real_arrays = initial.declared_real_arrays;
         self.alias_arrays = initial.alias_arrays;
@@ -2625,8 +2635,16 @@ impl Memory {
         let Place::Label(raw) = &arg.place else {
             return Ok(None);
         };
+        let bit_of = |word: &Device, bit: u8| {
+            if arg.code != Code::Bool {
+                return Err(format!("type_mismatch: {raw} as {}", arg.code.name()));
+            }
+            let word = Arg { place: Place::Word(word.clone()), code: Code::Word };
+            Ok(Some(Arg { place: Place::WordBit(Box::new(word), bit), code: arg.code }))
+        };
         match raw.binding.as_deref() {
             Some(LabelBinding::Scalar { .. }) => return Ok(None),
+            Some(LabelBinding::Bit(word, bit)) => return bit_of(word, *bit),
             Some(LabelBinding::Alias { device, storage }) => {
                 let id = raw
                     .strip_prefix("l{id=")
@@ -2655,9 +2673,12 @@ impl Memory {
             return Ok(Some(Arg { place: alias_place(key, &device, arg.code, storage)?, code: arg.code }));
         }
         let Some(device) = assigned_device(&self.label_device_aliases, key) else {
-            return Ok(None);
+            return match gx3sim_ir::alias::assigned(&self.label_bit_aliases, key) {
+                Some((word, bit)) => bit_of(word, *bit),
+                None => Ok(None),
+            };
         };
-        let leaf = structure_member(key).unwrap_or(key);
+        let leaf = declared_id(key);
         let storage = self.scalar_storage.get(leaf).copied().or_else(|| {
             self.long_real_scalars.contains(leaf).then_some(Code::Real64)
         });
@@ -2675,14 +2696,14 @@ impl Memory {
         };
         let (device, storage) = match raw.binding.as_deref() {
             Some(LabelBinding::Alias { device, storage }) => (device.clone(), *storage),
-            Some(LabelBinding::Scalar { .. }) => return None,
+            Some(LabelBinding::Scalar { .. } | LabelBinding::Bit(..)) => return None,
             None => {
                 let key = raw
                     .strip_prefix("l{id=")
                     .and_then(|key| key.strip_suffix('}'))
                     .unwrap_or(raw);
                 let device = assigned_device(&self.label_device_aliases, key)?.clone();
-                let leaf = structure_member(key).unwrap_or(key);
+                let leaf = declared_id(key);
                 (device, self.scalar_storage.get(leaf).copied())
             }
         };
@@ -5224,6 +5245,42 @@ mod tests {
         assert_eq!(memory.input_slot(&named, path).unwrap(), "D11008:32");
         assert_eq!(memory.held_devices(&named), Some(("D".into(), 11008, 11009)));
         assert!(memory.read(&Arg::parse(path, "A16", false).unwrap()).is_err());
+    }
+
+    #[test]
+    fn members_at_any_depth_and_elements_of_member_arrays_are_their_devices() {
+        let (owner, inner) = ("l{id=_lid/10/1}", "I{b=l{id=_lid/10/1}:m=pl{id=_lid/20/3}}");
+        let row = format!("I{{b={owner}:m=pl{{id=_lid/20/1}}}}");
+        let nested = format!("I{{b={inner}:m=pl{{id=_lid/30/1}}}}");
+        let flag = format!("I{{b={inner}:m=pl{{id=_lid/30/2}}}}");
+        let mut memory = Memory::default();
+        let shapes: gx3sim_ir::LabelShapes = serde_json::from_value(serde_json::json!({
+            "declarations": {
+                "_lid/10/1": [99, []], "_lid/20/1": [5, [[1, 3]]], "_lid/20/3": [99, []],
+                "_lid/30/1": [4, []], "_lid/30/2": [1, []]
+            },
+            "member_locations": [], "member_at": [], "fb_tables": []
+        }))
+        .unwrap();
+        memory.load_member_layout(&shapes);
+        memory.label_device_aliases =
+            BTreeMap::from([(row.clone(), ("ZR".into(), 40)), (nested.clone(), ("W".into(), 0x1F))]);
+        memory.label_bit_aliases = BTreeMap::from([(flag.clone(), (("W".into(), 0x1F), 15))]);
+        let arg = |raw: &str, code: &str| Arg::parse(raw, code, true).unwrap();
+
+        // DINT[1..3] at ZR40: the last element is ZR44 and ZR45.
+        let last = arg(&format!("A{{a={row}:i=[c{{s=K_1:v=3:t=3:si=s}}]}}"), "A32s");
+        memory.write(&last, Scalar::Int(70_000)).unwrap();
+        assert_eq!(memory.read(&arg("ZR44", "A32s")), Ok(Scalar::Int(70_000)));
+
+        // The BOOL is a bit of the word next to it.
+        memory.write(&arg(&nested, "A16s"), Scalar::Int(1)).unwrap();
+        memory.write(&arg(&flag, "Abl"), Scalar::Bool(true)).unwrap();
+        assert_eq!(memory.read(&arg("W1F", "A16")), Ok(Scalar::Int(0x8001)));
+        assert_eq!(memory.input_slot(&arg(&flag, "Abl"), &flag).unwrap(), "W1F.F");
+        memory.write(&arg("W1F", "A16s"), Scalar::Int(1)).unwrap();
+        assert_eq!(memory.read(&arg(&flag, "Abl")), Ok(Scalar::Bool(false)));
+        assert!(memory.read(&arg(&flag, "A16s")).is_err());
     }
 
     #[test]

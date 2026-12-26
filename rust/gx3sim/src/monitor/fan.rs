@@ -529,7 +529,7 @@ impl Fan {
         if let Ok(point) = Point::parse(operand) {
             return self.check_input_range(&point.range.area, point.range.start, count);
         }
-        if let Some((area, address)) = doc.label_device_aliases.get(operand) {
+        if let Some((area, address)) = gx3sim_ir::alias::assigned(&doc.label_device_aliases, operand) {
             return self.check_input_range(area, *address, count);
         }
         if doc.labels.declarations.contains_key(operand) {

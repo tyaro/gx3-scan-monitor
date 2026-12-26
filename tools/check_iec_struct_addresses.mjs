@@ -1,4 +1,4 @@
-// Structures whose members have device addresses run without a GX3.
+// Structures whose members have device addresses run without a GX3, and the GX3 converted from the same XML gives the same values.
 // samples/iec-struct-addresses/build.mjs writes the XML. The values were worked out by hand before the first run
 // and are those of the CPU simulator of GX Works3 1.130 (R08EN) with the same XML imported and converted as a whole.
 // Usage: node tools/check_iec_struct_addresses.mjs <gx3sim>
@@ -63,7 +63,8 @@ try {
   const xml = join(directory, 'addresses.xml');
   execFileSync(process.execPath, [fileURLToPath(new URL('../samples/iec-struct-addresses/build.mjs', import.meta.url)), xml]);
   await check(xml);
+  await check(fileURLToPath(new URL('../samples/iec-struct-addresses.gx3', import.meta.url)));
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
-console.log('IEC structure addresses passed: the XML gives the values of GX Works3 for 3 scans.');
+console.log('IEC structure addresses passed: the XML and the converted GX3 give the values of GX Works3 for 3 scans.');

@@ -29,6 +29,8 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 - WORD と DWORD（符号なし）の四則・`MOD`・比較・`AND`・`OR`・`XOR`・`NOT`、配列の要素とワードデバイスのビット（`Arr[2].0`・`D104.F`）
 - `BMOV`・`FMOV`（デバイスと配列の要素）
 
+標準GX3で構造体のメンバーごとに割り付けたデバイスも、中の構造体・配列のメンバーを含めて、デバイスと同じ値を共有します（[`tools/check_iec_struct_addresses.mjs`](tools/check_iec_struct_addresses.mjs) で、GX Works3のCPUシミュレータで読んだ値と比べています）。`BOOL` のラベルとメンバーは、ワードのビット（`D10.5`）への割付も読みます。こちらの値は、CPUシミュレータとまだ比べていません。構造体の配列のメンバーなど、つなげられない割付は、その構造体を使う回路があれば止めます。
+
 [`samples/st-dword.gx3`](samples/st-dword.gx3)（同じく R08EN）は、DWORD の演算の見本です。ラベル・配列の要素・構造体のメンバー・`DWORD#16#…` の定数・`D156:UD` の演算と比較を、桁あふれと 0 を下回る引き算、型変換の結果を使う式、FB の入力に書いた式も含めて、[`tools/check_st_dword.mjs`](tools/check_st_dword.mjs) で GX Works3 の CPU シミュレータの値と比べています。
 
 [`samples/st-function-struct.gx3`](samples/st-function-struct.gx3)（同じく R08EN）は、ST のファンクションの中で構造体と配列を使う見本です。ローカルラベルの構造体・構造体配列・配列の要素とメンバーの読み書き（`Items[Order[No + 1]].SLOT[Order[0]]` のような添字も含む）、構造体・構造体配列・配列を受ける入力、受けた値を別のファンクションへ渡す呼出し、`Copy := STORE[2];` のような構造体や配列をまるごと写す代入を、[`tools/check_st_function_struct.mjs`](tools/check_st_function_struct.mjs) で GX Works3 の CPU シミュレータの値と比べています。まだ何も書いていないローカルラベルを計算に使うと、値が決まらないので `function_local_unset` で止まります。ファンクションの検算では、書き込んだ要素とその値を実行順に出します。構造体・配列の全体の値は、変数の表には出しません。
@@ -168,7 +170,7 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 
 - グローバルラベルの型は `BOOL`・`INT`・`WORD`・`DINT`・`REAL` と、それらの配列、構造体です。定数でないラベルの初期値、FBのインスタンスは未対応です。
 - グローバルラベルには番地（`D500`・`M100`・`W1E` など）を割り付けられます。1つの値か1次元の配列だけで、`DINT`・`REAL` は1つで2ワード使います。ワードのビットへの割付（`D10.5`）、桁指定（`K4M0`）、`Z`・`V`・`DX`・`DY` は未対応です。CPUのデバイス点数を超えていないかは確かめません。
-- 構造体のグローバルラベルは、メンバーごとに番地を割り付けられます（GX Works3の「構造体デバイス設定」。XMLでは `VariableStructDeviceAssignment` の `Member`）。中の構造体のメンバーと、配列のメンバーにも使えます。番地の無いメンバーは、GX Works3と同じくラベルのメモリに置きます。メンバーどうしの番地が重なる割付、構造体の配列への割付は止めます。同じ割付のGX3を試走すると、いまは `D` の `REAL` のメンバーだけが番地とつながります。
+- 構造体のグローバルラベルは、メンバーごとに番地を割り付けられます（GX Works3の「構造体デバイス設定」。XMLでは `VariableStructDeviceAssignment` の `Member`）。中の構造体のメンバーと、配列のメンバーにも使えます。番地の無いメンバーは、GX Works3と同じくラベルのメモリに置きます。メンバーどうしの番地が重なる割付、構造体の配列への割付は止めます。
 - 定数は、グローバルでもローカル（`VAR CONSTANT`）でも、`BOOL`・`INT`・`WORD`・`DINT`・`REAL` の1つの値です。`INT` の定数は、`FOR` の範囲と `BY`、`CASE` の値、配列の添字にも書けます。配列の宣言の範囲には書けません。
 - グローバルラベルと同じ名前のローカルラベルがあると止めます。
 - FUNの中では、グローバルラベルもグローバルの定数も使えません（GX Works3も変換エラーにします）。引数で渡します。
@@ -176,7 +178,7 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 - マクロ型のFB（XMLの `functionBlockType` が `macro`）は、変数を1つ書いた引数（入力に書いたワードのビットも含む）を写さず、本文から直に読み書きします。ワードのビットを渡した入力に、本文で書き込むXMLは止めます。写さない引数の値は、FBのインスタンスのメンバーには入りません。式、添字が変数の配列の要素、停電保持の出力と、サブルーチン型や種別の書かれていないFBは、呼出しの前後で写します。[`tools/check_iec_macro_fb.mjs`](tools/check_iec_macro_fb.mjs) で、両方の種別をGX Works3のCPUシミュレータの値と確かめています。LD・FBDからの呼出し、LD・FBDの本文、配列・構造体の全体を渡す `VAR_IN_OUT` は比べていないため、マクロ型でも写します
 - これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
-見本は [`samples/iec-globals/build.mjs`](samples/iec-globals/build.mjs) で作れます。それをGX Works3に取り込んで全変換した [`samples/iec-globals.gx3`](samples/iec-globals.gx3) もあり、[`tools/check_iec_globals.mjs`](tools/check_iec_globals.mjs) が両方を同じ期待値と比べます。`FOR`・`CASE` の3つのプログラムは、GX Works3のCPUシミュレータで値を確かめた見本（`st-case-label`）と同じ値になります。ほかの値は手で決めたもので、CPUシミュレータの値とはまだ比べていません。番地の割付の見本は [`samples/iec-addresses/build.mjs`](samples/iec-addresses/build.mjs) で、それをGX Works3に取り込んで全変換した [`samples/iec-addresses.gx3`](samples/iec-addresses.gx3)（R08EN）と両方を、[`tools/check_iec_addresses.mjs`](tools/check_iec_addresses.mjs) が同じ期待値と比べます。`TYPES` と `SHOW` のほかは、CPUシミュレータで値を確かめた見本（`st-case-label`・`st-fb-index`）の本文と割付です。構造体のメンバーの番地の見本は [`samples/iec-struct-addresses/build.mjs`](samples/iec-struct-addresses/build.mjs) です。GX Works3 1.130（R08EN）に取り込んで全変換し、CPUシミュレータで読んだ値を、[`tools/check_iec_struct_addresses.mjs`](tools/check_iec_struct_addresses.mjs) がXMLの試走と比べます。
+見本は [`samples/iec-globals/build.mjs`](samples/iec-globals/build.mjs) で作れます。それをGX Works3に取り込んで全変換した [`samples/iec-globals.gx3`](samples/iec-globals.gx3) もあり、[`tools/check_iec_globals.mjs`](tools/check_iec_globals.mjs) が両方を同じ期待値と比べます。`FOR`・`CASE` の3つのプログラムは、GX Works3のCPUシミュレータで値を確かめた見本（`st-case-label`）と同じ値になります。ほかの値は手で決めたもので、CPUシミュレータの値とはまだ比べていません。番地の割付の見本は [`samples/iec-addresses/build.mjs`](samples/iec-addresses/build.mjs) で、それをGX Works3に取り込んで全変換した [`samples/iec-addresses.gx3`](samples/iec-addresses.gx3)（R08EN）と両方を、[`tools/check_iec_addresses.mjs`](tools/check_iec_addresses.mjs) が同じ期待値と比べます。`TYPES` と `SHOW` のほかは、CPUシミュレータで値を確かめた見本（`st-case-label`・`st-fb-index`）の本文と割付です。構造体のメンバーの番地の見本は [`samples/iec-struct-addresses/build.mjs`](samples/iec-struct-addresses/build.mjs) です。GX Works3 1.130（R08EN）に取り込んで全変換し、CPUシミュレータで値を読みました。[`tools/check_iec_struct_addresses.mjs`](tools/check_iec_struct_addresses.mjs) が、XMLと全変換した [`samples/iec-struct-addresses.gx3`](samples/iec-struct-addresses.gx3) の両方の試走を、その値と比べます。
 
 停電保持（`retain="true"`）の変数も使えます。
 

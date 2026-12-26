@@ -4,7 +4,7 @@
 //! `MPS`/`MRD`/`MPP`・`ANB`/`ORB`・`INV`・出力）を値ではなく論理式で評価する。
 //! 中間のビットデバイスは書く回路が 1 つで保持がなければ展開し、自己保持や
 //! `SET`/`RST` で保持するもの（ラッチ）は展開せずに別の項目として出す。
-use gx3sim_ir::{Instruction, Row, TrialIr};
+use gx3sim_ir::{alias, Instruction, Row, TrialIr};
 use gx3sim_reader::{device, Options};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -296,7 +296,10 @@ fn device_name(ir: &TrialIr, operand: &str) -> Option<String> {
         }
         return area_name(area, start);
     }
-    let (area, start) = ir.label_device_aliases.get(label_id(operand))?;
+    if let Some((area, word, bit)) = alias::assigned(&ir.label_bit_aliases, operand) {
+        return Some(format!("{}.{bit:X}", area_name(area, *word)?));
+    }
+    let (area, start) = alias::assigned(&ir.label_device_aliases, operand)?;
     area_name(area, *start)
 }
 
@@ -532,7 +535,8 @@ fn write_area(ir: &TrialIr, operand: &str) -> Option<Option<String>> {
         let assigned = ir
             .label_device_aliases
             .keys()
-            .any(|key| key == id || key.starts_with(id) || id.contains(key.as_str()));
+            .chain(ir.label_bit_aliases.keys())
+            .any(|key| key == id || key.contains(id) || id.contains(key.as_str()));
         return assigned.then_some(None);
     }
     let known = |area: &str| -> Option<String> {

@@ -245,8 +245,7 @@ fn device_operand<'a>(ir: &'a TrialIr, operand: &'a str) -> Option<(&'a str, u32
         .map(|device| (device.area, device.address))
         .or_else(|| raw_device(operand))
         .or_else(|| {
-            ir.label_device_aliases
-                .get(operand)
+            gx3sim_ir::alias::assigned(&ir.label_device_aliases, operand)
                 .map(|(area, start)| (area.as_str(), *start))
         })
 }

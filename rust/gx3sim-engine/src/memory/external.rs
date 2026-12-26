@@ -150,7 +150,7 @@ impl Memory {
     /// An assigned scalar and its physical spelling occupy the same trial input slot.
     /// A word-bit input still holds only that bit. Indexed inputs can move each scan.
     fn alias_input_cell(&self, arg: &Arg) -> Result<Option<(Device, Option<u8>)>> {
-        if self.label_device_aliases.is_empty() {
+        if self.label_device_aliases.is_empty() && self.label_bit_aliases.is_empty() {
             return Ok(None);
         }
         let (base, bit) = match &arg.place {
@@ -171,6 +171,10 @@ impl Memory {
         };
         let alias = self.device_alias(base)?;
         let key = match &alias.as_ref().unwrap_or(base).place {
+            Place::WordBit(word, bit) if alias.is_some() => {
+                let Place::Word(key) = &word.place else { return Ok(None) };
+                return Ok(Some((key.clone(), Some(*bit))));
+            }
             Place::Word(key) | Place::Bit(key)
                 if alias.is_some()
                     || self.label_device_aliases.values().any(|cell| cell == key) =>

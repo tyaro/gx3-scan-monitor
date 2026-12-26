@@ -181,44 +181,23 @@ impl TrialIr {
                 "duplicate unit number",
             )?;
         }
+        // A plain label, or a member reached from it through structures only.
+        let shape = |key: &str| {
+            let path = crate::alias::label_path(key)?;
+            let (leaf, owners) = path.split_last()?;
+            let declared = |id: &str| self.labels.declarations.get(id);
+            (crate::alias::label_path_key(&path) == key
+                && owners.iter().all(|id| declared(id).is_some_and(|(kind, dims)| *kind == Some(99) && dims.is_empty())))
+            .then(|| declared(leaf))?
+        };
         for (key, (area, address)) in &self.label_device_aliases {
-            let is_label_id = |key: &str| key
-                .strip_prefix("_lid/")
-                .and_then(|rest| rest.split_once('/'))
-                .is_some_and(|(table, row)| {
-                    table.parse::<u64>().is_ok_and(|id| id.to_string() == table)
-                        && row
-                            .parse::<i64>()
-                            .is_ok_and(|id| id > 0 && id.to_string() == row)
-                });
-            let valid_shape = self
-                .labels
-                .declarations
-                .get(key)
-                .is_some_and(|(kind, dims)| {
-                    crate::valid_dimensions_device_alias(area, *kind, dims, *address)
-                });
-            let valid_member = area == "D"
-                && *address < u32::MAX
-                && key
-                    .strip_prefix("I{b=l{id=")
-                    .and_then(|path| path.strip_suffix("}}"))
-                    .and_then(|path| path.split_once("}:m=pl{id="))
-                    .is_some_and(|(owner, member)| {
-                        let has_shape = |id, expected| {
-                            self.labels.declarations.get(id).is_some_and(|(kind, dims)| {
-                                *kind == Some(expected) && dims.is_empty()
-                            })
-                        };
-                        is_label_id(owner)
-                            && is_label_id(member)
-                            && has_shape(owner, 99)
-                            && has_shape(member, 6)
-                    });
-            if !(is_label_id(key) && valid_shape || valid_member) {
-                return Err(format!(
-                    "invalid label device alias: {key} -> {area}"
-                ));
+            if !shape(key).is_some_and(|(kind, dims)| crate::valid_dimensions_device_alias(area, *kind, dims, *address)) {
+                return Err(format!("invalid label device alias: {key} -> {area}"));
+            }
+        }
+        for (key, (area, _, bit)) in &self.label_bit_aliases {
+            if !shape(key).is_some_and(|(kind, dims)| crate::alias::valid_bit_alias(area, *kind, dims, *bit)) {
+                return Err(format!("invalid label bit alias: {key} -> {area}"));
             }
         }
         for item in &trial.timed_inputs {

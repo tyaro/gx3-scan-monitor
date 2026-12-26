@@ -79,6 +79,7 @@ fn array_assignments_must_fit_the_device_area() {
     assert!(!valid_array_device_alias("D", Some(6), (1, 2), u32::MAX - 2));
 }
 
+pub mod alias;
 pub mod database;
 pub mod fbd;
 pub mod module_io;
@@ -110,6 +111,9 @@ pub struct TrialIr {
     pub labels: LabelShapes,
     #[serde(default)]
     pub label_device_aliases: BTreeMap<String, (String, u32)>,
+    /// BOOL labels and members assigned to a bit of a word (`D10.5`).
+    #[serde(default)]
+    pub label_bit_aliases: BTreeMap<String, (String, u32, u8)>,
     /// Declared values of constant labels (VAR_GLOBAL_CONSTANT, VAR_CONSTANT).
     /// They hold in every initial mode, unlike the initial values of variables.
     #[serde(default)]

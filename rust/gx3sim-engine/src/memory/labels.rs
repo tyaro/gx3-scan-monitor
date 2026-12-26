@@ -27,6 +27,8 @@ pub(super) enum Binding {
         device: Device,
         storage: Option<Code>,
     },
+    /// A BOOL assigned to a bit of a word.
+    Bit(Device, u8),
 }
 
 impl LabelRef {

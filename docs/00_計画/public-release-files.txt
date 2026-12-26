@@ -461,3 +461,5 @@ rust/gx3sim-ir/src/real_constant.rs
 samples/iec-struct-addresses/build.mjs
 tools/check_iec_struct_addresses.mjs
 rust/gx3sim-reader/src/plcopen/cells.rs
+samples/iec-struct-addresses.gx3
+rust/gx3sim-ir/src/alias.rs
