@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 pub(super) fn scalar(ty: Type) -> i64 {
     match ty {
         Type::Bool => 1,
+        Type::Word => 2,
         Type::Int => 4,
         Type::Dint => 5,
         Type::Real => 6,

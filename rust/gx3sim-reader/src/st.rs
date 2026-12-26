@@ -867,7 +867,7 @@ fn worksheet_body(
                         && match a.as_str() {
                             "Ar32" => true,
                             "Ar64" => symbol != "**",
-                            "A16s" | "A32s" => matches!(symbol, "+" | "-" | "*" | "/"),
+                            "A16s" | "A16u" | "A32s" | "A32u" => matches!(symbol, "+" | "-" | "*" | "/"),
                             _ => false,
                         } =>
                 {
@@ -1225,6 +1225,40 @@ mod tests {
         assert!(bind_source(twice, vec![xor("M1", "M1", 1), xor(&t1, "M0", 4)]).is_err());
         assert!(bind_source(twice, vec![xor("M0", "M0", 1), xor(&t1, "M0", 4)]).is_err());
         assert!(bind_source(twice, vec![xor("M0", "M0", 1), xor(&t1, &t1, 4)]).is_err());
+    }
+
+    #[test]
+    fn comparisons_bind_before_equality_and_a_negated_equality_is_saved_as_the_other_one() {
+        let operation = |op: &str, ty: &str, left: &str, right: &str, to: &str| {
+            format!("mc{{op=m{{op={op}:as=[as{{vt={ty}}}:as{{vt={ty}}}:as{{vt=Abl}}]}}:as=[{left}:{right}:{to}]}}")
+        };
+        let bind = |source: &str, steps: &[String]| {
+            let mil = format!(
+                "V1:0:ms{{el=[ma{{k=@BE/DEF_TEMP:ps=[p{{k=ID:v=1}}:p{{k=TYPE:v=BOOL}}:p{{k=ALLLOC:v=NO}}]}}:\
+                 mc{{op=lct{{op=A:lt=l:ct=a:as=[as{{vt=Abl}}]}}:as=[SM400]}}:{}:\
+                 ma{{k=@BE/FREE_TEMP:ps=[p{{k=ID:v=1}}]}}]}}",
+                steps.join(":")
+            );
+            worksheet("compare", source, &mil, "", None)
+        };
+        let (d0, d1, t1) = ("d{s=D:a=0:vt=nn}", "d{s=D:a=1:vt=nn}", "tl{id=_iid/1}");
+
+        // M0 = (D0 < D1), and not (M0 = D0) < D1.
+        for (source, equality) in [("M3 := M0 = D0 < D1;", "StEqOp"), ("M3 := M0 <> D0 < D1;", "StNeOp")] {
+            let steps = [operation("StLtOp", "A16s", d0, d1, t1), operation(equality, "Abl", "M0", t1, "M3")];
+            let body = bind(source, &steps).unwrap();
+            assert_eq!(body["operators"]["operators"].as_array().unwrap().len(), 2, "{source}");
+        }
+
+        let single = |op: &str| [operation(op, "A16s", d0, d1, "M3")];
+        for (written, saved) in [("<>", "StEqOp"), ("=", "StNeOp")] {
+            let source = format!("M3 := NOT (D0 {written} D1);");
+            bind(&source, &single(saved)).unwrap();
+            // The comparison as it is written, without the negation.
+            assert!(bind(&source, &single(if saved == "StEqOp" { "StNeOp" } else { "StEqOp" })).is_err());
+        }
+        // Not seen in a saved project.
+        assert!(bind("M3 := NOT (D0 < D1);", &single("StGeOp")).is_err());
     }
 
     #[test]

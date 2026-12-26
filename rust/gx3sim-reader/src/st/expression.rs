@@ -68,7 +68,7 @@ impl<'a> Expr<'a> {
             Self::Paren(start, text.offset, Box::new(value))
         } else if text.word("NOT") {
             text.skip("NOT".len());
-            let value = Self::parse(text, 7)?;
+            let value = Self::parse(text, 8)?;
             Self::Op {
                 start,
                 end: value.range().1,
@@ -79,7 +79,7 @@ impl<'a> Expr<'a> {
             && !text.rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
         {
             text.skip(1);
-            let value = Self::parse(text, 6)?;
+            let value = Self::parse(text, 7)?;
             Self::Op {
                 start,
                 end: value.range().1,
@@ -112,29 +112,29 @@ impl<'a> Expr<'a> {
                 ("OR", 0),
                 ("XOR", 1),
                 ("AND", 2),
-                ("MOD", 5),
+                ("MOD", 6),
                 ("&", 2),
                 ("<>", 3),
-                ("<=", 3),
-                (">=", 3),
+                ("<=", 4),
+                (">=", 4),
                 ("=", 3),
-                ("<", 3),
-                (">", 3),
-                ("+", 4),
-                ("-", 4),
-                ("**", 6),
-                ("*", 5),
-                ("/", 5),
+                ("<", 4),
+                (">", 4),
+                ("+", 5),
+                ("-", 5),
+                ("**", 7),
+                ("*", 6),
+                ("/", 6),
             ]
             .into_iter()
-            .find(|(op, p)| {
-                *p >= minimum
-                    && (if matches!(*op, "OR" | "XOR" | "AND" | "MOD") {
-                        text.word(op)
-                    } else {
-                        text.rest.starts_with(op)
-                    })
-            }) else {
+            .find(|(op, _)| {
+                if matches!(*op, "OR" | "XOR" | "AND" | "MOD") {
+                    text.word(op)
+                } else {
+                    text.rest.starts_with(op)
+                }
+            })
+            .filter(|(_, precedence)| *precedence >= minimum) else {
                 break;
             };
             text.skip(op.len());
@@ -155,6 +155,28 @@ impl<'a> Expr<'a> {
         }
         Ok(left)
     }
+}
+
+/// `NOT (a <> b)` as the `a = b` GX Works3 saves for it (COMPARE of samples/iec-word.gx3), and the other way
+/// round. Any other comparison, and one with an operation of its own inside, stays as it is written.
+fn inverted<'e, 'a>(
+    op: &str,
+    children: &'e [Expr<'a>],
+    entry: &MilEntry,
+) -> Option<(&'static str, &'e [Expr<'a>])> {
+    let ("NOT", [Expr::Paren(_, _, inner)]) = (op, children) else {
+        return None;
+    };
+    let Expr::Op { op, children, .. } = inner.as_ref() else {
+        return None;
+    };
+    let other = match *op {
+        "<>" => "=",
+        "=" => "<>",
+        _ => return None,
+    };
+    let saved = matches!(entry, MilEntry::Instruction { operation, .. } if mnemonic(other) == Some(operation.as_str()));
+    (saved && children.iter().all(|child| child.leaf().is_some())).then_some((other, children))
 }
 
 /// The MIL operation an ST operator is compiled to.
@@ -608,11 +630,15 @@ impl Arithmetic {
         else {
             return Err("expected ST operator".into());
         };
+        let (op, children) = &entries
+            .peek()
+            .and_then(|entry| inverted(op, children, entry))
+            .unwrap_or((op, children));
         let logic = matches!(*op, "AND" | "&" | "OR" | "XOR");
         // GX Works3 calculates the more complex side of AND and OR first. When both sides start with a
         // call it keeps the written order (ST_CALLS of samples/st-operation-order.gx3), which is all that
         // can be told here: the start of a call matches any call. Another order would not bind below.
-        let right_first = match (children.as_slice(), entries.peek()) {
+        let right_first = match (*children, entries.peek()) {
             ([left, right], Some(entry)) if logic => {
                 !starts_with(left, entry, bindings) && starts_with(right, entry, bindings)
             }
@@ -691,7 +717,7 @@ impl Arithmetic {
         for calculated in &indexes {
             self.still_hold(calculated)?;
         }
-        for (i, (input, child)) in inputs.into_iter().zip(children).enumerate() {
+        for (i, (input, child)) in inputs.into_iter().zip(children.iter()).enumerate() {
             let i = if reversed { 1 - i } else { i };
             let (n, k) = match (input, child.leaf()) {
                 (None, Some(leaf)) => {

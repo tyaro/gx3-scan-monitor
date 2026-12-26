@@ -172,11 +172,16 @@ impl Span<'_> {
             None if ["A{", "I{", "d{"].iter().any(|kind| saved.starts_with(kind)) => saved,
             None => return Err("unsupported dynamic ST array index".into()),
         };
-        let long = bindings
+        let code = match bindings
             .symbols
             .and_then(|symbols| named(saved, symbols))
-            .is_some_and(|label| label.type_id == 5);
-        Ok(span.address(raw, if long { "A32s" } else { "A16s" }, bindings)?.0)
+            .map(|label| label.type_id)
+        {
+            Some(2) => "A16u",
+            Some(5) => "A32s",
+            _ => "A16s",
+        };
+        Ok(span.address(raw, code, bindings)?.0)
     }
 
     pub(super) fn chained(

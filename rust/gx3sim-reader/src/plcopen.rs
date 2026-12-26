@@ -274,6 +274,7 @@ fn elementary(value: &str) -> Option<Type> {
     match value {
         "BOOL" => Some(Type::Bool),
         "INT" => Some(Type::Int),
+        "WORD" => Some(Type::Word),
         "DINT" => Some(Type::Dint),
         "REAL" => Some(Type::Real),
         _ => None,
@@ -288,6 +289,9 @@ fn parse_pou(
     globals: &Globals,
 ) -> Result<Pou> {
     let name = syntax::ident(node.attr("name")?)?;
+    if syntax::conversion(&name).is_some() {
+        return Err(format!("型変換と同じ名前のPOU {name} は使えません"));
+    }
     let mut declarations = Vec::new();
     let mut own_constants = Constants::new();
     let mut parameter_order = BTreeSet::new();
@@ -833,6 +837,14 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagram_constants_stay_decimal_int() {
+        generate_st_diagrams("D0 := D1 + 32767;", 10, 20).unwrap();
+        for source in ["D0 := D1 + 32768;", "D0 := D1 + 16#10;", "M0 := D1 > 40000;"] {
+            assert!(generate_st_diagrams(source, 10, 20).is_err(), "{source}");
+        }
+    }
 
     #[test]
     fn rejects_set_and_reset_coils_in_direct_trial() {

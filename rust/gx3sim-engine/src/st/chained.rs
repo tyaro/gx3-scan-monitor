@@ -319,7 +319,7 @@ impl Compiler<'_> {
         Ok(Address::Chained(Box::new(chained)))
     }
 
-    /// The type of a label or an element used as an index: DINT, or INT.
+    /// The type of a label or an element used as an index: WORD, DINT, or INT.
     pub(crate) fn index_code(&self, index: &StNode) -> Result<&'static str> {
         let named_by = match (index.kind.as_str(), index.children.as_slice()) {
             // Only a chained element has a saved name of its own.
@@ -328,6 +328,7 @@ impl Compiler<'_> {
         };
         let (label, _) = self.name_binding(named_by)?;
         Ok(match self.labels.declarations.get(named(label)) {
+            Some((Some(2), _)) => "A16u",
             Some((Some(5), _)) => "A32s",
             _ => "A16s",
         })

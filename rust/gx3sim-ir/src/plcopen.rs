@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum Type {
     Bool,
     Int,
+    Word,
     Dint,
     Real,
 }
@@ -40,23 +41,32 @@ pub enum Binary {
     Add,
     Subtract,
     Multiply,
+    Divide,
+    Remainder,
     And,
     Or,
+    Xor,
     Equal,
+    NotEqual,
     Less,
+    LessEqual,
     Greater,
+    GreaterEqual,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Value {
     Bool(bool),
     Int(i16),
+    Word(u16),
     Dint(i32),
     Real(f32),
     Read(Place),
     Element(Box<Element>),
     Not(Box<Value>),
     Binary(Binary, Box<Value>, Box<Value>),
+    /// `WORD_TO_INT(value)` and the like, to this type.
+    Convert(Type, Box<Value>),
 }
 
 impl Value {
@@ -65,26 +75,35 @@ impl Value {
         match self {
             Self::Bool(_) => Ok(Type::Bool),
             Self::Int(_) => Ok(Type::Int),
+            Self::Word(_) => Ok(Type::Word),
             Self::Dint(_) => Ok(Type::Dint),
             Self::Real(_) => Ok(Type::Real),
             Self::Read(place) => Ok(place.ty),
             Self::Element(element) => Ok(element.ty),
-            Self::Not(value) if value.ty()? == Type::Bool => Ok(Type::Bool),
+            Self::Not(value) => match value.ty()? {
+                ty @ (Type::Bool | Type::Word) => Ok(ty),
+                _ => Err("PLCopen XML: NOT には BOOL か WORD が必要です".into()),
+            },
             Self::Binary(op, left, right) => {
-                let ty = left.ty()?;
-                match (op, ty, right.ty()?) {
-                    (Add | Subtract | Multiply, Type::Int | Type::Real, right) if ty == right => {
-                        Ok(ty)
-                    }
-                    (Add, Type::Dint, Type::Dint) => Ok(Type::Dint),
-                    (And | Or, Type::Bool, Type::Bool) | (Less | Greater, Type::Int, Type::Int) => {
-                        Ok(Type::Bool)
-                    }
-                    (Equal, left, right) if left == right => Ok(Type::Bool),
-                    _ => Err(format!("PLCopen XML: {op:?} のオペランド型が不正です")),
+                let (ty, other) = (left.ty()?, right.ty()?);
+                match (op, ty) {
+                    _ if ty != other => {}
+                    (Equal | NotEqual, _) => return Ok(Type::Bool),
+                    (Less | LessEqual | Greater | GreaterEqual, _) if ty != Type::Bool => return Ok(Type::Bool),
+                    (Add | Subtract | Multiply | Divide, _) if ty != Type::Bool => return Ok(ty),
+                    (Remainder, Type::Int | Type::Word | Type::Dint) => return Ok(ty),
+                    (And | Or | Xor, Type::Bool | Type::Word) => return Ok(ty),
+                    _ => {}
                 }
+                Err(format!("PLCopen XML: {op:?} のオペランド型が不正です（{ty:?} と {other:?}）"))
             }
-            Self::Not(_) => Err("PLCopen XML: NOT には BOOL が必要です".into()),
+            Self::Convert(ty, value) => match (value.ty()?, ty) {
+                (Type::Bool, Type::Int | Type::Word | Type::Dint)
+                | (Type::Int, Type::Bool | Type::Word | Type::Dint)
+                | (Type::Word, Type::Bool | Type::Int | Type::Dint)
+                | (Type::Dint, Type::Bool | Type::Int | Type::Word) => Ok(*ty),
+                (from, _) => Err(format!("PLCopen XML: {from:?} から {ty:?} への変換は未対応です")),
+            },
         }
     }
 }
@@ -128,6 +147,11 @@ pub enum Step {
         condition: Value,
         enable: bool,
     },
+    /// DATERD: year, month, day, hour, minute, second and weekday, when the condition is TRUE.
+    ReadClock {
+        condition: Value,
+        words: Vec<Place>,
+    },
 }
 
 impl Step {
@@ -140,7 +164,7 @@ impl Step {
             Self::Case { arms, otherwise, .. } => {
                 arms.iter().any(|(_, body)| Self::enables_interrupts(body)) || Self::enables_interrupts(otherwise)
             }
-            Self::Assign { .. } | Self::AssignElement { .. } => false,
+            Self::Assign { .. } | Self::AssignElement { .. } | Self::ReadClock { .. } => false,
         })
     }
 }

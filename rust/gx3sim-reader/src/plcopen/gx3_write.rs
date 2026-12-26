@@ -299,6 +299,7 @@ fn check_labels(
 fn type_code(ty: Type) -> i64 {
     match ty {
         Type::Bool => 1,
+        Type::Word => 2,
         Type::Int => 4,
         Type::Dint => 5,
         Type::Real => 6,

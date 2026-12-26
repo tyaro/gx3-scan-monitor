@@ -268,7 +268,7 @@ impl BinaryOp {
         ))
     }
 
-    fn evaluate(&self, left: Scalar, right: Scalar) -> Result<Scalar> {
+    pub(crate) fn evaluate(&self, left: Scalar, right: Scalar) -> Result<Scalar> {
         Ok(match self {
             Self::TimeArithmetic(operation) => {
                 let left = left.integer()? as i32;
@@ -556,7 +556,7 @@ fn checked_real_operand(value: f64, wide: bool) -> Result<()> {
 }
 
 impl UnaryCall {
-    fn evaluate(&self, source: Scalar) -> Result<Scalar> {
+    pub(crate) fn evaluate(&self, source: Scalar) -> Result<Scalar> {
         Ok(match self {
             Self::NegateReal => Scalar::Float(Real32::new(-source.real()?.as_f64())?),
             Self::NotBool => Scalar::Bool(!source.bit()?),

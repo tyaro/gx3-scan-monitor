@@ -1,5 +1,6 @@
 use crate::{Arg, Memory, Result, Scalar, real::Real32};
 use crate::st::LOOP_LIMIT;
+use crate::st_expression::{BinaryOp, UnaryCall, Unsigned};
 use gx3sim_ir::plcopen::{self, Binary, Place, Step, Type, Value};
 
 fn operand(place: &Place, target: bool) -> Result<Arg> {
@@ -10,6 +11,7 @@ fn code(ty: Type) -> &'static str {
     match ty {
         Type::Bool => "Abl",
         Type::Int => "A16s",
+        Type::Word => "A16u",
         Type::Dint => "A32s",
         Type::Real => "Ar32",
     }
@@ -37,8 +39,8 @@ impl Element {
             .indexes
             .iter()
             .map(|index| {
-                if !matches!(index.value.ty()?, Type::Int | Type::Dint) {
-                    return Err(format!("{}: 添字には INT か DINT が必要です", source.name));
+                if !matches!(index.value.ty()?, Type::Int | Type::Word | Type::Dint) {
+                    return Err(format!("{}: 添字には INT・WORD・DINT が必要です", source.name));
                 }
                 Ok(Index {
                     value: Expr::compile(&index.value)?,
@@ -81,7 +83,62 @@ enum Expr {
     Read(Arg),
     Element(Box<Element>),
     Not(Box<Expr>),
-    Binary(Binary, Type, Box<Expr>, Box<Expr>),
+    /// NOT of a WORD.
+    Invert(Box<Expr>),
+    Equal(bool, Box<Expr>, Box<Expr>),
+    /// The arithmetic and the comparisons of a GX3, which were compared with GX Works3.
+    Binary(BinaryOp, Box<Expr>, Box<Expr>),
+    /// `+`, `-` and `*` of REAL, whose overflow is an operation error of the CPU.
+    Real(&'static str, Box<Expr>, Box<Expr>),
+    Convert(UnaryCall, Box<Expr>),
+}
+
+fn binary(op: Binary, ty: Type) -> Result<BinaryOp> {
+    use Binary::*;
+    use BinaryOp as Op;
+    Ok(match (op, ty) {
+        (Add, Type::Int) => Op::IntAdd,
+        (Subtract, Type::Int) => Op::IntSubtract,
+        (Multiply, Type::Int) => Op::IntMultiply,
+        (Divide, Type::Int) => Op::IntDivide,
+        (Add, Type::Dint) => Op::DintAdd,
+        (Subtract, Type::Dint) => Op::DintSubtract,
+        (Multiply, Type::Dint) => Op::DintMultiply,
+        (Divide, Type::Dint) => Op::DintDivide,
+        (Remainder, Type::Int | Type::Dint) => Op::IntRemainder,
+        (Add, Type::Word) => Op::UnsignedWord(Unsigned::Add),
+        (Subtract, Type::Word) => Op::UnsignedWord(Unsigned::Subtract),
+        (Multiply, Type::Word) => Op::UnsignedWord(Unsigned::Multiply),
+        (Divide, Type::Word) => Op::UnsignedWord(Unsigned::Divide),
+        (Remainder, Type::Word) => Op::UnsignedWord(Unsigned::Remainder),
+        (And, Type::Word) => Op::UnsignedWord(Unsigned::And),
+        (Or, Type::Word) => Op::UnsignedWord(Unsigned::Or),
+        (Xor, Type::Word) => Op::UnsignedWord(Unsigned::Xor),
+        (And, Type::Bool) => Op::And,
+        (Or, Type::Bool) => Op::Or,
+        (Xor, Type::Bool) => Op::Xor,
+        (Divide, Type::Real) => Op::RealDivide,
+        (Less, Type::Real) => Op::RealLess,
+        (LessEqual, Type::Real) => Op::RealLessEqual,
+        (Greater, Type::Real) => Op::RealGreater,
+        (GreaterEqual, Type::Real) => Op::RealGreaterEqual,
+        (Less, Type::Int | Type::Word | Type::Dint) => Op::IntLess,
+        (LessEqual, Type::Int | Type::Word | Type::Dint) => Op::IntLessEqual,
+        (Greater, Type::Int | Type::Word | Type::Dint) => Op::IntGreater,
+        (GreaterEqual, Type::Int | Type::Word | Type::Dint) => Op::IntGreaterEqual,
+        _ => return Err(format!("PLCopen XML: {ty:?} の {op:?} は未対応です")),
+    })
+}
+
+fn conversion(from: Type, to: Type) -> Result<UnaryCall> {
+    Ok(match (from, to) {
+        (Type::Bool, Type::Int | Type::Word | Type::Dint) => UnaryCall::BoolToInteger,
+        (Type::Int | Type::Word | Type::Dint, Type::Bool) => UnaryCall::IntegerToBool,
+        (Type::Int | Type::Dint, Type::Word) | (Type::Word, Type::Dint) => UnaryCall::LowWord,
+        (Type::Word, Type::Int) | (Type::Int, Type::Dint) => UnaryCall::SignedLowWord,
+        (Type::Dint, Type::Int) => UnaryCall::DintToInt(true),
+        _ => return Err(format!("PLCopen XML: {from:?} から {to:?} への変換は未対応です")),
+    })
 }
 
 impl Expr {
@@ -89,60 +146,43 @@ impl Expr {
         Ok(match value {
             Value::Bool(value) => Self::Constant(Scalar::Bool(*value)),
             Value::Int(value) => Self::Constant(Scalar::Int((*value).into())),
+            Value::Word(value) => Self::Constant(Scalar::Int((*value).into())),
             Value::Dint(value) => Self::Constant(Scalar::Int((*value).into())),
             Value::Real(value) => Self::Constant(Scalar::Float(Real32::new(f64::from(*value))?)),
             Value::Read(place) => Self::Read(operand(place, false)?),
             Value::Element(element) => Self::Element(Box::new(Element::compile(element)?)),
+            Value::Not(inner) if inner.ty()? == Type::Word => Self::Invert(Box::new(Self::compile(inner)?)),
             Value::Not(inner) => Self::Not(Box::new(Self::compile(inner)?)),
-            Value::Binary(op, left, right) => Self::Binary(
-                *op,
-                left.ty()?,
-                Box::new(Self::compile(left)?),
-                Box::new(Self::compile(right)?),
-            ),
+            Value::Binary(op, left, right) => {
+                let ty = left.ty()?;
+                let (left, right) = (Box::new(Self::compile(left)?), Box::new(Self::compile(right)?));
+                match (op, ty) {
+                    (Binary::Equal, _) => Self::Equal(true, left, right),
+                    (Binary::NotEqual, _) => Self::Equal(false, left, right),
+                    (Binary::Add, Type::Real) => Self::Real("AddOpe", left, right),
+                    (Binary::Subtract, Type::Real) => Self::Real("SubOpe", left, right),
+                    (Binary::Multiply, Type::Real) => Self::Real("MulOpe", left, right),
+                    _ => Self::Binary(binary(*op, ty)?, left, right),
+                }
+            }
+            Value::Convert(ty, inner) => Self::Convert(conversion(inner.ty()?, *ty)?, Box::new(Self::compile(inner)?)),
         })
     }
 
     fn read(&self, memory: &Memory) -> Result<Scalar> {
-        use Binary::*;
         Ok(match self {
             Self::Constant(value) => *value,
             Self::Read(source) => memory.read(source)?,
             Self::Element(element) => memory.read(&element.resolve(memory, false)?)?,
             Self::Not(value) => Scalar::Bool(!value.read(memory)?.bit()?),
-            Self::Binary(op, ty, left, right) => {
-                let left = left.read(memory)?;
-                let right = right.read(memory)?;
-                match op {
-                    And => Scalar::Bool(left.bit()? & right.bit()?),
-                    Or => Scalar::Bool(left.bit()? | right.bit()?),
-                    Equal => Scalar::Bool(left == right),
-                    Less => Scalar::Bool(left.integer()? < right.integer()?),
-                    Greater => Scalar::Bool(left.integer()? > right.integer()?),
-                    Add if *ty == Type::Dint => Scalar::Int(i64::from(
-                        (left.integer()? as i32).wrapping_add(right.integer()? as i32),
-                    )),
-                    Add | Subtract | Multiply if *ty == Type::Real => {
-                        let operation = match op {
-                            Add => "AddOpe",
-                            Subtract => "SubOpe",
-                            _ => "MulOpe",
-                        };
-                        let result = left.real()?.binary(operation, right.real()?);
-                        Scalar::Float(result.map_err(|error| {
-                            format!("cpu_real_result_overflow: {operation}: {error}")
-                        })?)
-                    }
-                    Add | Subtract | Multiply => {
-                        let (a, b) = (left.integer()? as i16, right.integer()? as i16);
-                        Scalar::Int(i64::from(match op {
-                            Add => a.wrapping_add(b),
-                            Subtract => a.wrapping_sub(b),
-                            _ => a.wrapping_mul(b),
-                        }))
-                    }
-                }
+            Self::Invert(value) => Scalar::Int(i64::from(!(value.read(memory)?.integer()? as u16))),
+            Self::Equal(equal, left, right) => Scalar::Bool((left.read(memory)? == right.read(memory)?) == *equal),
+            Self::Binary(op, left, right) => op.evaluate(left.read(memory)?, right.read(memory)?)?,
+            Self::Real(op, left, right) => {
+                let result = left.read(memory)?.real()?.binary(op, right.read(memory)?.real()?);
+                Scalar::Float(result.map_err(|error| format!("cpu_real_result_overflow: {op}: {error}"))?)
             }
+            Self::Convert(call, value) => call.evaluate(value.read(memory)?)?,
         })
     }
 }
@@ -154,6 +194,7 @@ enum Operation {
     For(Box<Loop>),
     Case(Expr, Vec<(Vec<(i16, i16)>, Program)>, Program),
     Interrupts(Expr, bool),
+    ReadClock(Expr, Box<[Arg; 7]>),
 }
 
 /// Passes of an outermost FOR and all the loops inside it.
@@ -241,6 +282,14 @@ impl Program {
                     Step::Interrupts { condition, enable } if condition.ty()? == Type::Bool => {
                         Operation::Interrupts(Expr::compile(condition)?, *enable)
                     }
+                    Step::ReadClock { condition, words }
+                        if condition.ty()? == Type::Bool
+                            && words.iter().all(|word| matches!(word.ty, Type::Int | Type::Word)) =>
+                    {
+                        let words = words.iter().map(|word| operand(word, true)).collect::<Result<Vec<_>>>()?;
+                        let words = words.try_into().map_err(|_| "PLCopen XML: DATERD には 7 ワードが必要です")?;
+                        Operation::ReadClock(Expr::compile(condition)?, Box::new(words))
+                    }
                     _ => return Err("PLCopen XML: 代入先または条件の型が不正です".into()),
                 })
             })
@@ -278,6 +327,11 @@ impl Program {
                             .run_nested(memory, passes.as_deref_mut()),
                         Err(error) => Err(error),
                     }
+                }
+                Operation::ReadClock(condition, words) => {
+                    condition.read(memory).and_then(Scalar::bit).and_then(|on| {
+                        if on { memory.clock_transfer(true, words) } else { Ok(()) }
+                    })
                 }
                 Operation::Interrupts(condition, enable) => {
                     condition.read(memory).and_then(Scalar::bit).map(|on| {
@@ -365,6 +419,39 @@ mod tests {
             let result = program.run_nested(&mut Memory::default(), Some(&mut passes));
             assert_eq!(result.is_ok(), enough, "{result:?}");
             assert_eq!(passes, 0);
+        }
+    }
+
+    #[test]
+    fn a_division_by_zero_can_be_skipped_and_a_lost_conversion_stops() {
+        let place = |name: &str, ty| Place { name: name.into(), ty };
+        let read = |name: &str, ty| Box::new(Value::Read(place(name, ty)));
+        let divide = |op, ty| Value::Binary(op, read("D0", ty), read("D10", ty));
+        let long = Box::new(Value::Dint(32768));
+        for (ty, value, reason) in [
+            (Type::Int, divide(Binary::Divide, Type::Int), "division_by_zero"),
+            (Type::Word, divide(Binary::Divide, Type::Word), "division_by_zero"),
+            (Type::Dint, divide(Binary::Divide, Type::Dint), "division_by_zero"),
+            (Type::Real, divide(Binary::Divide, Type::Real), "division_by_zero"),
+            (Type::Int, divide(Binary::Remainder, Type::Int), "division_by_zero"),
+            (Type::Word, divide(Binary::Remainder, Type::Word), "division_by_zero"),
+            (Type::Int, Value::Convert(Type::Int, long), "conversion_out_of_range"),
+        ] {
+            let program = Program::compile(&[
+                Step::Assign { target: place("D20", ty), value },
+                Step::Assign { target: place("D30", Type::Int), value: Value::Int(7) },
+            ])
+            .unwrap();
+            let later = operand(&place("D30", Type::Int), false).unwrap();
+            let mut memory = Memory::default();
+            let error = program.run(&mut memory).unwrap_err();
+            assert!(error.starts_with(reason), "{error}");
+            assert_eq!(memory.read(&later).unwrap(), Scalar::Int(0));
+            memory.skip_operation_errors = true;
+            // As in the ST of a GX3.
+            let skipped = reason == "division_by_zero";
+            assert_eq!(program.run(&mut memory).is_ok(), skipped, "{reason}");
+            assert_eq!(memory.read(&later).unwrap(), Scalar::Int(if skipped { 7 } else { 0 }));
         }
     }
 
