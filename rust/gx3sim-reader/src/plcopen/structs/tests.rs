@@ -1,6 +1,7 @@
 use crate::plcopen::{lower::Lower, parse_project, structs::parse_pous_for_gx3, xml};
 use gx3sim_ir::plcopen::{Place, Step, Type, Value};
 
+mod bits;
 mod control;
 mod word;
 
@@ -105,7 +106,7 @@ fn wrong_members_indexes_and_types_are_refused() {
         // The members are alike, the type names are not.
         ("Lone.SPOT := Alike;", "型・添字範囲が一致しません"),
         ("Lone.TOTAL := Lone.ID;", "型が一致しません"),
-        ("M0 := D0.A;", "ビット指定は未対応"),
+        ("M0 := M1.A;", "ビットを指定できるのは"),
         ("Unit(One := Lone.SPOT, Two := Alike);", "一致しません"),
         ("Unit(One := Lone.SPOT, Two := Lone.SPOT);", "重なっています"),
         ("Unit(One := Lone.SPOT, Two := Lone);", "重なっています"),

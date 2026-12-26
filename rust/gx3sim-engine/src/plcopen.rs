@@ -82,6 +82,7 @@ enum Expr {
     Constant(Scalar),
     Read(Arg),
     Element(Box<Element>),
+    ElementBit(Box<Element>, u8),
     Not(Box<Expr>),
     /// NOT of a WORD.
     Invert(Box<Expr>),
@@ -151,6 +152,14 @@ impl Expr {
             Value::Real(value) => Self::Constant(Scalar::Float(Real32::new(f64::from(*value))?)),
             Value::Read(place) => Self::Read(operand(place, false)?),
             Value::Element(element) => Self::Element(Box::new(Element::compile(element)?)),
+            Value::Bit(word, bit) => {
+                value.ty()?;
+                match word.as_ref() {
+                    Value::Read(place) => Self::Read(operand(place, false)?.word_bit(*bit)),
+                    Value::Element(element) => Self::ElementBit(Box::new(Element::compile(element)?), *bit),
+                    _ => return Err("PLCopen XML: ビットの指定が不正です".into()),
+                }
+            }
             Value::Not(inner) if inner.ty()? == Type::Word => Self::Invert(Box::new(Self::compile(inner)?)),
             Value::Not(inner) => Self::Not(Box::new(Self::compile(inner)?)),
             Value::Binary(op, left, right) => {
@@ -174,6 +183,7 @@ impl Expr {
             Self::Constant(value) => *value,
             Self::Read(source) => memory.read(source)?,
             Self::Element(element) => memory.read(&element.resolve(memory, false)?)?,
+            Self::ElementBit(element, bit) => memory.read(&element.resolve(memory, false)?.word_bit(*bit))?,
             Self::Not(value) => Scalar::Bool(!value.read(memory)?.bit()?),
             Self::Invert(value) => Scalar::Int(i64::from(!(value.read(memory)?.integer()? as u16))),
             Self::Equal(equal, left, right) => Scalar::Bool((left.read(memory)? == right.read(memory)?) == *equal),
@@ -191,6 +201,7 @@ enum Operation {
     Assign(Arg, Expr),
     If(Expr, Program, Program),
     AssignElement(Element, Expr),
+    AssignElementBit(Element, u8, Expr),
     For(Box<Loop>),
     Case(Expr, Vec<(Vec<(i16, i16)>, Program)>, Program),
     Interrupts(Expr, bool),
@@ -255,6 +266,19 @@ impl Program {
                     Step::AssignElement { target, value } if target.ty == value.ty()? => {
                         Operation::AssignElement(Element::compile(target)?, Expr::compile(value)?)
                     }
+                    Step::AssignBit { target, value } if target.ty()? == Type::Bool && value.ty()? == Type::Bool => {
+                        let value = Expr::compile(value)?;
+                        match target {
+                            Value::Bit(word, bit) => match word.as_ref() {
+                                Value::Read(place) => Operation::Assign(operand(place, true)?.word_bit(*bit), value),
+                                Value::Element(element) => {
+                                    Operation::AssignElementBit(Element::compile(element)?, *bit, value)
+                                }
+                                _ => return Err("PLCopen XML: ビットの指定が不正です".into()),
+                            },
+                            _ => return Err("PLCopen XML: ビットの指定が不正です".into()),
+                        }
+                    }
                     Step::For { control, first, last, step, step_kept, body }
                         if control.ty == Type::Int
                             && first.ty()? == Type::Int
@@ -310,6 +334,10 @@ impl Program {
                     .and_then(|value| memory.write(target, value)),
                 Operation::AssignElement(target, value) => value.read(memory).and_then(|value| {
                     let target = target.resolve(memory, true)?;
+                    memory.write(&target, value)
+                }),
+                Operation::AssignElementBit(target, bit, value) => value.read(memory).and_then(|value| {
+                    let target = target.resolve(memory, true)?.word_bit(*bit);
                     memory.write(&target, value)
                 }),
                 Operation::For(source) => match passes.as_deref_mut() {

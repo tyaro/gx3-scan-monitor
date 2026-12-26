@@ -982,6 +982,11 @@ fn assigned_arrays_of_every_plain_type_share_the_device_cells() {
 }
 
 impl Arg {
+    /// A bit of this word operand.
+    pub(crate) fn word_bit(self, bit: u8) -> Self {
+        Self { place: Place::WordBit(Box::new(self), bit), code: Code::Bool }
+    }
+
     /// The label cell this operand names directly, if any (not an indexed or device access).
     pub(crate) fn label_name(&self) -> Option<&str> {
         match &self.place {

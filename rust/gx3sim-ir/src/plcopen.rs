@@ -63,6 +63,8 @@ pub enum Value {
     Real(f32),
     Read(Place),
     Element(Box<Element>),
+    /// A bit, 0 to 15, of a `Read` or an `Element` of a word.
+    Bit(Box<Value>, u8),
     Not(Box<Value>),
     Binary(Binary, Box<Value>, Box<Value>),
     /// `WORD_TO_INT(value)` and the like, to this type.
@@ -80,6 +82,12 @@ impl Value {
             Self::Real(_) => Ok(Type::Real),
             Self::Read(place) => Ok(place.ty),
             Self::Element(element) => Ok(element.ty),
+            Self::Bit(word, 0..=15)
+                if matches!(**word, Self::Read(_) | Self::Element(_)) && matches!(word.ty()?, Type::Int | Type::Word) =>
+            {
+                Ok(Type::Bool)
+            }
+            Self::Bit(..) => Err("PLCopen XML: ビットの指定には INT か WORD の変数が必要です".into()),
             Self::Not(value) => match value.ty()? {
                 ty @ (Type::Bool | Type::Word) => Ok(ty),
                 _ => Err("PLCopen XML: NOT には BOOL か WORD が必要です".into()),
@@ -126,6 +134,11 @@ pub enum Step {
         target: Element,
         value: Value,
     },
+    /// `target` is a `Value::Bit`. The other bits of the word stay.
+    AssignBit {
+        target: Value,
+        value: Value,
+    },
     /// `last` and `step` are read again for every pass. `step_kept`: the increment uses the step read
     /// before the body, not the one the body left.
     For {
@@ -164,7 +177,7 @@ impl Step {
             Self::Case { arms, otherwise, .. } => {
                 arms.iter().any(|(_, body)| Self::enables_interrupts(body)) || Self::enables_interrupts(otherwise)
             }
-            Self::Assign { .. } | Self::AssignElement { .. } | Self::ReadClock { .. } => false,
+            Self::Assign { .. } | Self::AssignElement { .. } | Self::AssignBit { .. } | Self::ReadClock { .. } => false,
         })
     }
 }
