@@ -170,8 +170,8 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 - 定数は、グローバルでもローカル（`VAR CONSTANT`）でも、`BOOL`・`INT`・`WORD`・`DINT`・`REAL` の1つの値です。`INT` の定数は、`FOR` の範囲と `BY`、`CASE` の値、配列の添字にも書けます。配列の宣言の範囲には書けません。
 - グローバルラベルと同じ名前のローカルラベルがあると止めます。
 - FUNの中では、グローバルラベルもグローバルの定数も使えません（GX Works3も変換エラーにします）。引数で渡します。
-- `VAR_IN_OUT` に渡したグローバルラベルやデバイスを、そのFB（中のFBや、呼ぶFUNも含む）の本文でも直に使う呼出しと、同じ場所を2つの `VAR_IN_OUT` に渡す呼出しは止めます。名前が違っても、番地が重なれば止めます。書いた値がどちらになるかを、GX Works3とまだ比べていないためです。
-- 分かっている違い：FBの入力と出力は、呼出しの前後に写して試走します。GX Works3のマクロ型のFBは、変数を1つ書いた引数（添字が変数の配列の要素と式は除く）を写さず、本文から直に読み書きします。FBの本文が引数と同じ変数や、その番地を修飾する `Z` を書き換えるとき、書かれない出力があるとき、本文が自分の出力を読むときは、値が違うことがあります。GX3の試走では直しました。サブルーチン型のFBは、確かめた範囲で一致しました。
+- `VAR_IN_OUT` に渡したグローバルラベルやデバイスを、そのFB（中のFBや、呼ぶFUNも含む）の本文でも直に使う呼出しは、値を写して試走する形では止めます。サブルーチン型のFBと、配列・構造体の全体や添字が変数の要素を渡す形です。同じ場所を2つの `VAR_IN_OUT` に渡す呼出しは、どの形でも止めます。名前が違っても、番地が重なれば止めます。書いた値がどちらになるかを、GX Works3とまだ比べていないためです。
+- マクロ型のFB（XMLの `functionBlockType` が `macro`）は、変数を1つ書いた引数（入力に書いたワードのビットも含む）を写さず、本文から直に読み書きします。ワードのビットを渡した入力に、本文で書き込むXMLは止めます。写さない引数の値は、FBのインスタンスのメンバーには入りません。式、添字が変数の配列の要素、停電保持の出力と、サブルーチン型や種別の書かれていないFBは、呼出しの前後で写します。[`tools/check_iec_macro_fb.mjs`](tools/check_iec_macro_fb.mjs) で、両方の種別をGX Works3のCPUシミュレータの値と確かめています。LD・FBDからの呼出し、LD・FBDの本文、配列・構造体の全体を渡す `VAR_IN_OUT` は比べていないため、マクロ型でも写します
 - これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
 見本は [`samples/iec-globals/build.mjs`](samples/iec-globals/build.mjs) で作れます。それをGX Works3に取り込んで全変換した [`samples/iec-globals.gx3`](samples/iec-globals.gx3) もあり、[`tools/check_iec_globals.mjs`](tools/check_iec_globals.mjs) が両方を同じ期待値と比べます。`FOR`・`CASE` の3つのプログラムは、GX Works3のCPUシミュレータで値を確かめた見本（`st-case-label`）と同じ値になります。ほかの値は手で決めたもので、CPUシミュレータの値とはまだ比べていません。番地の割付の見本は [`samples/iec-addresses/build.mjs`](samples/iec-addresses/build.mjs) で、それをGX Works3に取り込んで全変換した [`samples/iec-addresses.gx3`](samples/iec-addresses.gx3)（R08EN）と両方を、[`tools/check_iec_addresses.mjs`](tools/check_iec_addresses.mjs) が同じ期待値と比べます。`TYPES` と `SHOW` のほかは、CPUシミュレータで値を確かめた見本（`st-case-label`・`st-fb-index`）の本文と割付です。
