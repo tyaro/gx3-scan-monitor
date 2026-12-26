@@ -3,6 +3,7 @@ use gx3sim_ir::plcopen::{Place, Step, Type, Value};
 
 mod bits;
 mod control;
+mod names;
 mod word;
 
 const TYPES: &str = "Spot: PX INT, PY INT; Lane: ID INT, READY BOOL, TOTAL DINT, SPOT Spot, TRACK ARRAY[1..2] OF Spot; Other: PX INT, PY INT";

@@ -122,6 +122,7 @@ PLCopen XML（IEC 61131-10）は、GX3に変換せずにそのまま試走でき
 
 - 入れ子の構造体、構造体の配列、メンバーの配列（1次元）を、`Lanes[1].TRACK[2].PX` のように読み書きできます。配列や構造体の全体の代入と、STのFBの `VAR_IN_OUT` に渡すこともできます。
 - STの添字には、変数や計算（`Lanes[No + 1].ID`、`Table[Order[No]]`）も書けます。LD・FBDの端子の添字は定数だけです。メンバーの型は `BOOL`・`INT`・`WORD`・`DINT`・`REAL` と、それらの配列、構造体です。
+- 構造体・メンバー・ラベル・FB・プログラムの名前には、日本語も使えます。GX Works3と同じく、大文字と小文字は全角の英字でも同じ名前、半角と全角、ひらがなとカタカナは別の名前とみなします。日本語の名前を含むXMLは、GX3への書込みと `--compare-plcopen` では未対応として止めます。
 - 初期値と、FBの入力・出力とファンクションでの構造体は未対応です。構造体を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 - 同じ構造体や重なる部分を、1回の呼出しで2つの `VAR_IN_OUT` に渡すと止めます。
 
@@ -143,7 +144,7 @@ STの式では、次の型と演算を使えます。
 - 型は `BOOL`・`INT`・`WORD`・`DINT`・`REAL` です。`DWORD`・`TIME`・文字列は未対応です。
 - `+`・`-`・`*`・`/` は `INT`・`WORD`・`DINT`・`REAL`、`MOD` は `INT`・`WORD`・`DINT`、比較（`=`・`<>`・`<`・`<=`・`>`・`>=`）は全部の型（`BOOL` は `=` と `<>` だけ）、`AND`・`OR`・`XOR`・`NOT` は `BOOL` と `WORD` で使えます。`WORD` は符号なしで計算し、比べます。`**` は未対応です。
 - 型変換は、`BOOL`・`INT`・`WORD`・`DINT` のあいだの `WORD_TO_INT` の形です（`EN`・`ENO` の付く形は未対応）。違う型は自動で変換せず、変換を書かないと止めます。
-- 数字（`100`・`-5`・`16#FFFD`）は、使う所の型に合わせます。型の範囲を超える数字は止めます。`Mark + (1 + 2)` のように、数字とワードデバイスだけでできた部分の計算も、使う所の型で計算します。ただし、`AND`・`OR`・`XOR`・`NOT` の中に数字だけの四則（`Mark AND (16#FFFF - 16#FF)`）は書けません。GX Works3も変換エラーにします（エラーコード `0x11041F23`）。定数のラベルは、宣言した型のままです。`2#`・`8#`・`INT#5`・小数を本文に直に書く形は未対応です。
+- 数字（`100`・`-5`・`16#FFFD`）は、使う所の型に合わせます。型の範囲を超える数字は止めます。`Mark + (1 + 2)` のように、数字とワードデバイスだけでできた部分の計算も、使う所の型で計算します。ただし、`AND`・`OR`・`XOR`・`NOT` の中に数字だけの四則（`Mark AND (16#FFFF - 16#FF)`）は書けません。GX Works3で変換エラー（`0x11041F23`）になるのを確かめたのは `AND` と引き算の組だけで、ほかの組は、エラーの文から同じと考えて止めています。定数のラベルは、宣言した型のままです。`2#`・`8#`・`INT#5`・小数を本文に直に書く形は未対応です。
 - `D0` のようなワードデバイスは、相手に合わせて `INT` か `WORD` として読み書きします。`DINT`・`REAL` には、番地を割り付けたグローバルラベルを使います。
 - 0で割ると `division_by_zero`（演算エラーで続ける設定なら、その文を飛ばして続けます）、`DINT_TO_INT` で `INT` に入らない値は `conversion_out_of_range` で止まります。
 - ワードのビットは、`Label.0`〜`Label.F`（16進の1桁）で読み書きできます。`INT`・`WORD` の変数、配列の要素（`List[Pos].0`）、構造体のメンバー（`ITEMS[1].ID.3`）、ワードデバイス（`D0.F`。`Z` を除く）に使え、LD・FBDの接点・コイル・端子にも書けます。同じ名前のメンバーがあれば、メンバーとして読みます。`DINT` のビットと、定数のビットは未対応です。FBの出力と `VAR_IN_OUT` には、GX Works3とまだ比べていないので渡せません。
@@ -154,6 +155,8 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 [`tools/check_iec_word.mjs`](tools/check_iec_word.mjs) は、2つのXMLと1つのGX3を試走して確かめます。1つは上の `st-operation-order` の取込み用XMLで、期待値はGX Works3のCPUシミュレータで読んだ値です（`WORD` の四則と比較、`<>`、`XOR`、`WORD_TO_INT`・`INT_TO_WORD`、16進の定数）。もう1つの [`samples/iec-word/build.mjs`](samples/iec-word/build.mjs) は、符号の付いた割り算と余り、`DINT`・`REAL`、残りの型変換、`DATERD` の見本です。こちらの期待値は試走の前に手で計算したもので、XMLをGX Works3に取り込んで全変換し（エラー0・警告0）、CPUシミュレータで読んだ値とも一致しました（時計は値が違うので、並びと進み方を比べています）。そのプロジェクト [`samples/iec-word.gx3`](samples/iec-word.gx3) も同じ期待値で試走します。実機では確かめていません。
 
 [`tools/check_iec_word_bits.mjs`](tools/check_iec_word_bits.mjs) は、ワードのビットを確かめます。`st-for-limit`・`st-nested-index`・`st-data-access` の取込み用XMLのうちビットを使うプログラムは、期待値がGX Works3のCPUシミュレータで読んだ値です。デバイスのビット、FBの中のビット、数字だけの計算の [`samples/iec-word-bits/build.mjs`](samples/iec-word-bits/build.mjs) は、試走の前に手で計算した値で、XMLをGX Works3に取り込んで全変換し（エラー0・警告0）、CPUシミュレータで読んだ値とも一致しました。そのプロジェクト [`samples/iec-word-bits.gx3`](samples/iec-word-bits.gx3)（R08EN）も同じ期待値で試走します。実機では確かめていません。
+
+日本語の名前の見本は [`samples/iec-japanese-names`](samples/iec-japanese-names/build.mjs) と、それをGX Works3（R08EN）に取り込んで全変換した [`samples/iec-japanese-names.gx3`](samples/iec-japanese-names.gx3) です。どちらも [`tools/check_iec_japanese_names.mjs`](tools/check_iec_japanese_names.mjs) で、GX Works3のCPUシミュレータの値と比べています。GX Works3では `カウンタ`・`タイマ`・`ポインタ`・`ビット`・`文字列`・`時間` なども予約語で、ラベルの名前に使うと変換エラーになります。`--check-plcopen-names` は、確かめた11語をプログラム・FBとその変数の名前で見つけます。試走では止めません。
 
 グローバルラベルと定数も使えます。
 

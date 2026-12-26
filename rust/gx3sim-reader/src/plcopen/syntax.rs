@@ -154,10 +154,8 @@ impl<'a> Parser<'a> {
                 2
             } else if let Some(digits) = text.strip_prefix("16#") {
                 3 + digits.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count()
-            } else if text.as_bytes()[0].is_ascii_alphanumeric() || text.starts_with('_') {
-                text.bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                    .count()
+            } else if text.starts_with(name_char) {
+                text.find(|c| !name_char(c)).unwrap_or(text.len())
             } else if "(),;:+-*/=<>[].".contains(text.as_bytes()[0] as char) {
                 1
             } else {
@@ -254,7 +252,7 @@ impl<'a> Parser<'a> {
     fn indexed_name(&mut self, name: String, indexes: &mut Vec<Expr>) -> Result<String> {
         self.expect("[")?;
         if self.tokens.get(self.at + 1) == Some(&"]") {
-            let constant = self.peek().and_then(|token| self.constants.get(&token.to_ascii_uppercase()));
+            let constant = self.peek().and_then(|token| self.constants.get(&folded(token)));
             let index = match constant {
                 Some(Expr::Int(index)) => Some(i32::from(*index)),
                 Some(Expr::Word(index)) => Some(i32::from(*index)),
@@ -515,16 +513,31 @@ fn binary(token: &str) -> Option<(Binary, u8)> {
     })
 }
 
+/// Letters and digits of any script: GX Works3 takes Japanese names of labels and types.
+fn name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// A name as GX Works3 compares it: the case of any script is one, `ａ` and `Ａ` too, but `Ａ` and `A`, `ハ` and `ﾊ`,
+/// and `は` and `ハ` are not.
+pub(super) fn folded(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                // `ı` and `ſ` would become ASCII.
+                (Some(upper), None) if c.is_ascii() || !upper.is_ascii() => upper,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
 pub(super) fn ident(name: &str) -> Result<String> {
-    let mut bytes = name.bytes();
-    if !bytes
-        .next()
-        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if !name.starts_with(|c: char| c.is_alphabetic() || c == '_') || !name.chars().all(name_char) {
         return Err(format!("不正な識別子 {name:?}"));
     }
-    Ok(name.to_ascii_uppercase())
+    Ok(folded(name))
 }
 
 pub(super) fn st(source: &str, constants: &Constants) -> Result<Vec<Statement>> {
