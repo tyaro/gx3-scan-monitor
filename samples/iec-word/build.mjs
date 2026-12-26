@@ -134,4 +134,4 @@ Bits[57] := IntA <= 1 AND NOT (IntB <> 2);`,
     ].join('\n'),
   },
 };
-writeProject({ name: 'IecWord', resource: 'IEC_WORD', struct: [], globals, functions, functionBlocks, programs });
+writeProject({ name: 'IecWord', resource: 'MAIN', struct: [], globals, functions, functionBlocks, programs });

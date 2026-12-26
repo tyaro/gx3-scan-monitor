@@ -220,12 +220,14 @@ struct Frame {
     labels: Option<Box<Memory>>,
 }
 
+/// Whether a value may be read as another type of the same width: the reader gives it its sign.
 pub(crate) fn readable(written: Code, read: Code) -> bool {
     use Code::*;
     written == read
         || matches!(
             (written, read),
-            (Word | Signed16, Word | Signed16) | (Double | Signed32, Double | Signed32)
+            (Word | Signed16 | Unsigned16, Word | Signed16 | Unsigned16)
+                | (Double | Signed32 | Unsigned32, Double | Signed32 | Unsigned32)
         )
 }
 

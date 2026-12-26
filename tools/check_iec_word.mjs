@@ -3,7 +3,9 @@
 //   samples/st-operation-order/build.mjs  the import XML of a GX3 sample. The expected values were read
 //                                         from the CPU simulator of GX Works3 (check_st_operation_order.mjs)
 //   samples/iec-word/build.mjs            division, signs, DINT and the other conversions. The expected
-//                                         values were worked out by hand before the first run
+//                                         values were worked out by hand before the first run, and
+//                                         the CPU simulator of GX Works3 showed the same
+//   samples/iec-word.gx3                  that XML imported into GX Works3 and converted
 // Usage: node tools/check_iec_word.mjs <gx3sim>
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -53,7 +55,8 @@ try {
   const xml = join(directory, 'word.xml');
   execFileSync(process.execPath, [local('../samples/iec-word/build.mjs'), xml]);
   await check(xml);
+  await check(local('../samples/iec-word.gx3'));
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
-console.log('IEC WORD passed: both XML files match the expected values.');
+console.log('IEC WORD passed: both XML files and the GX3 match the expected values.');

@@ -151,7 +151,7 @@ STの式では、次の型と演算を使えます。
 
 CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX3のSTと同じ](#plcの時計をplcの回路で合わせる)で、`d` は要素が7つ以上ある1次元の `INT` か `WORD` の配列ラベルです。デバイス（`D0`）と配列の途中は指定できず、ファンクションの中では使えません。
 
-[`tools/check_iec_word.mjs`](tools/check_iec_word.mjs) は、2つのXMLを試走して確かめます。1つは上の `st-operation-order` の取込み用XMLで、期待値はGX Works3のCPUシミュレータで読んだ値です（`WORD` の四則と比較、`<>`、`XOR`、`WORD_TO_INT`・`INT_TO_WORD`、16進の定数）。もう1つの [`samples/iec-word/build.mjs`](samples/iec-word/build.mjs) は、符号の付いた割り算と余り、`DINT`・`REAL`、残りの型変換、`DATERD` の見本です。こちらの期待値は試走の前に手で計算したもので、GX Works3とはまだ比べていません。
+[`tools/check_iec_word.mjs`](tools/check_iec_word.mjs) は、2つのXMLと1つのGX3を試走して確かめます。1つは上の `st-operation-order` の取込み用XMLで、期待値はGX Works3のCPUシミュレータで読んだ値です（`WORD` の四則と比較、`<>`、`XOR`、`WORD_TO_INT`・`INT_TO_WORD`、16進の定数）。もう1つの [`samples/iec-word/build.mjs`](samples/iec-word/build.mjs) は、符号の付いた割り算と余り、`DINT`・`REAL`、残りの型変換、`DATERD` の見本です。こちらの期待値は試走の前に手で計算したもので、XMLをGX Works3に取り込んで全変換し（エラー0・警告0）、CPUシミュレータで読んだ値とも一致しました（時計は値が違うので、並びと進み方を比べています）。そのプロジェクト [`samples/iec-word.gx3`](samples/iec-word.gx3) も同じ期待値で試走します。実機では確かめていません。
 
 グローバルラベルと定数も使えます。
 
