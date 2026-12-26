@@ -398,8 +398,13 @@ fn run() -> Result<(), String> {
                 .rows
                 .iter()
                 .map(|row| {
-                    let initial = schedule.initial.contains(&row.program_name);
-                    (if initial { "initial" } else { "scan" }, row)
+                    let mode = match schedule.triggers.get(&row.program_name) {
+                        Some(gx3sim_ir::Trigger::FixedScan { .. }) => "fixed_scan",
+                        Some(_) => "event",
+                        None if schedule.initial.contains(&row.program_name) => "initial",
+                        None => "scan",
+                    };
+                    (mode, row)
                 })
                 .chain(schedule.standby.iter().map(|row| ("standby", row)))
                 .chain(schedule.zoom.iter().map(|row| ("zoom", row)))

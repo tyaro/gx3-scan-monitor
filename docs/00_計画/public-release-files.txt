@@ -425,3 +425,4 @@ rust/gx3sim-reader/src/cpu_settings/programs.rs
 samples/iec-periodic/build.mjs
 samples/iec-periodic/settings.json
 tools/check_iec_periodic.mjs
+samples/iec-periodic.gx3

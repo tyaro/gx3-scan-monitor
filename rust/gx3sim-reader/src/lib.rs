@@ -504,6 +504,11 @@ fn convert_schedule(
             initial[0]
         ));
     }
+    let mut triggers = configured.triggers;
+    triggers.retain(|name, _| plan.sheets.iter().any(|sheet| sheet["program_name"].as_str() == Some(name)));
+    if let Some(name) = triggers.keys().next().filter(|_| !sfc_blocks.is_empty()) {
+        return Err(format!("{name}: 定周期・イベントのプログラムとSFCを含むプロジェクトの試走は未対応"));
+    }
     let mut doc = json!({
         "format": if v2 { "gx3reader.trial" } else { "gx3reader.ld-trial" },
         "version": if v2 { 2 } else { 1 },
@@ -526,6 +531,9 @@ fn convert_schedule(
     });
     if !initial.is_empty() {
         doc["plan"]["initial"] = json!(initial);
+    }
+    if !triggers.is_empty() {
+        doc["plan"]["triggers"] = json!(triggers);
     }
     if !label_device_aliases.is_empty() {
         doc["label_device_aliases"] = json!(label_device_aliases);
@@ -575,8 +583,49 @@ fn convert_schedule(
     let circuits: Vec<_> = ["rows", "st", "fbd", "sfc"].iter().filter_map(|key| doc.get(key)).collect();
     let label_name = |id: &str| symbols.declaration(id).map_or_else(|| id.to_owned(), |row| row.name.clone());
     settings::check_used(&unsupported_labels, label_name, &circuits)?;
+    let waiting: Vec<_> = triggers
+        .iter()
+        .filter(|(_, trigger)| matches!(trigger, gx3sim_ir::Trigger::FixedScan { .. }))
+        .map(|(name, _)| name)
+        .collect();
+    if !waiting.is_empty() {
+        let own: Vec<&Value> = doc["plan"]["sheets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|sheet| waiting.iter().any(|name| sheet["program_name"].as_str() == Some(name)))
+            .map(|sheet| &sheet["key"])
+            .collect();
+        if !circuits.iter().any(|part| enables_interrupts(part, &own)) {
+            // The CPU starts with interrupts disabled, so these stay in the plan but never run.
+            let mut skipped: Vec<_> = doc["plan"]["sheets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|sheet| own.contains(&&sheet["key"]))
+                .map(|sheet| json!([sheet["program_position"], sheet["program_name"], "fixed_scan (no EI)"]))
+                .collect();
+            skipped.dedup();
+            let all = doc["plan"]["skipped_programs"].as_array_mut().ok_or("plan without skipped programs")?;
+            all.extend(skipped);
+            all.sort_by_key(|own| own[0].as_u64());
+        }
+    }
     let parsed = decode(&doc)?;
     Ok((doc, parsed))
+}
+
+/// Whether an `EI` stands in the circuits outside the sheets of `own`.
+fn enables_interrupts(part: &Value, own: &[&Value]) -> bool {
+    match part {
+        Value::String(text) => text == "EI",
+        Value::Array(items) => items.iter().any(|item| enables_interrupts(item, own)),
+        Value::Object(fields) => {
+            !fields.get("key").is_some_and(|key| own.contains(&key))
+                && fields.values().any(|value| enables_interrupts(value, own))
+        }
+        _ => false,
+    }
 }
 
 /// Identity shared by the saved worksheet and its executable MIL row.
@@ -740,3 +789,24 @@ mod converted_mil_tests {
 
 #[cfg(all(test, gx3sim_private_regressions))]
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../private-regressions/gx3sim-reader/lib.rs"));
+
+#[cfg(test)]
+mod trigger_tests {
+    use super::*;
+
+    #[test]
+    fn an_ei_counts_only_outside_the_fixed_scan_programs() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/iec-periodic.gx3");
+        let (doc, ir) = convert(&path, &Options::default()).unwrap();
+        assert_eq!(ir.plan.triggers.len(), 5);
+        assert!(ir.plan.skipped_programs.is_empty());
+        let key = |name: &str| {
+            let sheets = doc["plan"]["sheets"].as_array().unwrap();
+            &sheets.iter().find(|sheet| sheet["program_name"] == name).unwrap()["key"]
+        };
+        // MAIN has the EI of the sample.
+        assert!(enables_interrupts(&doc["st"], &[]));
+        assert!(enables_interrupts(&doc["st"], &[key("FAST"), key("SLOW")]));
+        assert!(!enables_interrupts(&doc["st"], &[key("MAIN")]));
+    }
+}
