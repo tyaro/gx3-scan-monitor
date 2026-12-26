@@ -315,3 +315,42 @@ await onBoth('samples/struct-member-arrays.gx3', 'STORE[0]', async ({ client, st
   assert.equal(await readOne('STORE[1].ARR[2]'), hex(Buffer.concat([u16(1), item(4, int16(41))])));
   console.log(`SLMP structure member arrays passed on ${process.platform}: STORE[1].ARR[2] = 41, STORE[2].ARR[1] = 42, STORE[0].ARR[3] = 43, D110 = 41, STORE[0].ARR[0] written.`);
 });
+
+// Without --monitor, every label with external access is open, by its name as declared.
+for (const project of [sample, xml]) {
+  const child = spawn(resolve(executable), [project, '--slmp', '127.0.0.1:0'], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+  const exited = once(child, 'close');
+  let client;
+  try {
+    const port = await Promise.race([(async () => {
+      for await (const line of createInterface({ input: child.stderr })) {
+        const match = /^SLMP TCP 127\.0\.0\.1:(\d+) /.exec(line);
+        if (match) return Number(match[1]);
+      }
+      throw new Error('gx3sim exited before startup');
+    })(), timeout('gx3sim startup timed out')]);
+    client = await Client.open('127.0.0.1', port);
+    const names = project === xml ? ['STORE[1].ID', '番号ａ'] : ['STORE[1].ID'];
+    const expected = hex(Buffer.concat([u16(names.length), item(4, int16(123)), ...(project === xml ? [item(4, int16(5))] : [])]));
+    let reply;
+    for (let attempt = 0; attempt < 50 && reply !== expected; attempt++) {
+      const [code, data] = await client.readLabels(names);
+      assert.equal(code, 0, `${names}: end code 0x${code.toString(16)}`);
+      reply = hex(data);
+      if (reply !== expected) await delay(100);
+    }
+    assert.equal(reply, expected, 'Labels without --monitor');
+    const [hidden] = await client.readLabels(['HIDDEN']);
+    assert.equal(hidden, LABEL, `HIDDEN: end code 0x${hidden.toString(16)}`);
+  } finally {
+    client?.close();
+    child.kill();
+    await exited;
+  }
+}
+await withMonitor(xml, '番号ａ', async ({ client, readOne }) => {
+  assert.equal(await readOne('番号ａ'), hex(Buffer.concat([u16(1), item(4, int16(5))])));
+  const [written] = await client.writeLabels([['番号ａ', int16(6)]]);
+  assert.equal(written, 0, `番号ａ write end code 0x${written.toString(16)}`);
+});
+console.log(`SLMP labels passed without --monitor and with a Japanese name on ${process.platform}.`);

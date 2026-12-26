@@ -487,16 +487,21 @@ fn only_marked_labels_are_open_to_external_devices() {
         label("Pair", &access("true"), "ARRAY[-1..0] OF Spot", ""),
         label("Far", &access("true"), "ARRAY[1..2] OF DINT", r#"<Address address="W1E"/>"#),
         label("Lamp", &access("true"), "BOOL", r#"<Address address="M5"/>"#),
+        label("ａ計", &access("true"), "Ｓpot", ""),
     ];
-    let source = project(&format!("<GlobalVars>{}</GlobalVars>", globals.concat()), r#"<BodyContent xsi:type="ST"><ST>Count := 1;</ST></BodyContent>"#);
+    let wide = r#"<DataTypeDecl name="Ｓpot"><UserDefinedTypeSpec xsi:type="StructTypeSpec"><Member name="ｂ"><Type><TypeName>WORD</TypeName></Type></Member></UserDefinedTypeSpec></DataTypeDecl><FunctionBlock name="Swap">"#;
+    let source = project(&format!("<GlobalVars>{}</GlobalVars>", globals.concat()), r#"<BodyContent xsi:type="ST"><ST>Count := 1;</ST></BodyContent>"#)
+        .replacen(r#"<FunctionBlock name="Swap">"#, wide, 1);
     let path = std::env::temp_dir().join(format!("gx3sim-external-labels-{}.xml", std::process::id()));
     std::fs::write(&path, source).unwrap();
     let found = crate::plcopen::external_leaves(&path);
     std::fs::remove_file(&path).unwrap();
     let found: Vec<_> = found.unwrap().1.into_iter().map(|(name, operand, code)| format!("{name} {operand} {code}")).collect();
-    // Six declarations, then the rows of Own and Pair.
+    // Seven declarations, then the rows of Own, Pair, Far (not used) and ａ計. SLMP compares only the case of ASCII letters, so the
+    // names have to be as declared.
     assert_eq!(found, [
-        "FAR[1] W1E A32s", "FAR[2] W20 A32s", "LAMP M5 Abl", "OWN.PX _lid/1/7 A16s", "OWN.PY _lid/1/8 A16s",
-        "PAIR[-1].PX _lid/1/9 A16s", "PAIR[-1].PY _lid/1/10 A16s", "PAIR[0].PX _lid/1/11 A16s", "PAIR[0].PY _lid/1/12 A16s",
+        "Far[1] W1E A32s", "Far[2] W20 A32s", "Lamp M5 Abl", "Own.PX _lid/1/8 A16s", "Own.PY _lid/1/9 A16s",
+        "Pair[-1].PX _lid/1/10 A16s", "Pair[-1].PY _lid/1/11 A16s", "Pair[0].PX _lid/1/12 A16s", "Pair[0].PY _lid/1/13 A16s",
+        "ａ計.ｂ _lid/1/16 A16",
     ]);
 }

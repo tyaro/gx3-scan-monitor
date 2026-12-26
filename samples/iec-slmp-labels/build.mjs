@@ -10,7 +10,7 @@ writeProject({
   struct: { name: 'CarrierData', members: [['ID', 'INT'], ['COUNT', 'DINT'], ['FLAG', 'BOOL'], ['ARR', 'ARRAY[0..3] OF INT']] },
   globals: [{ name: 'G', vars: [
     open('STORE', 'ARRAY[0..2] OF CarrierData'), open('WVAL', 'INT'), ['HIDDEN', 'INT'], open('RVAL', 'REAL'),
-    open('ALIASR', 'INT', 'D210'), open('ALIASW', 'INT', 'D200'),
+    open('ALIASR', 'INT', 'D210'), open('ALIASW', 'INT', 'D200'), open('番号ａ', 'INT'),
   ] }, { name: 'C', constant: true, vars: [['C_RATE', 'REAL', '1.5']] }],
   programs: { P: { locals: [['Pick', 'INT']], text: `STORE[1].ID := 123;
 Pick := 2;
@@ -26,5 +26,6 @@ STORE[0].ARR[Pick + 1] := 43;
 D110 := STORE[1].ARR[2];
 D210 := 33;
 D201 := D200;
-D202 := ALIASW;` } },
+D202 := ALIASW;
+番号ａ := 5;` } },
 });

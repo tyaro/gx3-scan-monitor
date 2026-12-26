@@ -456,11 +456,7 @@ impl Session {
     /// Publish every external-access label of the loaded GX3 or IEC XML to SLMP label access.
     pub(super) fn enable_slmp_labels(&mut self, path: &std::path::Path) -> Result<(), String> {
         self.slmp_labels = if crate::project_input::is_plcopen(path) {
-            let (sha256, leaves) = gx3sim_reader::plcopen::external_leaves(path)?;
-            if sha256 != self.doc.source.sha256 {
-                return Err("読み込んでいる間にXMLが変わりました。開き直してください".into());
-            }
-            leaves
+            crate::project_input::external_labels(path, Some(&self.doc.source.sha256))?
         } else {
             self.watch_labels.as_ref().map(|labels| labels.external_leaves()).unwrap_or_default()
         };

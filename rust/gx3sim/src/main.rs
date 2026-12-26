@@ -518,8 +518,13 @@ fn run() -> Result<(), String> {
     }
     if let Some(endpoint) = slmp_endpoint {
         // Labels come from the GX3's LabelData.db or from the XML; other inputs have none to offer.
-        let labels = if gx3 || xml {
-            project_input::external_labels(&path).unwrap_or_default()
+        let labels = if xml {
+            project_input::external_labels(&path, Some(&document.source.sha256))?
+        } else if gx3 {
+            project_input::external_labels(&path, Some(&document.source.sha256)).unwrap_or_else(|error| {
+                eprintln!("SLMPのラベルアクセスは使えません: {error}");
+                Vec::new()
+            })
         } else {
             Vec::new()
         };

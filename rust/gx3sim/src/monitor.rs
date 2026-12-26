@@ -1408,7 +1408,7 @@ fn slmp_label_writes(path: &Path, names: &[String]) -> Result<Vec<String>, Strin
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let leaves = crate::project_input::external_labels(path)
+    let leaves = crate::project_input::external_labels(path, None)
         .map_err(|error| format!("--slmp-label-write のラベルを原本から読めません: {error}"))?;
     for name in names {
         if !leaves.iter().any(|(leaf, _, _)| crate::slmp::label_covers(name, &leaf.to_ascii_uppercase())) {

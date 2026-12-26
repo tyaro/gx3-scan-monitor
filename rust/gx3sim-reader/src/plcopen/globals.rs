@@ -2,7 +2,7 @@
 use super::{declaration, declared, elementary, structs::Structs, syntax, vendor_data, Class, Decl, DeclType, Node};
 use crate::{device, Result};
 use gx3sim_ir::{plcopen::{row_name, Type}, LatchRange};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use syntax::Expr;
 
 /// The literal that each constant stands for.
@@ -18,8 +18,8 @@ pub(super) struct Globals {
     /// Retained labels with an address, and the first row after them. The latch ranges of the CPU
     /// keep them, not the label.
     pub(super) latched: Vec<(String, i64)>,
-    /// Labels with "Access from External Device".
-    pub(super) external: BTreeSet<String>,
+    /// Labels with "Access from External Device", and their names as declared.
+    pub(super) external: BTreeMap<String, String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -89,7 +89,7 @@ impl Globals {
         }
         for access in vendor_data(var, "VariableExternalDeviceAccess") {
             if access.flag("isAccess")? {
-                self.external.insert(decl.name.clone());
+                self.external.insert(decl.name.clone(), var.attr("name")?.to_owned());
             }
         }
         if let Some(address) = address {

@@ -140,15 +140,16 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Where the trial keeps every elementary value of the global labels in `names`.
-    pub(super) fn global_leaves(&self, names: &BTreeSet<String>) -> Vec<(String, Place)> {
+    /// Where the trial keeps every elementary value of the global labels in `names`, which gives
+    /// the name as declared of each.
+    pub(super) fn global_leaves(&self, names: &BTreeMap<String, String>) -> Vec<(String, Place)> {
         let mut leaves = Vec::new();
-        for name in names {
+        for (name, declared) in names {
             if let Some(place) = self.globals.variables.get(name) {
-                leaves.push((name.clone(), place.clone()));
+                leaves.push((declared.clone(), place.clone()));
             } else if let Some(own) = self.globals.aggregates.get(name) {
                 let mut rows = Vec::new();
-                own.shape.named_leaves(name.clone(), 0, &mut rows);
+                own.shape.named_leaves(declared.clone(), 0, &mut rows);
                 leaves.extend(rows.into_iter().map(|(name, row, ty)| {
                     (name, Place { name: row_name(&own.table, own.first_row + i64::from(row) * own.step), ty })
                 }));
