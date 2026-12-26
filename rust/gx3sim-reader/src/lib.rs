@@ -575,6 +575,13 @@ fn convert_schedule(
         }
         if let Some(fbd) = fbd_json {
             doc["fbd"] = fbd;
+            if !label_constants.is_empty() {
+                doc["fbd"]["st"]["constant_labels"] = label_constants
+                    .iter()
+                    .map(|((table, row), value)| (format!("_lid/{table}/{row}"), json!(value)))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into();
+            }
         }
         if !sfc_blocks.is_empty() {
             doc["sfc"] = json!({

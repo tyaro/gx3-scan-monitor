@@ -237,6 +237,9 @@ pub struct StContext {
     pub function_bodies: BTreeMap<String, Value>,
     pub function_reasons: BTreeMap<String, String>,
     pub functions: BTreeMap<String, Value>,
+    /// The value of each label declared as a constant, by the name its operands use.
+    #[serde(default)]
+    pub constant_labels: BTreeMap<String, String>,
 }
 
 impl StContext {

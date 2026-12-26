@@ -141,7 +141,7 @@ pub enum ActualSource {
     Empty([(); 0]),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct StNode {
     pub kind: String,
     pub start: i64,
