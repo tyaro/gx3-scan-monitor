@@ -284,6 +284,14 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_japanese_names.mjs rust/target/release/gx3sim.exe
 
+      - name: Check index registers in PLCopen XML trials
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_iec_index_register.mjs rust/target/release/gx3sim.exe
+
+      - name: Check latched labels with addresses in PLCopen XML trials
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_iec_latch_address.mjs rust/target/release/gx3sim.exe
+
       - name: Verify SLMP label read and write
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_slmp_labels.mjs rust/target/release/gx3sim.exe

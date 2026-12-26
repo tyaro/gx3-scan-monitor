@@ -54,6 +54,8 @@ pub struct Options {
     pub tree_from: Option<PathBuf>,
     /// When the fixed scan and event programs of an IEC XML run, by the name of the program file.
     pub programs: std::collections::BTreeMap<String, cpu_settings::ProgramSetting>,
+    /// The latch ranges of the CPU for an IEC XML, which does not have them.
+    pub latch_ranges: Option<Vec<cpu_settings::LatchRange>>,
 }
 
 impl Default for Options {
@@ -68,6 +70,7 @@ impl Default for Options {
             timed_inputs: vec![],
             tree_from: None,
             programs: Default::default(),
+            latch_ranges: None,
         }
     }
 }

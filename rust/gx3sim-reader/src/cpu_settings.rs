@@ -63,6 +63,31 @@ pub struct LatchRange {
     pub latch: u8,
 }
 
+fn check_latch_numbers(ranges: &[LatchRange]) -> Result<()> {
+    if ranges.iter().any(|range| range.points == 0 || !matches!(range.latch, 1 | 2)) {
+        return Err("ラッチ範囲は1点以上、ラッチの種類は1か2で指定してください".into());
+    }
+    Ok(())
+}
+
+/// The ranges of the settings for a trial from an IEC XML, which has no CPU parameters.
+pub(crate) fn trial_latch_ranges(ranges: &[LatchRange]) -> Result<Vec<gx3sim_ir::LatchRange>> {
+    if let Some(range) = ranges.iter().find(|range| !LATCHED.contains(&range.device.as_str())) {
+        return Err(format!("{} のラッチ範囲は、IEC XMLの試走では使えません（B・D・W だけ）", range.device));
+    }
+    check_latch_numbers(ranges)?;
+    ranges
+        .iter()
+        .map(|range| {
+            let end = u64::from(range.start) + u64::from(range.points);
+            if end > u64::from(u32::MAX) + 1 {
+                return Err(format!("{} のラッチ範囲が表現できる範囲にありません", range.device));
+            }
+            Ok(gx3sim_ir::LatchRange { area: range.device.clone(), start: range.start, end })
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryWords {
@@ -417,9 +442,7 @@ impl Stored {
             {
                 return Err(format!("{}のラッチ範囲の書込みは未対応です。GX Works3の画面で設定してください", range.device));
             }
-            if ranges.iter().any(|range| range.points == 0 || !matches!(range.latch, 1 | 2)) {
-                return Err("ラッチ範囲は1点以上、ラッチの種類は1か2で指定してください".into());
-            }
+            check_latch_numbers(ranges)?;
             let mut written = ranges.clone();
             written.sort_by_key(latch_key);
             after.latch_ranges.retain(|range| !LATCHED.contains(&range.device.as_str()));
