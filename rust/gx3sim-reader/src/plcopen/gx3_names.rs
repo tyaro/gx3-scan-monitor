@@ -15,6 +15,7 @@ const KEYWORDS: &str = "
     STRUCT SUB TAN TASK THEN TIME TIME_OF_DAY TIMER TO TOD TOF TON TP TRUE TYPE UDINT
     UINT ULINT UNTIL USINT VAR VAR_ACCESS VAR_CONSTANT VAR_EXTERNAL VAR_GLOBAL
     VAR_INPUT VAR_IN_OUT VAR_OUTPUT WHILE WORD WSTRING XOR
+    カウンタ タイマ ロングカウンタ ロングタイマ 積算タイマ ポインタ ビット 文字列 時間 単精度実数 倍精度実数
 ";
 
 // Bare device mnemonics and the forms that only collide with an address.
@@ -178,6 +179,9 @@ mod tests {
         assert_eq!(collision("Zr300", false), Some("MELSECのデバイス番地"));
         assert!(collision("RxStatus", false).is_none());
         assert!(collision("con", false).is_none());
+        // GX Works3 refused the first two as labels and took the others.
+        assert!(collision("カウンタ", false).is_some() && collision("時間", false).is_some());
+        assert!(collision("ワード", false).is_none() && collision("整数", false).is_none());
         assert_eq!(collision("con", true), Some("Windowsの予約ファイル名"));
     }
 }

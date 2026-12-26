@@ -122,7 +122,7 @@ PLCopen XML（IEC 61131-10）は、GX3に変換せずにそのまま試走でき
 
 - 入れ子の構造体、構造体の配列、メンバーの配列（1次元）を、`Lanes[1].TRACK[2].PX` のように読み書きできます。配列や構造体の全体の代入と、STのFBの `VAR_IN_OUT` に渡すこともできます。
 - STの添字には、変数や計算（`Lanes[No + 1].ID`、`Table[Order[No]]`）も書けます。LD・FBDの端子の添字は定数だけです。メンバーの型は `BOOL`・`INT`・`WORD`・`DINT`・`REAL` と、それらの配列、構造体です。
-- 構造体・メンバー・ラベル・FB・プログラムの名前には、日本語も使えます。英字の大文字と小文字は同じ名前とみなしますが、全角の英字は区別します。日本語の名前を含むXMLは、GX3への書込みと `--compare-plcopen` では未対応として止めます。
+- 構造体・メンバー・ラベル・FB・プログラムの名前には、日本語も使えます。GX Works3と同じく、大文字と小文字は全角の英字でも同じ名前、半角と全角、ひらがなとカタカナは別の名前とみなします。日本語の名前を含むXMLは、GX3への書込みと `--compare-plcopen` では未対応として止めます。
 - 初期値と、FBの入力・出力とファンクションでの構造体は未対応です。構造体を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 - 同じ構造体や重なる部分を、1回の呼出しで2つの `VAR_IN_OUT` に渡すと止めます。
 
@@ -155,6 +155,8 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 [`tools/check_iec_word.mjs`](tools/check_iec_word.mjs) は、2つのXMLと1つのGX3を試走して確かめます。1つは上の `st-operation-order` の取込み用XMLで、期待値はGX Works3のCPUシミュレータで読んだ値です（`WORD` の四則と比較、`<>`、`XOR`、`WORD_TO_INT`・`INT_TO_WORD`、16進の定数）。もう1つの [`samples/iec-word/build.mjs`](samples/iec-word/build.mjs) は、符号の付いた割り算と余り、`DINT`・`REAL`、残りの型変換、`DATERD` の見本です。こちらの期待値は試走の前に手で計算したもので、XMLをGX Works3に取り込んで全変換し（エラー0・警告0）、CPUシミュレータで読んだ値とも一致しました（時計は値が違うので、並びと進み方を比べています）。そのプロジェクト [`samples/iec-word.gx3`](samples/iec-word.gx3) も同じ期待値で試走します。実機では確かめていません。
 
 [`tools/check_iec_word_bits.mjs`](tools/check_iec_word_bits.mjs) は、ワードのビットを確かめます。`st-for-limit`・`st-nested-index`・`st-data-access` の取込み用XMLのうちビットを使うプログラムは、期待値がGX Works3のCPUシミュレータで読んだ値です。デバイスのビット、FBの中のビット、数字だけの計算の [`samples/iec-word-bits/build.mjs`](samples/iec-word-bits/build.mjs) は、試走の前に手で計算した値で、XMLをGX Works3に取り込んで全変換し（エラー0・警告0）、CPUシミュレータで読んだ値とも一致しました。そのプロジェクト [`samples/iec-word-bits.gx3`](samples/iec-word-bits.gx3)（R08EN）も同じ期待値で試走します。実機では確かめていません。
+
+日本語の名前の見本は [`samples/iec-japanese-names`](samples/iec-japanese-names/build.mjs) と、それをGX Works3（R08EN）に取り込んで全変換した [`samples/iec-japanese-names.gx3`](samples/iec-japanese-names.gx3) です。どちらも [`tools/check_iec_japanese_names.mjs`](tools/check_iec_japanese_names.mjs) で、GX Works3のCPUシミュレータの値と比べています。GX Works3では `カウンタ`・`タイマ`・`ポインタ`・`ビット`・`文字列`・`時間` なども予約語で、ラベルの名前に使うと変換エラーになります。`--check-plcopen-names` は、確かめた11語をプログラム・FBとその変数の名前で見つけます。試走では止めません。
 
 グローバルラベルと定数も使えます。
 

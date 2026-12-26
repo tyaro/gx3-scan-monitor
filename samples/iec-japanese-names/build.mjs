@@ -7,7 +7,7 @@ const struct = [
   { name: '位置データ', members: [['横', 'INT'], ['縦_2', 'INT']] },
   { name: '部品データ', members: [['番号', 'INT'], ['在席', 'BOOL'], ['履歴', 'ARRAY[0..2] OF INT'], ['位置', '位置データ']] },
 ];
-const globals = [{ name: 'G_DEVICE', vars: [['合計値', 'INT', '', 'D100'], ['カウンタ', 'INT'], ['ﾊﾝｶｸ', 'INT', '', 'D106']] }];
+const globals = [{ name: 'G_DEVICE', vars: [['合計値', 'INT', '', 'D100'], ['回数', 'INT'], ['ﾊﾝｶｸ', 'INT', '', 'D106']] }];
 const functionBlocks = [{
   name: '加算ブロック', inputs: [['値A', 'INT'], ['値B', 'INT']], outputs: [['結果', 'INT']], inouts: [['台帳', '部品データ']],
   text: '結果 := 値A + 値B;\n台帳.履歴[2] := 結果;',
@@ -17,7 +17,7 @@ const programs = {
     locals: [['部品', 'ARRAY[0..3] OF 部品データ'], ['i番目', 'INT'], ['加算', '加算ブロック'], ['ラベルＡ', 'INT']],
     constants: [['最大数', 'INT', '3']],
     text: `(* 日本語のコメント *)
-カウンタ := カウンタ + 1; // 行末のコメント
+回数 := 回数 + 1; // 行末のコメント
 FOR i番目 := 0 TO 最大数 DO
     部品[i番目].番号 := i番目 * 10;
 END_FOR;
@@ -29,7 +29,7 @@ END_FOR;
 D101 := 部品[2].履歴[2];
 D102 := 部品[2].番号;
 D103 := ラベルＡ;
-D104 := カウンタ;
+D104 := 回数;
 CASE 部品[1].番号 OF
     10: D105 := 1;
 ELSE

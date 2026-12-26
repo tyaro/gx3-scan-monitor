@@ -451,7 +451,7 @@ fn declaration_type(ty: &Node, class: Class, structs: &Structs) -> Result<DeclTy
         );
     } else {
         ty.elements("TypeName")?;
-        ty.required("TypeName")?.text.trim().to_ascii_uppercase()
+        syntax::folded(ty.required("TypeName")?.text.trim())
     };
     if let Some(raw) = name.strip_prefix("ARRAY") {
         if let Some(raw) = raw.trim_start().strip_prefix('[') {
@@ -489,7 +489,7 @@ fn array_type(
     if !matches!(class, Class::Local | Class::InOut) {
         return Err("配列はローカルVARとVAR_IN_OUTに対応しています".into());
     }
-    let base = base.to_ascii_uppercase();
+    let base = syntax::folded(base);
     let lower = lower.parse::<i32>().map_err(|_| "配列の下限が不正です")?;
     let upper = upper.parse::<i32>().map_err(|_| "配列の上限が不正です")?;
     let count = u32::try_from(i64::from(upper) - i64::from(lower) + 1)
@@ -675,7 +675,7 @@ fn ld_enabled_fbs(root: &Node) -> Result<BTreeSet<String>> {
             if block.variant() != "Block" || !block.attrs.contains_key("instanceName") {
                 continue;
             }
-            let name = block.attr("typeName")?.to_ascii_uppercase();
+            let name = syntax::folded(block.attr("typeName")?);
             let has_enable = block
                 .one("InputVariables")?
                 .into_iter()

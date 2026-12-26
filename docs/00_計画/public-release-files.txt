@@ -437,3 +437,4 @@ samples/iec-word-bits.gx3
 rust/gx3sim-reader/src/plcopen/structs/tests/names.rs
 samples/iec-japanese-names/build.mjs
 tools/check_iec_japanese_names.mjs
+samples/iec-japanese-names.gx3
