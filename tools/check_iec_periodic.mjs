@@ -1,5 +1,7 @@
 // Fixed scan and event execution type programs of an IEC XML, with the intervals and the triggers from
 // samples/iec-periodic/settings.json. samples/iec-periodic/build.mjs writes the XML and says what each device shows.
+// samples/iec-periodic.gx3 is the XML imported into GX Works3, given the same intervals and triggers in the program
+// setting and converted; it runs without the settings, and has to show the same.
 // The expected values follow the rules of the CPU manual for scans of 200 ms.
 // Usage: node tools/check_iec_periodic.mjs <gx3sim>
 import assert from 'node:assert/strict';
@@ -13,6 +15,7 @@ import { checkDevices, withMonitor } from './gx3_monitor.mjs';
 const [, , executable] = process.argv;
 assert.ok(executable, 'Usage: node tools/check_iec_periodic.mjs <gx3sim>');
 const settings = fileURLToPath(new URL('../samples/iec-periodic/settings.json', import.meta.url));
+const saved = fileURLToPath(new URL('../samples/iec-periodic.gx3', import.meta.url));
 const build = fileURLToPath(new URL('../samples/iec-periodic/build.mjs', import.meta.url));
 
 // Interrupts: enabled at 0.6 s, disabled at 1.2 s and enabled again at 1.6 s. M50 and D10.3 are ON from 0.4 s to 0.8 s.
@@ -37,8 +40,8 @@ try {
   const xml = join(directory, 'periodic.xml');
   const make = (path, names = []) => execFileSync(process.execPath, [build, path, ...names]);
   make(xml);
-  const options = ['--initial', 'latch', '--cpu-settings', settings, ...inputs.flatMap((input) => ['--set-at', input])];
-  await withMonitor(executable, xml, options, async ({ command, read, project }) => {
+  const options = ['--initial', 'latch', ...inputs.flatMap((input) => ['--set-at', input])];
+  const runs = async ({ command, read, project }) => {
     assert.doesNotMatch((await project()).diagnostics.join(), /fixed_scan|event/);
     for (const again of [null, 'restart', 'reset']) {
       if (again) await command(again);
@@ -49,7 +52,13 @@ try {
         }
       }
     }
-  });
+  };
+  await withMonitor(executable, xml, [...options, '--cpu-settings', settings], runs);
+  await withMonitor(executable, saved, options, runs);
+  const list = execFileSync(executable, [saved, '--gx3-order'], { encoding: 'utf8' });
+  for (const [name, mode] of [['MAIN', 'scan'], ['FAST', 'fixed_scan'], ['SLOW', 'fixed_scan'], ['ON_M50', 'event']]) {
+    assert.match(list, new RegExp(`\\t${mode}\\t\\w+\\t${name}\\t`));
+  }
 
   // What the settings leave out, or say about another program, stops the trial with the reason.
   const own = join(directory, 'settings.json');

@@ -86,6 +86,10 @@ enum Statement {
         target: Address,
         action: BitAction,
     },
+    Interrupts {
+        condition: Expression,
+        enable: bool,
+    },
     WordCase(case::WordCase),
     For(Box<for_loop::WordLoop>),
     Elided,
@@ -414,6 +418,12 @@ impl StProgram {
                                 mem.store(target, Scalar::Bool(*on))?
                             }
                             BitAction::Set(_) => {}
+                        }
+                        Flow::Next
+                    }
+                    Statement::Interrupts { condition, enable } => {
+                        if condition.read(mem)?.bit()? {
+                            mem.shared_memory()?.interrupts_enabled = *enable;
                         }
                         Flow::Next
                     }
@@ -903,6 +913,7 @@ impl<'a> Compiler<'a> {
             }
             "SET" => self.bit_output(call, binding, BitAction::Set(true)),
             "RST" => self.bit_output(call, binding, BitAction::Set(false)),
+            name @ ("EI" | "DI") => self.interrupts(call, binding, name == "EI"),
             "BMOV" | "FMOV" => Ok(Statement::BlockTransfer(Box::new(
                 self.block_transfer(call, binding)?,
             ))),
@@ -924,14 +935,50 @@ impl<'a> Compiler<'a> {
         binding: &StCallBinding,
         action: BitAction,
     ) -> Result<Statement> {
-        let [callee, input, output] = call.children.as_slice() else {
+        let ([callee, input, output], [input_binding, output_binding]) =
+            (call.children.as_slice(), binding.arguments.as_slice())
+        else {
             return Err("invalid ST bit output arguments".into());
         };
-        let ([source], [target]) = (input.children.as_slice(), output.children.as_slice()) else {
+        let [target] = output.children.as_slice() else {
             return Err("invalid ST bit output arguments".into());
         };
-        let [input_binding, output_binding] = binding.arguments.as_slice() else {
-            return Err("invalid ST bit output bindings".into());
+        let source = self.enable(call, callee, input, binding, input_binding)?;
+        if (output_binding.start, output_binding.end) != (output.start, output.end)
+            || output_binding.formal_row != 1
+            || output_binding.direction != "output"
+            || output_binding.move_types.as_slice() != ["Abl", "Abl"]
+            || output_binding.actual_operand != self.name_binding(target)?.0
+        {
+            return Err("ST bit output argument binding differs".into());
+        }
+        let (dest, _) = self.address(target, "Abl", true, None)?;
+        Ok(Statement::BitOutput {
+            source,
+            target: dest,
+            action,
+        })
+    }
+
+    fn interrupts(&mut self, call: &StNode, binding: &StCallBinding, enable: bool) -> Result<Statement> {
+        let ([callee, input], [input_binding]) = (call.children.as_slice(), binding.arguments.as_slice()) else {
+            return Err("invalid ST interrupt arguments".into());
+        };
+        let condition = self.enable(call, callee, input, binding, input_binding)?;
+        Ok(Statement::Interrupts { condition, enable })
+    }
+
+    /// The condition (EN) of an instruction called as a statement.
+    fn enable(
+        &mut self,
+        call: &StNode,
+        callee: &StNode,
+        input: &StNode,
+        binding: &StCallBinding,
+        input_binding: &gx3sim_ir::st::StArgumentBinding,
+    ) -> Result<Expression> {
+        let [source] = input.children.as_slice() else {
+            return Err("invalid ST bit output arguments".into());
         };
         if call.kind != "call"
             || callee.kind != "name"
@@ -969,32 +1016,15 @@ impl<'a> Compiler<'a> {
         } else {
             self.name_binding(source)?
         };
-        for (actual, syntax, row, direction, raw) in [
-            (input_binding, input, -2, "input", raw_input),
-            (
-                output_binding,
-                output,
-                1,
-                "output",
-                self.name_binding(target)?.0,
-            ),
-        ] {
-            if (actual.start, actual.end) != (syntax.start, syntax.end)
-                || actual.formal_row != row
-                || actual.direction != direction
-                || actual.move_types.as_slice() != ["Abl", "Abl"]
-                || actual.actual_operand != raw
-            {
-                return Err("ST bit output argument binding differs".into());
-            }
+        if (input_binding.start, input_binding.end) != (input.start, input.end)
+            || input_binding.formal_row != -2
+            || input_binding.direction != "input"
+            || input_binding.move_types.as_slice() != ["Abl", "Abl"]
+            || input_binding.actual_operand != raw_input
+        {
+            return Err("ST bit output argument binding differs".into());
         }
-        let source = self.source(source, "Abl", kind, computed)?;
-        let (dest, _) = self.address(target, "Abl", true, None)?;
-        Ok(Statement::BitOutput {
-            source,
-            target: dest,
-            action,
-        })
+        self.source(source, "Abl", kind, computed)
     }
 
     fn conversion(&mut self, call: &StNode, binding: &StCallBinding) -> Result<Statement> {

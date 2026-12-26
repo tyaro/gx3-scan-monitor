@@ -919,6 +919,9 @@ impl Index {
         if !ir.plan.initial.is_empty() {
             self.incomplete.insert("initial_programs_as_scan");
         }
+        if !ir.plan.triggers.is_empty() {
+            self.incomplete.insert("triggered_programs_as_scan");
+        }
         let present: BTreeSet<&str> = ir.rows.iter().map(|row| row.key.0.as_str()).collect();
         let targets = ir
             .subroutines

@@ -150,6 +150,57 @@ fn timer_coil(
     Ok((node("call_statement", callee.start, end, "", vec![call]), binding))
 }
 
+/// `EI(EN);` and `DI(EN);`: an instruction with its condition alone.
+fn interrupts(
+    callee: Span<'_>,
+    text: &mut Source<'_>,
+    entries: &mut Entries,
+    bindings: &mut Bindings<'_>,
+    arithmetic: &mut Arithmetic,
+) -> Result<(Value, Value)> {
+    let symbols = bindings.symbols.ok_or("missing ST call declarations")?;
+    text.punctuation("(")?;
+    let (enable, computed) = expression_argument(text, entries, bindings, arithmetic)?;
+    text.punctuation(")")?;
+    let end = text.offset;
+    let first = note(entries, "@FE/FUN_START")?;
+    let (at, ops, types) = move_entry(entries)?;
+    let (position, pou) = external_call(entries, symbols)?;
+    let last = note(entries, "@FE/FUN_END")?;
+    let table = ops[1]
+        .strip_prefix("_lid/")
+        .and_then(|r| r.strip_suffix("/-2"))
+        .ok_or("ST call has no EN")?;
+    let header = symbols
+        .declaration(&format!("_lid/{table}/-1"))
+        .ok_or("ST function table has no header")?;
+    if !header.name.eq_ignore_ascii_case(callee.raw) {
+        return Err("ST function header differs from source".into());
+    }
+    let actual = &ops[0];
+    if types[0] != "Abl" {
+        return Err(format!("ST procedure port MOV mismatch: {}", enable.raw));
+    }
+    let (value, source) = if let Some(result) = computed {
+        if result.code != "Abl" || &result.operand != actual {
+            return Err("ST procedure input expression differs from its saved MOV".into());
+        }
+        arithmetic.used(&result, at, "MOV", enable.start, enable.end());
+        let source = json!([result.position, result.operation, enable.start, enable.end()]);
+        (result.node, source)
+    } else {
+        (enable.source(actual, "Abl", bindings)?.0, json!([]))
+    };
+    let nodes = vec![
+        node("name", callee.start, callee.end(), callee.raw, vec![]),
+        node("argument", enable.start, enable.end(), "", vec![value]),
+    ];
+    let args = [json!({"index":0,"kind":"argument","formal_name_written":"","start":enable.start,"end":enable.end(),"direction":"input","formal_row":-2,"formal_name":"EN","formal_class":"","move_position":at,"actual_operand":actual,"actual_source":source,"move_types":types})];
+    let binding = json!({"start":callee.start,"end":end,"callee":header.name,"status":"bound","reason":"","callee_table":table,"frame_start":first,"funcall_position":position,"frame_end":last,"arguments":args,"result_reads":[],"formal_rows":[-2],"result_uses":[],"result_types":[],"callee_pou":pou,"callee_origin":"external","eno_reads":[],"eno_types":[]});
+    let call = node("call", callee.start, end, "", nodes);
+    Ok((node("call_statement", callee.start, end, "", vec![call]), binding))
+}
+
 /// The FUNCALL of an instruction: its position and the ID of the function.
 fn external_call(entries: &mut Entries, symbols: &Symbols) -> Result<(usize, String)> {
     let Some(MilEntry::Instruction {
@@ -201,6 +252,7 @@ pub(super) fn statement(
     }
     let signature = match callee.raw.to_ascii_uppercase().as_str() {
         "OUT_T" | "OUT_C" => return timer_coil(callee, text, entries, bindings, arithmetic),
+        "EI" | "DI" => return interrupts(callee, text, entries, bindings, arithmetic),
         "UDINT2DBL" => (&["A32"][..], "Ar64"),
         "DBL2FLT" => (&["Ar64"][..], "Ar32"),
         "INT2FLT" => (&["A16"][..], "Ar32"),

@@ -22,6 +22,8 @@ pub struct ProjectSchedule {
     pub rows: Vec<LdBlock>,
     /// Programs of `rows` that run once, before the first scan of the others.
     pub initial: Vec<String>,
+    /// When the fixed scan and event execution type programs of `rows` run.
+    pub triggers: BTreeMap<String, gx3sim_ir::Trigger>,
     pub standby: Vec<LdBlock>,
     pub zoom: Vec<LdBlock>,
     pub skipped_programs: Vec<(usize, String, String)>,
@@ -617,6 +619,7 @@ pub fn schedule_with_tree(
     let mut schedule = ProjectSchedule {
         rows: vec![],
         initial: vec![],
+        triggers: BTreeMap::new(),
         standby: vec![],
         zoom: vec![],
         skipped_programs: vec![],
@@ -656,8 +659,8 @@ pub fn schedule_with_tree(
             }
         }
         match kind {
-            4 | 5 if tree.is_some() => {
-                confirm_end_placeholders(a, &files, group, tree.unwrap())?;
+            // Nothing but END: left out, whatever starts it.
+            4 | 5 if tree.is_some_and(|tree| confirm_end_placeholders(a, &files, group, tree).is_ok()) => {
                 schedule
                     .skipped_programs
                     .push((p + 1, name.clone(), mode.into()));
@@ -668,6 +671,9 @@ pub fn schedule_with_tree(
                 .push((p + 1, name.clone(), "standby".into())),
             1 => (),
             2 => schedule.initial.push(name.clone()),
+            4 | 5 => {
+                schedule.triggers.insert(name.clone(), parameters::trigger(a, p)?);
+            }
             _ => return Err(format!("{name}: unsupported CPU execution type {kind}")),
         }
         for (b, (pou, block)) in group.blocks.iter().enumerate() {

@@ -599,6 +599,16 @@ fn cause_programs_not_run_hide_writes_only_when_they_can_run() {
         .unwrap()
         .contains(&json!({ "kind": "initial_programs_as_scan" })));
 
+    // So are those of a program that an interval or an event starts.
+    let mut ir = program("LD M5, OUT Y0");
+    ir.plan.triggers.insert("FAST".into(), gx3sim_ir::Trigger::FixedScan { ms: 10.0 });
+    let result = analyse_ir(&ir, &["Y0"]);
+    assert_eq!(result["outputs"][0]["inputs"], json!(["M5"]));
+    assert!(result["incomplete"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({ "kind": "triggered_programs_as_scan" })));
+
     // PSCAN may start it, and its body is not in the IR.
     let ir = standby("LD X1, PSCAN SUB; LD M5, OUT Y0", "standby");
     let result = analyse_ir(&ir, &["Y0"]);

@@ -12,7 +12,7 @@ use crate::project::parameters::{
     cpu_records, memory_setting_id, next_cpu_record, take, u16le, u32le, utf16,
 };
 use crate::Result;
-pub use programs::ProgramSetting;
+pub use programs::{EventTrigger, ProgramSetting};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
