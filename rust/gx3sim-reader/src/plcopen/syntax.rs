@@ -114,6 +114,16 @@ pub(super) fn number(token: &str) -> Option<i64> {
     u32::from_str_radix(digits, radix).ok().map(i64::from)
 }
 
+/// The constants spelled `H100` in the text, which are `16#100`. `HFF` could be a label that is not declared,
+/// so it needs a digit first.
+pub(super) fn hexadecimal(text: &str) -> impl Iterator<Item = (String, Expr)> + '_ {
+    text.split(|c| !name_char(c)).filter_map(|word| {
+        let digits = word.strip_prefix(['H', 'h']).filter(|digits| digits.starts_with(|c: char| c.is_ascii_digit()))?;
+        let value = number(&format!("16#{digits}"))?;
+        Some((folded(word), Expr::Number { value, hex: true }))
+    })
+}
+
 /// The length of `1.5` or `1.5E-3` at the start of the text. A letter that follows is a part of it, for the message.
 fn real_length(text: &str) -> Option<usize> {
     let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
@@ -286,6 +296,7 @@ impl<'a> Parser<'a> {
                 Some(Expr::Int(index)) => Some(i32::from(*index)),
                 Some(Expr::Word(index)) => Some(i32::from(*index)),
                 Some(Expr::Dint(index)) => Some(*index),
+                Some(Expr::Number { value, .. }) => i32::try_from(*value).ok(),
                 Some(_) => return Err("ST: 配列の添字には整数定数が必要です".into()),
                 None => None,
             };
