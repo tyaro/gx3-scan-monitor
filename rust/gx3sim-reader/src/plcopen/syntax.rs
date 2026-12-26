@@ -1,12 +1,16 @@
 use super::globals::Constants;
 use crate::Result;
 use std::collections::BTreeSet;
-use gx3sim_ir::plcopen::Binary;
+use gx3sim_ir::plcopen::{Binary, Type};
 
 #[derive(Clone)]
 pub(super) enum Expr {
     Bool(bool),
+    /// As it is written, `100` or `16#64`: it takes the type of what it is used with.
+    Number { value: i64, hex: bool },
+    /// The value of an INT constant. The next ones are those of the other types.
     Int(i16),
+    Word(u16),
     Dint(i32),
     Real(f32),
     Name(String),
@@ -14,6 +18,8 @@ pub(super) enum Expr {
     Not(Box<Expr>),
     Binary(Binary, Box<Expr>, Box<Expr>),
     Call(String, Vec<Argument>),
+    /// `WORD_TO_INT(value)`: from, to.
+    Convert(Type, Type, Box<Expr>),
 }
 
 impl Expr {
@@ -58,8 +64,17 @@ pub(super) fn trial_only(body: &[Statement]) -> bool {
         match expr {
             Expr::Element(_) => true,
             Expr::Not(inner) => element(inner),
-            Expr::Binary(_, left, right) => element(left) || element(right),
+            Expr::Binary(op, left, right) => {
+                !matches!(
+                    op,
+                    Binary::Add | Binary::Subtract | Binary::Multiply | Binary::And | Binary::Or
+                        | Binary::Equal | Binary::Less | Binary::Greater
+                ) || element(left)
+                    || element(right)
+            }
             Expr::Call(_, args) => arguments(args),
+            Expr::Convert(..) | Expr::Word(_) => true,
+            Expr::Number { value, hex } => *hex || i16::try_from(*value).is_err(),
             Expr::Bool(_) | Expr::Int(_) | Expr::Dint(_) | Expr::Real(_) | Expr::Name(_) => false,
         }
     }
@@ -79,8 +94,27 @@ pub(super) fn trial_only(body: &[Statement]) -> bool {
     })
 }
 
-pub(super) fn diagram_operator(name: &str) -> Option<(Binary, gx3sim_ir::plcopen::Type)> {
-    use gx3sim_ir::plcopen::Type;
+/// `WORD_TO_INT` as WORD and INT.
+pub(super) fn conversion(name: &str) -> Option<(Type, Type)> {
+    let (from, to) = name.split_once("_TO_")?;
+    let integer = |name| super::elementary(name).filter(|ty| *ty != Type::Real);
+    let (from, to) = (integer(from)?, integer(to)?);
+    (from != to).then_some((from, to))
+}
+
+/// `100` or `16#64`.
+pub(super) fn number(token: &str) -> Option<i64> {
+    let (radix, digits) = match token.split_once('#') {
+        Some(("16", digits)) => (16, digits),
+        Some(_) => return None,
+        None => (10, token),
+    };
+    // A sign is not a part of the digits.
+    digits.as_bytes().first().filter(|byte| byte.is_ascii_alphanumeric())?;
+    u32::from_str_radix(digits, radix).ok().map(i64::from)
+}
+
+pub(super) fn diagram_operator(name: &str) -> Option<(Binary, Type)> {
     Some(match name {
         "ADD" => (Binary::Add, Type::Int),
         "AND" => (Binary::And, Type::Bool),
@@ -116,13 +150,15 @@ impl<'a> Parser<'a> {
                 text = comment.split_once('\n').map_or("", |(_, rest)| rest);
                 continue;
             }
-            let length = if [":=", "=>", ".."].iter().any(|token| text.starts_with(token)) {
+            let length = if [":=", "=>", "..", "<>", "<=", ">="].iter().any(|token| text.starts_with(token)) {
                 2
+            } else if let Some(digits) = text.strip_prefix("16#") {
+                3 + digits.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count()
             } else if text.as_bytes()[0].is_ascii_alphanumeric() || text.starts_with('_') {
                 text.bytes()
                     .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
                     .count()
-            } else if "(),;:+-*=<>[].".contains(text.as_bytes()[0] as char) {
+            } else if "(),;:+-*/=<>[].".contains(text.as_bytes()[0] as char) {
                 1
             } else {
                 return Err(format!(
@@ -215,6 +251,7 @@ impl<'a> Parser<'a> {
             let constant = self.peek().and_then(|token| self.constants.get(&token.to_ascii_uppercase()));
             let index = match constant {
                 Some(Expr::Int(index)) => Some(i32::from(*index)),
+                Some(Expr::Word(index)) => Some(i32::from(*index)),
                 Some(Expr::Dint(index)) => Some(*index),
                 Some(_) => return Err("ST: 配列の添字には整数定数が必要です".into()),
                 None => None,
@@ -262,17 +299,24 @@ impl<'a> Parser<'a> {
         let negative = self.take("-");
         let token = self.next()?;
         if negative || token.as_bytes()[0].is_ascii_digit() {
-            let number = token
-                .parse::<i32>()
-                .map_err(|_| format!("不正な INT リテラル {token}"))?;
-            return i16::try_from(if negative { -number } else { number })
-                .map(Expr::Int)
-                .map_err(|_| format!("INT リテラルの範囲外 {token}"));
+            let value = number(token).ok_or_else(|| format!("不正な整数の定数 {token}"))?;
+            let hex = token.contains('#');
+            if hex && negative {
+                return Err(format!("負の16進の定数 -{token} は未対応です"));
+            }
+            return Ok(Expr::Number { value: if negative { -value } else { value }, hex });
         }
         match ident(token)?.as_str() {
             "TRUE" => Ok(Expr::Bool(true)),
             "FALSE" => Ok(Expr::Bool(false)),
-            name if self.take("(") => Ok(Expr::Call(name.into(), self.args()?)),
+            name if self.take("(") => match conversion(name) {
+                Some((from, to)) => {
+                    let value = self.expr(0)?;
+                    self.expect(")")?;
+                    Ok(Expr::Convert(from, to, Box::new(value)))
+                }
+                None => Ok(Expr::Call(name.into(), self.args()?)),
+            },
             name => match self.constants.get(name) {
                 Some(value) => Ok(value.clone()),
                 None => self.path(name.into()),
@@ -341,7 +385,7 @@ impl<'a> Parser<'a> {
         let first = self.expr(0)?;
         self.expect("TO")?;
         let last = self.expr(0)?;
-        let step = if self.take("BY") { self.expr(0)? } else { Expr::Int(1) };
+        let step = if self.take("BY") { self.expr(0)? } else { Expr::Number { value: 1, hex: false } };
         self.expect("DO")?;
         let body = self.statements(&["END_FOR"])?;
         self.expect("END_FOR")?;
@@ -351,6 +395,9 @@ impl<'a> Parser<'a> {
     fn case_label(&mut self) -> Result<i16> {
         match self.atom()? {
             Expr::Int(value) => Ok(value),
+            Expr::Number { value, .. } => {
+                i16::try_from(value).map_err(|_| format!("ST: CASE の値 {value} は INT の範囲にありません"))
+            }
             _ => Err("ST: CASE の値には整数定数が必要です".into()),
         }
     }
@@ -444,13 +491,19 @@ impl<'a> Parser<'a> {
 fn binary(token: &str) -> Option<(Binary, u8)> {
     use Binary::*;
     Some(match token {
-        "+" => (Add, 4),
-        "-" => (Subtract, 4),
-        "*" => (Multiply, 5),
-        "=" => (Equal, 3),
-        "<" => (Less, 3),
-        ">" => (Greater, 3),
-        _ if token.eq_ignore_ascii_case("AND") => (And, 2),
+        "*" => (Multiply, 7),
+        "/" => (Divide, 7),
+        _ if token.eq_ignore_ascii_case("MOD") => (Remainder, 7),
+        "+" => (Add, 6),
+        "-" => (Subtract, 6),
+        "<" => (Less, 5),
+        "<=" => (LessEqual, 5),
+        ">" => (Greater, 5),
+        ">=" => (GreaterEqual, 5),
+        "=" => (Equal, 4),
+        "<>" => (NotEqual, 4),
+        _ if token.eq_ignore_ascii_case("AND") => (And, 3),
+        _ if token.eq_ignore_ascii_case("XOR") => (Xor, 2),
         _ if token.eq_ignore_ascii_case("OR") => (Or, 1),
         _ => return None,
     })
@@ -493,7 +546,7 @@ pub(super) fn expression(source: &str, constants: &Constants) -> Result<Expr> {
         return Err(format!("未対応の式 {source}"));
     }
     if trial_only(&[Statement::Assign(String::new(), result.clone())]) {
-        return Err(format!("{source}: LD・FBD の添字には整数定数が必要です"));
+        return Err(format!("{source}: LD・FBD の端子では未対応の式です（添字は整数定数だけです）"));
     }
     Ok(result)
 }
@@ -521,10 +574,10 @@ pub(super) fn named<'s>(body: &'s [Statement], found: &mut Named<'s>) {
     }
     fn expr<'s>(value: &'s Expr, found: &mut Named<'s>) {
         match value {
-            Expr::Bool(_) | Expr::Int(_) | Expr::Dint(_) | Expr::Real(_) => {}
+            Expr::Bool(_) | Expr::Number { .. } | Expr::Int(_) | Expr::Word(_) | Expr::Dint(_) | Expr::Real(_) => {}
             Expr::Name(path) => name(path, found),
             Expr::Element(own) => element(own, found),
-            Expr::Not(value) => expr(value, found),
+            Expr::Not(value) | Expr::Convert(_, _, value) => expr(value, found),
             Expr::Binary(_, left, right) => {
                 expr(left, found);
                 expr(right, found);

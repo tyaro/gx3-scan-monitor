@@ -26,7 +26,7 @@ pub(super) struct Address {
 /// Device points one value takes.
 pub(super) fn points(ty: Type) -> i64 {
     match ty {
-        Type::Bool | Type::Int => 1,
+        Type::Bool | Type::Int | Type::Word => 1,
         Type::Dint | Type::Real => 2,
     }
 }
@@ -147,6 +147,7 @@ pub(super) fn read_constant(var: &Node) -> Result<(String, Expr)> {
         Type::Bool if raw.eq_ignore_ascii_case("FALSE") => Some(Expr::Bool(false)),
         Type::Bool => None,
         Type::Int => raw.parse().ok().map(Expr::Int),
+        Type::Word => syntax::number(raw).and_then(|value| value.try_into().ok()).map(Expr::Word),
         Type::Dint => raw.parse().ok().map(Expr::Dint),
         Type::Real => raw.parse().ok().filter(|value: &f32| value.is_finite()).map(Expr::Real),
     };

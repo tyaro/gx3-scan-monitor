@@ -55,7 +55,7 @@ fn unsupported_loops_cases_and_indexes_are_refused() {
         ("CASE Count OF Count: Count := 1; END_CASE;", "整数定数"),
         ("CASE Count OF ELSE Count := 1; END_CASE;", "値がありません"),
         ("CASE Count OF 1: Count := 1; ELSE Count := 1; 2: Count := 2; END_CASE;", "END_CASE"),
-        ("List[Flag] := 1;", "INT か DINT"),
+        ("List[Flag] := 1;", "INT・WORD・DINT"),
         ("List[Count] := Flag;", "型が一致しません"),
         ("Count[Count] := 1;", "未宣言の配列"),
         ("Lanes[Count] := List[Count];", "型・添字範囲"),

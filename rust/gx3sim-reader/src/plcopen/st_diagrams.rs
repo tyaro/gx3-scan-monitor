@@ -97,7 +97,7 @@ impl Network<'_> {
             Expr::Name(name) if address(name)?.0 == area => {
                 Ok(self.remap.get(&address(name)?).unwrap_or(name).clone())
             }
-            Expr::Int(value) if area == 'D' => Ok(value.to_string()),
+            Expr::Number { value, .. } if area == 'D' => Ok(value.to_string()),
             _ => Err(format!("単体の{area}デバイスまたは対応する定数が必要です")),
         }
     }
@@ -264,7 +264,7 @@ fn visit_operands(expr: &Expr, visit: &mut impl FnMut(&str) -> Result<()>) -> Re
             visit_operands(left, visit)?;
             visit_operands(right, visit)
         }
-        Expr::Int(_) => Ok(()),
+        Expr::Number { .. } => Ok(()),
         _ => Err("試作で未対応のST式です".into()),
     }
 }

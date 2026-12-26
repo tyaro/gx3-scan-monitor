@@ -121,7 +121,7 @@ pwsh -File tools/build_scan_monitor_windows.ps1
 PLCopen XML（IEC 61131-10）は、GX3に変換せずにそのまま試走できます。STの本文とLD・FBDの端子で、構造体のラベルを使えます。
 
 - 入れ子の構造体、構造体の配列、メンバーの配列（1次元）を、`Lanes[1].TRACK[2].PX` のように読み書きできます。配列や構造体の全体の代入と、STのFBの `VAR_IN_OUT` に渡すこともできます。
-- STの添字には、変数や計算（`Lanes[No + 1].ID`、`Table[Order[No]]`）も書けます。LD・FBDの端子の添字は定数だけです。メンバーの型は `BOOL`・`INT`・`DINT`・`REAL` と、それらの配列、構造体です。
+- STの添字には、変数や計算（`Lanes[No + 1].ID`、`Table[Order[No]]`）も書けます。LD・FBDの端子の添字は定数だけです。メンバーの型は `BOOL`・`INT`・`WORD`・`DINT`・`REAL` と、それらの配列、構造体です。
 - 初期値と、FBの入力・出力とファンクションでの構造体は未対応です。構造体を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 - 同じ構造体や重なる部分を、1回の呼出しで2つの `VAR_IN_OUT` に渡すと止めます。
 
@@ -133,16 +133,29 @@ STでは、`IF` のほかに `FOR`・`CASE` を使えます。
 - `CASE` の値は整数の定数と範囲（`2..5:`）です。
 - 添字が宣言の範囲を外れると `index_out_of_range` で、1つの `FOR` が10万回、入れ子の `FOR` が合計100万回を超えてまわると `loop_limit` で止まります。
 - FBの出力と `VAR_IN_OUT` に書いた要素の添字は、計算なら呼ぶ前の値、変数だけなら呼んだ後の値を使います。入れ子の添字（`Table[Order[No]]`）は、FBの出力と `VAR_IN_OUT` では未対応です。構造体・配列を `VAR_IN_OUT` に渡すときの添字は定数だけです。同じ配列の要素を2つの `VAR_IN_OUT` に渡すとき、片方でも変数の添字なら止めます。
-- `EXIT`・`RETURN`・`WHILE`・`REPEAT` と、`<>`・`<=`・`>=`・`/`・`MOD` は未対応です。
+- `EXIT`・`RETURN`・`WHILE`・`REPEAT` は未対応です。
 - これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
 [`tools/check_iec_st_control.mjs`](tools/check_iec_st_control.mjs) は、GX Works3のCPUシミュレータで値を確かめたGX3の見本（`st-for-range`・`st-case-label`・`st-nested-index`・`st-fb-index`）のSTを、読める形に直したXML（[`samples/iec-st-control/build.mjs`](samples/iec-st-control/build.mjs)）で試走し、同じ値になることを確かめます。直したのは、グローバルラベルをローカルラベルやデバイスに、定数ラベルを数字に、WORDをINTにした所などです。同じXMLをGX Works3に取り込んで全変換した [`samples/iec-st-control.gx3`](samples/iec-st-control.gx3)（R08EN）も、同じ期待値で試走します。直した後の見本は、GX Works3のCPUシミュレータでは動かしていません。
 
+STの式では、次の型と演算を使えます。
+
+- 型は `BOOL`・`INT`・`WORD`・`DINT`・`REAL` です。`DWORD`・`TIME`・文字列は未対応です。
+- `+`・`-`・`*`・`/` は `INT`・`WORD`・`DINT`・`REAL`、`MOD` は `INT`・`WORD`・`DINT`、比較（`=`・`<>`・`<`・`<=`・`>`・`>=`）は全部の型（`BOOL` は `=` と `<>` だけ）、`AND`・`OR`・`XOR`・`NOT` は `BOOL` と `WORD` で使えます。`WORD` は符号なしで計算し、比べます。`**` は未対応です。
+- 型変換は、`BOOL`・`INT`・`WORD`・`DINT` のあいだの `WORD_TO_INT` の形です（`EN`・`ENO` の付く形は未対応）。違う型は自動で変換せず、変換を書かないと止めます。
+- 数字（`100`・`-5`・`16#FFFD`）は、使う所の型に合わせます。型の範囲を超える数字は止めます。定数のラベルは、宣言した型のままです。`2#`・`8#`・`INT#5`・小数を本文に直に書く形は未対応です。
+- `D0` のようなワードデバイスは、相手に合わせて `INT` か `WORD` として読み書きします。`DINT`・`REAL` には、番地を割り付けたグローバルラベルを使います。
+- 0で割ると `division_by_zero`（演算エラーで続ける設定なら、その文を飛ばして続けます）、`DINT_TO_INT` で `INT` に入らない値は `conversion_out_of_range` で止まります。
+- ワードのビット（`Label.3`）と `DATERD` は未対応です。
+- LD・FBDの端子に、これらの演算と型変換は書けません。`WORD` の変数や、これらの演算を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
+
+[`tools/check_iec_word.mjs`](tools/check_iec_word.mjs) は、2つのXMLを試走して確かめます。1つは上の `st-operation-order` の取込み用XMLで、期待値はGX Works3のCPUシミュレータで読んだ値です（`WORD` の四則と比較、`<>`、`XOR`、`WORD_TO_INT`・`INT_TO_WORD`、16進の定数）。もう1つの [`samples/iec-word/build.mjs`](samples/iec-word/build.mjs) は、符号の付いた割り算と余り、`DINT`・`REAL`、残りの型変換の見本です。こちらの期待値は試走の前に手で計算したもので、GX Works3とはまだ比べていません。
+
 グローバルラベルと定数も使えます。
 
-- グローバルラベルの型は `BOOL`・`INT`・`DINT`・`REAL` と、それらの配列、構造体です。定数でないラベルの初期値、FBのインスタンスは未対応です。
+- グローバルラベルの型は `BOOL`・`INT`・`WORD`・`DINT`・`REAL` と、それらの配列、構造体です。定数でないラベルの初期値、FBのインスタンスは未対応です。
 - グローバルラベルには番地（`D500`・`M100`・`W1E` など）を割り付けられます。1つの値か1次元の配列だけで、`DINT`・`REAL` は1つで2ワード使います。構造体への割付、ワードのビット（`D10.5`）、桁指定（`K4M0`）、`Z`・`V`・`DX`・`DY` は未対応です。CPUのデバイス点数を超えていないかは確かめません。
-- 定数は、グローバルでもローカル（`VAR CONSTANT`）でも、`BOOL`・`INT`・`DINT`・`REAL` の1つの値です。`INT` の定数は、`FOR` の範囲と `BY`、`CASE` の値、配列の添字にも書けます。配列の宣言の範囲には書けません。
+- 定数は、グローバルでもローカル（`VAR CONSTANT`）でも、`BOOL`・`INT`・`WORD`・`DINT`・`REAL` の1つの値です。`INT` の定数は、`FOR` の範囲と `BY`、`CASE` の値、配列の添字にも書けます。配列の宣言の範囲には書けません。
 - グローバルラベルと同じ名前のローカルラベルがあると止めます。
 - FUNの中では、グローバルラベルもグローバルの定数も使えません（GX Works3も変換エラーにします）。引数で渡します。
 - `VAR_IN_OUT` に渡したグローバルラベルやデバイスを、そのFB（中のFBや、呼ぶFUNも含む）の本文でも直に使う呼出しと、同じ場所を2つの `VAR_IN_OUT` に渡す呼出しは止めます。名前が違っても、番地が重なれば止めます。書いた値がどちらになるかを、GX Works3とまだ比べていないためです。

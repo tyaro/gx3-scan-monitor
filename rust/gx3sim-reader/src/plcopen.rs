@@ -274,6 +274,7 @@ fn elementary(value: &str) -> Option<Type> {
     match value {
         "BOOL" => Some(Type::Bool),
         "INT" => Some(Type::Int),
+        "WORD" => Some(Type::Word),
         "DINT" => Some(Type::Dint),
         "REAL" => Some(Type::Real),
         _ => None,
@@ -288,6 +289,9 @@ fn parse_pou(
     globals: &Globals,
 ) -> Result<Pou> {
     let name = syntax::ident(node.attr("name")?)?;
+    if syntax::conversion(&name).is_some() {
+        return Err(format!("型変換と同じ名前のPOU {name} は使えません"));
+    }
     let mut declarations = Vec::new();
     let mut own_constants = Constants::new();
     let mut parameter_order = BTreeSet::new();

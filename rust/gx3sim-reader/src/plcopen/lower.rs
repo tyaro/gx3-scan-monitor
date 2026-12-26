@@ -226,6 +226,7 @@ impl<'a> Lower<'a> {
                 let initial = match place.ty {
                     Type::Bool => Value::Bool(false),
                     Type::Int => Value::Int(0),
+                    Type::Word => Value::Word(0),
                     Type::Dint => Value::Dint(0),
                     Type::Real => Value::Real(0.0),
                 };
@@ -254,7 +255,11 @@ impl<'a> Lower<'a> {
                 Statement::Assign(name, source) => {
                     let target = Self::whole(frame, name)?.map(|part| Self::fixed(name, part));
                     if !self.assign_whole(name, target, source, frame, steps)? {
-                        let value = self.value(source, frame, steps)?;
+                        let value = match Self::place(frame, name) {
+                            Ok(target) => self.assigned(source, &target, frame, steps)?,
+                            // `store` makes the wires of a diagram.
+                            Err(_) => self.value(source, frame, steps)?,
+                        };
                         self.store(frame, name, value, steps)?;
                     }
                 }
@@ -271,7 +276,7 @@ impl<'a> Lower<'a> {
                         self.assign_whole(&element.path, Some(target), source, frame, steps)?;
                         continue;
                     };
-                    let value = self.value(source, frame, steps)?;
+                    let value = self.typed(source, ty, frame, steps)?;
                     if value.ty()? != ty {
                         return Err(format!("{}: 代入先と値の型が一致しません", element.path));
                     }
@@ -290,7 +295,7 @@ impl<'a> Lower<'a> {
                     // GX Works3 copies an array element to a temporary before the body, and reads a
                     // plain variable again after it. A member has not been compared.
                     let step_kept = matches!(step, Expr::Name(name) if name.contains('['));
-                    if !matches!(step, Expr::Int(_) | Expr::Name(_))
+                    if !matches!(step, Expr::Number { .. } | Expr::Int(_) | Expr::Name(_))
                         || matches!(step, Expr::Name(name) if name.contains('.'))
                     {
                         return Err("FOR の BY には、定数・変数・添字が定数の配列の要素を書いてください".into());
@@ -445,7 +450,7 @@ impl<'a> Lower<'a> {
         let mut place = Self::place(frame, name)?;
         if !frame.variables.contains_key(name)
             && device::parse(name).is_some()
-            && matches!(ty, Type::Dint | Type::Real)
+            && matches!(ty, Type::Word | Type::Dint | Type::Real)
         {
             if place.ty != Type::Int {
                 return Err(format!("{name}: {ty:?} にはワードデバイスが必要です"));
@@ -515,8 +520,8 @@ impl<'a> Lower<'a> {
                 return Err(format!("{name}: 添字の中の関数の呼出しは未対応です"));
             }
             let value = self.value(source, frame, &mut Vec::new())?;
-            if !matches!(value.ty()?, Type::Int | Type::Dint) {
-                return Err(format!("{name}: 添字には INT か DINT が必要です"));
+            if !matches!(value.ty()?, Type::Int | Type::Word | Type::Dint) {
+                return Err(format!("{name}: 添字には INT・WORD・DINT が必要です"));
             }
             let stride = span.stride * step as u32;
             indexes.push(Index { value, lower: span.lower, count: span.count, stride });
@@ -634,12 +639,60 @@ impl<'a> Lower<'a> {
         if name.starts_with('$') && !frame.variables.contains_key(name) {
             frame.variables.insert(name.to_owned(), self.cell(ty));
         }
-        let target = Self::place(frame, name)?;
+        let mut target = Self::place(frame, name)?;
+        if ty == Type::Word && Self::loose_device(frame, name) {
+            target.ty = ty;
+        }
         if target.ty != ty {
             return Err(format!("{name}: 代入先と値の型が一致しません"));
         }
         steps.push(Step::Assign { target, value });
         Ok(())
+    }
+
+    /// `D0` without a label: INT or WORD, whichever it is used with.
+    fn loose_device(frame: &Scope, name: &str) -> bool {
+        !frame.variables.contains_key(name)
+            && !frame.aggregates.contains_key(name)
+            && device::parse(name).is_some_and(|device| !device.bit)
+    }
+
+    /// Whether what it is used with decides the type of an operand.
+    fn loose(frame: &Scope, source: &Expr) -> bool {
+        match source {
+            Expr::Number { .. } => true,
+            Expr::Name(name) => Self::loose_device(frame, name),
+            _ => false,
+        }
+    }
+
+    /// A value where `ty` is needed. The caller still compares the types.
+    fn typed(&mut self, source: &Expr, ty: Type, frame: &mut Scope, steps: &mut Vec<Step>) -> Result<Value> {
+        Ok(match source {
+            Expr::Number { value, .. } => {
+                self.tick()?;
+                let number = match ty {
+                    Type::Word => u16::try_from(*value).ok().map(Value::Word),
+                    Type::Dint => i32::try_from(*value).ok().map(Value::Dint),
+                    _ => i16::try_from(*value).ok().map(Value::Int),
+                };
+                let ty = if matches!(ty, Type::Word | Type::Dint) { ty } else { Type::Int };
+                number.ok_or_else(|| format!("定数 {value} は {} の範囲にありません", format!("{ty:?}").to_uppercase()))?
+            }
+            Expr::Name(name) if ty == Type::Word && Self::loose_device(frame, name) => {
+                self.tick()?;
+                Value::Read(Self::wired_place(frame, name, ty)?)
+            }
+            _ => self.value(source, frame, steps)?,
+        })
+    }
+
+    /// The value of an assignment. A word device takes `40000` as a WORD.
+    fn assigned(&mut self, source: &Expr, target: &Place, frame: &mut Scope, steps: &mut Vec<Step>) -> Result<Value> {
+        let word = matches!(source, Expr::Number { value, .. } if *value > i64::from(i16::MAX))
+            && device::parse(&target.name).is_some()
+            && target.ty == Type::Int;
+        self.typed(source, if word { Type::Word } else { target.ty }, frame, steps)
     }
 
     fn capture(&mut self, value: Value, steps: &mut Vec<Step>) -> Result<Value> {
@@ -656,7 +709,9 @@ impl<'a> Lower<'a> {
         self.tick()?;
         Ok(match source {
             Expr::Bool(value) => Value::Bool(*value),
+            Expr::Number { .. } => self.typed(source, Type::Int, frame, steps)?,
             Expr::Int(value) => Value::Int(*value),
+            Expr::Word(value) => Value::Word(*value),
             Expr::Dint(value) => Value::Dint(*value),
             Expr::Real(value) => Value::Real(*value),
             Expr::Name(name) => Value::Read(Self::place(frame, name)?),
@@ -669,18 +724,26 @@ impl<'a> Lower<'a> {
             }
             Expr::Not(value) => Value::Not(Box::new(self.value(value, frame, steps)?)),
             Expr::Binary(op, left, right) => {
-                let left = self.value(left, frame, steps)?;
-                // A function in the right operand can change the left operand's device.
-                let left = if contains_call(right) {
-                    self.capture(left, steps)?
+                let mut later = Vec::new();
+                let (left, after) = if Self::loose(frame, left) && !Self::loose(frame, right) {
+                    let after = self.value(right, frame, &mut later)?;
+                    (self.typed(left, after.ty()?, frame, steps)?, after)
                 } else {
-                    left
+                    let left = self.value(left, frame, steps)?;
+                    let after = self.typed(right, left.ty()?, frame, &mut later)?;
+                    (left, after)
                 };
-                Value::Binary(
-                    *op,
-                    Box::new(left),
-                    Box::new(self.value(right, frame, steps)?),
-                )
+                // A function in the right operand can change the left operand's device.
+                let left = if contains_call(right) { self.capture(left, steps)? } else { left };
+                steps.append(&mut later);
+                Value::Binary(*op, Box::new(left), Box::new(after))
+            }
+            Expr::Convert(from, to, inner) => {
+                let value = self.typed(inner, *from, frame, steps)?;
+                if value.ty()? != *from {
+                    return Err(format!("{from:?} から {to:?} への型変換の入力が {:?} です", value.ty()?));
+                }
+                Value::Convert(*to, Box::new(value))
             }
             Expr::Call(name, args) => self
                 .call(name, args, frame, steps, true)?
@@ -792,6 +855,8 @@ impl<'a> Lower<'a> {
                         let Expr::Name(actual) = value else {
                             return Err(format!("{target}: VAR_IN_OUT {} には書込み可能な変数が必要です", decl.name));
                         };
+                        let wired = wired
+                            || matches!(decl.ty, DeclType::Scalar(Type::Word)) && Self::loose_device(caller, actual);
                         if actual.starts_with('$') {
                             return Err(format!("{target}: {} はIN_OUT用の結線で接続してください", decl.name));
                         }
@@ -821,8 +886,8 @@ impl<'a> Lower<'a> {
                             continue;
                         }
                         let wired_type = if wired {
-                            let DeclType::Scalar(ty @ (Type::Bool | Type::Int | Type::Dint | Type::Real)) = decl.ty else {
-                                return Err(format!("{target}: {} はBOOL・INT・DINT・REAL型のVAR_IN_OUT端子が必要です", decl.name));
+                            let DeclType::Scalar(ty) = decl.ty else {
+                                return Err(format!("{target}: {} は配列・構造体でないVAR_IN_OUT端子が必要です", decl.name));
                             };
                             Some(ty)
                         } else {
@@ -843,7 +908,8 @@ impl<'a> Lower<'a> {
                         if wired {
                             return Err(format!("{target}: {} はVAR_IN_OUT端子ではありません", decl.name));
                         }
-                        self.value(value, caller, steps)?
+                        let ty = Self::place(&callee, &decl.name)?.ty;
+                        self.typed(value, ty, caller, steps)?
                     };
                     let value = self.capture(value, steps)?;
                     input_values.push((&decl.name, value));
@@ -1119,7 +1185,7 @@ fn contains_call(expr: &Expr) -> bool {
         Expr::Element(element) => element.indexes.iter().any(contains_call),
         Expr::Call(..) => true,
         Expr::Binary(_, left, right) => contains_call(left) || contains_call(right),
-        Expr::Not(inner) => contains_call(inner),
+        Expr::Not(inner) | Expr::Convert(_, _, inner) => contains_call(inner),
         _ => false,
     }
 }

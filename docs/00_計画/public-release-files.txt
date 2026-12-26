@@ -426,3 +426,6 @@ samples/iec-periodic/build.mjs
 samples/iec-periodic/settings.json
 tools/check_iec_periodic.mjs
 samples/iec-periodic.gx3
+rust/gx3sim-reader/src/plcopen/structs/tests/word.rs
+samples/iec-word/build.mjs
+tools/check_iec_word.mjs
