@@ -3,6 +3,7 @@ use gx3sim_ir::plcopen::{Place, Step, Type, Value};
 
 mod bits;
 mod control;
+mod indexed;
 mod names;
 mod word;
 

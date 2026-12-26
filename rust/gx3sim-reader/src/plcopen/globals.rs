@@ -1,7 +1,7 @@
 //! Global labels and constants of the PLCopen XML.
 use super::{declaration, declared, elementary, structs::Structs, syntax, Class, Decl, DeclType, Node};
 use crate::{device, Result};
-use gx3sim_ir::plcopen::Type;
+use gx3sim_ir::{plcopen::{row_name, Type}, LatchRange};
 use std::collections::BTreeMap;
 use syntax::Expr;
 
@@ -15,6 +15,9 @@ pub(super) struct Globals {
     pub(super) constants: Constants,
     /// The first device of each label that has one.
     pub(super) addresses: BTreeMap<String, Address>,
+    /// Retained labels with an address, and the first row after them. The latch ranges of the CPU
+    /// keep them, not the label.
+    pub(super) latched: Vec<(String, i64)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -83,11 +86,17 @@ impl Globals {
             return Err(format!("型 {ty} は未対応です"));
         }
         if let Some(address) = address {
-            // GX Works3 takes a device of the latch ranges here, and the XML does not have the ranges.
+            let raw = address.attr("address")?.trim();
+            let (address, end) = read_address(raw, &decl.ty)?;
             if retain {
-                return Err("番地を割り付けた停電保持のラベルは未対応です（XMLにラッチ範囲が無いため）".into());
+                if !matches!(address.area.as_str(), "B" | "D" | "W" | "L" | "R" | "ZR") {
+                    return Err(format!("停電保持のラベルの番地 {raw} は未対応です（B・D・W・L・R・ZR だけに割り付けられます）"));
+                }
+                self.latched.push((decl.name.clone(), end));
             }
-            self.addresses.insert(decl.name.clone(), read_address(address.attr("address")?.trim(), &decl.ty)?);
+            self.addresses.insert(decl.name.clone(), address);
+            self.declarations.push(decl);
+            return Ok(());
         }
         self.declarations.push(decl.retained(retain)?);
         Ok(())
@@ -97,12 +106,40 @@ impl Globals {
         self.constants.contains_key(name) || self.declarations.iter().any(|decl| decl.name == name)
     }
 
+    /// Every retained label with an address has to lie in the latch ranges, as in GX Works3.
+    pub(super) fn check_latched(&self, ranges: &[LatchRange]) -> Result<()> {
+        let mut ranges: Vec<_> = ranges.iter().collect();
+        ranges.sort_by_key(|range| range.start);
+        for (name, end) in &self.latched {
+            let Address { area, first } = &self.addresses[name];
+            // The latch relays need no range.
+            if area == "L" {
+                continue;
+            }
+            // Ranges can follow each other.
+            let mut next = *first;
+            for range in ranges.iter().filter(|range| range.area == *area) {
+                if i64::from(range.start) <= next {
+                    next = next.max(range.end as i64);
+                }
+            }
+            if next < *end {
+                let device = row_name(area, next);
+                return Err(format!(
+                    "停電保持のグローバルラベル {name} の {device} が、ラッチ範囲に入っていません。--cpu-settings のJSONに \"latch_ranges\": [{{\"device\":\"D\",\"start\":100,\"points\":50,\"latch\":1}}] のようにCPUの設定を書いてください（B・D・W だけ）"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.constants.is_empty() && self.declarations.is_empty()
     }
 }
 
-fn read_address(raw: &str, ty: &DeclType) -> Result<Address> {
+/// The address, and the first row after the label.
+fn read_address(raw: &str, ty: &DeclType) -> Result<(Address, i64)> {
     let (ty, count) = match ty {
         DeclType::Scalar(ty) => (*ty, 1),
         DeclType::Array { element, count, .. } => (*element, *count),
@@ -120,7 +157,7 @@ fn read_address(raw: &str, ty: &DeclType) -> Result<Address> {
     if last > i64::from(u32::MAX) {
         return Err(format!("番地 {raw} からの割付が表現できる範囲にありません"));
     }
-    Ok(Address { area: first.area.to_owned(), first: first.address.into() })
+    Ok((Address { area: first.area.to_owned(), first: first.address.into() }, last + 1))
 }
 
 /// A `Variable` of a group with `constant="true"`: a scalar with an initial value.
