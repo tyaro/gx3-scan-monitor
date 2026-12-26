@@ -754,6 +754,11 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
     let (mut root, raw) = read_xml(path)?;
     drop_unused_programs(&mut root)?;
     let (pous, globals) = parse_project(&root, true)?;
+    let ranges = options.latch_ranges.as_deref().map(crate::cpu_settings::trial_latch_ranges).transpose()?;
+    // Without a restart no value is kept, so the ranges can be left out.
+    if latch || ranges.is_some() {
+        globals.check_latched(ranges.as_deref().unwrap_or_default())?;
+    }
     let mut lower = lower::Lower::new(&pous, &globals)?;
     let mut plan = Vec::new();
     let mut sheets = Vec::new();
@@ -827,8 +832,8 @@ pub fn convert(path: &Path, options: &Options) -> Result<(Value, gx3sim_ir::Tria
         doc["retained_labels"] = json!(lower.retained);
     }
     if latch {
-        // The XML has no CPU parameters, so no latch range either.
-        doc["latch_ranges"] = json!([]);
+        // The XML has no CPU parameters: without the settings, no device is latched.
+        doc["latch_ranges"] = json!(ranges.unwrap_or_default());
     }
     let decoded = crate::decode(&doc)?;
     Ok((doc, decoded))

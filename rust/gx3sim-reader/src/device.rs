@@ -20,6 +20,16 @@ impl Device<'_> {
     }
 }
 
+/// `D10Z2` as `D10` and the number of the index register that moves it.
+pub fn indexed(raw: &str) -> Option<(Device<'_>, u32)> {
+    let (base, register) = raw.rsplit_once('Z')?;
+    if register.is_empty() || !register.bytes().all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
+    let base = parse(base).filter(|base| !matches!(base.area, "Z" | "V" | "DX" | "DY"))?;
+    Some((base, register.parse().ok()?))
+}
+
 /// Resolve an uppercase plain device. Hexadecimal digits may begin with A–F.
 pub fn parse(raw: &str) -> Option<Device<'_>> {
     const AREAS: &[&str] = &[

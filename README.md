@@ -150,6 +150,7 @@ STの式では、次の型と演算を使えます。
 - `D0` のようなワードデバイスは、相手に合わせて `INT` か `WORD` として読み書きします。`DINT`・`REAL` には、番地を割り付けたグローバルラベルを使います。
 - 0で割ると `division_by_zero`（演算エラーで続ける設定なら、その文を飛ばして続けます）、`DINT_TO_INT` で `INT` に入らない値は `conversion_out_of_range` で止まります。
 - ワードのビットは、`Label.0`〜`Label.F`（16進の1桁）で読み書きできます。`INT`・`WORD` の変数、配列の要素（`List[Pos].0`）、構造体のメンバー（`ITEMS[1].ID.3`）、ワードデバイス（`D0.F`。`Z` を除く）に使え、LD・FBDの接点・コイル・端子にも書けます。同じ名前のメンバーがあれば、メンバーとして読みます。`DINT` のビットと、定数のビットは未対応です。FBの出力と `VAR_IN_OUT` には、GX Works3とまだ比べていないので渡せません。
+- インデックスレジスタ `Z` で修飾したデバイス（`D200Z0`・`W100Z0`・`M200Z1`）は、STの式の中と代入先に書けます。GX3のSTと同じ読み書きの仕組みを使い、`Z` は符号付きの `INT` として番地に足します。番地が負になると `device_out_of_range` で止まりますが、XMLにはデバイス点数が無いので、点数を超えたことは分かりません。LD・FBD、FBの出力と `VAR_IN_OUT`、`FOR` の終わりの値と `BY`、`D0Z0.3` のようなビット、`LZ` での修飾は未対応で、理由を出して止めます。同じ名前のラベルを宣言すると、ラベルとして読みます。
 - LD・FBDの端子に、これらの演算と型変換は書けません。`WORD` の変数や、これらの演算・ワードのビットを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
 CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX3のSTと同じ](#plcの時計をplcの回路で合わせる)で、`d` は要素が7つ以上ある1次元の `INT` か `WORD` の配列ラベルです。デバイス（`D0`）と配列の途中は指定できず、ファンクションの中では使えません。
@@ -157,6 +158,8 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 [`tools/check_iec_word.mjs`](tools/check_iec_word.mjs) は、2つのXMLと1つのGX3を試走して確かめます。1つは上の `st-operation-order` の取込み用XMLで、期待値はGX Works3のCPUシミュレータで読んだ値です（`WORD` の四則と比較、`<>`、`XOR`、`WORD_TO_INT`・`INT_TO_WORD`、16進の定数）。もう1つの [`samples/iec-word/build.mjs`](samples/iec-word/build.mjs) は、符号の付いた割り算と余り、`DINT`・`REAL`、残りの型変換、`DATERD` の見本です。こちらの期待値は試走の前に手で計算したもので、XMLをGX Works3に取り込んで全変換し（エラー0・警告0）、CPUシミュレータで読んだ値とも一致しました（時計は値が違うので、並びと進み方を比べています）。そのプロジェクト [`samples/iec-word.gx3`](samples/iec-word.gx3) も同じ期待値で試走します。実機では確かめていません。
 
 [`tools/check_iec_word_bits.mjs`](tools/check_iec_word_bits.mjs) は、ワードのビットを確かめます。`st-for-limit`・`st-nested-index`・`st-data-access` の取込み用XMLのうちビットを使うプログラムは、期待値がGX Works3のCPUシミュレータで読んだ値です。デバイスのビット、FBの中のビット、数字だけの計算の [`samples/iec-word-bits/build.mjs`](samples/iec-word-bits/build.mjs) は、試走の前に手で計算した値で、XMLをGX Works3に取り込んで全変換し（エラー0・警告0）、CPUシミュレータで読んだ値とも一致しました。そのプロジェクト [`samples/iec-word-bits.gx3`](samples/iec-word-bits.gx3)（R08EN）も同じ期待値で試走します。実機では確かめていません。
+
+[`tools/check_iec_index_register.mjs`](tools/check_iec_index_register.mjs) は、`Z` で修飾したデバイスの見本 [`samples/iec-index-register/build.mjs`](samples/iec-index-register/build.mjs) を確かめます。GX Works3 1.130で変換した [`samples/iec-index-register.gx3`](samples/iec-index-register.gx3) も同じ期待値で確かめます。`D` と `M` の値は、GX Works3のCPUシミュレータとも一致しました（`B` と `W` は読んでいません）。
 
 日本語の名前の見本は [`samples/iec-japanese-names`](samples/iec-japanese-names/build.mjs) と、それをGX Works3（R08EN）に取り込んで全変換した [`samples/iec-japanese-names.gx3`](samples/iec-japanese-names.gx3) です。どちらも [`tools/check_iec_japanese_names.mjs`](tools/check_iec_japanese_names.mjs) で、GX Works3のCPUシミュレータの値と比べています。GX Works3では `カウンタ`・`タイマ`・`ポインタ`・`ビット`・`文字列`・`時間` なども予約語で、ラベルの名前に使うと変換エラーになります。`--check-plcopen-names` は、確かめた11語をプログラム・FBとその変数の名前で見つけます。試走では止めません。
 
@@ -168,6 +171,7 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 - グローバルラベルと同じ名前のローカルラベルがあると止めます。
 - FUNの中では、グローバルラベルもグローバルの定数も使えません（GX Works3も変換エラーにします）。引数で渡します。
 - `VAR_IN_OUT` に渡したグローバルラベルやデバイスを、そのFB（中のFBや、呼ぶFUNも含む）の本文でも直に使う呼出しと、同じ場所を2つの `VAR_IN_OUT` に渡す呼出しは止めます。名前が違っても、番地が重なれば止めます。書いた値がどちらになるかを、GX Works3とまだ比べていないためです。
+- 分かっている違い：FBの入力と出力は、呼出しの前後に写して試走します。GX Works3のマクロ型のFBは、変数を1つ書いた引数（添字が変数の配列の要素と式は除く）を写さず、本文から直に読み書きします。FBの本文が引数と同じ変数や、その番地を修飾する `Z` を書き換えるとき、書かれない出力があるとき、本文が自分の出力を読むときは、値が違うことがあります。この違いはGX3の試走にもあります。サブルーチン型のFBは、確かめた範囲で一致しました。
 - これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
 見本は [`samples/iec-globals/build.mjs`](samples/iec-globals/build.mjs) で作れます。それをGX Works3に取り込んで全変換した [`samples/iec-globals.gx3`](samples/iec-globals.gx3) もあり、[`tools/check_iec_globals.mjs`](tools/check_iec_globals.mjs) が両方を同じ期待値と比べます。`FOR`・`CASE` の3つのプログラムは、GX Works3のCPUシミュレータで値を確かめた見本（`st-case-label`）と同じ値になります。ほかの値は手で決めたもので、CPUシミュレータの値とはまだ比べていません。番地の割付の見本は [`samples/iec-addresses/build.mjs`](samples/iec-addresses/build.mjs) で、それをGX Works3に取り込んで全変換した [`samples/iec-addresses.gx3`](samples/iec-addresses.gx3)（R08EN）と両方を、[`tools/check_iec_addresses.mjs`](tools/check_iec_addresses.mjs) が同じ期待値と比べます。`TYPES` と `SHOW` のほかは、CPUシミュレータで値を確かめた見本（`st-case-label`・`st-fb-index`）の本文と割付です。
@@ -176,12 +180,19 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 
 - 指定できるのは、グローバルラベル、プログラムとFBのローカル変数、FBの出力です。構造体と配列は全体が、FBの変数はインスタンスごとに残ります。
 - `--initial latch` を付けて `--monitor` で開くと、CPU再起動で値が残ります。既定の `zero` では、GX3と同じくCPU再起動を使えません。
-- XMLにはCPUパラメータが無いので、ラッチ範囲は無いものとして扱います。残るデバイスは `L` だけで、`D`・`M` などは0に戻ります。
+- XMLにはCPUパラメータが無いので、ラッチ範囲は `--cpu-settings` のJSONの `latch_ranges` で渡します（書き方は「CPUパラメータの一部をGX3に書き込む試作」と同じで、`B`・`D`・`W` だけ）。渡さなければラッチ範囲は無いものとして扱い、残るデバイスは `L` だけで、`D`・`M` などは0に戻ります。
+- 番地を割り付けた停電保持のグローバルラベルは、`B`・`D`・`W`・`L`・`R`・`ZR` に割り付けられます。値を残すのは、ラベルではなくデバイスのラッチ範囲です。`--initial latch` では、ラベルの全体が `latch_ranges` に入っていなければ、入っていない番地を出して止めます（`L` は範囲が要りません。`R`・`ZR` の範囲は渡せないので、止まります）。既定の `zero` ではCPU再起動が無いので、`latch_ranges` が無くても試走できます。
 - 1局だけの電源の入れ直しでも残ります。`--multi` の設定にはXMLを直に書けないので、`--initial latch --export-ir` で書き出したJSONを指定します。
-- FBの入力・`VAR_IN_OUT`・一時変数・ファンクションの変数・定数・FBのインスタンスそのものには指定できません。番地を割り付けた停電保持のグローバルラベルは、XMLからラッチ範囲が分からないため未対応です。どちらも理由を出して止まります。
+- FBの入力・`VAR_IN_OUT`・一時変数・ファンクションの変数・定数・FBのインスタンスそのものには指定できません。理由を出して止まります。
 - 停電保持の変数を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
 見本は [`samples/iec-retain/build.mjs`](samples/iec-retain/build.mjs) で作れます。[`tools/check_iec_retain.mjs`](tools/check_iec_retain.mjs) は、その再起動の前後の値を、GX Works3のCPUシミュレータで値を確かめたGX3の見本（`retain-local.gx3`）と比べます。同じXMLをGX Works3に取り込んで全変換した [`samples/iec-retain.gx3`](samples/iec-retain.gx3)（R08EN）も、同じ期待値と比べます。期待値は、このGX3をGX Works3のCPUシミュレータで STOP → RESET → RUN した前後の値と一致しています（`BOOL`・`INT`・`DINT`・`REAL`、構造体の配列、変数の添字で書いた要素を含む）。
+
+番地を割り付けた停電保持のラベルの見本は [`samples/iec-latch-address/build.mjs`](samples/iec-latch-address/build.mjs) と、ラッチ範囲の [`settings.json`](samples/iec-latch-address/settings.json) です。[`tools/check_iec_latch_address.mjs`](tools/check_iec_latch_address.mjs) は、XMLと、GX Works3 1.130で変換した [`samples/iec-latch-address.gx3`](samples/iec-latch-address.gx3) の、再起動の前後の値を確かめます。残る値と消える値は、GX Works3のCPUシミュレータで STOP → RESET → RUN した前後とも一致しました。
+
+```powershell
+.\gx3sim.exe --monitor project.xml --initial latch --cpu-settings settings.json
+```
 
 プログラムの実行種別は、スキャンのほかに、初期・定周期・イベント・待機・実行タイプなしを読めます。
 
@@ -231,7 +242,7 @@ GX3の試走では、CPUパラメータに保存された周期と起動の条�
 - 割込みポインタ（`I`）で起動するイベントは未対応として止めます。「出力とタイマの現在値をクリアする」設定は、「クリアしない」（GX Works3の初期値）の動きだけです。
 - 指定の無い定周期・イベントのプログラムがあるとき、`programs` の名前か種類がXMLと合わないときは、理由を出して止めます。
 - GX3では、CPUに書き込む側の設定と画面側の設定が食い違うとき、「クリアする」の設定のとき、起動の条件のデバイスが `M`・`SM`・`B`・`D`・`W`・`SW`・`ZR` 以外のとき（保存の形が分からず、2つの設定の一致を確かめられません）、SFCのあるプロジェクトのときは、理由を出して止めます。`--tree-from` を付けて開き、中身が `END` だけと確かめた定周期・イベントのプログラムは、動かさずに飛ばします。
-- 設定のJSONは、下の「CPUパラメータの一部をGX3に書き込む試作」と同じ形です。試走で使うのは `programs` だけで、ほかの項目は使いません。GX3の試走では、保存された値を使うので `programs` を渡すと止めます。GX3の値は、下の書込みか、GX Works3の画面で変えます。
+- 設定のJSONは、下の「CPUパラメータの一部をGX3に書き込む試作」と同じ形です。試走で使うのは `programs` と `latch_ranges` だけで、ほかの項目は使いません。GX3の試走では、保存された値を使うので、この2つを渡すと止めます。GX3の値は、下の書込みか、GX Works3の画面で変えます。
 - 動きはCPUのマニュアルに合わせました。GX Works3のCPUシミュレータ（R08EN）で同じ見本を動かした結果とは、上の「許可した後の1回」のほかは一致しました。実機の値とは、まだ比べていません。
 
 見本は [`samples/iec-periodic/build.mjs`](samples/iec-periodic/build.mjs) と [`samples/iec-periodic/settings.json`](samples/iec-periodic/settings.json) です。それをGX Works3に取り込み、同じ周期と条件を設定して全変換したのが [`samples/iec-periodic.gx3`](samples/iec-periodic.gx3)（R08EN）です。[`tools/check_iec_periodic.mjs`](tools/check_iec_periodic.mjs) が、両方を200msのスキャンで手計算した値と比べます。

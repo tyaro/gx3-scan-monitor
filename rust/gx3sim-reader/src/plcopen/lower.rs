@@ -236,6 +236,13 @@ impl<'a> Lower<'a> {
                 });
             }
         }
+        if pou.language != "ST" {
+            let mut named = syntax::Named::default();
+            syntax::named(&pou.body, &mut named);
+            if let Some(name) = named.labels.into_iter().find(|name| Self::indexed(frame, name).is_some()) {
+                return Err(format!("{}: {name}: Z で修飾したデバイスは、ST の中だけに書けます", pou.name));
+            }
+        }
         self.active.push(&pou.name);
         let result = self.statements(&pou.body, frame, steps);
         self.active.pop();
@@ -298,6 +305,13 @@ impl<'a> Lower<'a> {
                         .filter(|place| place.ty == Type::Int)
                         .cloned()
                         .ok_or_else(|| format!("{control}: FOR の制御変数には INT のラベルが必要です"))?;
+                    // Whether a GX3 reads the register again for every pass has not been compared.
+                    let mut named = syntax::Named::default();
+                    let ends = [last, step].map(|end| Statement::Assign(String::new(), end.clone()));
+                    syntax::named(&ends, &mut named);
+                    if let Some(name) = named.labels.into_iter().find(|name| Self::indexed(frame, name).is_some()) {
+                        return Err(format!("{name}: FOR の終わりの値と BY に、Z で修飾したデバイスは書けません"));
+                    }
                     if contains_call(last) {
                         return Err("FOR の終わりの値に書いた関数の呼出しは未対応です".into());
                     }
@@ -473,6 +487,11 @@ impl<'a> Lower<'a> {
         Ok(place)
     }
 
+    /// `D0Z1` and the number of its index register, unless a label has the name.
+    fn indexed<'n>(frame: &Scope, name: &'n str) -> Option<(device::Device<'n>, u32)> {
+        device::indexed(name).filter(|_| !frame.variables.contains_key(name) && !frame.aggregates.contains_key(name))
+    }
+
     /// `LABEL.3`, `LANES[?].ID.F` or `D0.3` as the word and its bit. A member can have the name `F`,
     /// so it is a bit only after an elementary value.
     fn bit<'n>(frame: &Scope, name: &'n str) -> Option<(&'n str, u8)> {
@@ -521,6 +540,8 @@ impl<'a> Lower<'a> {
         let Some(root) = frame.aggregates.get(label) else {
             return if path.is_empty() {
                 Ok(None)
+            } else if device::indexed(label).is_some() {
+                Err(format!("{name}: Z で修飾したデバイスのビットと添字は未対応です"))
             } else {
                 Err(format!("{name}: 未宣言の配列または構造体 {label}"))
             };
@@ -680,6 +701,13 @@ impl<'a> Lower<'a> {
                 ty,
             });
         }
+        if let Some((base, register)) = Self::indexed(frame, name) {
+            // The operand of the ST of a GX3, so that both move and stop alike.
+            return Ok(Place {
+                name: format!("M{{b=d{{s={}:a={}:vt=nn}}:m=d{{s=Zs:a={register}:vt=nn}}}}", base.area, base.address),
+                ty: if base.bit { Type::Bool } else { Type::Int },
+            });
+        }
         let device =
             device::parse(name).ok_or_else(|| format!("未宣言の変数またはデバイス {name}"))?;
         Ok(Place {
@@ -711,11 +739,13 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// `D0` without a label: INT or WORD, whichever it is used with.
+    /// `D0` or `D0Z1` without a label: INT or WORD, whichever it is used with.
     fn loose_device(frame: &Scope, name: &str) -> bool {
         !frame.variables.contains_key(name)
             && !frame.aggregates.contains_key(name)
-            && device::parse(name).is_some_and(|device| !device.bit)
+            && device::parse(name)
+                .or_else(|| device::indexed(name).map(|(base, _)| base))
+                .is_some_and(|device| !device.bit)
     }
 
     /// Whether what it is used with decides the type of an operand: numbers, word devices and
@@ -750,7 +780,7 @@ impl<'a> Lower<'a> {
             }
             Expr::Name(name) if ty == Type::Word && Self::loose_device(frame, name) => {
                 self.tick()?;
-                Value::Read(Self::wired_place(frame, name, ty)?)
+                Value::Read(Place { ty, ..Self::place(frame, name)? })
             }
             Expr::Not(value) if Self::loose(frame, value) => {
                 self.tick()?;
@@ -772,7 +802,7 @@ impl<'a> Lower<'a> {
     /// The value of an assignment. A word device takes `40000` as a WORD.
     fn assigned(&mut self, source: &Expr, target: &Place, frame: &mut Scope, steps: &mut Vec<Step>) -> Result<Value> {
         let word = matches!(source, Expr::Number { value, .. } if *value > i64::from(i16::MAX))
-            && device::parse(&target.name).is_some()
+            && (device::parse(&target.name).is_some() || target.name.starts_with("M{"))
             && target.ty == Type::Int;
         self.typed(source, if word { Type::Word } else { target.ty }, frame, steps)
     }
@@ -981,6 +1011,9 @@ impl<'a> Lower<'a> {
                         };
                         let wired = wired
                             || matches!(decl.ty, DeclType::Scalar(Type::Word)) && Self::loose_device(caller, actual);
+                        if Self::indexed(caller, actual).is_some() {
+                            return Err(format!("{target}: VAR_IN_OUT {} に、Z で修飾したデバイス {actual} は渡せません", decl.name));
+                        }
                         if actual.starts_with('$') {
                             return Err(format!("{target}: {} はIN_OUT用の結線で接続してください", decl.name));
                         }
@@ -1047,6 +1080,9 @@ impl<'a> Lower<'a> {
                         return Err(format!("{target}: 未定義または重複した出力ピン {pin}"));
                     }
                     let destination = match actual {
+                        Expr::Name(name) if Self::indexed(caller, name).is_some() => {
+                            return Err(format!("{target}: 出力ピン {pin} に、Z で修飾したデバイス {name} は渡せません"));
+                        }
                         Expr::Name(name) => Destination::Name(name),
                         Expr::Element(element) => {
                             Destination::Element(self.written_element(target, element, caller, steps)?)
@@ -1151,6 +1187,14 @@ impl<'a> Lower<'a> {
                     let wide = pou.language != "ST" && !device.bit;
                     let first = i64::from(device.address);
                     (device.area.to_owned(), first..first + if wide { 2 } else { 1 })
+                } else if let Some((base, register)) = device::indexed(name) {
+                    // Where it points shows only when it runs. It reads its register, too.
+                    let register = i64::from(register);
+                    if overlap(&("Z".to_owned(), register..register + 1), rows) {
+                        (rows.0.clone(), rows.1.clone())
+                    } else {
+                        (base.area.to_owned(), 0..i64::MAX)
+                    }
                 } else {
                     continue;
                 };

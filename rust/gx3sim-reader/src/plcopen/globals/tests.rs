@@ -169,8 +169,8 @@ fn unsupported_declarations_are_refused() {
         (fixed("LAST INT 1").replace("constant=\"true\"><Variable name=\"LAST\"", "constant=\"true\" retain=\"true\"><Variable name=\"LAST\""), "定数に停電保持"),
         (plain("Other Swap").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#), "未対応です"),
         (
-            plain("Total INT").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#).replace("</Variable></GlobalVars>", r#"<Address address="D10"/></Variable></GlobalVars>"#),
-            "番地を割り付けた停電保持のラベル",
+            plain("Total INT").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#).replace("</Variable></GlobalVars>", r#"<Address address="SD10"/></Variable></GlobalVars>"#),
+            "停電保持のラベルの番地 SD10",
         ),
         (plain("Total INT").replace("</Type></Variable></GlobalVars>", r#"</Type><InitialValue/></Variable></GlobalVars>"#), "InitialValue"),
         (plain("Total INT, total DINT"), "重複"),
@@ -364,6 +364,31 @@ fn addressed_labels_are_their_devices() {
     // The same place twice is a copy to itself; one shifted by a word is not.
     lowered(&with_addresses(ADDRESSED, "Same := List;")).unwrap();
     refused(&with_addresses(ADDRESSED, "Near := List;"), "番地が一部重なる");
+}
+
+#[test]
+fn latched_labels_have_to_lie_in_the_latch_ranges() {
+    let source = with_addresses("Row ARRAY[0..3] OF DINT @D10, Bit BOOL @L5", ";").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#);
+    let (pous, globals) = parse_project(&xml(source.as_bytes()).unwrap(), true).unwrap();
+    // The ranges keep them, not the table of the retained labels.
+    assert!(Lower::new(&pous, &globals).unwrap().retained.is_empty());
+    let check = |ranges: &[(&str, u32, u64)]| {
+        let range = |&(area, start, end): &(&str, u32, u64)| gx3sim_ir::LatchRange { area: area.into(), start, end };
+        globals.check_latched(&ranges.iter().map(range).collect::<Vec<_>>())
+    };
+    for ranges in [&[("D", 10, 18)][..], &[("D", 14, 30), ("D", 0, 14)], &[("D", 0, 12), ("D", 5, 11), ("D", 12, 18)]] {
+        check(ranges).unwrap();
+    }
+    for (ranges, device) in [
+        (&[][..], "D10"),
+        (&[("W", 0, 100)], "D10"),
+        (&[("D", 11, 30)], "D10"),
+        (&[("D", 0, 17)], "D17"),
+        (&[("D", 0, 12), ("D", 13, 30)], "D12"),
+    ] {
+        let error = check(ranges).unwrap_err();
+        assert!(error.contains(&format!("ROW の {device} が")), "{device}: {error}");
+    }
 }
 
 #[test]

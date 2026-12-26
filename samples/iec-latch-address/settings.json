@@ -1,0 +1,8 @@
+{
+  "latch_ranges": [
+    { "device": "B", "start": 32, "points": 16, "latch": 1 },
+    { "device": "D", "start": 1000, "points": 8, "latch": 1 },
+    { "device": "D", "start": 1008, "points": 24, "latch": 1 },
+    { "device": "W", "start": 256, "points": 16, "latch": 1 }
+  ]
+}

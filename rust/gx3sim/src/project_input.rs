@@ -93,7 +93,10 @@ pub(crate) fn setting(options: &mut Options, flag: &str, value: &str) -> Result<
             options.initial = value.to_owned();
         }
         "--set" => options.inputs.push(input(value)?),
-        "--cpu-settings" => options.programs = read_cpu_settings(Path::new(value))?.programs,
+        "--cpu-settings" => {
+            let settings = read_cpu_settings(Path::new(value))?;
+            (options.programs, options.latch_ranges) = (settings.programs, settings.latch_ranges);
+        }
         "--set-file" => read_inputs(options, Path::new(value))?,
         "--set-at" => {
             let (time, assignment) = value.split_once(':').ok_or("--set-at は 秒:デバイス=値")?;
@@ -146,6 +149,9 @@ pub(crate) fn convert(
     }
     if !options.programs.is_empty() {
         return Err("GX3の試走では、GX3に保存された周期と起動の条件を使います。--cpu-settings の programs は、IEC XMLの試走で使います（GX3へは --write-cpu-settings で書き込みます）".into());
+    }
+    if options.latch_ranges.is_some() {
+        return Err("GX3の試走では、GX3に保存されたラッチ範囲を使います。--cpu-settings の latch_ranges は、IEC XMLの試走で使います（GX3へは --write-cpu-settings で書き込みます）".into());
     }
     resolve_labels(path, &mut options)?;
     gx3sim_reader::convert(path, &options).map_err(|error| format!("{}: {error}", path.display()))
