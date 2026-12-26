@@ -157,6 +157,22 @@ pub(crate) fn convert(
     gx3sim_reader::convert(path, &options).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// The labels that SLMP can name: see [`gx3sim_reader::input_labels::InputLabels::external_leaves`].
+/// With `sha256`, the file must still be the one that the trial was made from.
+pub(crate) fn external_labels(path: &Path, sha256: Option<&str>) -> Result<Vec<(String, String, &'static str)>, String> {
+    let (own, leaves) = if is_plcopen(path) {
+        gx3sim_reader::plcopen::external_leaves(path)?
+    } else {
+        let archive = gx3sim_reader::archive::Archive::open(path)?;
+        let labels = gx3sim_reader::input_labels::InputLabels::from_archive(&archive)?;
+        (archive.sha256().to_owned(), labels.external_leaves())
+    };
+    if sha256.is_some_and(|sha256| sha256 != own) {
+        return Err("読み込んでいる間にファイルが変わりました。開き直してください".into());
+    }
+    Ok(leaves)
+}
+
 pub(crate) fn is_plcopen(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("xml"))
 }
@@ -318,6 +334,29 @@ pub(crate) fn write_ir(path: &Path, doc: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_of_another_version_of_the_xml_are_refused() {
+        let source = |label: &str, access: bool| {
+            format!(
+                r#"<Project xmlns="www.iec.ch/public/TC65SC65BWG7TF10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Types><GlobalNamespace><Program name="P"><MainBody><BodyContent xsi:type="ST"><ST>D0 := 1;</ST></BodyContent></MainBody></Program></GlobalNamespace></Types><Instances><Configuration name="C"><Resource name="MAIN"><AddData><Data name="http://www.mitsubishielectric.com/xml/ResourceExecutionType"><ResourceExecutionType type="scan"/></Data></AddData><ProgramInstance name="P" typeName="pou" evaluationOrder="1"/></Resource><GlobalVars><Variable name="{label}"><AddData><Data name="http://www.mitsubishielectric.com/xml/VariableExternalDeviceAccess"><VariableExternalDeviceAccess isAccess="{access}"/></Data></AddData><Type><TypeName>INT</TypeName></Type></Variable></GlobalVars></Configuration></Instances></Project>"#
+            )
+        };
+        let path = std::env::temp_dir().join(format!("gx3sim-label-version-{}.xml", std::process::id()));
+        std::fs::write(&path, source("Kept", true)).unwrap();
+        let (_, ir) = convert(&path, Options::default()).unwrap();
+        let sha256 = Some(ir.source.sha256.as_str());
+        let same = external_labels(&path, sha256);
+        let others = [("Other", true), ("Kept", false)].map(|(label, access)| {
+            std::fs::write(&path, source(label, access)).unwrap();
+            external_labels(&path, sha256)
+        });
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(same.unwrap(), [("Kept".to_owned(), "_lid/1/1".to_owned(), "A16s")]);
+        for other in others {
+            assert!(other.unwrap_err().contains("変わりました"));
+        }
+    }
 
     /// `samples/st-fb-index.gx3` with one constant changed so that an index leaves its array.
     #[test]

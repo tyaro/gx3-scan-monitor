@@ -453,13 +453,13 @@ impl Session {
         }
     }
 
-    /// Publish every external-access label of the loaded GX3 to SLMP label access.
-    pub(super) fn enable_slmp_labels(&mut self) -> Result<(), String> {
-        self.slmp_labels = self
-            .watch_labels
-            .as_ref()
-            .map(|labels| labels.external_leaves())
-            .unwrap_or_default();
+    /// Publish every external-access label of the loaded GX3 or IEC XML to SLMP label access.
+    pub(super) fn enable_slmp_labels(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.slmp_labels = if crate::project_input::is_plcopen(path) {
+            crate::project_input::external_labels(path, Some(&self.doc.source.sha256))?
+        } else {
+            self.watch_labels.as_ref().map(|labels| labels.external_leaves()).unwrap_or_default()
+        };
         for skipped in self.runner.set_labels(self.slmp_labels.clone())? {
             eprintln!("SLMPのラベルアクセスから除外しました: {skipped}");
         }

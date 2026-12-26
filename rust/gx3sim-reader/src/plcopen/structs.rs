@@ -26,6 +26,8 @@ pub(super) enum Shape {
 pub(super) struct StructType {
     name: String,
     members: Vec<(String, u32, Shape)>,
+    /// The names of the members as declared, in the same order.
+    declared: Vec<String>,
     size: u32,
 }
 
@@ -74,6 +76,20 @@ impl Shape {
             Self::Scalar(ty) => into.push(*ty),
             Self::Array { element, count, .. } => (0..*count).for_each(|_| element.leaves(into)),
             Self::Struct(ty) => ty.members.iter().for_each(|(_, _, shape)| shape.leaves(into)),
+        }
+    }
+
+    /// The name as declared, the row and the type of every elementary value of the label `name`, in row order.
+    pub(super) fn named_leaves(&self, name: String, row: u32, into: &mut Vec<(String, u32, Type)>) {
+        match self {
+            Self::Scalar(ty) => into.push((name, row, *ty)),
+            Self::Array { element, lower, count } => (0..*count).for_each(|offset| {
+                let index = i64::from(*lower) + i64::from(offset);
+                element.named_leaves(format!("{name}[{index}]"), row + offset * element.size(), into);
+            }),
+            Self::Struct(ty) => ty.members.iter().zip(&ty.declared).for_each(|((_, offset, shape), member)| {
+                shape.named_leaves(format!("{name}.{member}"), row + offset, into);
+            }),
         }
     }
 
@@ -175,6 +191,7 @@ impl<'a> Structs<'a> {
         }
         let mut names = BTreeSet::new();
         let mut members = Vec::new();
+        let mut declared = Vec::new();
         let mut size = 0u32;
         for member in spec.elements("Member")? {
             let Decl { name, ty, .. } = super::declaration(member, Class::Local, self)?;
@@ -186,12 +203,13 @@ impl<'a> Structs<'a> {
                 .checked_add(shape.size())
                 .ok_or("メンバーの数が表現できる範囲にありません")?;
             members.push((name, size, shape));
+            declared.push(member.attr("name")?.to_owned());
             size = next;
         }
         if members.is_empty() {
             return Err("メンバーがありません".into());
         }
-        Ok(StructType { name: name.to_owned(), members, size })
+        Ok(StructType { name: name.to_owned(), members, declared, size })
     }
 }
 

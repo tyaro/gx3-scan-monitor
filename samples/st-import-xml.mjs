@@ -4,7 +4,8 @@ import { writeFileSync } from 'node:fs';
 
 const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const data = (kind, body) => `<Data name="http://www.mitsubishielectric.com/xml/${kind}" handleUnknown="implementation">${body}</Data>`;
-const variable = ([name, type, init, at], line, tag, order) => `<${tag} name="${name}"${order ? ` orderWithinParamSet="${line}"` : ''}><AddData>${data('VariableLineNumber', `<VariableLineNumber number="${line}"/>`)}</AddData>`
+// 変数は [名前, 型, 初期値, 番地, 外部機器からのアクセス]
+const variable = ([name, type, init, at, external], line, tag, order) => `<${tag} name="${name}"${order ? ` orderWithinParamSet="${line}"` : ''}><AddData>${data('VariableLineNumber', `<VariableLineNumber number="${line}"/>`)}${external ? data('VariableExternalDeviceAccess', '<VariableExternalDeviceAccess isAccess="true"/>') : ''}</AddData>`
   + `<Type><TypeName>${type}</TypeName></Type>${init ? `<InitialValue><SimpleValue value="${init}"/></InitialValue>` : ''}${at ? `<Address address="${at}"/>` : ''}</${tag}>`;
 
 const mainBody = (text) => `<MainBody><AddData>${data('BodyProperties', '<BodyProperties orderWithinBodyProperties="1" workSheetName="STSheet" executeOrder="1"/>')}</AddData><BodyContent xsi:type="ST"><ST>${esc(text)}</ST></BodyContent></MainBody>`;

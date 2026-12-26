@@ -453,3 +453,4 @@ samples/iec-macro-fb/build.mjs
 tools/check_iec_macro_fb.mjs
 samples/macro-fb-members.gx3
 samples/macro-fb-members/build.mjs
+samples/iec-slmp-labels/build.mjs

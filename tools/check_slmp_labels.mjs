@@ -9,15 +9,19 @@
 // Then samples/struct-member-arrays.gx3: the first sample plus CarrierData.ARR (INT, 0..3),
 // written by MOV K41 STORE[1].ARR[2], MOV K42 STORE[Z0].ARR[1] (Z0=2), MOV K3 Z1,
 // MOV K43 STORE[0].ARR[Z1] and read back by MOV STORE[1].ARR[2] D110.
+// Each of the three also runs on samples/iec-slmp-labels, IEC XML with the same labels and values.
 // Usage: node tools/check_slmp_labels.mjs <gx3sim> [sample.gx3]
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
-import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 
 const [, , executable, sample = 'samples/structure-array-members.gx3'] = process.argv;
 assert.ok(executable, 'Usage: node tools/check_slmp_labels.mjs <gx3sim> [sample.gx3]');
@@ -215,7 +219,15 @@ async function withMonitor(project, labelWrites, test) {
   }
 }
 
-await withMonitor(sample, 'STORE[0]', async ({ client, step, readOne }) => {
+const directory = mkdtempSync(join(tmpdir(), 'gx3-slmp-labels-'));
+process.once('exit', () => rmSync(directory, { recursive: true, force: true }));
+const xml = join(directory, 'labels.xml');
+execFileSync(process.execPath, [fileURLToPath(new URL('../samples/iec-slmp-labels/build.mjs', import.meta.url)), xml]);
+async function onBoth(project, labelWrites, test) {
+  for (const own of [project, xml]) await withMonitor(own, labelWrites, test);
+}
+
+await onBoth(sample, 'STORE[0]', async ({ client, step, readOne }) => {
   // One read of six labels: names are matched without regard to case.
   const [end, data] = await client.readLabels(['STORE[1].ID', 'STORE[2].ID', 'store[0].count', 'STORE[2].FLAG', 'RVAL', 'WVAL']);
   assert.equal(end, 0, `Label read end code 0x${end.toString(16)}`);
@@ -263,7 +275,7 @@ await withMonitor(sample, 'STORE[0]', async ({ client, step, readOne }) => {
   console.log(`SLMP label read/write passed on ${process.platform}: end codes outside the allowlist 0x${outside.toString(16)}, wrong length 0x${length.toString(16)}.`);
 });
 
-await withMonitor('samples/label-device-alias.gx3', 'ALIASW', async ({ client, step, readOne }) => {
+await onBoth('samples/label-device-alias.gx3', 'ALIASW', async ({ client, step, readOne }) => {
   // The circuit writes D210; the label assigned to it reads the same value.
   assert.equal(await readOne('ALIASR'), hex(Buffer.concat([u16(1), item(4, int16(33))])), 'ALIASR reads D210');
   // A label write lands in D200, which the circuit reads both by device and by label.
@@ -276,7 +288,7 @@ await withMonitor('samples/label-device-alias.gx3', 'ALIASW', async ({ client, s
   console.log(`SLMP labels assigned to devices passed on ${process.platform}: ALIASR = D210 = 33, ALIASW = 99 reached D200 through D202.`);
 });
 
-await withMonitor('samples/struct-member-arrays.gx3', 'STORE[0]', async ({ client, step, readOne }) => {
+await onBoth('samples/struct-member-arrays.gx3', 'STORE[0]', async ({ client, step, readOne }) => {
   // Elements of an array member, written with constant and Z indexes on either level.
   const [end, data] = await client.readLabels(['STORE[1].ARR[2]', 'store[2].arr[1]', 'STORE[0].ARR[3]', 'STORE[0].ARR[0]']);
   assert.equal(end, 0, `Member array read end code 0x${end.toString(16)}`);
@@ -303,3 +315,42 @@ await withMonitor('samples/struct-member-arrays.gx3', 'STORE[0]', async ({ clien
   assert.equal(await readOne('STORE[1].ARR[2]'), hex(Buffer.concat([u16(1), item(4, int16(41))])));
   console.log(`SLMP structure member arrays passed on ${process.platform}: STORE[1].ARR[2] = 41, STORE[2].ARR[1] = 42, STORE[0].ARR[3] = 43, D110 = 41, STORE[0].ARR[0] written.`);
 });
+
+// Without --monitor, every label with external access is open, by its name as declared.
+for (const project of [sample, xml]) {
+  const child = spawn(resolve(executable), [project, '--slmp', '127.0.0.1:0'], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+  const exited = once(child, 'close');
+  let client;
+  try {
+    const port = await Promise.race([(async () => {
+      for await (const line of createInterface({ input: child.stderr })) {
+        const match = /^SLMP TCP 127\.0\.0\.1:(\d+) /.exec(line);
+        if (match) return Number(match[1]);
+      }
+      throw new Error('gx3sim exited before startup');
+    })(), timeout('gx3sim startup timed out')]);
+    client = await Client.open('127.0.0.1', port);
+    const names = project === xml ? ['STORE[1].ID', '番号ａ'] : ['STORE[1].ID'];
+    const expected = hex(Buffer.concat([u16(names.length), item(4, int16(123)), ...(project === xml ? [item(4, int16(5))] : [])]));
+    let reply;
+    for (let attempt = 0; attempt < 50 && reply !== expected; attempt++) {
+      const [code, data] = await client.readLabels(names);
+      assert.equal(code, 0, `${names}: end code 0x${code.toString(16)}`);
+      reply = hex(data);
+      if (reply !== expected) await delay(100);
+    }
+    assert.equal(reply, expected, 'Labels without --monitor');
+    const [hidden] = await client.readLabels(['HIDDEN']);
+    assert.equal(hidden, LABEL, `HIDDEN: end code 0x${hidden.toString(16)}`);
+  } finally {
+    client?.close();
+    child.kill();
+    await exited;
+  }
+}
+await withMonitor(xml, '番号ａ', async ({ client, readOne }) => {
+  assert.equal(await readOne('番号ａ'), hex(Buffer.concat([u16(1), item(4, int16(5))])));
+  const [written] = await client.writeLabels([['番号ａ', int16(6)]]);
+  assert.equal(written, 0, `番号ａ write end code 0x${written.toString(16)}`);
+});
+console.log(`SLMP labels passed without --monitor and with a Japanese name on ${process.platform}.`);
