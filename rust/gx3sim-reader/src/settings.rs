@@ -151,7 +151,12 @@ fn constant_value(kind: Option<i64>, text: &str) -> Option<String> {
     }
     if matches!(kind, Some(6 | 7)) {
         let digits = ["LREAL#", "REAL#", "E"].iter().find_map(|prefix| text.strip_prefix(prefix)).unwrap_or(&text);
-        return digits.parse::<f64>().ok().filter(|value| value.is_finite()).map(|_| digits.to_owned());
+        let valid = if kind == Some(6) {
+            gx3sim_ir::real_constant(digits).is_some()
+        } else {
+            digits.parse::<f64>().is_ok_and(f64::is_finite)
+        };
+        return valid.then(|| digits.to_owned());
     }
     let limits = match kind {
         Some(2 | 4) => i64::from(i16::MIN)..=i64::from(u16::MAX),
@@ -581,5 +586,21 @@ mod special_device_tests {
         assert_eq!(alias("SM52", 1), Some(("SM".into(), 52)));
         assert_eq!(alias("SD20", 4), Some(("SD".into(), 20)));
         assert_eq!(alias("SM52", 4), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_value;
+
+    #[test]
+    fn a_real_constant_label_out_of_range_is_not_read_as_zero() {
+        for text in ["1.5", "REAL#1.5", "E1.5", "0.0", "-0.0", "1.18E-38"] {
+            assert!(constant_value(Some(6), text).is_some(), "{text}");
+        }
+        for text in ["1.0E-99", "1.0E-999", "REAL#1.0E-999", "3.4028236E+38", "1.0E999"] {
+            assert_eq!(constant_value(Some(6), text), None, "{text}");
+        }
+        assert_eq!(constant_value(Some(7), "1.0E-99").as_deref(), Some("1.0E-99"));
     }
 }

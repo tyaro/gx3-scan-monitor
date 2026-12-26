@@ -3,11 +3,13 @@
 pub fn real_constant(text: &str) -> Option<f32> {
     let written: f64 = text.parse().ok()?;
     let nearest = written as f32;
-    if !nearest.is_finite() || written != 0.0 && nearest == 0.0 {
+    if !nearest.is_finite() {
         return None;
     }
     if nearest == 0.0 {
-        return Some(nearest);
+        // `1.0E-99` and `1.0E-999` become 0 on the way, but they are not 0.
+        let significand = text.split(['E', 'e']).next()?;
+        return (!significand.contains(|c: char| matches!(c, '1'..='9'))).then_some(nearest);
     }
     // A REAL has at most 112 significant digits, so nothing is rounded here.
     let exact = format!("{:.111e}", nearest.abs());
@@ -66,6 +68,8 @@ mod tests {
             ("261.0994001", 0x43828cb9),
             ("3.4028235E+38", 0x7f7ffffd),
             ("0.0", 0),
+            ("-0.0", 0x8000_0000),
+            ("0.0E-999", 0),
         ] {
             assert_eq!(real_constant(text).map(f32::to_bits), Some(bits), "{text}");
         }
@@ -75,7 +79,7 @@ mod tests {
     fn a_constant_that_gx_works3_takes_for_lreal_is_refused() {
         for text in [
             "3.4028236E+38", "3.41E+38", "1.17549435E-38", "1.1754944E-38", "1.1754945E-38", "1.17549436E-38", "1.0E-99",
-            "NaN", "inf", "",
+            "1.0E-324", "1.0E-999", "-0.001E-999", "NaN", "inf", "",
         ] {
             assert_eq!(real_constant(text), None, "{text}");
         }
