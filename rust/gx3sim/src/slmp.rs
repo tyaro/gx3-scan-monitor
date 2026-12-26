@@ -1074,7 +1074,9 @@ mod tests {
         };
         let read = |code: u8, points: usize| {
             let [low, high] = (points as u16).to_le_bytes();
-            query(&io, 0x0401, 0, &[0, 0, 0, code, low, high]).1
+            let (end, reply) = query(&io, 0x0401, 0, &[0, 0, 0, code, low, high]);
+            assert_eq!((end, reply.len()), (0, points * 2));
+            reply
         };
         let refused: [(u16, u16, &[&[u8]]); 4] = [
             (0, 0xc054, &[&[161, 0], &[0, 138], &[4, 134], &[255, 255], &[0, 0]]),
@@ -1102,6 +1104,10 @@ mod tests {
             }
         }
         assert_eq!(read(0xa8, 274), [1, 0].repeat(274));
+        // M0 to M187 of the 192 read.
+        let mut bits = vec![0xff; 23];
+        bits.push(0x0f);
+        assert_eq!(read(0x90, 12), bits);
         assert_eq!(runner.scan().unwrap().applied_requests, 10);
     }
 
