@@ -13,6 +13,8 @@ const COMMAND: u16 = 0xc059;
 const DEVICE: u16 = 0xc056;
 const LENGTH: u16 = 0xc061;
 const CONTENT: u16 = 0xc05c;
+/// The number of points of a random access in bit units is out of range.
+const RANDOM_BITS: u16 = 0xc053;
 /// The number of points of a random access in word units is out of range.
 const RANDOM_POINTS: u16 = 0xc054;
 // End codes of label access (041C/141B), measured on an R08ENCPU for both commands.
@@ -338,6 +340,16 @@ fn command(
     // only, and the CPUs here are iQ-R. The manuals do not tell the code of no points at all.
     if opcode == 0x0403 && !(1..=if extended { 96 } else { 192 }).contains(&items) {
         return Err(RANDOM_POINTS);
+    }
+    // A random write counts the size of what it writes, so double words weigh more than words.
+    if opcode == 0x1402 {
+        let doubles = items - word_items;
+        if bit_units && !(1..=if extended { 94 } else { 188 }).contains(&items) {
+            return Err(RANDOM_BITS);
+        }
+        if !bit_units && !(1..=if extended { 960 } else { 1920 }).contains(&(word_items * 12 + doubles * 14)) {
+            return Err(RANDOM_POINTS);
+        }
     }
     let mut writes = Vec::new();
     let mut reads = Vec::new();
@@ -1034,6 +1046,69 @@ mod tests {
                 assert_eq!(read(words, doubles).0, 0xc054, "{sub} {words} {doubles}");
             }
         }
+    }
+
+    #[test]
+    fn random_write_refuses_more_points_than_the_cpu_takes() {
+        let mut runner = runner();
+        let io = runner.io();
+        // D or M from 0 on, 1 in each.
+        let write = |sub: u16, counts: &[u8]| {
+            let (bits, extended) = (sub & 1 != 0, sub & 2 != 0);
+            let mut data = counts.to_vec();
+            let mut number = 0u16;
+            for (kind, count) in counts.iter().enumerate() {
+                for _ in 0..*count {
+                    let [low, high] = number.to_le_bytes();
+                    let code = if bits { 0x90 } else { 0xa8 };
+                    data.extend(if extended { vec![low, high, 0, 0, code, 0] } else { vec![low, high, 0, code] });
+                    data.extend(match (bits, extended, kind) {
+                        (true, false, _) => &[1][..],
+                        (false, _, 1) => &[1, 0, 1, 0],
+                        _ => &[1, 0],
+                    });
+                    number += 1 + kind as u16;
+                }
+            }
+            query(&io, 0x1402, sub, &data).0
+        };
+        let read = |code: u8, points: usize| {
+            let [low, high] = (points as u16).to_le_bytes();
+            let (end, reply) = query(&io, 0x0401, 0, &[0, 0, 0, code, low, high]);
+            assert_eq!((end, reply.len()), (0, points * 2));
+            reply
+        };
+        let refused: [(u16, u16, &[&[u8]]); 4] = [
+            (0, 0xc054, &[&[161, 0], &[0, 138], &[4, 134], &[255, 255], &[0, 0]]),
+            (1, 0xc053, &[&[189], &[255], &[0]]),
+            (2, 0xc054, &[&[81, 0], &[0, 69], &[4, 66], &[255, 255], &[0, 0]]),
+            (3, 0xc053, &[&[95], &[255], &[0]]),
+        ];
+        for (sub, code, all) in refused {
+            for counts in all {
+                assert_eq!(write(sub, counts), code, "{sub} {counts:?}");
+            }
+        }
+        // Not one of the points is written.
+        assert!(read(0xa8, 600).iter().chain(&read(0x90, 16)).all(|byte| *byte == 0));
+        // 3 words and 66 double words are 960, and 6 and 132 are 1920.
+        let taken: [(u16, &[&[u8]]); 4] = [
+            (0, &[&[160, 0], &[0, 137], &[6, 132]]),
+            (1, &[&[188], &[1]]),
+            (2, &[&[80, 0], &[0, 68], &[3, 66]]),
+            (3, &[&[94], &[1]]),
+        ];
+        for (sub, all) in taken {
+            for counts in all {
+                assert_eq!(write(sub, counts), 0, "{sub} {counts:?}");
+            }
+        }
+        assert_eq!(read(0xa8, 274), [1, 0].repeat(274));
+        // M0 to M187 of the 192 read.
+        let mut bits = vec![0xff; 23];
+        bits.push(0x0f);
+        assert_eq!(read(0x90, 12), bits);
+        assert_eq!(runner.scan().unwrap().applied_requests, 10);
     }
 
     #[test]
