@@ -877,9 +877,29 @@ mod special_device_tests {
         let (key, _) = bits.iter().find(|(_, own)| **own == ("D".to_owned(), 1423, 15)).unwrap();
         let path: Vec<_> = gx3sim_ir::alias::label_path(key).unwrap().iter().map(|(_, element)| *element).collect();
         assert_eq!(path, [Some(1), Some(2)]);
-        // Three BOOLs from bit 14 do not fit.
+        // The third BOOL from bit 14 is on the next word.
         let (_, bits, unsupported) = changed(sample, "D1403.0", "D1403.E");
-        assert_eq!((bits.len(), unsupported.len()), (2 * 4, 1));
+        assert_eq!((bits.len(), unsupported.len()), (2 * 7, 0));
+        assert!(bits.values().any(|own| *own == ("D".to_owned(), 1404, 0)));
+
+        // Longs[0..1]: 18 BOOLs and one more. Edges[0..1].PartList[0..1] starts on bit 1 of a word.
+        let sample = "struct-array-addresses-word-layout";
+        let (_, bits, unsupported) = changed(sample, "D1683.1", "D1683.1");
+        assert!(unsupported.is_empty());
+        assert_eq!(bits.len(), 2 * 19 + 2 * (4 + 2 * 2));
+        for (word, bit, expected) in [
+            (1662, 1, vec![Some(0), Some(17)]),
+            (1686, 1, vec![Some(0), Some(1), None]),
+            (1704, 0, vec![Some(1), Some(1), None]),
+        ] {
+            let (key, _) = bits.iter().find(|(_, own)| **own == ("D".to_owned(), word, bit)).unwrap();
+            let path: Vec<_> = gx3sim_ir::alias::label_path(key).unwrap().iter().map(|(_, element)| *element).collect();
+            assert_eq!(path, expected);
+        }
+        // A place that does not agree with the layout.
+        for other in ["D1683.2", "D1682.1"] {
+            assert!(!changed(sample, "D1683.1", other).2.is_empty(), "{other}");
+        }
     }
 
     #[test]
