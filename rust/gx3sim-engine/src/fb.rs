@@ -796,6 +796,7 @@ mod tests {
             (2, "_lid/7/3".to_owned()),
             (3, "I{b=l{id=_lid/7/4}:m=l{id=_lid/8/1}}".to_owned()),
             (4, "W1A".to_owned()),
+            (5, "I{b=l{id=_lid/7/4}:m=pl{id=_lid/6/2}}".to_owned()),
         ]);
         let bind = |raw: &str| bind_macro_operand(raw, "9", "_lid/5/1", &arguments).unwrap();
         let bit = |base: &str| format!("M{{b={base}:m=c{{s=Dots:v=3}}}}");
@@ -807,6 +808,13 @@ mod tests {
         assert_eq!(bind(&own(4)), bit("d{s=W:a=26:vt=nn}"));
         for raw in [own(1), own(2), own(3), own(4)] {
             crate::memory::Arg::parse(&bind(&raw), "Abl", true).unwrap();
+        }
+        // A member of a structure that is an argument, by itself and in another structure.
+        let member = |row: i64| bind(&format!("I{{b=l{{id=_lid/9/{row}}}:m=pl{{id=_lid/3/1}}}}"));
+        assert_eq!(member(2), "I{b=l{id=_lid/7/3}:m=pl{id=_lid/3/1}}");
+        assert_eq!(member(5), "I{b=I{b=l{id=_lid/7/4}:m=pl{id=_lid/6/2}}:m=pl{id=_lid/3/1}}");
+        for row in [2, 5] {
+            crate::memory::Arg::parse(&member(row), "A16", true).unwrap();
         }
         // The other rows belong to the instance, and other tables are left alone.
         assert_eq!(bind("_lid/9/6"), bind_operand("_lid/9/6", "9", "_lid/5/1").unwrap());

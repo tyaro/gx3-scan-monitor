@@ -466,3 +466,8 @@ rust/gx3sim-ir/src/alias.rs
 samples/label-word-bits/build.mjs
 samples/label-word-bits.gx3
 tools/check_label_word_bits.mjs
+samples/bit-args/build.mjs
+samples/bit-args.gx3
+samples/array-copy/build.mjs
+samples/array-copy.gx3
+tools/check_bit_args.mjs

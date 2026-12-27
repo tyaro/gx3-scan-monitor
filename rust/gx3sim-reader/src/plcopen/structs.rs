@@ -79,6 +79,15 @@ impl Shape {
         }
     }
 
+    /// Whether no array is in it.
+    pub(super) fn only_scalars(&self) -> bool {
+        match self {
+            Self::Scalar(_) => true,
+            Self::Array { .. } => false,
+            Self::Struct(ty) => ty.members.iter().all(|(_, _, shape)| shape.only_scalars()),
+        }
+    }
+
     /// The name as declared, the row and the type of every elementary value of the label `name`, in row order.
     pub(super) fn named_leaves(&self, name: String, row: u32, into: &mut Vec<(String, u32, Type)>) {
         match self {

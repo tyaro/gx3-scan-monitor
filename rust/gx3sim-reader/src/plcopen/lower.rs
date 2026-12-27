@@ -662,7 +662,13 @@ impl<'a> Lower<'a> {
             (None, None) => Ok(false),
             (Some(target), Some(from)) if target.shape == from.shape => {
                 // Only labels with addresses can lie across each other.
-                if target.lies_across(&from) {
+                let across = target.lies_across(&from);
+                let fixed = target.indexes.is_empty() && from.indexes.is_empty();
+                if across && fixed && matches!(&target.shape, Shape::Array { element, .. } if matches!(**element, Shape::Scalar(Type::Int | Type::Word))) {
+                    return self.copy_at_once(&from, &target, steps).map(|()| true);
+                }
+                // The members of a structure are copied one by one.
+                if across && !(fixed && target.shape.only_scalars()) {
                     return Err(format!("{name}: 番地が一部重なる配列・構造体の代入は未対応です"));
                 }
                 let from = self.pin(from, steps)?;
@@ -1015,6 +1021,7 @@ impl<'a> Lower<'a> {
             && pou.language == "ST"
             && self.active.last().is_some_and(|name| self.pous[*name].language == "ST");
         let mut direct = Vec::new();
+        let mut structures = Vec::new();
         let mut bits = BTreeMap::new();
         for arg in args {
             match arg {
@@ -1067,7 +1074,10 @@ impl<'a> Lower<'a> {
                             }
                             (vec![place_rows(&place)], vec![place_rows(&place)])
                         };
-                        if !expanded || callee.aggregates.contains_key(&decl.name) {
+                        // The body of the macro type works on the structure itself. An array has not been compared.
+                        let itself = expanded
+                            && callee.aggregates.get(&decl.name).is_none_or(|own| matches!(own.shape, Shape::Struct(_)));
+                        if !itself {
                             self.check_direct_use(pou, target, &decl.name, actual, &whole)?;
                         }
                         reserve(&mut inout_rows, own, target, &decl.name, actual)?;
@@ -1078,8 +1088,9 @@ impl<'a> Lower<'a> {
                             if part.shape != formal.shape {
                                 return Err(format!("{target}: VAR_IN_OUT {} と {actual} の要素型・添字範囲が一致しません", decl.name));
                             }
-                            if part.cells.shares_devices(part.row, part.shape.size()) {
-                                return Err(format!("{target}: VAR_IN_OUT {} に、メンバーどうしの番地が重なる {actual} は渡せません", decl.name));
+                            if itself {
+                                structures.push((decl.name.clone(), part));
+                                continue;
                             }
                             aggregate_ports.push((
                                 Self::fixed(actual, part),
@@ -1205,6 +1216,7 @@ impl<'a> Lower<'a> {
                 return Err(format!("{target}: 端子 {name} の変数がありません"));
             }
         }
+        callee.aggregates.extend(structures);
         callee.bits = bits;
         self.body(pou, &mut callee, steps)?;
         for (actual, formal) in &aggregate_ports {
@@ -1302,6 +1314,20 @@ impl<'a> Lower<'a> {
         source.shape.leaves(&mut leaves);
         for (offset, ty) in (0..).zip(leaves) {
             steps.push(target.write(offset, ty, source.read(offset, ty)));
+        }
+        Ok(())
+    }
+
+    /// Copy an array that can lie across the other: GX Works3 reads all of it first.
+    fn copy_at_once(&mut self, source: &Located, target: &Located, steps: &mut Vec<Step>) -> Result<()> {
+        let mut leaves = Vec::new();
+        source.shape.leaves(&mut leaves);
+        let mut values = Vec::new();
+        for (offset, ty) in (0..).zip(&leaves) {
+            values.push(self.capture(source.read(offset, *ty), steps)?);
+        }
+        for ((offset, ty), value) in (0..).zip(leaves).zip(values) {
+            steps.push(target.write(offset, ty, value));
         }
         Ok(())
     }

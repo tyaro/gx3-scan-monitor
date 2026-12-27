@@ -992,7 +992,8 @@ impl Arg {
 
     /// The operand as another saved operand holds it, such as the base of a word bit.
     pub(crate) fn as_base(raw: &str) -> Option<String> {
-        if raw.starts_with("_lid/") || raw.starts_with("I{") {
+        // A member of a structure is a base as it is, a member of an FB instance is a label.
+        if raw.starts_with("_lid/") || raw.starts_with("I{") && !raw.rsplit_once(":m=").is_some_and(|(_, own)| own.starts_with("pl{")) {
             return Some(format!("l{{id={raw}}}"));
         }
         if raw.contains('{') {
