@@ -124,10 +124,10 @@ pwsh -File tools/build_scan_monitor_windows.ps1
 
 PLCopen XML（IEC 61131-10）は、GX3に変換せずにそのまま試走できます。STの本文とLD・FBDの端子で、構造体のラベルを使えます。
 
-- 入れ子の構造体、構造体の配列、メンバーの配列（1次元）を、`Lanes[1].TRACK[2].PX` のように読み書きできます。配列や構造体の全体の代入と、STのFBの `VAR_IN_OUT` に渡すこともできます。構造体1つなら、STのFBの入力と出力にも渡せます。
+- 入れ子の構造体、構造体の配列、メンバーの配列（1次元）を、`Lanes[1].TRACK[2].PX` のように読み書きできます。配列や構造体の全体の代入と、STのFBの `VAR_IN_OUT` に渡すこともできます。構造体1つ（ラベルか、添字が整数定数の要素）なら、STからSTのFBを呼ぶときの入力と出力にも渡せます。
 - STの添字には、変数や計算（`Lanes[No + 1].ID`、`Table[Order[No]]`）も書けます。LD・FBDの端子の添字は定数だけです。メンバーの型は `BOOL`・`INT`・`WORD`・`DINT`・`REAL` と、それらの配列、構造体です。
 - 構造体・メンバー・ラベル・FB・プログラムの名前には、日本語も使えます。GX Works3と同じく、大文字と小文字は全角の英字でも同じ名前、半角と全角、ひらがなとカタカナは別の名前とみなします。日本語の名前を含むXMLは、GX3への書込みと `--compare-plcopen` では未対応として止めます。
-- 初期値と、FBの入力・出力とファンクションでの構造体は未対応です。構造体を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
+- 次は未対応で、止めます：構造体の初期値、ファンクションでの構造体、FBの入力・出力に配列の全体や添字が変数の要素を渡す形、LD・FBDからの呼出しとLD・FBDのFBで入力・出力に構造体を使う形、入力の構造体を省いた呼出し、FBのインスタンスの外から `Unit.Dest.PX` のように読む式。構造体を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 - 同じ構造体や重なる部分を、1回の呼出しで2つの `VAR_IN_OUT` に渡すと止めます。構造体の出力が、ほかの出力か `VAR_IN_OUT` と重なるときも止めます。入力とは重なっても動きます。
 
 見本は [`samples/iec-structs/build.mjs`](samples/iec-structs/build.mjs) で作れます。同じXMLをGX Works3に取り込んで全変換した [`samples/iec-structs.gx3`](samples/iec-structs.gx3)（R08EN）の試走と、両方が先に決めた期待値に一致することを、[`tools/check_iec_structs.mjs`](tools/check_iec_structs.mjs) で確かめています。どちらもこのシミュレータの結果で、GX Works3のCPUシミュレータの値とはまだ比べていません。

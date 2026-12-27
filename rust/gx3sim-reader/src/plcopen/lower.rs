@@ -1023,7 +1023,12 @@ impl<'a> Lower<'a> {
         let mut structures = Vec::new();
         let mut bits = BTreeMap::new();
         for arg in args {
-            if let Argument::Input(Some(pin), value) | Argument::Output(pin, value) = arg {
+            let port = match arg {
+                Argument::Input(Some(pin), value) | Argument::Output(pin, value) => Some((pin, value)),
+                Argument::Input(None, value) => inputs.get(next).map(|decl| (&decl.name, value)),
+                Argument::InOut(..) => None,
+            };
+            if let Some((pin, value)) = port {
                 let output = matches!(arg, Argument::Output(..));
                 let decl = pou.declarations.iter().find(|decl| {
                     decl.name == *pin
@@ -1031,6 +1036,7 @@ impl<'a> Lower<'a> {
                         && matches!(decl.ty, DeclType::Struct(_))
                 });
                 if let Some(decl) = decl {
+                    next += usize::from(matches!(arg, Argument::Input(None, _)));
                     let formal = callee.aggregates[pin].clone();
                     let actual = Self::structure_argument(caller, target, pin, value, &formal)?;
                     if !(if output { &mut fed_outputs } else { &mut fed }).insert(pin.as_str()) {

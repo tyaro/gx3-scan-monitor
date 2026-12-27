@@ -556,6 +556,10 @@ fn a_structure_is_given_to_an_input_and_an_output() {
     let call = "Unit(Src := Pair[1], Dest => Nested.In);";
     // Two members in, the body, two members out. The macro type has the body only.
     assert_eq!([false, true].map(|own| lowered(own, call).unwrap().len()), [5, 1]);
+    for own in [false, true] {
+        let steps = |st: &str| format!("{:?}", lowered(own, st).unwrap());
+        assert_eq!(steps(call), steps("Unit(Pair[1], Dest => Nested.In);"));
+    }
     let itself = format!("{:?}", lowered(true, call).unwrap());
     assert!(itself.contains("target: Place { name: \"D60\""), "{itself}");
     for macro_type in [false, true] {
@@ -563,6 +567,7 @@ fn a_structure_is_given_to_an_input_and_an_output() {
         for (st, reason) in [
             ("Unit(Dest => Nested.In);", "接続されていない"),
             ("Unit(Src := Pair[1], Src := Pair[0], Dest => Nested.In);", "重複"),
+            ("Unit(Pair[1], Src := Pair[0], Dest => Nested.In);", "重複"),
             ("Unit(Src := Nested, Dest => Nested.In);", "型が一致しません"),
             ("Unit(Src := Pair[1], Dest => D0);", "型が一致しません"),
             ("Unit(Src := 1, Dest => Nested.In);", "構造体のラベルが必要です"),
