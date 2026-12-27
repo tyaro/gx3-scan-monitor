@@ -143,10 +143,10 @@ pub fn inspect(path: &Path, name: &str) -> Result<Value> {
 pub struct Entry {
     /// The name in the ladder for an instruction (`D+_U`), otherwise the name.
     pub name: String,
-    /// The names ST uses for it (`DPLUS_U`).
-    pub library_names: BTreeSet<String>,
+    /// The names of its variants, which ST uses (`DPLUS_U`), each with the
+    /// CPUs that have the variant.
+    pub library_names: BTreeMap<String, BTreeSet<i64>>,
     pub fb: bool,
-    pub cpus: BTreeSet<i64>,
 }
 
 /// Every name of the library, merged over its variants, in order of name.
@@ -193,12 +193,11 @@ pub fn entries(path: &Path, standard: bool) -> Result<Vec<Entry>> {
         };
         let entry = entries.entry((fb, name.clone())).or_insert_with(|| Entry {
             name,
-            library_names: BTreeSet::new(),
+            library_names: BTreeMap::new(),
             fb,
-            cpus: BTreeSet::new(),
         });
-        entry.library_names.insert(library_name.to_owned());
-        entry.cpus.extend(cpus.get(&id).into_iter().flatten());
+        let variant = entry.library_names.entry(library_name.to_owned()).or_default();
+        variant.extend(cpus.get(&id).into_iter().flatten());
     }
     Ok(entries.into_values().collect())
 }

@@ -3,12 +3,13 @@
 //! has not necessarily been compared with GX Works3 or with a PLC.
 use gx3sim_ir::fbd::LibraryFb;
 
-/// Instructions that ST calls by name. `st.rs` checks this list in debug
-/// builds, so a call that runs without being listed fails the tests.
+/// Instructions that ST calls by name. Both places that compile such a call,
+/// as a statement and for its ENO, check this list in debug builds, so a call
+/// that runs without being listed fails the tests.
 pub const ST_INSTRUCTIONS: &[&str] = &[
-    "ADRSET", "BMOV", "DATERD", "DBL2FLT", "DI", "EI", "EMOVP", "FLT2INT", "FMOV", "GP_CONCLOSE",
+    "ADRSET", "BIN", "BMOV", "DATERD", "DBL2FLT", "DI", "EI", "EMOVP", "FLT2INT", "FMOV", "GP_CONCLOSE",
     "GP_CONOPEN", "GP_SOCRCV", "GP_SOCSND", "INT2FLT", "OUT_C", "OUT_T", "PLS", "RST", "SET",
-    "UDINT2DBL",
+    "SWAP", "UDINT2DBL", "XCH",
 ];
 
 pub fn st_instruction(name: &str) -> bool {
@@ -40,6 +41,9 @@ mod tests {
         assert_eq!(st_function("DINT_TO_BCD"), [(vec!["A32"], "A16"), (vec!["A32"], "A32")]);
         assert_eq!(st_function("BCD_TO_STRING"), [(vec!["A16"], "Ass"), (vec!["A32"], "Ass")]);
         assert_eq!(st_function("GET_BOOL_ADDR"), [(vec!["Aba"], "Abl")]);
+        assert_eq!(st_function("LEN"), [(vec!["Ass"], "A16"), (vec!["Awa"], "A16")]);
+        assert_eq!(st_function("CONCAT_E"), [(vec!["Ass", "Ass"], "Ass"), (vec!["Awa", "Awa"], "Awa")]);
+        assert_eq!(st_function("STRING_TO_INT"), [(vec!["Ass"], "A16")]);
         // Only the form with EN is registered.
         assert!(st_function("MOD").is_empty());
         assert_eq!(st_function("MOD_E"), [(vec!["A16", "A16"], "A16")]);

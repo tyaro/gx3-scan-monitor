@@ -1035,7 +1035,8 @@ impl Expression {
                 bindings,
                 calls,
                 scope,
-            );
+            )
+            .inspect(|_| debug_assert!(crate::support::st_instruction(&call.callee), "{}", call.callee));
         }
         let ([callee, arguments @ ..], [(read, temporary)], [result_types]) = (
             node.children.as_slice(),

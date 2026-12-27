@@ -41,6 +41,9 @@ try {
     ['DPLUS_U_M2', 2, 0, 3, '#D+_U3##@1##@2##@3', [3]],
     ['UDCNT1', 2, 1, 3, '#UDCNT13##@1##@3##@2', [1]],
     ['ANDD_LE_U', 2, 1, 2, '#ANDD<=_U2##@1##@2', [1]],
+    // Two variants of one name. ST knows only the one that CPU 2 has.
+    ['ODD_ONE', 2, 1, 1, '#ODD1##@1', [1]],
+    ['BIN', 2, 1, 1, '#ODD1##@1', [2]],
     ['MAX', 2, 1, 3, '#MAX3##@1##@3##@2', [1]],
     ['DMAX', 2, 1, 3, '#DMAX3##@1##@3##@2', [1]],
     ['GP_CONOPEN', 2, 1, 5, '#GP.CONOPEN5##@1##@2##@3##@4##@5', [1]],
@@ -57,6 +60,7 @@ try {
     ['TON_E_M2', 1, 0, 4, '', [1]],
   ]);
   const output = join(folder, 'support.json');
+  assert.match(report(instructions, '--cpu', '2'), /^命令\tODD\t仮登録\tST: BIN$/m);
   const text = report(instructions, standard, '--cpu', '1', '--json', output);
   const { rows, cpu_id: cpu, note } = JSON.parse(readFileSync(output, 'utf8'));
   assert.equal(cpu, 1);
@@ -67,6 +71,7 @@ try {
     '命令 D+_U': '仮登録',
     '命令 UDCNT1': '仮登録',
     '命令 ANDD<=_U': '仮登録',
+    '命令 ODD': '未登録',
     // The function MAX and the instruction DMAX are registered, the instruction MAX is not.
     '命令 MAX': '未登録',
     '命令 DMAX': '仮登録',
@@ -80,7 +85,7 @@ try {
     '汎用FUN INT_TO_WSTRING': '未登録',
     '汎用FB TON': '仮登録',
   });
-  assert.deepEqual(found['命令 D+_U'].library_names, ['DPLUS_U', 'DPLUS_U_M2']);
+  assert.deepEqual(found['命令 D+_U'].library_names, ['DPLUS_U']);
   assert.deepEqual(found['命令 D+_U'].forms.LD, ['A32u,A32u', 'A32u,A32u,A32u']);
   assert.deepEqual(found['専用命令 GP.CONOPEN'].forms, { ST: ['GP_CONOPEN'] });
   assert.deepEqual(found['命令 BRSET'].forms, { SFC: [''] });
@@ -90,11 +95,22 @@ try {
 
   // Without a CPU, one line for each CPU and kind.
   const all = report(instructions, standard);
-  assert.match(all, /^2\t命令\t1\t0\t1$/m);
+  assert.match(all, /^1\t命令\t6\t2\t8$/m);
+  assert.match(all, /^2\t命令\t2\t0\t2$/m);
   assert.match(all, /^2\t汎用FB\t0\t1\t1$/m);
   assert.match(all, /^3\t命令\t1\t0\t1$/m);
 
+  // An existing file stays as it was, a library above all.
+  const before = readFileSync(instructions);
+  for (const target of [instructions, output]) {
+    const { status, stderr } = run(instructions, '--cpu', '1', '--json', target);
+    assert.notEqual(status, 0);
+    assert.match(stderr, /既にあります/);
+  }
+  assert.deepEqual(readFileSync(instructions), before);
+
   for (const [args, message] of [
+    [[instructions, '--json', join(folder, 'all.json')], /--cpu も/],
     [[instructions, '--cpu', '9'], /CPU 番号 9 はライブラリにありません/],
     [[instructions, '--cpu', 'R08'], /--cpu には/],
     [[], /MlibDB\.db/],

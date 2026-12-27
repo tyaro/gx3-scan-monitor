@@ -67,9 +67,13 @@ pub(super) fn forms(name: &str, code: &str) -> Vec<(Vec<&'static str>, &'static 
     [false, true]
         .into_iter()
         .filter_map(|wide| Op::with_width(name, code, wide))
-        .map(|op| {
+        .flat_map(|op| {
+            // `compile` takes STRING wherever the signature says WSTRING.
             let (result, inputs) = op.signature();
-            (inputs.iter().map(|(_, code)| *code).collect(), result)
+            ["Awa", "Ass"].map(|text| {
+                let read = |code| if code == "Awa" { text } else { code };
+                (inputs.iter().map(|(_, code)| read(code)).collect(), read(result))
+            })
         })
         .collect()
 }
