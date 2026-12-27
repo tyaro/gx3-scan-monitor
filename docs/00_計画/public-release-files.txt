@@ -484,3 +484,6 @@ samples/struct-array-addresses/build.mjs
 samples/struct-array-addresses/nested.mjs
 samples/struct-array-addresses/bits.mjs
 tools/check_struct_array_addresses.mjs
+samples/struct-array-addresses.gx3
+samples/struct-array-addresses-nested.gx3
+samples/struct-array-addresses-bits.gx3

@@ -320,10 +320,12 @@ fn member_aliases(
     unsupported: &mut Vec<Unsupported>,
 ) -> Result<()> {
     let columns = db.query("PRAGMA table_info(DeviceAssignTbl)")?;
-    let manual = if columns.iter().any(|row| row[1].text() == Some("ManualSet")) { "a.ManualSet" } else { "0" };
+    let has = |name| columns.iter().any(|row| row[1].text() == Some(name));
+    let manual = if has("ManualSet") { "a.ManualSet" } else { "0" };
+    let offset = if has("Offset") { "a.Offset" } else { "-1" };
     // GV and the like are places in label memory that GX Works3 chose.
     let rows = db.query(&format!(
-        "SELECT a.InstanceID,a.MELSECDevice,a.UseBit,{manual},a.LabelID,a.RowID
+        "SELECT a.InstanceID,a.MELSECDevice,a.UseBit,{manual},a.LabelID,a.RowID,{offset}
          FROM DeviceAssignTbl a JOIN LabelTbl scope ON a.LabelID=scope.LabelID
          WHERE scope.LabelTypeID=5122 AND a.RowID>0 AND a.RelatedRowID>0
            AND (a.LabelID<>a.RelatedLabelID OR a.RowID<>a.RelatedRowID)
@@ -338,49 +340,142 @@ fn member_aliases(
             layers.insert(id, (parent, label_key(&row[2..])?));
         }
     }
+    let mut children = BTreeMap::<_, Vec<_>>::new();
+    for (id, (parent, _)) in &layers {
+        children.entry(*parent).or_default().push(*id);
+    }
     let mut seen = BTreeSet::new();
+    let mut budget = MAX_MEMBER_ALIASES;
     for row in rows {
-        let root = label_key(&row[4..])?;
-        let Some(mut path) = row[0].integer().and_then(|id| {
+        let root = label_key(&row[4..6])?;
+        let Some((mut path, mut ids)) = row[0].integer().and_then(|id| {
             let mut path = Vec::new();
+            let mut ids = Vec::new();
             let mut next = id;
             // A structure cannot contain itself. The limit is for a damaged file.
             while next != -1 && path.len() < 32 {
                 let (parent, key) = layers.get(&next)?;
                 path.push(key.as_str());
+                ids.push(next);
                 next = *parent;
             }
-            (next == -1 && path.len() > 1).then_some(path)
+            (next == -1 && path.len() > 1).then_some((path, ids))
         }) else {
             continue;
         };
         path.reverse();
+        ids.reverse();
         let written = row[1].text().unwrap_or_default().to_ascii_uppercase();
         let (leaf, owners) = path.split_last().ok_or("構造体のメンバーの割付が不正")?;
         let Some((kind, dims)) = declarations.get(*leaf) else {
             continue;
         };
         let is_manual = row[3].integer() == Some(1);
+        let in_words = row[2].integer() == Some(1);
         let of_structures = path[0] == root
-            && owners.iter().all(|id| {
-                declarations.get(*id).is_some_and(|(kind, dims)| *kind == Some(99) && dims.is_empty())
-            });
-        let key = gx3sim_ir::alias::label_path_key(&path);
-        let fits = of_structures && row[2].integer() == Some(0) && seen.insert(key.clone());
-        let device = crate::device::parse(&written).filter(|device| {
-            (dims.is_empty() || is_manual)
-                && gx3sim_ir::valid_dimensions_device_alias(device.area, *kind, dims, device.address)
+            && owners.iter().all(|id| declarations.get(*id).is_some_and(|(kind, _)| *kind == Some(99)));
+        // The distance of the outermost array, which the file has, and those of the arrays inside it.
+        let elements = (of_structures && matches!(row[2].integer(), Some(0 | 1)) && seen.insert(path.clone()))
+            .then(|| {
+                let mut paths = vec![(Vec::new(), 0_u32)];
+                let mut outermost = true;
+                for (step, id) in ids.iter().enumerate() {
+                    let arrays = if step + 1 == ids.len() { &[][..] } else { declarations.get(path[step])?.1.as_slice() };
+                    let (first, count, distance) = match arrays {
+                        [] => {
+                            paths.iter_mut().for_each(|(own, _)| own.push((path[step], None)));
+                            continue;
+                        }
+                        [(first, count)] if outermost => (*first, *count, row[6].integer().filter(|own| *own > 0)?),
+                        // How BOOLs on bits of the words go on inside is not known.
+                        [(first, count)] if !in_words => {
+                            (*first, *count, structure_points(*id, *kind == Some(1), &layers, &children, declarations)?)
+                        }
+                        _ => return None,
+                    };
+                    outermost = false;
+                    budget = budget.checked_sub(usize::try_from(count).ok()?.checked_mul(paths.len())?)?;
+                    let mut next = Vec::new();
+                    for (own, start) in &paths {
+                        for at in 0..count {
+                            let mut own = own.clone();
+                            own.push((path[step], Some(i32::try_from(first.checked_add(at)?).ok()?)));
+                            next.push((own, u32::try_from(at.checked_mul(distance)?.checked_add((*start).into())?).ok()?));
+                        }
+                    }
+                    paths = next;
+                }
+                Some(paths)
+            })
+            .flatten();
+        let key = |path: &[gx3sim_ir::alias::PathStep]| gx3sim_ir::alias::label_path_key(path);
+        let device = crate::device::parse(&written).filter(|_| dims.is_empty() || is_manual);
+        let devices = device.zip(elements.as_ref()).and_then(|(device, elements)| {
+            elements
+                .iter()
+                .map(|(path, offset)| {
+                    let address = device.address.checked_add(*offset)?;
+                    gx3sim_ir::valid_dimensions_device_alias(device.area, *kind, dims, address)
+                        .then(|| (key(path), (device.area.to_owned(), address)))
+                })
+                .collect::<Option<Vec<_>>>()
         });
-        if let Some(device) = device.filter(|_| fits) {
-            aliases.insert(key, (device.area.to_owned(), device.address));
-        } else if let Some(bit) = word_bit(&written, *kind, dims).filter(|_| fits) {
-            bits.insert(key, bit);
+        let word_bits = || {
+            // The BOOLs of an array take the next bits of the word.
+            let (area, word, bit) = word_bit(&written, *kind, &[])?;
+            let own = match dims.as_slice() {
+                [] => vec![(None, bit)],
+                [(first, count)] if in_words && (1..=16 - i64::from(bit)).contains(count) => (0..*count)
+                    .map(|at| Some((Some(i32::try_from(first.checked_add(at)?).ok()?), bit + at as u8)))
+                    .collect::<Option<_>>()?,
+                _ => return None,
+            };
+            let mut found = Vec::new();
+            for (path, offset) in elements.as_ref()? {
+                let word = word.checked_add(*offset)?;
+                for (at, bit) in &own {
+                    let mut path = path.clone();
+                    path.last_mut()?.1 = *at;
+                    found.push((key(&path), (area.clone(), word, *bit)));
+                }
+            }
+            Some(found)
+        };
+        if let Some(devices) = devices {
+            aliases.extend(devices);
+        } else if let Some(found) = word_bits() {
+            bits.extend(found);
         } else if is_manual {
             // The trial would otherwise keep the member apart from its device.
             unsupported.push((root, format!("構造体のメンバーのデバイス割付 {written}")));
         }
     }
     Ok(())
+}
+
+/// More elements than a project assigns. The limit is for a damaged file.
+const MAX_MEMBER_ALIASES: usize = 1 << 20;
+
+/// The words, or the bits, of one element of the structure at the layer `id`. GX Works3 leaves no gap.
+fn structure_points(
+    id: i64,
+    bits: bool,
+    layers: &BTreeMap<i64, (i64, String)>,
+    children: &BTreeMap<i64, Vec<i64>>,
+    declarations: &Shapes,
+) -> Option<i64> {
+    children.get(&id)?.iter().try_fold(0_i64, |total, child| {
+        let (kind, dims) = declarations.get(&layers.get(child)?.1)?;
+        let one = match kind {
+            Some(99) => structure_points(*child, bits, layers, children, declarations)?,
+            Some(1) => i64::from(bits),
+            Some(2..=7) if bits => 0,
+            Some(2..=7) => gx3sim_ir::alias_stride(*kind).into(),
+            _ => return None,
+        };
+        let own = dims.iter().try_fold(one, |own, (_, count)| own.checked_mul(*count))?;
+        total.checked_add(own)
+    })
 }
 
 /// The word and the bit of `D10.5`, for a BOOL.
@@ -637,7 +732,12 @@ mod special_device_tests {
 
     /// The members of samples/iec-struct-addresses.gx3, with Tank.Go moved from M100 to `device` (four letters).
     fn members(device: &str) -> (DeviceAliases, BitAliases, Vec<Unsupported>) {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/iec-struct-addresses.gx3");
+        changed("iec-struct-addresses", "M100", device)
+    }
+
+    /// The members of a sample, with `device` in place of `own`.
+    fn changed(sample: &str, own: &str, device: &str) -> (DeviceAliases, BitAliases, Vec<Unsupported>) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../samples/{sample}.gx3"));
         let archive = Archive::open(&path).unwrap();
         let declarations = serde_json::from_value(labels(&archive).unwrap().shapes["declarations"].clone()).unwrap();
         let mut data = archive.read("LabelData.db").unwrap();
@@ -645,7 +745,7 @@ mod special_device_tests {
             let units = || text.encode_utf16();
             vec![units().flat_map(u16::to_be_bytes).collect(), units().flat_map(u16::to_le_bytes).collect(), text.into()]
         };
-        for (from, to) in wide("M100").into_iter().zip(wide(device)) {
+        for (from, to) in wide(own).into_iter().zip(wide(device)) {
             for at in 0..data.len() - from.len() {
                 if data[at..].starts_with(&from) {
                     data[at..at + to.len()].copy_from_slice(&to);
@@ -672,6 +772,33 @@ mod special_device_tests {
         // Tank.Inner.PY
         let nested = aliases.iter().find(|(_, device)| device.1 == 140).unwrap().0;
         assert_eq!(gx3sim_ir::alias::label_path(nested).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn every_element_of_an_array_of_structures_has_its_devices() {
+        let path = |device: &(&str, u32), aliases: &DeviceAliases| -> Vec<Option<i32>> {
+            let (key, _) = aliases.iter().find(|(_, own)| (own.0.as_str(), own.1) == *device).unwrap();
+            gx3sim_ir::alias::label_path(key).unwrap().iter().map(|(_, element)| *element).collect()
+        };
+        // Boxes[0..1].Sp[0..1], and Lone.Sp[0..1].
+        let (aliases, bits, unsupported) = changed("struct-array-addresses-nested", "M1300", "M1300");
+        assert!(bits.is_empty() && unsupported.is_empty());
+        assert_eq!(aliases.len(), 2 * (3 + 2 * 3) + 3 + 2 * 3);
+        assert_eq!(path(&("D", 1314), &aliases), [Some(1), Some(1), None]);
+        assert_eq!(path(&("M", 1309), &aliases), [Some(1), Some(1), None]);
+        assert_eq!(path(&("D", 1355), &aliases), [None, Some(1), None]);
+
+        // InWord[0..1]: On1, On2, Marks[0..2], Inner.Lit and Last.
+        let sample = "struct-array-addresses-bits";
+        let (aliases, bits, unsupported) = changed(sample, "D1403.0", "D1403.D");
+        assert!(unsupported.is_empty());
+        assert_eq!((aliases.len(), bits.len()), (2 * 5 + 2 * 2 + 2, 2 * 7));
+        let (key, _) = bits.iter().find(|(_, own)| **own == ("D".to_owned(), 1423, 15)).unwrap();
+        let path: Vec<_> = gx3sim_ir::alias::label_path(key).unwrap().iter().map(|(_, element)| *element).collect();
+        assert_eq!(path, [Some(1), Some(2)]);
+        // Three BOOLs from bit 14 do not fit.
+        let (_, bits, unsupported) = changed(sample, "D1403.0", "D1403.E");
+        assert_eq!((bits.len(), unsupported.len()), (2 * 4, 1));
     }
 
     #[test]
