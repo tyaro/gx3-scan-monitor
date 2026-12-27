@@ -5,6 +5,8 @@ use gx3sim_ir::{plcopen::{row_name, Type}, LatchRange};
 use std::collections::BTreeMap;
 use syntax::Expr;
 
+mod arrays;
+
 /// The literal that each constant stands for.
 pub(super) type Constants = BTreeMap<String, Expr>;
 
@@ -214,10 +216,25 @@ fn member_addresses(sections: &[&Node], ty: &DeclType) -> Result<Vec<Option<Addr
     Ok(leaves)
 }
 
-/// The `Member` elements of `node`, for the structure `shape` that starts at `row`.
+/// The `Member` elements of `node`, for the structure `shape` that starts at `row`, or its `Array`.
 fn assign_members(node: &Node, shape: &Shape, row: u32, path: &str, leaves: &mut [Option<Address>]) -> Result<()> {
-    let Shape::Struct(ty) = shape else {
-        return Err(format!("{path}構造体の配列への番地の割付は未対応です"));
+    let ty = match shape {
+        Shape::Struct(ty) => ty,
+        Shape::Array { element, count, .. } if matches!(**element, Shape::Struct(_)) => {
+            if node.children.iter().any(|child| child.tag == "Member") {
+                return Err(format!("{path}構造体の配列の番地は、Array で割り付けてください"));
+            }
+            for array in node.elements("Array")? {
+                let devices = arrays::assigned(array, element, *count).map_err(|error| format!("{path}{error}"))?;
+                for (leaf, device) in leaves[row as usize..].iter_mut().zip(devices) {
+                    if device.is_some() && std::mem::replace(leaf, device).is_some() {
+                        return Err(format!("{path}番地が重複しています"));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        _ => return Err(format!("{path}構造体でないメンバーに、メンバーの番地があります")),
     };
     for member in node.elements("Member")? {
         let declared = member.attr("name")?;
@@ -245,7 +262,7 @@ fn assign_members(node: &Node, shape: &Shape, row: u32, path: &str, leaves: &mut
             Shape::Scalar(ty) => (*ty, None),
             Shape::Array { element, count, .. } => match **element {
                 Shape::Scalar(ty) => (ty, Some(*count)),
-                _ => return Err(format!("{path}{declared}: 構造体の配列への番地の割付は未対応です")),
+                _ => return Err(format!("{path}{declared}: 構造体の配列の番地は、Array で割り付けてください")),
             },
             Shape::Struct(_) => return Err(format!("{path}{declared}: 構造体の番地は、メンバーごとに割り付けてください")),
         };

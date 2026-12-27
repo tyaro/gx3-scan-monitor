@@ -165,6 +165,8 @@ fn unsupported_declarations_are_refused() {
     let plain = |own: &str| globals(&format!("<GlobalVars>{}</GlobalVars>", variables(own)));
     lowered(&globals("")).unwrap();
     lowered(&plain("Total INT")).unwrap();
+    // The name of the program itself.
+    lowered(&plain("Trial INT")).unwrap();
     for (source, part) in [
         (fixed("LAST INT 1").replace("constant=\"true\"><Variable name=\"LAST\"", "constant=\"true\" retain=\"true\"><Variable name=\"LAST\""), "定数に停電保持"),
         (plain("Other Swap").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#), "未対応です"),
@@ -177,7 +179,7 @@ fn unsupported_declarations_are_refused() {
         (plain("Other Swap"), "未対応です"),
         (plain("Count INT"), "グローバルラベルと同じ名前のラベル COUNT"),
         (fixed("STEP INT 1"), "グローバルラベルと同じ名前のラベル STEP"),
-        (plain("Swap INT"), "同じ名前のPOU"),
+        (plain("Swap INT"), "同じ名前のFB"),
         (fixed("LAST INT 40000"), "読めません"),
         (fixed("LAST REAL inf"), "読めません"),
         (fixed("LAST REAL 1.0E-99"), "読めません"),
@@ -444,6 +446,95 @@ fn an_fb_does_not_get_a_member_it_also_reaches_another_way() {
     let twin = ("Twin", r#"<Member name="PX" address="W1F"/><Member name="PY" address="D90"/>"#);
     assert_eq!(lowered(&with_members(&[LONE, twin], "Lone := Twin;")).unwrap().len(), 2);
     lowered(&with_members(&[LONE, ("Twin", LONE.1)], "Lone := Twin;")).unwrap();
+}
+
+/// `Lots` is an array of `Mixed`, whose devices `array` gives.
+fn with_array(array: &str, text: &str) -> String {
+    let members = |list: &str| variables(list).replace("<Variable", "<Member").replace("</Variable", "</Member");
+    let types = [
+        ("Mixed", "A1 INT, B1 BOOL, B2 BOOL, L1 DINT, Bs ARRAY[0..2] OF BOOL, In Spot, W1 WORD"),
+        ("Edge", "A1 INT, B1 BOOL, In Lamp"),
+        ("Lamp", "On BOOL, A1 INT"),
+        ("Long", "Bs ARRAY[0..16] OF BOOL"),
+        ("Plain", "A1 INT"),
+    ]
+    .map(|(name, list)| {
+        format!(r#"<DataTypeDecl name="{name}"><UserDefinedTypeSpec xsi:type="StructTypeSpec">{}</UserDefinedTypeSpec></DataTypeDecl>"#, members(list))
+    })
+    .concat();
+    let (ty, array) = array.split_once(": ").unwrap();
+    let data = format!(
+        r#"<AddData><Data name="http://www.mitsubishielectric.com/xml/VariableStructDeviceAssignment"><VariableStructDeviceAssignment><Array {array}/></VariableStructDeviceAssignment></Data></AddData><Type>"#
+    );
+    let label = variables(&format!("Lots ARRAY[1..3] OF {ty}")).replace("<Type>", &data);
+    let other = variables(&format!("Other ARRAY[1..3] OF {ty}"));
+    project(&format!("<GlobalVars>{label}{other}</GlobalVars>"), &format!(r#"<BodyContent xsi:type="ST"><ST>{text}</ST></BodyContent>"#))
+        .replacen(r#"<FunctionBlock name="Swap">"#, &format!(r#"{types}<FunctionBlock name="Swap">"#), 1)
+}
+
+#[test]
+fn an_array_of_structures_has_one_start_and_one_distance() {
+    let names = |array: &str, text: &str| -> Vec<String> {
+        let place = |step: Step| match step {
+            Step::Assign { target, .. } => target.name,
+            Step::AssignElement { target, .. } => {
+                format!("{}{}+{}", target.table, target.first_row, target.indexes.iter().map(|index| index.stride.to_string()).collect::<Vec<_>>().join("+"))
+            }
+            Step::AssignBit { target: Value::Bit(word, bit), .. } => match *word {
+                Value::Element(word) => format!("{}{}+{}.{bit:X}", word.table, word.first_row, word.indexes[0].stride),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        lowered(&with_array(array, text)).unwrap().into_iter().map(place).collect()
+    };
+    let word = |word: u32, bit: u8| format!("M{{b=d{{s=D:a={word}:vt=nn}}:m=c{{s=Dots:v={bit}}}}}");
+    let plain = r#"Mixed: wordAddress="D100" wordOffset="10" bitAddress="M50" bitOffset="8""#;
+    let text = "Lots[1].A1 := 1; Lots[2].L1 := 1; Lots[3].In.PY := 1; Lots[3].W1 := 1; Lots[2].B2 := TRUE; Lots[3].Bs[2] := TRUE; \
+                Lots[Count].L1 := 1; Lots[Count].Bs[1] := TRUE; Lots[1].Bs[Count] := TRUE; Lots[Count].Bs[Count] := TRUE;";
+    assert_eq!(names(plain, text), ["D100", "D111", "D124", "D125", "M59", "M70", "D101+10", "M53+8", "M52+1", "M52+8+1"]);
+    let in_words = r#"Mixed: isBitDesignation="true" wordAddress="D100" wordOffset="10" bitAddress="M50" bitOffset="8""#;
+    let text = "Lots[1].A1 := 1; Lots[2].B1 := TRUE; Lots[2].B2 := TRUE; Lots[1].L1 := 1; Lots[3].Bs[2] := TRUE; Lots[1].In.PX := 1; Lots[1].W1 := 1; \
+                Lots[Count].B2 := TRUE; Lots[Count].Bs[2] := TRUE; Lots[Count].W1 := 1;";
+    let expected = [
+        "D100".into(), word(111, 0), word(111, 1), "D102".into(), word(124, 2), "D105".into(), "D107".into(),
+        "D101+10.1".into(), "D104+10.2".into(), "D107+10".into(),
+    ];
+    assert_eq!(names(in_words, text), expected);
+    // Only one side: the others stay label cells.
+    let bits = names(r#"Mixed: bitAddress="M50" bitOffset="8""#, "Lots[1].A1 := 1; Lots[2].B1 := TRUE;");
+    assert!(bits[0].starts_with("_lid/1/") && bits[1] == "M58", "{bits:?}");
+    // A whole element, after its index, and the whole array.
+    let copied = names(in_words, "Lots[Count] := Lots[1];");
+    assert_eq!((copied.len(), copied[2].as_str(), copied[9].as_str()), (11, "D101+10.0", "D106+10"));
+    assert_eq!(lowered(&with_array(in_words, "Other := Lots; Lots := Other;")).unwrap().len(), 60);
+    let read = |text: &str| format!("{:?}", lowered(&with_array(in_words, text)).unwrap());
+    assert!(read("M0 := Lots[Count].B2;").contains("value: Bit(Element("), "{}", read("M0 := Lots[Count].B2;"));
+}
+
+#[test]
+fn array_addresses_that_do_not_fit_are_refused() {
+    let fine = r#"Mixed: isBitDesignation="1" wordAddress="D100" wordOffset="8""#;
+    lowered(&with_array(fine, "Count := Lots[1].A1;")).unwrap();
+    for (array, text, part) in [
+        (r#"Mixed: wordAddress="D100" wordOffset="5""#, "", "1 要素の点数 6"),
+        (r#"Mixed: isBitDesignation="1" wordAddress="D100" wordOffset="7""#, "", "1 要素の点数 8"),
+        (r#"Mixed: bitAddress="M0" bitOffset="4""#, "", "1 要素の点数 5"),
+        (r#"Mixed: wordAddress="D100""#, "", "wordOffset"),
+        (r#"Mixed: wordAddress="M100" wordOffset="8""#, "", "ワードデバイス"),
+        (r#"Mixed: bitAddress="D100.0" bitOffset="8""#, "", "bitAddress D100.0"),
+        (r#"Mixed: isBitDesignation="1" bitAddress="M0" bitOffset="8""#, "", "wordAddress が必要"),
+        (r#"Mixed: wordAddress="D4294967290" wordOffset="8""#, "", "表現できる範囲"),
+        (r#"Mixed: wordAddress="D1" wordOffset="18446744073709551615""#, "", "wordOffset"),
+        (r#"Plain: wordAddress="D1" wordOffset="1" bitAddress="M0" bitOffset="1""#, "", "使うメンバーがありません"),
+        (r#"Edge: isBitDesignation="1" wordAddress="D100" wordOffset="8""#, "", "境をまたいで"),
+        (r#"Long: isBitDesignation="1" wordAddress="D100" wordOffset="8""#, "", "16 個を超えて"),
+        (fine, "Lots[1].Bs[Count] := TRUE;", "整数定数が必要"),
+        (fine, "Lots[Count].Bs[Count] := TRUE;", "整数定数が必要"),
+        (fine, "Lots[1].In[1].PX := 1;", "配列でない所"),
+    ] {
+        refused(&with_array(array, text), part);
+    }
 }
 
 #[test]

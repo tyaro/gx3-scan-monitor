@@ -82,6 +82,14 @@ impl Cells {
         }
     }
 
+    /// The bit of the word that holds the value `row`, if it is on one.
+    pub(super) fn bit(&self, row: i64) -> Option<u8> {
+        match self {
+            Self::Run { .. } => None,
+            Self::Leaves(leaves) => leaves[row as usize].bit,
+        }
+    }
+
     /// What `size` values from `row` take.
     pub(super) fn rows(&self, row: i64, size: u32) -> Vec<Rows> {
         match self {

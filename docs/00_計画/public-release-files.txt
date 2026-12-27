@@ -479,3 +479,8 @@ samples/instance-reads/build.mjs
 samples/instance-reads.gx3
 samples/instance-reads-whole.gx3
 samples/instance-reads-order.gx3
+rust/gx3sim-reader/src/plcopen/globals/arrays.rs
+samples/struct-array-addresses/build.mjs
+samples/struct-array-addresses/nested.mjs
+samples/struct-array-addresses/bits.mjs
+tools/check_struct_array_addresses.mjs
