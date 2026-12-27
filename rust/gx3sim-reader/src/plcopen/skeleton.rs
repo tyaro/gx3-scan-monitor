@@ -216,6 +216,15 @@ fn same_cpu(template: &'static str, format: &str) -> Result<&'static str> {
     Ok(template)
 }
 
+/// Members the skeleton takes from the template. `ConvertData` is what a conversion made of
+/// the template's programs, and a project newly made by GX Works3 has it. The skeleton is unconverted.
+fn copied_from_template(name: &str) -> bool {
+    let folder = name.split(['/', '\\']).next();
+    name != "_Project.txc"
+        && !name.starts_with('!')
+        && !(name.contains(['/', '\\']) && matches!(folder, Some(".h" | "ConvertData")))
+}
+
 fn empty_body(seed: &Archive, entry: &GeneratedPou<'_>) -> Result<(String, Vec<u8>)> {
     let lang = entry.source.pou.language;
     let (table, suffix) = match lang {
@@ -329,11 +338,7 @@ pub fn build_skeleton(
     let mut members = BTreeMap::new();
     for member in standard.members() {
         let name = member.name.as_str();
-        if name == "_Project.txc"
-            || name.starts_with('!')
-            || name.starts_with(".h/")
-            || name.starts_with(".h\\")
-        {
+        if !copied_from_template(name) {
             continue;
         }
         if name.contains(['/', '\\'])
@@ -426,6 +431,16 @@ pub fn build_skeleton(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaves_the_conversion_of_the_template_behind() {
+        for name in ["_Project.txc", "!!Config.xml", ".h/e/.t/HEAD", "ConvertData\\", "ConvertData/1/Program.qpg"] {
+            assert!(!copied_from_template(name), "{name}");
+        }
+        for name in ["CPU.PRM", "LabelData.db", "0312df1d6b28f0ff.w3pa", "Other/file"] {
+            assert!(copied_from_template(name), "{name}");
+        }
+    }
 
     #[test]
     fn the_format_sample_has_the_cpu_of_the_template() {

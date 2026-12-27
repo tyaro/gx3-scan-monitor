@@ -43,9 +43,8 @@ pub(super) fn cpu_programs(data: &[u8], scan: &[&str], library: &[&str]) -> Resu
     if offset != records_end {
         return Err("CPU.PRMレコード長が一致しません".into());
     }
-    // The version differs between CPUs: 0500h on an R08ENCPU, 0100h on an R04CPU. In the saved
-    // projects at hand 3700h has that of 3400h on both, and so has 3702h on an R08ENCPU. No
-    // R04CPU project with 3702h was at hand; an R08CPU one (0100h) follows the same rule.
+    // The version differs between CPUs: 0500h on an R08ENCPU, 0100h on an R04CPU. In the
+    // projects GX Works3 saved for both, 3700h and 3702h have that of 3400h.
     let version = record_version(data, MEMORY)?;
     let record = |out: &mut Vec<u8>, key: u16, names: &[&str], extra: &[u8], end: &[u8]| {
         let mut rows = Vec::new();
