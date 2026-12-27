@@ -7,15 +7,6 @@ use std::vec::IntoIter;
 
 pub(super) type Entries = Peekable<IntoIter<MilEntry>>;
 
-fn contains_parallel_contacts(expr: &Expr<'_>) -> bool {
-    match expr {
-        Expr::Paren(_, _, inner) => contains_parallel_contacts(inner),
-        Expr::Op { op: "OR", .. } => true,
-        Expr::Op { op: "AND" | "&", children, .. } => children.iter().any(contains_parallel_contacts),
-        _ => false,
-    }
-}
-
 fn contact_expression(expr: &Expr<'_>) -> bool {
     match expr {
         Expr::Paren(_, _, inner) => contact_expression(inner),
@@ -102,7 +93,7 @@ pub(super) fn on_load(entries: &mut Entries) -> bool {
 
 #[derive(Default)]
 pub(super) struct Statements {
-    arithmetic: Arithmetic,
+    pub(super) arithmetic: Arithmetic,
     pub assignments: Vec<Value>,
     pub constructs: Vec<Value>,
     pub transfers: Vec<Value>,
@@ -287,7 +278,7 @@ impl Statements {
                     e if contact_expression(&e)
                         && matches!(entries.peek(),Some(MilEntry::Instruction{kind,..}) if kind=="lct") =>
                     {
-                        let (_, value, _) = self.comparison_contact(&e, entries, bindings, "l")?;
+                        let (_, value, _) = self.contacts(&e, entries, bindings)?;
                         let Some(MilEntry::Instruction {
                             position,
                             kind,
@@ -361,194 +352,6 @@ impl Statements {
         Ok((node("block", start, end, "", statements), end))
     }
 
-    fn boolean_contacts(
-        &mut self,
-        expr: &Expr<'_>,
-        entries: &mut Entries,
-        bindings: &mut Bindings<'_>,
-        logic: &str,
-    ) -> Result<(Value, usize, &'static str)> {
-        match expr {
-            Expr::Leaf(_) | Expr::Op { op: "NOT", .. } => {
-                let (leaf, inverse) = match expr {
-                    Expr::Leaf(leaf) => (leaf, false),
-                    Expr::Op { children, .. } => match children.as_slice() {
-                        [Expr::Leaf(leaf)] => (leaf, true),
-                        _ => return Err("unsupported inverted ST contact".into()),
-                    },
-                    _ => unreachable!(),
-                };
-                let Some(MilEntry::Instruction {
-                    position,
-                    kind,
-                    operation,
-                    logic_type,
-                    condition,
-                    operands,
-                    operand_types,
-                }) = entries.next()
-                else {
-                    return Err("missing BOOL contact".into());
-                };
-                if kind != "lct"
-                    || operation != if inverse { "B" } else { "A" }
-                    || logic_type != logic
-                    || condition != "a"
-                    || operand_types != ["Abl"]
-                    || operands.len() != 1
-                {
-                    return Err("invalid BOOL contact".into());
-                }
-                let (value, kind) = leaf.source(&operands[0], "Abl", bindings)?;
-                if inverse {
-                    let (start, end) = expr.range();
-                    self.arithmetic.operators.push(json!({"start":start,"end":end,"operator":"NOT","arity":1,"status":"bound","reason":"","position":position,"operation":"NOT_CONTACT","operand_kinds":[kind],"result":"condition","operand_types":["Abl","Abl"]}));
-                    return Ok((node("unary", start, end, "NOT", vec![value]), position, "condition"));
-                }
-                Ok((value, position, kind))
-            }
-            Expr::Op {
-                start,
-                end,
-                op,
-                children,
-            } if matches!(*op, "&" | "AND") => {
-                let [left, right] = children.as_slice() else {
-                    return Err("invalid ST conjunction".into());
-                };
-                let (a, _, lk) = self.boolean_contacts(left, entries, bindings, logic)?;
-                let (b, position, rk) = self.boolean_contacts(right, entries, bindings, "a")?;
-                self.arithmetic.operators.push(json!({"start":start,"end":end,"operator":op,"arity":2,"status":"bound","reason":"","position":position,"operation":"AND_CONTACTS","operand_kinds":[lk,rk],"result":"condition","operand_types":["Abl","Abl","Abl"]}));
-                Ok((
-                    node("binary", *start, *end, op, vec![a, b]),
-                    position,
-                    "condition",
-                ))
-            }
-            _ => Err("unsupported ST BOOL contact expression".into()),
-        }
-    }
-
-    fn comparison_contact(
-        &mut self,
-        expr: &Expr<'_>,
-        entries: &mut Entries,
-        bindings: &mut Bindings<'_>,
-        logic: &str,
-    ) -> Result<(usize, Value, &'static str)> {
-        if let Expr::Paren(start, end, inner) = expr {
-            let (position, value, kind) = self.comparison_contact(inner, entries, bindings, logic)?;
-            return Ok((position, node("paren", *start, *end, "", vec![value]), kind));
-        }
-        if let Expr::Leaf(span) = expr {
-            let Some(MilEntry::Instruction { position, kind, operation, logic_type, condition, operands, operand_types }) = entries.next() else {
-                return Err("missing ST BOOL contact".into());
-            };
-            if kind != "lct" || operation != "A" || logic_type != logic || condition != "a" || operand_types != ["Abl"] || operands.len() != 1 {
-                return Err("invalid ST BOOL contact".into());
-            }
-            let (value, kind) = span.source(&operands[0], "Abl", bindings)?;
-            return Ok((position, value, kind));
-        }
-        if let Expr::Op { op: "NOT", .. } = expr {
-            let (value, position, kind) = self.boolean_contacts(expr, entries, bindings, logic)?;
-            return Ok((position, value, kind));
-        }
-        let Expr::Op {
-            start,
-            end,
-            op,
-            children,
-        } = expr
-        else {
-            return Err("expected ST comparison contact".into());
-        };
-        let [left, right] = children.as_slice() else {
-            return Err("expected binary ST condition".into());
-        };
-        let (position, operation, types, values, kinds) = if matches!(*op, "AND" | "&" | "OR") {
-            let (join, operation) = if *op == "OR" { ("o", "OR_CONTACTS") } else { ("a", "AND_CONTACTS") };
-            // GX Works3 can load a compound group before the single contact it joins.
-            let contact_group = |expr: &Expr<'_>| {
-                let mut inner = expr;
-                while let Expr::Paren(_, _, child) = inner { inner = child; }
-                match inner {
-                    Expr::Op { op: "AND" | "&", .. } => Some("a"),
-                    Expr::Op { op: "OR", .. } => Some("o"),
-                    _ => None,
-                }
-            };
-            let reverse = join == "a" && contains_parallel_contacts(right) && !contains_parallel_contacts(left)
-                || join == "o" && contact_group(right) == Some("a") && contact_group(left).is_none();
-            let (first, second) = if reverse { (right, left) } else { (left, right) };
-            let mut right_branch = second;
-            while let Expr::Paren(_, _, inner) = right_branch { right_branch = inner; }
-            if let Expr::Op { op: group @ ("AND" | "&" | "OR"), .. } = right_branch {
-                if (*group == "OR") != (*op == "OR") {
-                    return Err(format!("mixed right ST contact group at {start} requires a MIL branch, found {:?}", entries.peek()));
-                }
-            }
-            let (_, a, lk) = self.comparison_contact(first, entries, bindings, logic)?;
-            let (pos, b, rk) = self.comparison_contact(second, entries, bindings, join)?;
-            let (values, kinds) = if reverse { (vec![b, a], vec![rk, lk]) } else { (vec![a, b], vec![lk, rk]) };
-            (
-                pos,
-                operation.into(),
-                vec!["Abl".to_owned(); 3],
-                values,
-                kinds,
-            )
-        } else {
-            let Some(MilEntry::Instruction {
-                position,
-                kind,
-                operation,
-                logic_type,
-                condition,
-                operands,
-                mut operand_types,
-            }) = entries.next()
-            else {
-                return Err("missing ST comparison contact".into());
-            };
-            let [a, b] = operand_types.as_slice() else {
-                return Err("invalid ST comparison contact types".into());
-            };
-            if kind != "lct"
-                || logic_type != logic
-                || condition != "a"
-                || a != b
-                || operands.len() != 2
-                || !matches!(
-                    (*op, operation.as_str(), a.as_str()),
-                    (">", "GT", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s" | "A32u")
-                        | ("<=", "LE", "Ar32" | "A16s" | "A16u" | "A32s" | "A32u")
-                        | ("<", "LT", "Ar32" | "A16s" | "A16u" | "A32s" | "A32u")
-                        | (">=", "GE", "Ar32" | "A16s" | "A16u" | "A32s" | "A32u")
-                        | ("=", "EQ", "A16s" | "A16u" | "Ar32" | "A32s" | "A32u")
-                        | ("<>", "NE", "A16s" | "A16u" | "Ar32" | "A32s" | "A32u")
-                )
-            {
-                return Err(format!("ST comparison {op} differs from MIL {operation}"));
-            }
-            let (Expr::Leaf(left), Expr::Leaf(right)) = (left, right) else {
-                return Err("expected scalar comparison operands".into());
-            };
-            let (left, lk) = left.source(&operands[0], a, bindings)?;
-            let (right, rk) = right.source(&operands[1], a, bindings)?;
-            operand_types.push("Abl".into());
-            (
-                position,
-                operation,
-                operand_types,
-                vec![left, right],
-                vec![lk, rk],
-            )
-        };
-        self.arithmetic.operators.push(json!({"start":start,"end":end,"operator":op,"arity":2,"status":"bound","reason":"","position":position,"operation":operation,"operand_kinds":kinds,"result":"condition","operand_types":types}));
-        Ok((position, node("binary", *start, *end, op, values), "condition"))
-    }
-
     fn branch(
         &mut self,
         text: &mut Source<'_>,
@@ -572,8 +375,6 @@ impl Statements {
                 self.on = true;
             }
             let direct = matches!(entries.peek(),Some(MilEntry::Instruction {kind,operation,..}) if kind=="lct" && matches!(operation.as_str(),"GT"|"LT"|"GE"|"LE"|"EQ"|"NE"|"A"|"B"));
-            let contacts = condition.is_boolean_contact_tree()
-                && matches!(entries.peek(),Some(MilEntry::Instruction {kind,operation,logic_type,..}) if kind=="lct" && matches!(operation.as_str(),"A"|"B") && logic_type=="l");
             if !self.on && !direct {
                 return Err("ST IF condition has no enabled predecessor".into());
             }
@@ -586,13 +387,8 @@ impl Statements {
                     let (value, kind) = span.source(&saved, "Abl", bindings)?;
                     (load, value, kind, 0)
                 }
-                expr if contacts => {
-                    let (value, position, kind) = self.boolean_contacts(expr, entries, bindings, "l")?;
-                    self.on = true;
-                    (position, value, kind, position)
-                }
                 expr if direct => {
-                    let (pos, value, _) = self.comparison_contact(expr, entries, bindings, "l")?;
+                    let (pos, value, _) = self.contacts(expr, entries, bindings)?;
                     self.on = true;
                     (pos, value, "condition", pos)
                 }

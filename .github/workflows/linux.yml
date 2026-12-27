@@ -144,6 +144,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_operation_order.mjs rust/target/release/gx3sim
 
+      - name: Verify projects converted with other optimization options
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_compile_options.mjs rust/target/release/gx3sim
+
       - name: Verify ST FOR ranges against GX Works3 values
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_for_range.mjs rust/target/release/gx3sim

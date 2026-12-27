@@ -55,7 +55,7 @@ impl Statements {
         let (begin, finish) = expr.range();
         let direct = matches!(entries.peek(),Some(MilEntry::Instruction{kind,..}) if kind=="lct");
         let (value, writer, load, gate, kind) = if direct {
-            let (position, node, _) = self.comparison_contact(&expr, entries, bindings, "l")?;
+            let (position, node, _) = self.contacts(&expr, entries, bindings)?;
             (
                 node,
                 position,
