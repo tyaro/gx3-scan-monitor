@@ -1,6 +1,9 @@
 //! Update only the registered scan and FB/FUN file tables.
 use super::container::utf16;
-use crate::Result;
+use crate::{
+    cpu_settings::{record_version, MEMORY},
+    Result,
+};
 
 fn u16_at(data: &[u8], offset: usize) -> Result<u16> {
     Ok(u16::from_le_bytes(
@@ -40,7 +43,10 @@ pub(super) fn cpu_programs(data: &[u8], scan: &[&str], library: &[&str]) -> Resu
     if offset != records_end {
         return Err("CPU.PRMレコード長が一致しません".into());
     }
-    fn record(out: &mut Vec<u8>, key: u16, names: &[&str], extra: &[u8], end: &[u8]) {
+    // The version differs between CPUs: 0500h on an R08ENCPU, 0100h on an R04CPU. In the
+    // projects GX Works3 saved for both, 3700h and 3702h have that of 3400h.
+    let version = record_version(data, MEMORY)?;
+    let record = |out: &mut Vec<u8>, key: u16, names: &[&str], extra: &[u8], end: &[u8]| {
         let mut rows = Vec::new();
         rows.extend((names.len() as u16).to_le_bytes());
         for name in names {
@@ -54,9 +60,9 @@ pub(super) fn cpu_programs(data: &[u8], scan: &[&str], library: &[&str]) -> Resu
         rows.extend_from_slice(end);
         out.extend((rows.len() as u32 / 2 + 4).to_le_bytes());
         out.extend(key.to_le_bytes());
-        out.extend(0x0500_u16.to_le_bytes());
+        out.extend(version);
         out.extend(rows);
-    }
+    };
     let mut output = data[..records_end].to_vec();
     const SCAN: [u8; 14] = [1, 0, 0, 0, 0, 0, 0, 0x50, 0, 0, 0, 0, 0, 0];
     record(&mut output, 0x3700, scan, &SCAN, &[255; 2]);
@@ -163,4 +169,47 @@ pub(super) fn program_w3pa(
         return Err("W3PAのスキャン実行・FB/FUNテーブルがありません".into());
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A CPU.PRM of a header and 3400h alone, whose version is `version`.
+    fn cpu(version: u16) -> Vec<u8> {
+        let mut data = vec![0; 16];
+        data[..4].copy_from_slice(&[128, 0, 16, 0]);
+        data.extend(6_u32.to_le_bytes());
+        data.extend(MEMORY.to_le_bytes());
+        data.extend(version.to_le_bytes());
+        data.extend([1, 0, 2, 0]);
+        data.extend([255; 4]);
+        data
+    }
+
+    #[test]
+    fn registrations_take_the_record_version_of_the_cpu() {
+        for version in [0x0100, 0x0500] {
+            let before = cpu(version);
+            let after = cpu_programs(&before, &["MAIN"], &["FBFILE"]).unwrap();
+            assert!(after.starts_with(&before[..before.len() - 4]));
+            for key in [MEMORY, 0x3700, 0x3702] {
+                assert_eq!(
+                    record_version(&after, key).unwrap(),
+                    version.to_le_bytes(),
+                    "{key:04X}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_record_is_that_of_a_saved_r04_project() {
+        // 3700h of an R04CPU project with the scan program MAIN, as GX Works3 saved it.
+        let saved =
+            "140000000037000101000e0005004d00410049004e0000000100000000000050000000000000ffff";
+        let after = cpu_programs(&cpu(0x0100), &["MAIN"], &[]).unwrap();
+        let at = cpu(0x0100).len() - 4;
+        assert_eq!(hex::encode(&after[at..after.len() - 4]), saved);
+    }
 }

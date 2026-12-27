@@ -1,4 +1,4 @@
-//! Write the supported source sheets into a matched R08ENCPU GX3 pair.
+//! Write the supported source sheets into a matched GX3 pair.
 mod diagram;
 mod readback;
 
@@ -7,6 +7,7 @@ pub use readback::{readback, Readback, ReadbackError, ReadbackHashes};
 use super::{structs::parse_pous_for_gx3, read_xml, read_xml_for_gx3, schedule, Class, DeclType, Kind, Pou};
 use crate::{
     archive::Archive,
+    cpu_settings::writable_cpu,
     database::{Database, Value},
     project::parameters,
     tree::{Reader, Tree},
@@ -382,6 +383,25 @@ pub fn write_standard(
     ))
 }
 
+/// The CPU model of a standard and a compressed save of one project.
+pub(super) fn pair_cpu(archive: &Archive, tree: &Tree) -> Result<&'static str> {
+    if archive.archive_type != "0" {
+        return Err("標準形式で保存したGX3が必要です".into());
+    }
+    if archive.unit != tree.unit || archive.unit_id != tree.unit_id {
+        return Err(format!(
+            "標準GX3のCPU（{}）と圧縮GX3のCPU（{}）が違います",
+            archive.unit, tree.unit
+        ));
+    }
+    writable_cpu(&archive.unit, &archive.unit_id).ok_or_else(|| {
+        format!(
+            "GX3の生成に対応しているのはR04CPUとR08ENCPUだけです（このGX3のCPU: {}）",
+            archive.unit
+        )
+    })
+}
+
 fn check_pair(
     root: &super::Node,
     pous: &BTreeMap<String, Pou>,
@@ -389,14 +409,7 @@ fn check_pair(
     tree: &Tree,
     raw: &[u8],
 ) -> Result<BTreeMap<String, Sheet>> {
-    if archive.archive_type != "0"
-        || archive.unit != "R08EN"
-        || archive.unit_id != "4105"
-        || tree.unit != archive.unit
-        || tree.unit_id != archive.unit_id
-    {
-        return Err("R08ENCPUの標準・圧縮GX3ペアが必要です".into());
-    }
+    pair_cpu(archive, tree)?;
     let sheets = identify(raw, pous, &super::ld_enabled_fbs(root)?)?;
     check_schedule(archive, tree, &schedule(root)?, &sheets)?;
     let labels = Database::member(archive, "LabelData.db")?;

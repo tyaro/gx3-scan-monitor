@@ -19,8 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const K: u32 = 1024;
-const WRITABLE_UNIT_IDS: [&str; 2] = ["4097", "4105"]; // R04CPU, R08ENCPU
-const MEMORY: u16 = 0x3400;
+/// (unit, unit ID, model) of the CPUs whose projects can be written.
+const WRITABLE_CPUS: [(&str, &str, &str); 2] =
+    [("R04", "4097", "R04CPU"), ("R08EN", "4105", "R08ENCPU")];
+pub(crate) const MEMORY: u16 = 0x3400;
 const DEVICES: u16 = 0x3401;
 const LATCH: u16 = 0x3407;
 const FILE_REGISTER: u16 = 0x3300;
@@ -140,12 +142,18 @@ pub fn write(
     write_archive(&Archive::open(project)?, request)
 }
 
+pub(crate) fn writable_cpu(unit: &str, unit_id: &str) -> Option<&'static str> {
+    WRITABLE_CPUS
+        .iter()
+        .find_map(|&(name, id, model)| (name == unit && id == unit_id).then_some(model))
+}
+
 fn write_archive(
     archive: &Archive,
     request: &CpuSettingsRequest,
 ) -> Result<(Vec<u8>, CpuSettingsReport)> {
     // Only compared with real GX Works3 saves for these CPUs so far.
-    if !WRITABLE_UNIT_IDS.contains(&archive.unit_id.as_str()) {
+    if writable_cpu(&archive.unit, &archive.unit_id).is_none() {
         return Err(format!(
             "CPU設定の書込みはR04CPUとR08ENCPUだけで確認しています。このGX3のCPU（{}）では、GX Works3の画面で設定してください",
             archive.unit
@@ -877,7 +885,7 @@ fn replace_records(cpu: &[u8], changes: &CpuRecords) -> Result<Vec<u8>> {
     }
 }
 
-fn record_version(cpu: &[u8], wanted: u16) -> Result<[u8; 2]> {
+pub(crate) fn record_version(cpu: &[u8], wanted: u16) -> Result<[u8; 2]> {
     let mut rest = cpu_records(cpu)?;
     loop {
         let start = rest;
