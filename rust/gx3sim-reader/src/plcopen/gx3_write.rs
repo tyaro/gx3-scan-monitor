@@ -5,7 +5,7 @@ mod readback;
 pub(super) use readback::readback_files;
 pub use readback::{readback, Readback, ReadbackError, ReadbackHashes};
 
-use super::{structs::parse_pous_for_gx3, read_xml, read_xml_for_gx3, schedule, Class, DeclType, Kind, Pou};
+use super::{structs::parse_pous_for_gx3, read_xml, read_xml_for_gx3, schedule, Class, DeclType, Kind, Node, Pou};
 use crate::{
     archive::Archive,
     cpu_settings::writable_cpu,
@@ -315,6 +315,18 @@ pub struct BodyWriteReport {
     pub compressed_sha256: String,
     pub output_sha256: String,
     pub body_members: Vec<String>,
+}
+
+/// Whether the LD and FBD bodies of the XML can be drawn, without the templates.
+pub(super) fn check_bodies(root: &Node, pous: &BTreeMap<String, Pou>) -> Result<()> {
+    // The numbers only end up in the text of a drawing, so any will do.
+    let sheets = pous.keys().map(|name| (name.clone(), Sheet { id: 1, label: 1, body: 1 })).collect();
+    for node in root.required("Types")?.required("GlobalNamespace")?.children.iter().filter(|node| !node.metadata()) {
+        let name = node.attr("name")?.to_ascii_uppercase();
+        let source = node.required("MainBody")?.required("BodyContent")?;
+        diagram::check(source, &pous[&name], pous, &sheets).map_err(|err| format!("{name}: {err}"))?;
+    }
+    Ok(())
 }
 
 pub fn write_standard(

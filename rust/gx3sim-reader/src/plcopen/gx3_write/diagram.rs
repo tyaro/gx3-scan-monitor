@@ -37,14 +37,7 @@ pub(super) fn replace_body(
             Database::update_template_st(original, member, id, &body)
         }
         "LD" => {
-            let networks = networks(source, "Rung")?;
-            let rows = networks
-                .iter()
-                .map(|network| {
-                    let groups = Groups::read(network, true)?;
-                    ladder::rung(&groups, pou, pous, sheets)
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let rows = rungs(source, pou, pous, sheets)?;
             ladder::write(original, member, &rows)
         }
         _ => {
@@ -61,6 +54,32 @@ pub(super) fn replace_body(
             db.edited_bytes()
         }
     }
+}
+
+/// Draws a body without a project to write it into.
+pub(super) fn check(
+    source: &Node,
+    pou: &Pou,
+    pous: &BTreeMap<String, Pou>,
+    sheets: &BTreeMap<String, Sheet>,
+) -> Result<()> {
+    match pou.language {
+        "ST" => Ok(()),
+        "LD" => rungs(source, pou, pous, sheets).map(|_| ()),
+        _ => fbd::worksheet(&networks(source, "Network")?, pou, pous).map(|_| ()),
+    }
+}
+
+fn rungs(
+    source: &Node,
+    pou: &Pou,
+    pous: &BTreeMap<String, Pou>,
+    sheets: &BTreeMap<String, Sheet>,
+) -> Result<Vec<ladder::Rung>> {
+    networks(source, "Rung")?
+        .iter()
+        .map(|network| ladder::rung(&Groups::read(network, true)?, pou, pous, sheets))
+        .collect()
 }
 
 fn networks<'a>(source: &'a Node, name: &str) -> Result<Vec<&'a Node>> {

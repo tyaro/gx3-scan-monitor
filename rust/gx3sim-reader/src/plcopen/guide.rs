@@ -3,7 +3,7 @@
 //! files themselves and the same command shows what is left.
 use super::{
     build_skeleton,
-    gx3_write::{pair_cpu, readback_files},
+    gx3_write::{check_bodies, pair_cpu, readback_files},
     read_xml, read_xml_for_gx3, schedule, skeleton,
     structs::parse_pous_for_gx3,
     write_standard, Node, ReadbackHashes,
@@ -150,12 +150,15 @@ pub fn guide(xml: &Path, folder: &Path, cpu: &str) -> Result<Guide> {
     if !folder.is_dir() {
         return Err(format!("作業フォルダーがありません: {}", folder.display()));
     }
+    // The steps are followed from other folders, and in the dialogs of GX Works3.
+    let (xml, folder) = (&absolute(xml)?, &absolute(folder)?);
     let (root, raw) = read_xml(xml)?;
     let unsupported = (|| {
         read_xml_for_gx3(xml)?;
         let pous = parse_pous_for_gx3(&root, true)?;
         schedule(&root)?;
-        skeleton::check(&root, &pous)
+        skeleton::check(&root, &pous)?;
+        check_bodies(&root, &pous)
     })()
     .err();
     let work = Folder(folder);
@@ -175,19 +178,37 @@ pub fn guide(xml: &Path, folder: &Path, cpu: &str) -> Result<Guide> {
     })
 }
 
+fn absolute(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// A path as an argument in PowerShell, which reads nothing inside single quotes. It takes the
+/// curly ones for the same mark, and two of them for one that belongs to the text.
+fn argument(path: &Path) -> String {
+    let mut text = String::from("'");
+    for character in path.display().to_string().chars() {
+        text.push(character);
+        if matches!(character, '\'' | '\u{2018}'..='\u{201b}') {
+            text.push(character);
+        }
+    }
+    text + "'"
+}
+
+/// A path as it is typed or pasted into a dialog.
 fn quoted(path: &Path) -> String {
     let path = path.display().to_string();
     format!("\"{}\"", if cfg!(windows) { path.replace('/', "\\") } else { path })
 }
 
 fn command(name: &str, paths: &[PathBuf]) -> String {
-    let paths: Vec<_> = paths.iter().map(|path| quoted(path)).collect();
+    let paths: Vec<_> = paths.iter().map(|path| argument(path)).collect();
     format!("次を実行します。\n\n   ```powershell\n   {} {name} {}\n   ```\n", program(), paths.join(" "))
 }
 
 /// The program that shows the steps is the one to run, whether it is on the PATH or not.
 fn program() -> String {
-    std::env::current_exe().map_or_else(|_| "gx3sim".to_owned(), |path| format!("& {}", quoted(&path)))
+    std::env::current_exe().map_or_else(|_| "gx3sim".to_owned(), |path| format!("& {}", argument(&path)))
 }
 
 fn save_as(work: &Folder, name: &str) -> String {
@@ -441,7 +462,7 @@ impl Guide {
         text += "\n「アプリ」はgx3simのコマンド、「画面」はGX Works3での操作です。手順を1つ終えるごとに、次でこの手順を出し直すと、状態が変わります。\n\n```powershell\n";
         text += &format!(
             "{} --plcopen-guide {} {} {} {}\n```\n",
-            program(), quoted(&self.xml), quoted(&self.folder), self.cpu, quoted(file)
+            program(), argument(&self.xml), argument(&self.folder), self.cpu, argument(&absolute(file).unwrap_or_else(|_| file.to_owned()))
         );
         text += "\n| 番号 | 手順 | どこで | 状態 |\n|---|---|---|---|\n";
         for (at, step) in self.steps.iter().enumerate() {
@@ -524,6 +545,57 @@ mod tests {
             assert_eq!(shown.steps[0].state, State::Different);
             assert!(shown.steps[0].reason.is_some());
             assert!(shown.steps[1..].iter().all(|step| !matches!(step.state, State::Verified | State::Written)));
+        });
+    }
+
+    #[test]
+    fn a_drawing_this_tool_cannot_write_is_found_before_the_templates_are_made() {
+        let source = |name: &str, id: u32| {
+            format!(r#"<FbdObject xsi:type="DataSource" identifier="{name}"><ConnectionPointOut connectionPointOutId="{id}"/></FbdObject>"#)
+        };
+        let link = |id: u32| format!(r#"<ConnectionPointIn><Connection refConnectionPointOutId="{id}"/></ConnectionPointIn>"#);
+        let drawing = |block: &str| {
+            format!(
+                r#"<BodyContent xsi:type="FBD"><Network evaluationOrder="1">{}{}<FbdObject xsi:type="Block" typeName="{block}"><InputVariables><InputVariable parameterName="IN1">{}</InputVariable><InputVariable parameterName="IN2">{}</InputVariable></InputVariables><OutputVariables><OutputVariable parameterName="{block}"><ConnectionPointOut connectionPointOutId="3"/></OutputVariable></OutputVariables></FbdObject><FbdObject xsi:type="DataSink" identifier="D102">{}</FbdObject></Network></BodyContent>"#,
+                source("D100", 1), source("D101", 2), link(1), link(2), link(3)
+            )
+        };
+        in_folder("drawing", ST, |path, folder| {
+            let st = format!(r#"<BodyContent xsi:type="ST"><ST>{ST}</ST></BodyContent>"#);
+            std::fs::write(path, xml(ST).replace(&st, &drawing("ADD"))).unwrap();
+            assert_eq!(guide(path, folder, "R04CPU").unwrap().route, Route::Skeleton);
+            std::fs::write(path, xml(ST).replace(&st, &drawing("SUB"))).unwrap();
+            let shown = guide(path, folder, "R04CPU").unwrap();
+            assert_eq!(shown.route, Route::Import);
+            assert!(shown.route_reason.unwrap().contains("SUB"));
+        });
+    }
+
+    const ODD: &str = "a b 日本 $test `n 'one' \u{2019}two";
+
+    #[test]
+    fn the_commands_hold_whole_paths_as_plain_text() {
+        in_folder(ODD, ST, |source, folder| {
+            let text = guide(source, folder, "R04CPU").unwrap().markdown(&folder.join("steps.md"));
+            let folder = folder.display().to_string().replace('\'', "''").replace('\u{2019}', "\u{2019}\u{2019}");
+            for name in ["source.xml", "skeleton-compressed.gx3", "bodies.gx3", "steps.md"] {
+                let whole = format!("'{folder}{}{name}'", std::path::MAIN_SEPARATOR);
+                assert!(text.contains(&whole), "{whole}");
+            }
+        });
+        let relative = guide(Path::new("Cargo.toml"), Path::new("."), "R04CPU").unwrap_err();
+        assert!(!relative.contains("作業フォルダー"), "{relative}");
+        assert!(absolute(Path::new("Cargo.toml")).unwrap().is_absolute());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_reads_the_same_path() {
+        in_folder(&format!("{ODD} shell"), ST, |source, _| {
+            let command = format!("(Get-FileHash -LiteralPath {}).Hash", argument(source));
+            let output = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &command]).output().unwrap();
+            let expected = hex::encode_upper(Sha256::digest(std::fs::read(source).unwrap()));
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected, "{}", String::from_utf8_lossy(&output.stderr));
         });
     }
 
