@@ -4,7 +4,7 @@ use crate::{mil::MilEntry, project::Language, symbols::Symbols, Archive, Result}
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::OnceLock};
 
-fn registry() -> &'static Value {
+pub(crate) fn registry() -> &'static Value {
     static REGISTRY: OnceLock<Value> = OnceLock::new();
     REGISTRY.get_or_init(|| {
         serde_json::from_str(include_str!("frame_registry.json")).expect("valid FBD model registry")

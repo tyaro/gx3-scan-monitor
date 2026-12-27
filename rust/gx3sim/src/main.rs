@@ -2,6 +2,7 @@ mod block_sheet;
 mod cause_table;
 mod comment_check;
 mod external_if;
+mod instruction_support;
 mod monitor;
 mod multi;
 mod project_input;
@@ -30,6 +31,7 @@ const USAGE: &str = "使い方: gx3sim <IR_FILE|標準GX3|PLCopen XML> [--inspec
 CC-Link IE Control自動復元: gx3sim --multi 局1.gx3 [局1の試走設定] 局2.gx3 [局2の試走設定] [--links-only] [--cycle-ms N]
 ライブラリ: gx3sim --library-instruction <MlibDB.db|SlibDB.db> <命令名>
 計装タグ割付照合: gx3sim --check-tag-fadb <標準GX3> <展開したTAGMAP.csv> [--scada-read]
+命令の対応表: gx3sim --instruction-support <MlibDB.db> [<SlibDB.db>] [--cpu CPU番号] [--json <出力.json>]
 設備IF照合: gx3sim --check-external-if <標準GX3> <定義.json> [<圧縮GX3>]
 出力の原因の表: gx3sim --cause-table <標準GX3> [--tree-from <圧縮GX3>] [--json <出力.json>] <出力>...
 1号と2号の回路の比較: gx3sim --compare-units <標準GX3> [--tree-from <圧縮GX3>] [--settings <設定.json>] [--json <出力.json>]
@@ -253,6 +255,10 @@ fn run() -> Result<(), String> {
     if args.peek().is_some_and(|arg| arg == "--multi") {
         args.next();
         return multi::run(args);
+    }
+    if args.peek().is_some_and(|arg| arg == "--instruction-support") {
+        args.next();
+        return instruction_support::run(args);
     }
     if args
         .peek()

@@ -3,6 +3,7 @@
 use crate::database::{Database, Value as Sql};
 use crate::Result;
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Find all shaped records of one exact library name, including CPU-specific
@@ -135,6 +136,71 @@ pub fn inspect(path: &Path, name: &str) -> Result<Value> {
         instruction.insert("TypeNames".into(), json!(type_names));
     }
     Ok(json!({ "database": title, "name": name, "matches": instructions }))
+}
+
+/// An instruction, function or FB that a CPU may use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The name in the ladder for an instruction (`D+_U`), otherwise the name.
+    pub name: String,
+    /// The names ST uses for it (`DPLUS_U`).
+    pub library_names: BTreeSet<String>,
+    pub fb: bool,
+    pub cpus: BTreeSet<i64>,
+}
+
+/// Every name of the library, merged over its variants, in order of name.
+/// The standard library also has internal variants, which are left out.
+pub fn entries(path: &Path, standard: bool) -> Result<Vec<Entry>> {
+    let title = path.display().to_string();
+    let bytes = std::fs::read(path).map_err(|error| format!("{title}: {error}"))?;
+    let db = Database::open(bytes, &title)?;
+    let shape = |what: &str| format!("{title}: {what}の形式は未対応です");
+    let mut cpus = BTreeMap::<i64, Vec<i64>>::new();
+    for row in db.query("SELECT InstructionId,CpuId FROM CpuTable")? {
+        let (Some(id), Some(cpu)) = (row[0].integer(), row[1].integer()) else {
+            return Err(shape("CPUの表"));
+        };
+        cpus.entry(id).or_default().push(cpu);
+    }
+    let mut entries = BTreeMap::<(bool, String), Entry>::new();
+    for row in db.query(
+        "SELECT i.Id,i.InstructionName,i.PouKindId,i.IsPublic,i.OperandCount,\
+         m.HeaderMilCode,m.RepeatMilCode,m.FooterMilCode \
+         FROM InstructionTable i LEFT JOIN MilCodeTable m ON m.InstructionId=i.Id ORDER BY i.Id,m.rowid",
+    )? {
+        let (Some(id), Some(library_name), Some(kind @ (1 | 2)), Some(public)) =
+            (row[0].integer(), row[1].text(), row[2].integer(), row[3].integer())
+        else {
+            return Err(shape("命令の表"));
+        };
+        if standard && public == 0 {
+            continue;
+        }
+        let fb = kind == 1;
+        let name = if standard {
+            library_name.to_owned()
+        } else {
+            let template = [7, 5, 6].iter().find_map(|&column| row[column].text().filter(|text| !text.is_empty()));
+            let count = row[4].integer().unwrap_or_default().to_string();
+            // `#D+_U3##@1##@2##@3` is D+_U with three operands.
+            template
+                .and_then(|text| text.strip_prefix('#')?.split('#').next())
+                // SP.FSTATUS carries 7 although it declares 6 operands.
+                .and_then(|text| text.strip_suffix(&count).or_else(|| text.strip_suffix(|digit: char| digit.is_ascii_digit())))
+                .ok_or_else(|| format!("{title}: {library_name} の命令名を読めません"))?
+                .to_owned()
+        };
+        let entry = entries.entry((fb, name.clone())).or_insert_with(|| Entry {
+            name,
+            library_names: BTreeSet::new(),
+            fb,
+            cpus: BTreeSet::new(),
+        });
+        entry.library_names.insert(library_name.to_owned());
+        entry.cpus.extend(cpus.get(&id).into_iter().flatten());
+    }
+    Ok(entries.into_values().collect())
 }
 
 fn named_rows(

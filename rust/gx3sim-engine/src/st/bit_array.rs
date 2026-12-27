@@ -63,15 +63,7 @@ impl Call {
         }
         let name = call.callee.to_ascii_uppercase();
         let base = name.strip_suffix("_E").unwrap_or(&name);
-        let (src, dest, formal) = match base {
-            "INT_TO_BITARR" => ("A16", "Aba", "s"),
-            "DINT_TO_BITARR" => ("A32", "Aba", "s"),
-            "BITARR_TO_INT" => ("Abl", "A16", "BitArr"),
-            "BITARR_TO_DINT" => ("Abl", "A32", "BitArr"),
-            "CPY_BITARR" => ("Abl", "Aba", "BitArrIn"),
-            "GET_BOOL_ADDR" if name == base => ("Aba", "Abl", "s"),
-            _ => return Err("unsupported ST bit array call".into()),
-        };
+        let (src, dest, formal) = signature(&name).ok_or("unsupported ST bit array call")?;
         let boolean = base == "GET_BOOL_ADDR";
         let offset = if name == base { 0 } else { 2 };
         if result_type != &[dest, dest]
@@ -304,4 +296,17 @@ fn slice(
             )?))
         })
         .collect()
+}
+
+/// The input type, the result type and the input name of a bit array function.
+pub(crate) fn signature(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match name.strip_suffix("_E").unwrap_or(name) {
+        "INT_TO_BITARR" => ("A16", "Aba", "s"),
+        "DINT_TO_BITARR" => ("A32", "Aba", "s"),
+        "BITARR_TO_INT" => ("Abl", "A16", "BitArr"),
+        "BITARR_TO_DINT" => ("Abl", "A32", "BitArr"),
+        "CPY_BITARR" => ("Abl", "Aba", "BitArrIn"),
+        "GET_BOOL_ADDR" if name == "GET_BOOL_ADDR" => ("Aba", "Abl", "s"),
+        _ => return None,
+    })
 }

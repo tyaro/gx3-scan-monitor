@@ -62,8 +62,25 @@ pub(crate) enum FormatAs {
     Real,
     Bcd(bool),
 }
+/// The input types and the result type of the forms registered under `name`.
+pub(super) fn forms(name: &str, code: &str) -> Vec<(Vec<&'static str>, &'static str)> {
+    [false, true]
+        .into_iter()
+        .filter_map(|wide| Op::with_width(name, code, wide))
+        .map(|op| {
+            let (result, inputs) = op.signature();
+            (inputs.iter().map(|(_, code)| *code).collect(), result)
+        })
+        .collect()
+}
+
 impl Op {
     pub(super) fn named(name: &str, code: &str, args: &[StArgumentBinding]) -> Option<Self> {
+        let first = args.first().and_then(|arg| arg.move_types.first());
+        Self::with_width(name, code, first.is_some_and(|code| code == "A32"))
+    }
+
+    fn with_width(name: &str, code: &str, wide_input: bool) -> Option<Self> {
         Some(match name {
             "STRING_TO_BOOL" => Self::Parse(ParseAs::Bool),
             "STRING_TO_INT" => Self::Parse(ParseAs::Int),
@@ -80,11 +97,7 @@ impl Op {
             "DINT_TO_STRING" => Self::Format(FormatAs::Dint),
             "TIME_TO_STRING" => Self::Format(FormatAs::Time),
             "REAL_TO_STRING" => Self::Format(FormatAs::Real),
-            "BCD_TO_STRING" => Self::Format(FormatAs::Bcd(
-                args.first()
-                    .and_then(|a| a.move_types.first())
-                    .is_some_and(|s| s == "A32"),
-            )),
+            "BCD_TO_STRING" => Self::Format(FormatAs::Bcd(wide_input)),
             "LEN" => Self::Len,
             "LEFT" => Self::Left,
             "RIGHT" => Self::Right,

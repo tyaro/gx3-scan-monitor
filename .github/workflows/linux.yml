@@ -236,6 +236,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_real.mjs rust/target/release/gx3sim
 
+      - name: Check the instruction support table with small libraries
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_instruction_support.mjs rust/target/release/gx3sim
+
       - name: Check a GX3 made from a PLCopen XML with ST, LD and FBD bodies
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_tank_pump.mjs rust/target/release/gx3sim
