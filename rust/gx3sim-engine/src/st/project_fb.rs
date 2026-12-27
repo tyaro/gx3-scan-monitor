@@ -564,9 +564,9 @@ impl Call {
                     in_outs.structures.push(cells);
                     structures.insert(whole::root(&port.actual_operand));
                 }
-                // The body of the macro type works on the structure itself. An array of structures, and an
-                // input or output, have not been compared with GX Works3.
-                if inout && body.macro_type {
+                // The body of the macro type works on the structure itself, but for a retained output as in
+                // `direct`. An array of structures has not been compared with GX Works3.
+                if body.macro_type && port.formal_class != "VAR_OUTPUT_RETAIN" {
                     if let Some(actual) = scope.structure_key(node)? {
                         arguments.insert(port.formal_row, actual);
                         continue;

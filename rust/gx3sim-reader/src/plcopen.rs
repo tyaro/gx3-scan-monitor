@@ -500,8 +500,8 @@ fn declaration_type(ty: &Node, class: Class, structs: &Structs) -> Result<DeclTy
     if let Some(ty) = elementary(&name) {
         Ok(DeclType::Scalar(ty))
     } else if let Some(shape) = structs.get(&name)? {
-        if !matches!(class, Class::Local | Class::InOut) {
-            return Err("構造体はローカルVARとVAR_IN_OUTに対応しています".into());
+        if !matches!(class, Class::Local | Class::Input | Class::Output | Class::InOut) {
+            return Err("構造体はローカルVAR・入力・出力・VAR_IN_OUTに対応しています".into());
         }
         Ok(DeclType::Struct(shape))
     } else if class == Class::Local {

@@ -1012,16 +1012,50 @@ impl<'a> Lower<'a> {
         let mut outputs = BTreeMap::new();
         let mut input_values = Vec::new();
         let mut aggregate_ports = Vec::new();
+        let (mut structure_inputs, mut structure_outputs) = (Vec::new(), Vec::new());
+        let (mut fed_outputs, mut structure_rows) = (BTreeSet::new(), Vec::new());
         let mut inout_rows = Vec::new();
         // The body of a macro type FB works on an argument that is one variable, not on a copy. Only a
         // call from ST to ST has been compared with GX Works3.
-        let expanded = pou.macro_type
-            && pou.language == "ST"
-            && self.active.last().is_some_and(|name| self.pous[*name].language == "ST");
+        let from_st = self.active.last().is_some_and(|name| self.pous[*name].language == "ST");
+        let expanded = pou.macro_type && pou.language == "ST" && from_st;
         let mut direct = Vec::new();
         let mut structures = Vec::new();
         let mut bits = BTreeMap::new();
         for arg in args {
+            if let Argument::Input(Some(pin), value) | Argument::Output(pin, value) = arg {
+                let output = matches!(arg, Argument::Output(..));
+                let decl = pou.declarations.iter().find(|decl| {
+                    decl.name == *pin
+                        && decl.class == if output { Class::Output } else { Class::Input }
+                        && matches!(decl.ty, DeclType::Struct(_))
+                });
+                if let Some(decl) = decl {
+                    let formal = callee.aggregates[pin].clone();
+                    let actual = Self::structure_argument(caller, target, pin, value, &formal)?;
+                    if !(if output { &mut fed_outputs } else { &mut fed }).insert(pin.as_str()) {
+                        return Err(format!("{target}: 端子 {pin} が重複しています"));
+                    }
+                    if !from_st || pou.language != "ST" {
+                        return Err(format!("{target}: 構造体の端子 {pin} は、STからSTのFBを呼ぶときだけに対応しています"));
+                    }
+                    if output {
+                        let rows = actual.rows();
+                        if any_overlap(&structure_rows, &rows) {
+                            return Err(format!("{target}: 出力 {pin} の構造体は、ほかの出力と重なっています"));
+                        }
+                        structure_rows.extend(rows);
+                    }
+                    // A retained output stays in the instance, as below.
+                    if expanded && !decl.retain {
+                        structures.push((pin.clone(), actual));
+                    } else {
+                        let ports = if output { &mut structure_outputs } else { &mut structure_inputs };
+                        ports.push((Self::fixed(pin, actual), Self::fixed(pin, formal)));
+                    }
+                    continue;
+                }
+            }
             match arg {
                 Argument::Input(pin, value) | Argument::InOut(pin, value) => {
                     let decl = if let Some(pin) = pin {
@@ -1187,6 +1221,10 @@ impl<'a> Lower<'a> {
                 Destination::Element(element) => written.push(element_rows(element)),
             }
         }
+        if any_overlap(&written, &structure_rows) || any_overlap(&inout_rows, &structure_rows) {
+            return Err(format!("{target}: 出力の構造体は、ほかの出力かVAR_IN_OUTと重なっています"));
+        }
+        written.extend(structure_rows);
         for (destination, _) in outputs.values() {
             let Destination::Element(element) = destination else { continue };
             if element
@@ -1204,7 +1242,7 @@ impl<'a> Lower<'a> {
         for (name, value) in input_values {
             self.store(&mut callee, name, value, steps)?;
         }
-        for (actual, formal) in &aggregate_ports {
+        for (actual, formal) in aggregate_ports.iter().chain(&structure_inputs) {
             self.copy(actual, formal, steps)?;
         }
         // The body has the argument itself for these, and the call leaves their members as they were.
@@ -1217,7 +1255,7 @@ impl<'a> Lower<'a> {
         callee.aggregates.extend(structures);
         callee.bits = bits;
         self.body(pou, &mut callee, steps)?;
-        for (actual, formal) in &aggregate_ports {
+        for (actual, formal) in aggregate_ports.iter().chain(&structure_outputs) {
             self.copy(formal, actual, steps)?;
         }
         // Read all outputs before changing their actual destinations.
@@ -1254,6 +1292,22 @@ impl<'a> Lower<'a> {
             .find(|decl| decl.class == Class::Result)
             .map(|decl| Self::place(&callee, &decl.name).map(Value::Read))
             .transpose()?)
+    }
+
+    /// The structure given to an input or output of the shape `formal`.
+    fn structure_argument(
+        caller: &Scope,
+        target: &str,
+        pin: &str,
+        value: &Expr,
+        formal: &Aggregate,
+    ) -> Result<Aggregate> {
+        let Expr::Name(actual) = value else {
+            return Err(format!("{target}: 端子 {pin} には構造体のラベルが必要です（添字は整数定数だけです）"));
+        };
+        Self::part(caller, actual)?
+            .filter(|part| part.shape == formal.shape)
+            .ok_or_else(|| format!("{target}: 端子 {pin} と {actual} の型が一致しません"))
     }
 
     /// A VAR_IN_OUT is written back after the body, over what the body wrote to the same global label

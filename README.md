@@ -45,7 +45,7 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 
 [`samples/st-fb-index.gx3`](samples/st-fb-index.gx3)（同じく R08EN）は、FB と計算した添字の見本です。FB の本文の `配列[Pos + 1 + Cnt]`・`STORE[No + 1].COUNT`・`STORE[No].SLOT[3 - Cnt]` と、FB の呼出しの入力・出力・入出力（`VAR_IN_OUT`）の引数に書いた `配列[Base + 1]`・`STORE[Base + 1].ID`、文字列の配列の要素へ出す引数を、[`tools/check_st_index.mjs`](tools/check_st_index.mjs) で確かめています。出力と入出力の引数の計算した添字は、保存された回路のとおり、FB を呼ぶ前の値を使います。計算の無い添字（`配列[Base]`）は、FB の本文で変わると、書戻しの先も変わります。1 回の呼出しで、計算した添字の入出力引数とほかの入出力引数が同じ要素を指すと、GX Works3 の CPU シミュレータと値が合わないため、`fb_in_out_overlap` を出して止まります。計算の無い書き方どうし（ただのラベルや定数の添字）では止まらず、値が違うことがあります。
 
-[`samples/macro-fb.gx3`](samples/macro-fb.gx3)（同じく R08EN）は、マクロ型のFBの引数の見本です。GX Works3はマクロ型のFBを呼出しごとに展開するので、変数を1つ書いた引数（デバイス、ラベル、添字が数字か定数ラベルの要素、構造体のメンバー、ワードのビット）は写さず、本文から直に読み書きします。書かない出力は実引数の値が残り、本文が引数と同じ変数を書き換えれば引数にも見えます。`Z` で修飾した引数は、本文が `Z` を書き換えると、指す先も変わります。式、添字が変数の要素、停電保持の出力（`VAR_OUTPUT RETAIN`）は、サブルーチン型と同じく呼出しの前後で写します。STからSTのFBを呼ぶ形を、もう1つの見本 [`samples/macro-fb-members.gx3`](samples/macro-fb-members.gx3) と合わせて、[`tools/check_macro_fb.mjs`](tools/check_macro_fb.mjs) でGX Works3のCPUシミュレータの値と確かめています。FBの種別は、GX Works3が変換で残した記録から読みます。写さない引数の値は、FBのインスタンスのメンバーには入りません。GX Works3と同じく、前に写した値か初期値のまま残るので、モニタでは引数に書いた変数の方を見てください。次の形はGX Works3と比べていないため、マクロ型でも写します：LD・FBDからの呼出し、LD・FBDの本文、`STRING`・配列全体の引数、構造体の入力と出力（構造体1つを渡す `VAR_IN_OUT` は、GX Works3と同じく直に読み書きします）。
+[`samples/macro-fb.gx3`](samples/macro-fb.gx3)（同じく R08EN）は、マクロ型のFBの引数の見本です。GX Works3はマクロ型のFBを呼出しごとに展開するので、変数を1つ書いた引数（デバイス、ラベル、添字が数字か定数ラベルの要素、構造体のメンバー、ワードのビット）は写さず、本文から直に読み書きします。書かない出力は実引数の値が残り、本文が引数と同じ変数を書き換えれば引数にも見えます。`Z` で修飾した引数は、本文が `Z` を書き換えると、指す先も変わります。式、添字が変数の要素、停電保持の出力（`VAR_OUTPUT RETAIN`）は、サブルーチン型と同じく呼出しの前後で写します。STからSTのFBを呼ぶ形を、もう1つの見本 [`samples/macro-fb-members.gx3`](samples/macro-fb-members.gx3) と合わせて、[`tools/check_macro_fb.mjs`](tools/check_macro_fb.mjs) でGX Works3のCPUシミュレータの値と確かめています。FBの種別は、GX Works3が変換で残した記録から読みます。写さない引数の値は、FBのインスタンスのメンバーには入りません。GX Works3と同じく、前に写した値か初期値のまま残るので、モニタでは引数に書いた変数の方を見てください。次の形はGX Works3と比べていないため、マクロ型でも写します：LD・FBDからの呼出し、LD・FBDの本文、`STRING`・配列全体（構造体の配列も）の引数。構造体1つを渡す入力・出力・`VAR_IN_OUT` は、GX Works3と同じく直に読み書きします。
 
 [`samples/st-multi-dim.gx3`](samples/st-multi-dim.gx3)（同じく R08EN）は、多次元配列の見本です。`Grid[Row, Col]`・`Grid[Row + 1, Col - 1]`・`Cube[Row, Col, 0]`・`Grid[0, 0].4` の読み書きと、FB の引数、行をまたぐ `BMOV`・`FMOV` を、同じ `check_st_index.mjs` で確かめています。添字は次元ごとに範囲を確かめ、外れると止まります。FB の出力と入出力の引数では、変数の添字（`Grid[Row, Col]`）が呼出しの間に変わって別の要素を指すようになると、`fb_argument_moved` で止まります。計算した添字と、変数か要素の添字を一緒に書いた引数（`Grid[Row + 1, Col]`）は、読込みで止まります。**ウォッチリスト** には `Grid[1,2]` のように登録できます。LD・FBD の多次元配列、ファンクションの中の多次元配列、多次元配列の全体の代入、多次元配列のメンバーの監視、SLMP のラベル名での読み書きには未対応です。
 
@@ -124,11 +124,11 @@ pwsh -File tools/build_scan_monitor_windows.ps1
 
 PLCopen XML（IEC 61131-10）は、GX3に変換せずにそのまま試走できます。STの本文とLD・FBDの端子で、構造体のラベルを使えます。
 
-- 入れ子の構造体、構造体の配列、メンバーの配列（1次元）を、`Lanes[1].TRACK[2].PX` のように読み書きできます。配列や構造体の全体の代入と、STのFBの `VAR_IN_OUT` に渡すこともできます。
+- 入れ子の構造体、構造体の配列、メンバーの配列（1次元）を、`Lanes[1].TRACK[2].PX` のように読み書きできます。配列や構造体の全体の代入と、STのFBの `VAR_IN_OUT` に渡すこともできます。構造体1つなら、STのFBの入力と出力にも渡せます。
 - STの添字には、変数や計算（`Lanes[No + 1].ID`、`Table[Order[No]]`）も書けます。LD・FBDの端子の添字は定数だけです。メンバーの型は `BOOL`・`INT`・`WORD`・`DINT`・`REAL` と、それらの配列、構造体です。
 - 構造体・メンバー・ラベル・FB・プログラムの名前には、日本語も使えます。GX Works3と同じく、大文字と小文字は全角の英字でも同じ名前、半角と全角、ひらがなとカタカナは別の名前とみなします。日本語の名前を含むXMLは、GX3への書込みと `--compare-plcopen` では未対応として止めます。
 - 初期値と、FBの入力・出力とファンクションでの構造体は未対応です。構造体を含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
-- 同じ構造体や重なる部分を、1回の呼出しで2つの `VAR_IN_OUT` に渡すと止めます。
+- 同じ構造体や重なる部分を、1回の呼出しで2つの `VAR_IN_OUT` に渡すと止めます。構造体の出力が、ほかの出力か `VAR_IN_OUT` と重なるときも止めます。入力とは重なっても動きます。
 
 見本は [`samples/iec-structs/build.mjs`](samples/iec-structs/build.mjs) で作れます。同じXMLをGX Works3に取り込んで全変換した [`samples/iec-structs.gx3`](samples/iec-structs.gx3)（R08EN）の試走と、両方が先に決めた期待値に一致することを、[`tools/check_iec_structs.mjs`](tools/check_iec_structs.mjs) で確かめています。どちらもこのシミュレータの結果で、GX Works3のCPUシミュレータの値とはまだ比べていません。
 
@@ -175,7 +175,8 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 - グローバルラベルと同じ名前のローカルラベルがあると止めます。
 - FUNの中では、グローバルラベルもグローバルの定数も使えません（GX Works3も変換エラーにします）。引数で渡します。
 - `VAR_IN_OUT` に渡したグローバルラベルやデバイスを、そのFB（中のFBや、呼ぶFUNも含む）の本文でも直に使う呼出しは、値を写して試走する形では止めます。サブルーチン型のFBと、配列・構造体の全体や添字が変数の要素を渡す形です。同じ場所を2つの `VAR_IN_OUT` に渡す呼出しは、どの形でも止めます。名前が違っても、番地が重なれば止めます。書いた値がどちらになるかを、GX Works3とまだ比べていないためです。
-- マクロ型のFB（XMLの `functionBlockType` が `macro`）は、変数を1つ書いた引数（入力に書いたワードのビットも含む）を写さず、本文から直に読み書きします。ワードのビットを渡した入力に、本文で書き込むXMLは止めます。写さない引数の値は、FBのインスタンスのメンバーには入りません。式、添字が変数の配列の要素、停電保持の出力と、サブルーチン型や種別の書かれていないFBは、呼出しの前後で写します。[`tools/check_iec_macro_fb.mjs`](tools/check_iec_macro_fb.mjs) で、両方の種別をGX Works3のCPUシミュレータの値と確かめています。構造体1つを渡す `VAR_IN_OUT` も、本文から直に読み書きします。LD・FBDからの呼出し、LD・FBDの本文、配列の全体を渡す `VAR_IN_OUT` は比べていないため、マクロ型でも写します
+- マクロ型のFB（XMLの `functionBlockType` が `macro`）は、変数を1つ書いた引数（入力に書いたワードのビットも含む）を写さず、本文から直に読み書きします。ワードのビットを渡した入力に、本文で書き込むXMLは止めます。写さない引数の値は、FBのインスタンスのメンバーには入りません。式、添字が変数の配列の要素、停電保持の出力と、サブルーチン型や種別の書かれていないFBは、呼出しの前後で写します。[`tools/check_iec_macro_fb.mjs`](tools/check_iec_macro_fb.mjs) で、両方の種別をGX Works3のCPUシミュレータの値と確かめています。構造体1つを渡す入力・出力・`VAR_IN_OUT` も、本文から直に読み書きします。LD・FBDからの呼出し、LD・FBDの本文、配列の全体を渡す `VAR_IN_OUT` は比べていないため、マクロ型でも写します
+- FBの入力・出力には、構造体のラベルと、添字が整数定数の要素を渡せます（STからSTのFBを呼ぶときだけ）。入力の構造体を省いた呼出しと、`Unit.Dest.PX` のようにFBのインスタンスから読む式は、XMLの試走では止めます。GX3の試走では、どちらも動きます。見本は [`samples/struct-ports/build.mjs`](samples/struct-ports/build.mjs) と、GX Works3で全変換した [`samples/struct-ports.gx3`](samples/struct-ports.gx3) で、[`tools/check_bit_args.mjs`](tools/check_bit_args.mjs) がCPUシミュレータの値と比べます
 - これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
 見本は [`samples/iec-globals/build.mjs`](samples/iec-globals/build.mjs) で作れます。それをGX Works3に取り込んで全変換した [`samples/iec-globals.gx3`](samples/iec-globals.gx3) もあり、[`tools/check_iec_globals.mjs`](tools/check_iec_globals.mjs) が両方を同じ期待値と比べます。`FOR`・`CASE` の3つのプログラムは、GX Works3のCPUシミュレータで値を確かめた見本（`st-case-label`）と同じ値になります。ほかの値は手で決めたもので、CPUシミュレータの値とはまだ比べていません。番地の割付の見本は [`samples/iec-addresses/build.mjs`](samples/iec-addresses/build.mjs) で、それをGX Works3に取り込んで全変換した [`samples/iec-addresses.gx3`](samples/iec-addresses.gx3)（R08EN）と両方を、[`tools/check_iec_addresses.mjs`](tools/check_iec_addresses.mjs) が同じ期待値と比べます。`TYPES` と `SHOW` のほかは、CPUシミュレータで値を確かめた見本（`st-case-label`・`st-fb-index`）の本文と割付です。構造体のメンバーの番地の見本は [`samples/iec-struct-addresses/build.mjs`](samples/iec-struct-addresses/build.mjs) です。GX Works3 1.130（R08EN）に取り込んで全変換し、CPUシミュレータで値を読みました。[`tools/check_iec_struct_addresses.mjs`](tools/check_iec_struct_addresses.mjs) が、XMLと全変換した [`samples/iec-struct-addresses.gx3`](samples/iec-struct-addresses.gx3) の両方の試走を、その値と比べます。

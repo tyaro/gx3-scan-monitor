@@ -39,6 +39,19 @@ const samples = {
     // Member by member, but an array in the structure at once.
     ...from(300, [1, 1, 1, 3, 4, 4]), ...from(310, [1, 0, 1, 0, 2, 0, 3, 0, 3]), ...from(330, [1, 0, 1, 0, 2, 0, 3, 0]),
   }, {}, Object.fromEntries([310, 330].flatMap((at) => [1, 1, 0, 1, 1].map((on, i) => [`M${at + i}`, on === 1])))],
+  'struct-ports': [{
+    // An input and an output are the structures themselves in the macro type, and copies in the subroutine type.
+    ...from(100, [11, 12, 200, 1, 2, 0]), ...from(200, [11, 2, 12, 200, 1, 2, 2, 0]),
+    // The same structure for both, then the four ways to give them on to another FB.
+    ...from(210, [2, 2, 2, 1]), ...from(220, [2, 4, 2, 2, 2, 11, 2, 11]),
+    // Elements of an array of structures. What the body leaves alone stays in the macro type only.
+    ...from(120, [50, 7, 50, 21, 40, 60]), ...from(130, [0, 7, 0, 21, 40, 0]),
+  }, {}, {}, {
+    // Without an input or an output, the member of the instance stands for it. Only the GX3 runs these (OMITS):
+    // the trial of the XML refuses `Inst.Output` and an input that is left out.
+    programs: ['PORTS', 'ALIAS', 'NESTS', 'LANES'],
+    words: { ...from(140, [6, 6, 6, 0, 0, 6, 6, 6]), ...from(230, [5, 6, 1, 0, 5, 6, 6, 6]) },
+  }],
   'array-copy': [{
     ...from(200, [11, 0, 0, 12, 12, 1, 1, 1, 2]), ...from(210, [4464, 1, -2, -1, 0, 0, 0, 16320]), ...from(220, [5, 6, 1, 7]),
     // Only in the first scan: WordFrom[3] is D200 + 1 before D200 is written.
@@ -47,10 +60,11 @@ const samples = {
 
 const directory = mkdtempSync(join(tmpdir(), 'gx3-bit-args-'));
 try {
-  for (const [name, [words, first = {}, bits = {}]] of Object.entries(samples)) {
+  for (const [name, [both, first = {}, bits = {}, converted]] of Object.entries(samples)) {
     const xml = join(directory, `${name}.xml`);
-    execFileSync(process.execPath, [fileURLToPath(new URL(`../samples/${name}/build.mjs`, import.meta.url)), xml]);
+    execFileSync(process.execPath, [fileURLToPath(new URL(`../samples/${name}/build.mjs`, import.meta.url)), xml, ...(converted?.programs ?? [])]);
     for (const project of [xml, fileURLToPath(new URL(`../samples/${name}.gx3`, import.meta.url))]) {
+      const words = project === xml ? both : { ...both, ...converted?.words };
       await withMonitor(executable, project, [], async ({ command, read }) => {
         for (let scan = 1; scan <= 3; scan += 1) {
           await command('step');

@@ -473,3 +473,5 @@ samples/array-copy.gx3
 tools/check_bit_args.mjs
 samples/macro-structs/build.mjs
 samples/macro-structs.gx3
+samples/struct-ports/build.mjs
+samples/struct-ports.gx3

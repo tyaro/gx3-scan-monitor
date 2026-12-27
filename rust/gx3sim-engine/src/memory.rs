@@ -605,6 +605,25 @@ fn member_array_fields(raw: &str) -> Option<(&str, &str, &str, &str)> {
     (scalar_label_id(base) && scalar_label_id(member)).then_some((base, outer, member, inner))
 }
 
+/// The cell name of a member of a structure. Outside its FB, GX Works3 saves `Inst.Item.ID` with
+/// `Inst.Item` as the base itself; in the body, `Item.ID` gets it as a label. The label is used for both.
+fn member_name(raw: &str) -> std::borrow::Cow<'_, str> {
+    let Some(start) = ["b=I{", "a=I{"].iter().filter_map(|base| raw.find(base)).min().map(|at| at + 2) else {
+        return raw.into();
+    };
+    let mut depth = 0;
+    let Some(end) = raw[start..].bytes().position(|c| {
+        depth += i32::from(c == b'{') - i32::from(c == b'}');
+        c == b'}' && depth == 0
+    }) else {
+        return raw.into();
+    };
+    let (node, rest) = raw[start..].split_at(end + 1);
+    let of_instance = node_fields(node, "I").is_some_and(|fields| fields.get("m").is_some_and(|m| m.starts_with("l{")));
+    let own = if of_instance { format!("l{{id={node}}}") } else { member_name(node).into_owned() };
+    format!("{}{own}{rest}", &raw[..start]).into()
+}
+
 /// Whether the operand is a constant element of an array member of a structure: `STORE[1].ARR[2]`, or
 /// `ITEM.ARR[2]` of a structure that is not in an array.
 fn is_member_element(raw: &str) -> bool {
@@ -1460,10 +1479,10 @@ impl Arg {
             Place::Buffer(buffer)
         } else if raw.starts_with("I{") {
             structure_member(raw).ok_or_else(invalid)?;
-            Place::Label(raw.into())
+            Place::Label(member_name(raw).as_ref().into())
         } else if is_member_element(raw) {
             // STORE[1].ARR[2] or ITEM.ARR[2]: one label cell, as STORE[1].ID.
-            Place::Label(raw.into())
+            Place::Label(member_name(raw).as_ref().into())
         } else if raw.starts_with("A{") {
             let (base, _) = constant_element(raw).ok_or_else(invalid)?;
             if !base.starts_with("_lid/") && member_fields(base).is_none() {
@@ -4032,6 +4051,31 @@ mod tests {
         // An index that is not a constant has no cell of its own.
         let moving = track(1, 2).replace("c{s=K_1:v=2:t=2:si=s}", "l{id=_lid/1/2}");
         assert!(Arg::parse(&moving, "A16s", false).is_err());
+    }
+
+    /// `Inst.Item.ID`, `Inst.Item.SLOT[1]` and `Inst.List[1].ID` of a caller are the cells that the body of the FB writes.
+    #[test]
+    fn a_structure_in_an_fb_instance_has_the_same_cells_inside_and_outside() {
+        let own = "I{b=l{id=_lid/10/1}:m=l{id=_lid/20/2}}";
+        let element = |base: &str| format!("A{{a={base}:i=[c{{s=K_1:v=1:t=1:si=s}}]}}");
+        let member = |base: &str| format!("I{{b={base}:m=pl{{id=_lid/30/1}}}}");
+        let paths: [fn(&dyn Fn(&str) -> String, &dyn Fn(&str) -> String, &str) -> String; 4] = [
+            |member, _, base| member(base),
+            |member, _, base| member(&member(base)),
+            |member, element, base| element(&member(base)),
+            |member, element, base| member(&element(base)),
+        ];
+        for path in paths {
+            let cell = |base: &str| {
+                let raw = path(&member, &element, base);
+                Arg::parse(&raw, "A16s", false).unwrap().label_name().unwrap().to_owned()
+            };
+            assert_eq!(cell(own), cell(&format!("l{{id={own}}}")));
+            assert!(cell(own).contains("l{id=I{"));
+        }
+        // The member of a structure that is no FB stays as it is.
+        let plain = member(&member("l{id=_lid/10/1}"));
+        assert_eq!(member_name(&plain), plain);
     }
 
     #[test]
