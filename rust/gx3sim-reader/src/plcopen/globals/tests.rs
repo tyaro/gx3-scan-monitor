@@ -376,7 +376,7 @@ fn addressed_labels_are_their_devices() {
         .collect();
     assert!(written[..3].iter().all(|name| name.starts_with('_')), "{written:?}");
     assert_eq!(written[3..], ["D22", "D23", "D24"]);
-    refused(&with_addresses("Total INT, LowA ARRAY[0..2] OF DINT @D10, HighA ARRAY[0..2] OF DINT @D12", "HighA := LowA;"), "番地が一部重なる");
+    refused(&with_addresses("Total INT, LowA ARRAY[0..2] OF REAL @D10, HighA ARRAY[0..2] OF REAL @D12", "HighA := LowA;"), "番地が一部重なる");
 }
 
 /// The global labels Lone and Twin (Spot), Nested (Outside, which has a Spot and an array) and List,
@@ -551,12 +551,19 @@ fn parts_of_one_label_can_lie_across_each_other() {
         });
         assert_eq!(copied.collect::<Vec<_>>(), [format!("{}=D10", second[0]), format!("{}=D11", second[1])]);
     }
-    // One with an array in it has not been compared.
+    // An array in it is read as a whole, after the members before it are written.
     let row = |at: &str| format!(r#"<Member name="Row" address="{at}"/>"#);
     let text = "Nested := Again;";
     let two = with_members(&[("Nested", &row("D80"))], text)
         .replace("</GlobalVars>", &(with_again(&row("D81")) + "</GlobalVars>"));
-    refused(&two, "番地が一部重なる");
+    let written: Vec<_> = lowered(&two).unwrap().into_iter().map(|step| match step {
+        Step::Assign { target, .. } => target.name,
+        other => panic!("{other:?}"),
+    }).collect();
+    // Three members, the array of three DINT (read, then written) and three more members.
+    assert_eq!(written.len(), 12, "{written:?}");
+    assert!(written[3..6].iter().all(|name| name.starts_with("_lid/0/")), "{written:?}");
+    assert_eq!(written[6..9], ["D80", "D82", "D84"]);
     for (first, second) in [
         (["D10", "D11"], ["D12", "D13"]),
         (["D10", "D11"], ["D10", "D11"]),

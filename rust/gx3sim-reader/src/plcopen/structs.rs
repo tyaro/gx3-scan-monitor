@@ -79,13 +79,18 @@ impl Shape {
         }
     }
 
-    /// Whether no array is in it.
-    pub(super) fn only_scalars(&self) -> bool {
+    /// How many elementary values GX Works3 copies at once, in row order: an array is read as a whole
+    /// before it is written, the members of a structure go one by one. False: not compared with it.
+    pub(super) fn blocks(&self, into: &mut Vec<u32>) -> bool {
         match self {
-            Self::Scalar(_) => true,
-            Self::Array { .. } => false,
-            Self::Struct(ty) => ty.members.iter().all(|(_, _, shape)| shape.only_scalars()),
+            Self::Scalar(_) => into.push(1),
+            Self::Array { element, count, .. } => {
+                into.push(*count);
+                return matches!(**element, Self::Scalar(Type::Bool | Type::Int | Type::Word | Type::Dint));
+            }
+            Self::Struct(ty) => return ty.members.iter().all(|(_, _, shape)| shape.blocks(into)),
         }
+        true
     }
 
     /// The name as declared, the row and the type of every elementary value of the label `name`, in row order.

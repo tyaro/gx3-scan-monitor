@@ -1,6 +1,6 @@
-// Bits of a word given to FBs of both types, structures and arrays that lie across each other, and whole arrays
-// in a project without an FB.
-// samples/bit-args/build.mjs and samples/array-copy/build.mjs write the XML that the GX3 of the same name was
+// Bits of a word and structures given to FBs of both types, structures and arrays that lie across each other, and
+// whole arrays in a project without an FB.
+// samples/<name>/build.mjs writes the XML that the GX3 of the same name was
 // imported and converted from. The XML and the GX3 both run here.
 // The values were worked out before GX Works3 ran and are those of its CPU simulator (1.130, R08EN).
 // Usage: node tools/check_bit_args.mjs <gx3sim>
@@ -29,6 +29,16 @@ const samples = {
     // A structure is copied member by member, an array at once.
     ...from(60, [1, 1, 1]), ...from(64, [1, 1]), ...from(70, [1, 1, 2, 3, 4]), ...from(80, [2, 3, 4, 5, 5]),
   }],
+  'macro-structs': [{
+    // The body of the macro type assigns the whole structures and sees each write at their devices.
+    ...from(100, [12, 77]), ...from(200, [11, 12, 77, 14, 15, 1, 2, 3, 4, 5]),
+    // Given on to another FB: a macro type in a macro type still works on the same devices.
+    ...from(120, [102, 112, 112, 112, 112, ...Array(15).fill(102)]), D240: 112, D242: 102, D244: 102, D246: 102,
+    // The elements 0 and 2 of an array of structures.
+    ...from(150, [3, 50, 70, 50, 3, 30, 40]), ...from(160, [3, 50, 70, 50, 3, 30, 40]),
+    // Member by member, but an array in the structure at once.
+    ...from(300, [1, 1, 1, 3, 4, 4]), ...from(310, [1, 0, 1, 0, 2, 0, 3, 0, 3]), ...from(330, [1, 0, 1, 0, 2, 0, 3, 0]),
+  }, {}, Object.fromEntries([310, 330].flatMap((at) => [1, 1, 0, 1, 1].map((on, i) => [`M${at + i}`, on === 1])))],
   'array-copy': [{
     ...from(200, [11, 0, 0, 12, 12, 1, 1, 1, 2]), ...from(210, [4464, 1, -2, -1, 0, 0, 0, 16320]), ...from(220, [5, 6, 1, 7]),
     // Only in the first scan: WordFrom[3] is D200 + 1 before D200 is written.
