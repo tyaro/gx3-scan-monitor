@@ -138,13 +138,20 @@ fn the_gx3_side_refuses_words_and_the_new_operators() {
             .replace("One.PX := Two.PY;", "One := Two;");
         parse_pous_for_gx3(&xml(source.as_bytes()).unwrap(), true).map(|_| ())
     };
-    read("Count INT, Flag BOOL", "Flag := Count = 1;").unwrap();
+    for st in [
+        "Flag := Count = 1;",
+        "Flag := Count <> 1;",
+        "Flag := Count <= 1;",
+        "Flag := Count >= 1;",
+        "IF Flag THEN Count := 1 + Count / 2; END_IF;",
+    ] {
+        read("Count INT, Flag BOOL", st).unwrap_or_else(|error| panic!("{st}: {error}"));
+    }
     for (own, st) in [
         ("Count INT, Mark WORD", "Count := 1;"),
         ("Count INT, Marks ARRAY[0..1] OF WORD", "Count := 1;"),
-        ("Count INT, Flag BOOL", "Flag := Count <> 1;"),
+        ("Count INT, Flag BOOL", "Count := Count MOD 2;"),
         ("Count INT, Flag BOOL", "Flag := Flag XOR Flag;"),
-        ("Count INT, Flag BOOL", "IF Flag THEN Count := 1 + Count / 2; END_IF;"),
         ("Count INT, Flag BOOL", "Count := BOOL_TO_INT(Flag);"),
         ("Count INT, Flag BOOL", "Count := 16#10;"),
         ("Flag BOOL, Now ARRAY[0..6] OF INT", "DATERD(Flag, Now);"),

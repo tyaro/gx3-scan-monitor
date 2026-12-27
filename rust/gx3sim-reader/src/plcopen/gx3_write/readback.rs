@@ -48,6 +48,24 @@ pub fn readback(
     compressed: &Path,
     expected: &ReadbackHashes,
 ) -> std::result::Result<Readback, ReadbackError> {
+    read(xml, standard, compressed, Some(expected))
+}
+
+/// Read back the files as they are now, without a definition that names them.
+pub(in crate::plcopen) fn readback_files(
+    xml: &Path,
+    standard: &Path,
+    compressed: &Path,
+) -> std::result::Result<Readback, ReadbackError> {
+    read(xml, standard, compressed, None)
+}
+
+fn read(
+    xml: &Path,
+    standard: &Path,
+    compressed: &Path,
+    expected: Option<&ReadbackHashes>,
+) -> std::result::Result<Readback, ReadbackError> {
     let (root, raw_xml) = read_xml(xml)?;
     let archive = Archive::open(standard)?;
     let (tree, raw_tree) = Tree::open_with_xml(compressed)?;
@@ -56,11 +74,11 @@ pub fn readback(
         standard: archive.sha256().to_owned(),
         compressed: tree.sha256.clone(),
     };
-    for (role, actual, expected) in [
+    for (role, actual, expected) in expected.into_iter().flat_map(|expected| [
         ("PLCopen XML", &sha256.xml, &expected.xml),
         ("標準GX3", &sha256.standard, &expected.standard),
         ("圧縮GX3", &sha256.compressed, &expected.compressed),
-    ] {
+    ]) {
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(
                 format!("{role} のSHA-256が試験定義と一致しません（実際: {actual}）").into(),

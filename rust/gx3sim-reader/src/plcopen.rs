@@ -4,6 +4,7 @@ mod diagram;
 mod globals;
 mod gx3_write;
 mod gx3_names;
+pub mod guide;
 mod skeleton;
 mod lower;
 mod syntax;

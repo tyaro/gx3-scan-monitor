@@ -12,7 +12,7 @@ const KEYWORDS: &str = "
     INT LE LEFT LEN LIMIT LINT LN LOG LREAL LT LWORD MAX MID MIN MOD MOV MOVE
     MUL MUX NE NEG NOP NOT OF OR POW PROGRAM REAL REPEAT REPLACE RESOURCE
     RETAIN RETURN RIGHT ROL ROR RST R_TRIG SEL SET SHL SHR SIN SINT SQRT STRING
-    STRUCT SUB TAN TASK THEN TIME TIME_OF_DAY TIMER TO TOD TOF TON TP TRUE TYPE UDINT
+    STRUCT SUB SUM TAN TASK THEN TIME TIME_OF_DAY TIMER TO TOD TOF TON TP TRUE TYPE UDINT
     UINT ULINT UNTIL USINT VAR VAR_ACCESS VAR_CONSTANT VAR_EXTERNAL VAR_GLOBAL
     VAR_INPUT VAR_IN_OUT VAR_OUTPUT WHILE WORD WSTRING XOR
     カウンタ タイマ ロングカウンタ ロングタイマ 積算タイマ ポインタ ビット 文字列 時間 単精度実数 倍精度実数
@@ -183,5 +183,17 @@ mod tests {
         assert!(collision("カウンタ", false).is_some() && collision("時間", false).is_some());
         assert!(collision("ワード", false).is_none() && collision("整数", false).is_none());
         assert_eq!(collision("con", true), Some("Windowsの予約ファイル名"));
+    }
+
+    #[test]
+    fn a_label_cannot_be_named_after_the_sum_instruction() {
+        let source = |name: &str| {
+            format!(
+                r#"<Project xmlns="www.iec.ch/public/TC65SC65BWG7TF10"><Types><GlobalNamespace><Program name="Report"><Vars><Variable name="{name}"><Type><TypeName>INT</TypeName></Type></Variable></Vars></Program></GlobalNamespace></Types><Instances><Configuration name="Example" /></Instances></Project>"#
+            )
+        };
+        let error = check(&super::super::xml(source("Sum").as_bytes()).unwrap()).unwrap_err();
+        assert!(error.contains("「Sum」"), "{error}");
+        check(&super::super::xml(source("SumUp").as_bytes()).unwrap()).unwrap();
     }
 }

@@ -200,6 +200,11 @@ fn groups<'a>(root: &'a Node, pous: &'a BTreeMap<String, Pou>) -> Result<Vec<Fil
     Ok(result)
 }
 
+/// Whether the project tree of the XML can be written, without the templates.
+pub(super) fn check(root: &Node, pous: &BTreeMap<String, Pou>) -> Result<()> {
+    groups(root, pous).map(|_| ())
+}
+
 fn input_archive(role: &str, path: &Path, tree: &Tree) -> Result<(Archive, &'static str)> {
     let archive = Archive::open(path)?;
     let cpu = pair_cpu(&archive, tree).map_err(|err| format!("{role}: {err}"))?;

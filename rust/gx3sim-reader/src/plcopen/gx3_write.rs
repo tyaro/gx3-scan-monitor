@@ -2,6 +2,7 @@
 mod diagram;
 mod readback;
 
+pub(super) use readback::readback_files;
 pub use readback::{readback, Readback, ReadbackError, ReadbackHashes};
 
 use super::{structs::parse_pous_for_gx3, read_xml, read_xml_for_gx3, schedule, Class, DeclType, Kind, Pou};

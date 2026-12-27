@@ -57,14 +57,22 @@ impl Failure {
 
 pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
     let paths = args.map(PathBuf::from).collect::<Vec<_>>();
-    let [xml, standard, compressed, definition] = paths.as_slice() else {
+    let (files, output) = match paths.as_slice() {
+        [files @ .., output] if files.len() == 4 => (files, Some(output)),
+        files => (files, None),
+    };
+    let [xml, standard, compressed, definition] = files else {
         return Err(crate::USAGE.into());
     };
     let report = trial_report(xml, standard, compressed, definition);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
-    );
+    match output {
+        // The state of the comparison is kept even when it failed.
+        Some(output) => {
+            let text = serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?;
+            crate::save_plcopen(output, text.as_bytes(), &json!({"status": report["status"]}))?;
+        }
+        None => println!("{}", serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?),
+    }
     if report["status"] == "matched" {
         Ok(())
     } else {
