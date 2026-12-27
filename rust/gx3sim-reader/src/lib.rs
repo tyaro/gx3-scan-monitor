@@ -30,6 +30,7 @@ mod symbols;
 pub mod tag_fbs;
 pub mod tree;
 mod unit_parameters;
+mod word_bits;
 mod xml;
 
 use archive::Archive;

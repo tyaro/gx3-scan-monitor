@@ -23,6 +23,9 @@ pub struct Element {
     pub name: String,
     pub table: String,
     pub first_row: i64,
+    /// A BOOL on a bit of a word: `first_row` and the strides count bits, 16 to each word.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bits: bool,
     pub ty: Type,
     pub indexes: Vec<Index>,
 }
@@ -33,7 +36,7 @@ pub struct Index {
     pub lower: i32,
     pub count: u32,
     /// Rows from one element to the next.
-    pub stride: u32,
+    pub stride: i64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]

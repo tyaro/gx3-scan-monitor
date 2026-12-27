@@ -32,14 +32,20 @@ struct Located {
 impl Located {
     fn element(&self, offset: i64, ty: Type) -> Element {
         let row = self.row + offset;
-        let (table, first_row) = self.cells.at(row);
+        let bits = self.cells.bit(row).is_some();
+        // A row, or a bit of one.
+        let place = |row: i64| {
+            let (_, own) = self.cells.at(row);
+            self.cells.bit(row).map_or(own, |bit| own * 16 + i64::from(bit))
+        };
+        let first_row = place(row);
         // The members of a structure can lie different distances apart from one element to the next.
         let stride = |index: &Index| match index.count {
             0 | 1 => 0,
-            _ => (self.cells.at(row + i64::from(index.stride)).1 - first_row) as u32,
+            _ => place(row + index.stride) - first_row,
         };
         let indexes = self.indexes.iter().map(|index| Index { stride: stride(index), ..index.clone() }).collect();
-        Element { name: self.name.clone(), table: table.to_owned(), first_row, ty, indexes }
+        Element { name: self.name.clone(), table: self.cells.at(row).0.to_owned(), first_row, bits, ty, indexes }
     }
 
     /// Every row it can name.
@@ -64,8 +70,6 @@ impl Located {
     fn read(&self, offset: i64, ty: Type) -> Value {
         if self.indexes.is_empty() {
             Value::Read(self.place(offset, ty))
-        } else if let Some(bit) = self.cells.bit(self.row + offset) {
-            Value::Bit(Box::new(Value::Element(Box::new(self.element(offset, Type::Int)))), bit)
         } else {
             Value::Element(Box::new(self.element(offset, ty)))
         }
@@ -74,8 +78,6 @@ impl Located {
     fn write(&self, offset: i64, ty: Type, value: Value) -> Step {
         if self.indexes.is_empty() {
             Step::Assign { target: self.place(offset, ty), value }
-        } else if self.cells.bit(self.row + offset).is_some() {
-            Step::AssignBit { target: self.read(offset, ty), value }
         } else {
             Step::AssignElement { target: self.element(offset, ty), value }
         }
@@ -699,12 +701,7 @@ impl<'a> Lower<'a> {
             if !matches!(value.ty()?, Type::Int | Type::Word | Type::Dint) {
                 return Err(format!("{name}: 添字には INT・WORD・DINT が必要です"));
             }
-            // An index moves by words, and only an element of an array of structures keeps its bit.
-            let bit = |row: i64| cells.bit(row);
-            if span.count > 1 && (row..row + i64::from(shape.size())).any(|row| bit(row) != bit(row + i64::from(span.stride))) {
-                return Err(format!("{name}: ワードのビットに割り付けた BOOL の配列の添字には、整数定数が必要です"));
-            }
-            indexes.push(Index { value, lower: span.lower, count: span.count, stride: span.stride });
+            indexes.push(Index { value, lower: span.lower, count: span.count, stride: span.stride.into() });
         }
         Ok(Located { name: name.clone(), cells, shape, row, indexes })
     }
@@ -1620,7 +1617,10 @@ fn place_rows(place: &Place) -> Rows {
 
 /// Every row the indexes of an element can reach.
 fn element_rows(element: &Element) -> Rows {
-    let last: i64 = element.indexes.iter().map(|index| (i64::from(index.count) - 1) * i64::from(index.stride)).sum();
+    let last: i64 = element.indexes.iter().map(|index| (i64::from(index.count) - 1) * index.stride).sum();
+    if element.bits {
+        return (element.table.clone(), element.first_row..element.first_row + last + 1);
+    }
     let own = if element.table.starts_with('_') { 1 } else { points(element.ty) };
     whole_rows(&element.table, element.first_row, last + own)
 }

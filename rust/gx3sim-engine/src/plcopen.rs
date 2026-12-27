@@ -22,6 +22,7 @@ struct Element {
     name: String,
     table: String,
     first_row: i64,
+    bits: bool,
     code: &'static str,
     indexes: Vec<Index>,
 }
@@ -35,6 +36,9 @@ struct Index {
 
 impl Element {
     fn compile(source: &plcopen::Element) -> Result<Self> {
+        if source.bits && source.ty != Type::Bool {
+            return Err(format!("{}: ワードのビットに置けるのは BOOL だけです", source.name));
+        }
         let indexes = source
             .indexes
             .iter()
@@ -46,7 +50,7 @@ impl Element {
                     value: Expr::compile(&index.value)?,
                     lower: index.lower.into(),
                     count: index.count.into(),
-                    stride: index.stride.into(),
+                    stride: index.stride,
                 })
             })
             .collect::<Result<_>>()?;
@@ -54,7 +58,8 @@ impl Element {
             name: source.name.clone(),
             table: source.table.clone(),
             first_row: source.first_row,
-            code: code(source.ty),
+            bits: source.bits,
+            code: if source.bits { code(Type::Int) } else { code(source.ty) },
             indexes,
         })
     }
@@ -74,7 +79,9 @@ impl Element {
             }
             row += offset * index.stride;
         }
-        Arg::parse(&plcopen::row_name(&self.table, row), self.code, target)
+        let word = if self.bits { row.div_euclid(16) } else { row };
+        let place = Arg::parse(&plcopen::row_name(&self.table, word), self.code, target)?;
+        Ok(if self.bits { place.word_bit(row.rem_euclid(16) as u8) } else { place })
     }
 }
 
@@ -400,6 +407,7 @@ mod tests {
             name: "LIST[?]".into(),
             table: "_lid/1".into(),
             first_row: 5,
+            bits: false,
             ty: Type::Int,
             indexes: vec![plcopen::Index { value: Value::Read(place(1)), lower: 2, count: 2, stride: 1 }],
         };

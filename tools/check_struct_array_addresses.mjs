@@ -1,5 +1,5 @@
 // Arrays of structures with device addresses: the start and the distance of the words and of the bits, arrays in
-// arrays, and BOOLs on bits of the words. samples/struct-array-addresses/*.mjs write the XML,
+// arrays, and BOOLs on bits of the words, also with variable indexes and copied as a whole. samples/struct-array-addresses/*.mjs write the XML,
 // and samples/struct-array-addresses*.gx3 are the same converted.
 // The values are those of the CPU simulator of GX Works3 1.130 (R08EN) with the same XML imported and converted as a whole.
 // Usage: node tools/check_struct_array_addresses.mjs <gx3sim>
@@ -50,6 +50,28 @@ const samples = {
       ...row('D', 1440, [11, 12, 0, 0, 13, 14, 0, 0, 0, 0, 1, 21]),
     },
     bits: on(1440, 10, [1440, 1444]),
+  },
+  'word-bits': {
+    words: {
+      ...row('D', 1500, [10, -253, 11, 0, 0, 20, -251, 21, 0, 0, 30, -253, 31]),
+      ...row('D', 1520, [5, 2]),
+      ...row('D', 1550, [2, 4094, 22, 77, 0, 1, 4093, 21, 0, 0, 3, 4095, 23]),
+      ...row('D', 1570, [1, 4093, 21, 77, 0, 2, 4094, 22, 0, 0, 3, 4095, 23]),
+      ...row('D', 1590, [1, 4093, 21, 77, 0, 2, 4094, 22, 0, 0, 3, 4095, 23]),
+    },
+    bits: {},
+  },
+  'word-marks': {
+    words: { ...row('D', 1620, [0, 4084, 0, 0, 0, 4090, 0, 0, 0, 4090, 0]), ...row('D', 1640, [5, 1]) },
+    bits: on(1620, 4, [1620, 1622]),
+  },
+  'word-layout': {
+    words: {
+      ...row('D', 1660, [1, -32767, 7, 9, 0, 0, 0, 0, 0, 19]),
+      ...row('D', 1680, [3, 5, 1, 3, 6, 1, 2, 7, 1, 8, 0]),
+      ...row('D', 1702, [0, 17, 0, 18, 0]),
+    },
+    bits: {},
   },
 };
 
