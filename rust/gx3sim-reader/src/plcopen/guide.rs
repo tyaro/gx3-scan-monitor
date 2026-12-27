@@ -182,7 +182,12 @@ fn quoted(path: &Path) -> String {
 
 fn command(name: &str, paths: &[PathBuf]) -> String {
     let paths: Vec<_> = paths.iter().map(|path| quoted(path)).collect();
-    format!("次を実行します。\n\n   ```powershell\n   gx3sim {name} {}\n   ```\n", paths.join(" "))
+    format!("次を実行します。\n\n   ```powershell\n   {} {name} {}\n   ```\n", program(), paths.join(" "))
+}
+
+/// The program that shows the steps is the one to run, whether it is on the PATH or not.
+fn program() -> String {
+    std::env::current_exe().map_or_else(|_| "gx3sim".to_owned(), |path| format!("& {}", quoted(&path)))
 }
 
 fn save_as(work: &Folder, name: &str) -> String {
@@ -419,7 +424,8 @@ fn import_steps(xml: &Path, root: &Node, work: &Folder, cpu: &str, unit: &str) -
 }
 
 impl Guide {
-    pub fn markdown(&self) -> String {
+    /// The steps as they are kept in `file`, with the command that brings them up to date.
+    pub fn markdown(&self, file: &Path) -> String {
         let mut text = format!(
             "{TITLE}\n- CPU: {}\n- XML: `{}`\n- XMLのSHA-256: `{}`\n- 作業フォルダー: `{}`\n- 画面の名前: GX Works3 {} で確かめたもの\n",
             self.cpu, self.xml.display(), self.xml_sha256, self.folder.display(), self.screen_names_from
@@ -432,7 +438,12 @@ impl Guide {
         } else {
             text += "- 進め方: 骨組みと本文をgx3simが書き、GX Works3では保存と全変換だけをします\n";
         }
-        text += "\n「アプリ」はgx3simのコマンド、「画面」はGX Works3での操作です。手順を1つ終えるごとに、この手順を出し直すと、状態が変わります。\n\n| 番号 | 手順 | どこで | 状態 |\n|---|---|---|---|\n";
+        text += "\n「アプリ」はgx3simのコマンド、「画面」はGX Works3での操作です。手順を1つ終えるごとに、次でこの手順を出し直すと、状態が変わります。\n\n```powershell\n";
+        text += &format!(
+            "{} --plcopen-guide {} {} {} {}\n```\n",
+            program(), quoted(&self.xml), quoted(&self.folder), self.cpu, quoted(file)
+        );
+        text += "\n| 番号 | 手順 | どこで | 状態 |\n|---|---|---|---|\n";
         for (at, step) in self.steps.iter().enumerate() {
             let place = if step.on_screen { "画面" } else { "アプリ" };
             text += &format!("| {} | {} | {place} | {} |\n", at + 1, step.title, step.state.label());
@@ -497,7 +508,7 @@ mod tests {
             assert_eq!((shown.cpu, shown.route, shown.steps.len()), ("R04CPU", Route::Skeleton, 8));
             assert!(shown.steps.iter().all(|step| step.state != State::Verified && step.state != State::Written));
             assert_eq!(shown.steps[0].state, State::NotDone);
-            assert!(shown.markdown().starts_with(TITLE));
+            assert!(shown.markdown(&folder.join("steps.md")).starts_with(TITLE));
             assert!(guide(source, folder, "R04ENCPU").is_err());
             assert!(guide(source, &folder.join("missing"), "R04CPU").is_err());
         });
@@ -522,7 +533,7 @@ mod tests {
             let shown = guide(source, folder, "R08ENCPU").unwrap();
             assert_eq!(shown.route, Route::Import);
             assert!(shown.route_reason.is_some());
-            assert!(shown.markdown().contains("IEC61131-10 XML形式"));
+            assert!(shown.markdown(&folder.join("steps.md")).contains("IEC61131-10 XML形式"));
             assert!(shown.steps.iter().all(|step| step.state != State::Verified));
         });
     }

@@ -114,7 +114,7 @@ fn run() -> Result<(), String> {
             if std::fs::read(output).is_ok_and(|old| old.starts_with(title)) {
                 std::fs::remove_file(output).map_err(|err| format!("前の手順 {output:?}: {err}"))?;
             }
-            return save_plcopen(output, guide.markdown().as_bytes(), &guide);
+            return save_plcopen(output, guide.markdown(output).as_bytes(), &guide);
         }
         println!("{}", serde_json::to_string_pretty(&guide).map_err(|err| err.to_string())?);
         return Ok(());
