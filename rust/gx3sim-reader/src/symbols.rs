@@ -1,4 +1,5 @@
 //! Names and callable declarations attested by independent QPG and label tables.
+use crate::step_info::Placeholder;
 use crate::database::Database;
 use crate::{Archive, Result};
 use std::cell::RefCell;
@@ -328,17 +329,16 @@ fn library_placeholder(archive: &Archive, id: &str) -> Result<bool> {
     let [row] = rows.as_slice() else {
         return Ok(false);
     };
-    if crate::project::pos(&row[0])? != 0. || !crate::step_info::is_placeholder(row) {
+    if crate::project::pos(&row[0])? != 0. {
         return Ok(false);
     }
-    let body = match row[2].integer() {
-        // No body has such a block; the project was converted without optimizing.
-        None => return Ok(true),
-        Some(0) => return Ok(false),
-        Some(body) => body,
+    let body = match crate::step_info::placeholder(row, crate::step_info::has_body_ids(archive, step)?) {
+        Placeholder::No => return Ok(false),
+        Placeholder::Unnumbered => return Ok(true),
+        Placeholder::Body(body) => body,
     };
     for suffix in ["LDDB", "FBDDB", "STDB", "SFCDB", "MilDB"] {
-        if unique_member(archive, &format!("{:016x}_{suffix}.db", body as u64))?.is_some() {
+        if unique_member(archive, &format!("{:016x}_{suffix}.db", body))?.is_some() {
             return Ok(false);
         }
     }

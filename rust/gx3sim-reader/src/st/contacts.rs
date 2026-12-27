@@ -2,7 +2,7 @@
 //!
 //! An IF has them at both optimization levels, and level 2 saves an assignment to a bit this way too
 //! (level 1 calculates it through temporaries). The contacts are loaded in an order of their own:
-//! `NOT a AND b <> 0 AND c[i] <> b` is `NE c[i] b`, `NE b 0`, `B a` (samples/st-optimize-level2.gx3).
+//! `NOT a AND b <> 0 AND c[i] <> b` is `NE c[i] b`, `NE b 0`, `B a` (samples/st-operation-order-level2.gx3).
 //! They are therefore read as a tree of AND and OR and matched with the source term by term, each
 //! contact used once. The source keeps the grouping it is written with.
 use super::conditional::{Entries, Statements};

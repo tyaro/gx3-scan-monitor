@@ -9,11 +9,11 @@ const NONE: &str = "{00000000-0000-0000-0000-000000000000}";
 /// `Pos`, `BlockID` and `BodyID` of the rows, ordered by the given columns.
 ///
 /// GX Works3 saves no `BodyID` when it converts without optimizing the number of steps
-/// (samples/st-optimize-none.gx3). The body is then the one that has the block; the third value is
+/// (samples/st-operation-order-none.gx3). The body is then the one that has the block; the third value is
 /// `Null` where that is not a single body.
 pub(crate) fn rows(archive: &Archive, step: &str, order: &str) -> Result<Vec<Vec<Value>>, String> {
     let db = Database::member(archive, step)?;
-    if !db.query("SELECT name FROM pragma_table_info('T_Block') WHERE name='BodyID'")?.is_empty() {
+    if names_bodies(&db)? {
         return db.query(&format!("SELECT Pos,BlockID,BodyID FROM T_Block ORDER BY {order}"));
     }
     let mut rows = db.query(&format!("SELECT Pos,BlockID,NULL FROM T_Block ORDER BY {order}"))?;
@@ -28,9 +28,31 @@ pub(crate) fn rows(archive: &Archive, step: &str, order: &str) -> Result<Vec<Vec
     Ok(rows)
 }
 
+fn names_bodies(db: &Database) -> Result<bool, String> {
+    Ok(!db.query("SELECT name FROM pragma_table_info('T_Block') WHERE name='BodyID'")?.is_empty())
+}
+
+pub(crate) fn has_body_ids(archive: &Archive, step: &str) -> Result<bool, String> {
+    names_bodies(&Database::member(archive, step)?)
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Placeholder {
+    /// The row has a block, or its body number is damaged.
+    No,
+    /// A library POU, if no body has this number.
+    Body(u64),
+    /// A library POU of a project whose rows have no body number.
+    Unnumbered,
+}
+
 /// Whether the row stands for a library POU, which has no body.
-pub(crate) fn is_placeholder(row: &[Value]) -> bool {
-    row[1].text() == Some(NONE)
+pub(crate) fn placeholder(row: &[Value], has_body_ids: bool) -> Placeholder {
+    match (row[1].text() == Some(NONE), has_body_ids, row[2].integer()) {
+        (true, false, None) => Placeholder::Unnumbered,
+        (true, true, Some(body)) if body != 0 => Placeholder::Body(body as u64),
+        _ => Placeholder::No,
+    }
 }
 
 /// The body of each block. A block is named in the source of its body. SFC steps and some FBD
@@ -117,15 +139,22 @@ mod tests {
             let db = Database::member(&archive, &step).unwrap();
             assert!(db.query("SELECT BodyID FROM T_Block").is_err(), "{step}");
             for row in rows(&archive, &step, "Pos").unwrap() {
-                assert!(is_placeholder(&row) || row[2].integer().is_some(), "{step} {:?}", row[1].text());
+                assert!(placeholder(&row, false) == Placeholder::Unnumbered || row[2].integer().is_some(), "{step} {:?}", row[1].text());
             }
         }
     }
 
     #[test]
     fn a_library_pou_is_marked_with_a_zero_block() {
-        let row = |key: &str| [Value::Integer(0), Value::Text(key.into()), Value::Null];
-        assert!(is_placeholder(&row("{00000000-0000-0000-0000-000000000000}")));
-        assert!(!is_placeholder(&row("{00000000-0000-0000-0000-000000000001}")));
+        let row = |key: &str, body| [Value::Integer(0), Value::Text(key.into()), body];
+        let other = "{00000000-0000-0000-0000-000000000001}";
+        assert_eq!(placeholder(&row(NONE, Value::Null), false), Placeholder::Unnumbered);
+        assert_eq!(placeholder(&row(NONE, Value::Integer(7)), true), Placeholder::Body(7));
+        // A number that should be there but is damaged tells nothing about the POU.
+        for body in [Value::Null, Value::Integer(0), Value::Text("7".into()), Value::Real(7.)] {
+            assert_eq!(placeholder(&row(NONE, body), true), Placeholder::No);
+        }
+        assert_eq!(placeholder(&row(other, Value::Null), false), Placeholder::No);
+        assert_eq!(placeholder(&row(other, Value::Integer(7)), true), Placeholder::No);
     }
 }
