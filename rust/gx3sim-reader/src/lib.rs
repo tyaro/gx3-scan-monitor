@@ -26,6 +26,7 @@ mod sfc;
 mod st;
 pub mod st_fb_transfer;
 mod st_layout;
+mod step_info;
 pub use st_layout::StLayoutReader;
 mod symbols;
 pub mod tag_fbs;

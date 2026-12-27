@@ -235,9 +235,8 @@ pub fn ld_body_names(a: &Archive) -> Result<BTreeMap<String, String>, String> {
             if !files.contains_key(&step_name) {
                 continue;
             }
-            let step = Database::member(a, file(&files, &step_name)?)?;
-            for r in step.query("SELECT DISTINCT BodyID FROM T_Block")? {
-                let Some(body) = r[0].integer() else { continue };
+            for r in crate::step_info::rows(a, file(&files, &step_name)?, "Pos")? {
+                let Some(body) = r[2].integer() else { continue };
                 let filename = format!("{:016x}_lddb.db", body as u64);
                 if files.contains_key(&filename) {
                     let member = file(&files, &filename)?.to_owned();
@@ -471,7 +470,7 @@ fn confirm_end_placeholders(
 ) -> Result<(), String> {
     for (pou, name) in &group.blocks {
         let step = file(files, &format!("{pou}_stepinfo.db"))?;
-        let rows = Database::member(a, step)?.query("SELECT Pos,BlockID,BodyID FROM T_Block")?;
+        let rows = crate::step_info::rows(a, step, "Pos")?;
         let [r] = rows.as_slice() else {
             return Err(format!(
                 "{name}: periodic/event program has executable or unresolved rows"
@@ -678,8 +677,7 @@ pub fn schedule_with_tree(
         }
         for (b, (pou, block)) in group.blocks.iter().enumerate() {
             let step = file(&files, &format!("{pou}_stepinfo.db"))?;
-            let rows = Database::member(a, step)?
-                .query("SELECT Pos,BlockID,BodyID FROM T_Block ORDER BY Pos")?;
+            let rows = crate::step_info::rows(a, step, "Pos")?;
             if rows.is_empty() {
                 return Err(format!("{step}: empty T_Block"));
             }

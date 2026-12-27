@@ -324,18 +324,19 @@ fn library_placeholder(archive: &Archive, id: &str) -> Result<bool> {
     let Some(step) = unique_member(archive, &format!("{id}_StepInfo.db"))? else {
         return Ok(false);
     };
-    let rows = Database::member(archive, step)?.query("SELECT Pos,BlockID,BodyID FROM T_Block")?;
+    let rows = crate::step_info::rows(archive, step, "Pos")?;
     let [row] = rows.as_slice() else {
         return Ok(false);
     };
-    let Some(body) = row[2].integer().filter(|&n| n != 0) else {
-        return Ok(false);
-    };
-    if crate::project::pos(&row[0])? != 0.
-        || row[1].text() != Some("{00000000-0000-0000-0000-000000000000}")
-    {
+    if crate::project::pos(&row[0])? != 0. || !crate::step_info::is_placeholder(row) {
         return Ok(false);
     }
+    let body = match row[2].integer() {
+        // No body has such a block; the project was converted without optimizing.
+        None => return Ok(true),
+        Some(0) => return Ok(false),
+        Some(body) => body,
+    };
     for suffix in ["LDDB", "FBDDB", "STDB", "SFCDB", "MilDB"] {
         if unique_member(archive, &format!("{:016x}_{suffix}.db", body as u64))?.is_some() {
             return Ok(false);
@@ -396,8 +397,7 @@ impl Symbols {
         }
         let step = unique_member(archive, &format!("{id}_StepInfo.db"))?
             .ok_or_else(|| format!("POU {id}: StepInfoがありません"))?;
-        let rows = Database::member(archive, step)?
-            .query("SELECT Pos,BlockID,BodyID FROM T_Block ORDER BY Pos,BlockID")?;
+        let rows = crate::step_info::rows(archive, step, "Pos,BlockID")?;
         if rows.is_empty() {
             return Err(format!("{step}: 呼出し本文がありません"));
         }
