@@ -101,6 +101,8 @@ struct Scope {
     instances: BTreeMap<String, String>,
     /// The inputs of a macro type FB whose argument is a bit of a word: the word and its bit.
     bits: BTreeMap<String, (Place, u8)>,
+    /// The inputs of a macro type FB that are an output of an FB instance itself, not a copy.
+    read_only: BTreeSet<String>,
 }
 
 pub(super) struct Lower<'a> {
@@ -237,6 +239,7 @@ impl<'a> Lower<'a> {
             variables: BTreeMap::new(),
             aggregates: BTreeMap::new(),
             bits: BTreeMap::new(),
+            read_only: BTreeSet::new(),
             instances: BTreeMap::new(),
         };
         let mut next_array_row = declarations.len() as i64 + 1;
@@ -579,6 +582,9 @@ impl<'a> Lower<'a> {
         if Self::of_instance(frame, name) {
             return Err(format!("{name}: FBのインスタンスの中へ、外から書くことは未対応です"));
         }
+        if frame.read_only.contains(Self::label(frame, name).0) {
+            return Err(format!("{name}: FBのインスタンスの出力を渡した入力へ、マクロ型のFBの本文で書くことは未対応です"));
+        }
         Ok(())
     }
 
@@ -817,6 +823,7 @@ impl<'a> Lower<'a> {
         steps: &mut Vec<Step>,
     ) -> Result<()> {
         self.tick()?;
+        Self::writable(frame, name)?;
         let ty = value.ty()?;
         if name.starts_with('$') && !frame.variables.contains_key(name) {
             frame.variables.insert(name.to_owned(), self.cell(ty));
@@ -1075,6 +1082,7 @@ impl<'a> Lower<'a> {
         let mut direct = Vec::new();
         let mut structures = Vec::new();
         let mut bits = BTreeMap::new();
+        let mut read_only = BTreeSet::new();
         for arg in args {
             let port = match arg {
                 Argument::Input(Some(pin), value) | Argument::Output(pin, value) => Some((pin, value)),
@@ -1117,6 +1125,9 @@ impl<'a> Lower<'a> {
                     }
                     // A retained output stays in the instance, as below.
                     if expanded && !decl.retain {
+                        if matches!(value, Expr::Name(name) if Self::writable(caller, name).is_err()) {
+                            read_only.insert(pin.clone());
+                        }
                         structures.push((pin.clone(), actual));
                     } else {
                         let ports = if output { &mut structure_outputs } else { &mut structure_inputs };
@@ -1229,9 +1240,12 @@ impl<'a> Lower<'a> {
                     if Self::place(&callee, &decl.name)?.ty != value.ty()? {
                         return Err(format!("{}: 代入先と値の型が一致しません", decl.name));
                     }
-                    if let (true, Argument::Input(_, Expr::Name(_)) | Argument::InOut(_, Expr::Name(_)), Value::Read(place)) =
+                    if let (true, Argument::Input(_, Expr::Name(name)) | Argument::InOut(_, Expr::Name(name)), Value::Read(place)) =
                         (expanded, arg, &value)
                     {
+                        if Self::writable(caller, name).is_err() {
+                            read_only.insert(decl.name.clone());
+                        }
                         direct.push((decl.name.as_str(), place.clone()));
                         continue;
                     }
@@ -1323,6 +1337,7 @@ impl<'a> Lower<'a> {
         }
         callee.aggregates.extend(structures);
         callee.bits = bits;
+        callee.read_only = read_only;
         self.body(pou, &mut callee, steps)?;
         for (actual, formal) in aggregate_ports.iter().chain(&structure_outputs) {
             self.copy(formal, actual, steps)?;
