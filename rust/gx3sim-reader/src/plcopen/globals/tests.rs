@@ -455,7 +455,12 @@ fn with_array(array: &str, text: &str) -> String {
         ("Mixed", "A1 INT, B1 BOOL, B2 BOOL, L1 DINT, Bs ARRAY[0..2] OF BOOL, In Spot, W1 WORD"),
         ("Edge", "A1 INT, B1 BOOL, In Lamp"),
         ("Lamp", "On BOOL, A1 INT"),
-        ("Long", "Bs ARRAY[0..16] OF BOOL"),
+        ("Long", "Bs ARRAY[0..16] OF BOOL, B1 BOOL"),
+        ("Flags", "B1 BOOL, B2 BOOL"),
+        ("Front", "B1 BOOL, In Flags"),
+        ("Back", "In Flags, B1 BOOL"),
+        ("Row", "Ins ARRAY[0..1] OF Flags"),
+        ("Apart", "In Flags, A1 INT, Ins ARRAY[0..0] OF Flags"),
         ("Plain", "A1 INT"),
     ]
     .map(|(name, list)| {
@@ -478,12 +483,9 @@ fn an_array_of_structures_has_one_start_and_one_distance() {
         let place = |step: Step| match step {
             Step::Assign { target, .. } => target.name,
             Step::AssignElement { target, .. } => {
-                format!("{}{}+{}", target.table, target.first_row, target.indexes.iter().map(|index| index.stride.to_string()).collect::<Vec<_>>().join("+"))
+                let first = if target.bits { format!("{}.{:X}", target.first_row / 16, target.first_row % 16) } else { target.first_row.to_string() };
+                format!("{}{first}+{}", target.table, target.indexes.iter().map(|index| index.stride.to_string()).collect::<Vec<_>>().join("+"))
             }
-            Step::AssignBit { target: Value::Bit(word, bit), .. } => match *word {
-                Value::Element(word) => format!("{}{}+{}.{bit:X}", word.table, word.first_row, word.indexes[0].stride),
-                other => panic!("{other:?}"),
-            },
             other => panic!("{other:?}"),
         };
         lowered(&with_array(array, text)).unwrap().into_iter().map(place).collect()
@@ -495,10 +497,12 @@ fn an_array_of_structures_has_one_start_and_one_distance() {
     assert_eq!(names(plain, text), ["D100", "D111", "D124", "D125", "M59", "M70", "D101+10", "M53+8", "M52+1", "M52+8+1"]);
     let in_words = r#"Mixed: isBitDesignation="true" wordAddress="D100" wordOffset="10" bitAddress="M50" bitOffset="8""#;
     let text = "Lots[1].A1 := 1; Lots[2].B1 := TRUE; Lots[2].B2 := TRUE; Lots[1].L1 := 1; Lots[3].Bs[2] := TRUE; Lots[1].In.PX := 1; Lots[1].W1 := 1; \
-                Lots[Count].B2 := TRUE; Lots[Count].Bs[2] := TRUE; Lots[Count].W1 := 1;";
+                Lots[Count].B2 := TRUE; Lots[Count].Bs[2] := TRUE; Lots[Count].W1 := 1; \
+                Lots[2].Bs[Count] := TRUE; Lots[Count].Bs[Count] := TRUE;";
     let expected = [
         "D100".into(), word(111, 0), word(111, 1), "D102".into(), word(124, 2), "D105".into(), "D107".into(),
-        "D101+10.1".into(), "D104+10.2".into(), "D107+10".into(),
+        "D101.1+160".into(), "D104.2+160".into(), "D107+10".into(),
+        "D114.0+1".into(), "D104.0+160+1".into(),
     ];
     assert_eq!(names(in_words, text), expected);
     // Only one side: the others stay label cells.
@@ -506,10 +510,18 @@ fn an_array_of_structures_has_one_start_and_one_distance() {
     assert!(bits[0].starts_with("_lid/1/") && bits[1] == "M58", "{bits:?}");
     // A whole element, after its index, and the whole array.
     let copied = names(in_words, "Lots[Count] := Lots[1];");
-    assert_eq!((copied.len(), copied[2].as_str(), copied[9].as_str()), (11, "D101+10.0", "D106+10"));
+    assert_eq!((copied.len(), copied[2].as_str(), copied[9].as_str()), (11, "D101.0+160", "D106+10"));
     assert_eq!(lowered(&with_array(in_words, "Other := Lots; Lots := Other;")).unwrap().len(), 60);
     let read = |text: &str| format!("{:?}", lowered(&with_array(in_words, text)).unwrap());
-    assert!(read("M0 := Lots[Count].B2;").contains("value: Bit(Element("), "{}", read("M0 := Lots[Count].B2;"));
+    assert!(read("M0 := Lots[Count].B2;").contains("bits: true"), "{}", read("M0 := Lots[Count].B2;"));
+    // More than 16 BOOLs, and BOOLs before and after the start of a structure.
+    let long = r#"Long: isBitDesignation="1" wordAddress="D100" wordOffset="8""#;
+    let text = "Lots[2].Bs[15] := TRUE; Lots[2].Bs[16] := TRUE; Lots[2].B1 := TRUE; Lots[2].Bs[Count] := TRUE;";
+    assert_eq!(names(long, text), [word(108, 15), word(109, 0), word(109, 1), "D108.0+1".into()]);
+    let edge = r#"Edge: isBitDesignation="1" wordAddress="D100" wordOffset="8""#;
+    assert_eq!(names(edge, "Lots[2].B1 := TRUE; Lots[2].In.On := TRUE; Lots[2].In.A1 := 1;"), [word(109, 0), word(109, 1), "D110".into()]);
+    let apart = r#"Apart: isBitDesignation="1" wordAddress="D100" wordOffset="8""#;
+    assert_eq!(names(apart, "Lots[1].In.B2 := TRUE; Lots[1].Ins[0].B1 := TRUE;"), [word(100, 1), word(102, 0)]);
 }
 
 #[test]
@@ -527,10 +539,9 @@ fn array_addresses_that_do_not_fit_are_refused() {
         (r#"Mixed: wordAddress="D4294967290" wordOffset="8""#, "", "表現できる範囲"),
         (r#"Mixed: wordAddress="D1" wordOffset="18446744073709551615""#, "", "wordOffset"),
         (r#"Plain: wordAddress="D1" wordOffset="1" bitAddress="M0" bitOffset="1""#, "", "使うメンバーがありません"),
-        (r#"Edge: isBitDesignation="1" wordAddress="D100" wordOffset="8""#, "", "境をまたいで"),
-        (r#"Long: isBitDesignation="1" wordAddress="D100" wordOffset="8""#, "", "16 個を超えて"),
-        (fine, "Lots[1].Bs[Count] := TRUE;", "整数定数が必要"),
-        (fine, "Lots[Count].Bs[Count] := TRUE;", "整数定数が必要"),
+        (r#"Front: isBitDesignation="1" wordAddress="D100" wordOffset="8""#, "", "BOOL だけの構造体"),
+        (r#"Back: isBitDesignation="1" wordAddress="D100" wordOffset="8""#, "", "BOOL だけの構造体"),
+        (r#"Row: isBitDesignation="1" wordAddress="D100" wordOffset="8""#, "", "BOOL だけの構造体"),
         (fine, "Lots[1].In[1].PX := 1;", "配列でない所"),
     ] {
         refused(&with_array(array, text), part);

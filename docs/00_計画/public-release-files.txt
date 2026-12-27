@@ -487,3 +487,10 @@ tools/check_struct_array_addresses.mjs
 samples/struct-array-addresses.gx3
 samples/struct-array-addresses-nested.gx3
 samples/struct-array-addresses-bits.gx3
+rust/gx3sim-reader/src/word_bits.rs
+samples/struct-array-addresses/word-bits.mjs
+samples/struct-array-addresses/word-marks.mjs
+samples/struct-array-addresses/word-layout.mjs
+samples/struct-array-addresses-word-bits.gx3
+samples/struct-array-addresses-word-marks.gx3
+samples/struct-array-addresses-word-layout.gx3

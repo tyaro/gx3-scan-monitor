@@ -1,6 +1,6 @@
 //! CPU parameter records and label shapes used by the portable trial.
 use crate::database::{Database, Value};
-use crate::{Archive, Result};
+use crate::{word_bits::WordBits, Archive, Result};
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -345,6 +345,8 @@ fn member_aliases(
         children.entry(*parent).or_default().push(*id);
     }
     let mut seen = BTreeSet::new();
+    let mut in_word_layouts = BTreeMap::<i64, Option<WordLayout>>::new();
+    let mut bases = BTreeMap::new();
     let mut budget = MAX_MEMBER_ALIASES;
     for row in rows {
         let root = label_key(&row[4..6])?;
@@ -387,8 +389,25 @@ fn member_aliases(
                             continue;
                         }
                         [(first, count)] if outermost => (*first, *count, row[6].integer().filter(|own| *own > 0)?),
-                        // How BOOLs on bits of the words go on inside is not known.
-                        [(first, count)] if !in_words => {
+                        [(first, count)] if in_words => {
+                            let (places, distances) = in_word_layouts.entry(ids[0]).or_insert_with(|| {
+                                let mut found = Default::default();
+                                word_layout(ids[0], &mut WordBits::default(), &layers, &children, declarations, &mut found)
+                                    .map(|()| found)
+                            }).as_ref()?;
+                            // GX Works3 has the place of the member in the first element, which has to agree.
+                            let (word, bit) = places.get(ids.last()?)?;
+                            let (base, own_bit) = match word_bit(&written, *kind, &[]) {
+                                Some((_, base, own)) => (base, own),
+                                None => (crate::device::parse(&written)?.address, 0),
+                            };
+                            let base = i64::from(base) - word;
+                            if own_bit != *bit || *bases.entry(ids[0]).or_insert(base) != base {
+                                return None;
+                            }
+                            (*first, *count, *distances.get(id)?)
+                        }
+                        [(first, count)] => {
                             (*first, *count, structure_points(*id, *kind == Some(1), &layers, &children, declarations)?)
                         }
                         _ => return None,
@@ -420,14 +439,18 @@ fn member_aliases(
                 })
                 .collect::<Option<Vec<_>>>()
         });
-        let word_bits = || {
-            // The BOOLs of an array take the next bits of the word.
+        let mut word_bits = || {
+            // The BOOLs of an array take the next bits, also those of the words after it.
             let (area, word, bit) = word_bit(&written, *kind, &[])?;
             let own = match dims.as_slice() {
-                [] => vec![(None, bit)],
-                [(first, count)] if in_words && (1..=16 - i64::from(bit)).contains(count) => (0..*count)
-                    .map(|at| Some((Some(i32::try_from(first.checked_add(at)?).ok()?), bit + at as u8)))
-                    .collect::<Option<_>>()?,
+                [] => vec![(None, bit.into())],
+                [(first, count)] if in_words && *count > 0 => {
+                    let all = usize::try_from(*count).ok()?.checked_mul(elements.as_ref()?.len())?;
+                    budget = budget.checked_sub(all)?;
+                    (0..*count)
+                        .map(|at| Some((Some(i32::try_from(first.checked_add(at)?).ok()?), i64::from(bit) + at)))
+                        .collect::<Option<_>>()?
+                }
                 _ => return None,
             };
             let mut found = Vec::new();
@@ -436,7 +459,8 @@ fn member_aliases(
                 for (at, bit) in &own {
                     let mut path = path.clone();
                     path.last_mut()?.1 = *at;
-                    found.push((key(&path), (area.clone(), word, *bit)));
+                    let word = word.checked_add(u32::try_from(bit / 16).ok()?)?;
+                    found.push((key(&path), (area.clone(), word, (bit % 16) as u8)));
                 }
             }
             Some(found)
@@ -455,6 +479,63 @@ fn member_aliases(
 
 /// More elements than a project assigns. The limit is for a damaged file.
 const MAX_MEMBER_ALIASES: usize = 1 << 20;
+
+/// The word and the bit of every member at its layer, in the first elements of the arrays inside, and the words
+/// from one element to the next of each array of structures.
+type WordLayout = (BTreeMap<i64, (i64, u8)>, BTreeMap<i64, i64>);
+
+/// The members of the structure at the layer `id`, whose BOOLs take bits of the words.
+fn word_layout(
+    id: i64,
+    place: &mut WordBits,
+    layers: &BTreeMap<i64, (i64, String)>,
+    children: &BTreeMap<i64, Vec<i64>>,
+    declarations: &Shapes,
+    found: &mut WordLayout,
+) -> Option<()> {
+    let only_bits = structure_points(id, false, layers, children, declarations)? == 0;
+    place.begin(only_bits).ok()?;
+    let mut members = Vec::new();
+    for child in children.get(&id)? {
+        let key = &layers.get(child)?.1;
+        // The rows are in the order of the declaration.
+        members.push((key.rsplit_once('/')?.1.parse::<i64>().ok()?, *child, declarations.get(key)?));
+    }
+    members.sort_by_key(|(row, ..)| *row);
+    for (_, child, (kind, dims)) in members {
+        let count = dims.iter().try_fold(1_i64, |own, (_, count)| own.checked_mul(*count))?;
+        if count < 1 {
+            return None;
+        }
+        match kind {
+            Some(99) => {
+                let first_bit = place.first_bit();
+                word_layout(child, place, layers, children, declarations, found)?;
+                if count > 1 {
+                    // The others are alike, so the second one tells the distance.
+                    let before = place.words;
+                    place.next_element(first_bit);
+                    word_layout(child, place, layers, children, declarations, &mut WordLayout::default())?;
+                    let distance = place.words - before;
+                    place.words = distance.checked_mul(count - 2)?.checked_add(place.words)?;
+                    found.1.insert(child, distance);
+                } else {
+                    found.1.insert(child, 1);
+                }
+            }
+            Some(1) => {
+                found.0.insert(child, place.take_bits(count).ok()?);
+            }
+            Some(2..=7) => {
+                let points = i64::from(gx3sim_ir::alias_stride(*kind)).checked_mul(count)?;
+                found.0.insert(child, (place.take_words(points)?, 0));
+            }
+            _ => return None,
+        }
+    }
+    place.end(only_bits);
+    Some(())
+}
 
 /// The words, or the bits, of one element of the structure at the layer `id`. GX Works3 leaves no gap.
 fn structure_points(

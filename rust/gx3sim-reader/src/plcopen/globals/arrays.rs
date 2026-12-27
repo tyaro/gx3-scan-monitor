@@ -1,19 +1,16 @@
 //! The devices of an array of structures, which GX Works3 assigns with one start and one distance.
 use super::{points, read_address, Address, Node, Shape, Type};
-use crate::Result;
+use crate::{word_bits::WordBits, Result};
 
 /// Where the values of one element go, from its start.
 #[derive(Default)]
 struct Layout {
     /// The BOOLs take bits of the words, in the order of the members.
     in_words: bool,
-    words: i64,
+    words: WordBits,
+    /// The bits of their own.
     bits: i64,
-    /// The used bits of the word that the last BOOLs went to.
-    open: Option<u8>,
-    /// Whether a structure began or ended after them.
-    crossed: bool,
-    /// Whether it is a word, its place, and the bit of the word.
+    /// The type, the place, and the bit of the word.
     places: Vec<(Type, i64, Option<u8>)>,
 }
 
@@ -21,41 +18,38 @@ impl Layout {
     fn walk(&mut self, shape: &Shape) -> Result<()> {
         match shape {
             Shape::Scalar(ty) => self.value(*ty),
-            Shape::Array { element, count, .. } => (0..*count).try_for_each(|_| self.walk(element)),
+            Shape::Array { element, count, .. } => {
+                let first_bit = self.words.first_bit();
+                (0..*count).try_for_each(|at| {
+                    if at > 0 && matches!(**element, Shape::Struct(_)) {
+                        self.words.next_element(first_bit);
+                    }
+                    self.walk(element)
+                })
+            }
             Shape::Struct(ty) => {
-                self.crossed = true;
+                let mut leaves = Vec::new();
+                shape.leaves(&mut leaves);
+                let only_bits = self.in_words && leaves.iter().all(|leaf| *leaf == Type::Bool);
+                self.words.begin(only_bits)?;
                 ty.members.iter().try_for_each(|(_, _, shape)| self.walk(shape))?;
-                self.crossed = true;
+                self.words.end(only_bits);
                 Ok(())
             }
         }
     }
 
     fn value(&mut self, ty: Type) -> Result<()> {
-        if ty != Type::Bool {
-            self.open = None;
-            self.places.push((ty, self.words, None));
-            self.words += points(ty);
-        } else if !self.in_words {
-            self.places.push((ty, self.bits, None));
-            self.bits += 1;
+        let (place, bit) = if ty != Type::Bool {
+            (self.words.take_words(points(ty)).ok_or("構造体が大きすぎます")?, None)
+        } else if self.in_words {
+            let (word, bit) = self.words.take_bits(1)?;
+            (word, Some(bit))
         } else {
-            // GX Works3 has been compared with fewer BOOLs in a row, all of one structure.
-            let bit = match self.open {
-                None => {
-                    self.words += 1;
-                    0
-                }
-                Some(_) if self.crossed => {
-                    return Err("ビット指定で、構造体の境をまたいで BOOL が続く割付は未対応です".into());
-                }
-                Some(16) => return Err("ビット指定で、BOOL が 16 個を超えて続く割付は未対応です".into()),
-                Some(used) => used,
-            };
-            self.places.push((ty, self.words - 1, Some(bit)));
-            self.open = Some(bit + 1);
-        }
-        self.crossed = false;
+            self.bits += 1;
+            (self.bits - 1, None)
+        };
+        self.places.push((ty, place, bit));
         Ok(())
     }
 }
@@ -92,7 +86,7 @@ pub(super) fn assigned(node: &Node, element: &Shape, count: u32) -> Result<Vec<O
     }
     let mut layout = Layout { in_words: node.flag("isBitDesignation")?, ..Layout::default() };
     layout.walk(element)?;
-    let words = run(node, "word", Type::Int, count, layout.words)?;
+    let words = run(node, "word", Type::Int, count, layout.words.words)?;
     // With the bit designation, GX Works3 does not use the bit start.
     let bits = if layout.in_words {
         if words.is_none() {
