@@ -592,10 +592,10 @@ mod tests {
     #[test]
     fn powershell_reads_the_same_path() {
         in_folder(&format!("{ODD} shell"), ST, |source, _| {
-            let command = format!("(Get-FileHash -LiteralPath {}).Hash", argument(source));
+            // Only .NET, because Windows PowerShell started from PowerShell 7 may not find its own modules.
+            let command = format!("[Console]::Out.Write([IO.File]::ReadAllText({}))", argument(source));
             let output = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &command]).output().unwrap();
-            let expected = hex::encode_upper(Sha256::digest(std::fs::read(source).unwrap()));
-            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected, "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.stdout, std::fs::read(source).unwrap(), "{}", String::from_utf8_lossy(&output.stderr));
         });
     }
 
