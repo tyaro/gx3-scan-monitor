@@ -559,6 +559,10 @@ fn a_structure_is_given_to_an_input_and_an_output() {
     for own in [false, true] {
         let steps = |st: &str| format!("{:?}", lowered(own, st).unwrap());
         assert_eq!(steps(call), steps("Unit(Pair[1], Dest => Nested.In);"));
+        assert_eq!(steps(call), steps("Unit(Pair[1], Nested.In);"));
+        // The output of the instance, one member and as a whole. The body of the macro type did not write it.
+        let read = steps("Unit(Src := Pair[1], Dest => Nested.In); D0 := Unit.Dest.PX; Pair[0] := Unit.Dest;");
+        assert_eq!(read.matches("value: Read(Place { name: \"_lid/3/5\"").count(), if own { 2 } else { 3 }, "{read}");
     }
     let itself = format!("{:?}", lowered(true, call).unwrap());
     assert!(itself.contains("target: Place { name: \"D60\""), "{itself}");
@@ -571,6 +575,12 @@ fn a_structure_is_given_to_an_input_and_an_output() {
             ("Unit(Src := Nested, Dest => Nested.In);", "型が一致しません"),
             ("Unit(Src := Pair[1], Dest => D0);", "型が一致しません"),
             ("Unit(Src := 1, Dest => Nested.In);", "構造体のラベルが必要です"),
+            ("Unit(Pair[1]);", "引数の数が一致しません"),
+            ("Unit(Pair[1], 1);", "変数が必要です"),
+            ("Nested.In := Unit.Src;", "出力だけ"),
+            ("Unit.Dest := Pair[1];", "外から書く"),
+            ("Unit.Dest.PX := 1;", "外から書く"),
+            ("Unit(Src := Pair[1], Dest => Unit.Dest);", "外から書く"),
         ] {
             let error = lowered(macro_type, st).err().unwrap_or_else(|| panic!("accepted {macro_type} {st}"));
             assert!(error.contains(reason), "{macro_type} {st}: {error}");

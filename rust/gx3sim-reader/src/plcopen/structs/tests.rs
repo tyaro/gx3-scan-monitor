@@ -102,7 +102,8 @@ fn wrong_members_indexes_and_types_are_refused() {
         ("Lone[0].ID := 1;", "配列でない所"),
         ("Lanes.ID := 1;", "構造体でない所"),
         ("Count.ID := 1;", "未宣言の配列または構造体 COUNT"),
-        ("Unit.One := 1;", "未宣言の配列または構造体 UNIT"),
+        ("Unit.One := 1;", "外から書くことは未対応"),
+        ("Count := Unit.One;", "読めるのは出力だけ"),
         ("Count := Lone;", "型・添字範囲が一致しません"),
         ("Lone := 1;", "全体はここでは使えません"),
         // The members are alike, the type names are not.

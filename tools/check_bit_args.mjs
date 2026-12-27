@@ -1,6 +1,6 @@
 // Bits of a word and structures given to FBs of both types, structures and arrays that lie across each other, and
-// whole arrays in a project without an FB.
-// samples/<name>/build.mjs writes the XML that the GX3 of the same name was
+// whole arrays in a project without an FB. What a caller reads from an FB instance, and a call without port names.
+// samples/<name>/build.mjs (or that of `source`) writes the XML that the GX3 of the same name was
 // imported and converted from. The XML and the GX3 both run here.
 // The values were worked out before GX Works3 ran and are those of its CPU simulator (1.130, R08EN).
 // Usage: node tools/check_bit_args.mjs <gx3sim>
@@ -48,10 +48,22 @@ const samples = {
     ...from(120, [50, 7, 50, 21, 40, 60]), ...from(130, [0, 7, 0, 21, 40, 0]),
   }, {}, {}, {
     // Without an input or an output, the member of the instance stands for it. Only the GX3 runs these (OMITS):
-    // the trial of the XML refuses `Inst.Output` and an input that is left out.
+    // the trial of the XML refuses an input that is left out.
     programs: ['PORTS', 'ALIAS', 'NESTS', 'LANES'],
     words: { ...from(140, [6, 6, 6, 0, 0, 6, 6, 6]), ...from(230, [5, 6, 1, 0, 5, 6, 6, 6]) },
   }],
+  // The outputs that a call does not name, read from the instance after it.
+  'instance-reads': [{
+    ...from(100, [3, 13, 23, 33, 43, 53, 63]), ...from(110, [4, 14, 24, 34, 44, 54, 64]),
+    // The macro type does not write an output with an argument to the instance.
+    ...from(120, [15, 0, 0, 65]), ...from(125, [15, 15, 35, 65]),
+    // It does with a retained output, and copies it to the argument after the body.
+    ...from(130, [0, 6, 7]), ...from(135, [0, 6, 7]), ...from(230, [6, 7, 6, 7]),
+  }, {}, {}, { programs: ['READS', 'GIVEN', 'KEEPS'] }],
+  // Whole structures of an instance.
+  'instance-reads-whole': [{ ...from(140, [27, 37, 47, 37]), ...from(145, [27, 37, 47, 37]) }, {}, {}, { source: 'instance-reads', programs: ['WHOLE'] }],
+  // `Inst(6, D150, Kept)`: every port in the declared order.
+  'instance-reads-order': [{ ...from(150, [0, 0]), ...from(230, [6, 7, 6, 7]) }, {}, {}, { source: 'instance-reads', programs: ['ORDER'] }],
   'array-copy': [{
     ...from(200, [11, 0, 0, 12, 12, 1, 1, 1, 2]), ...from(210, [4464, 1, -2, -1, 0, 0, 0, 16320]), ...from(220, [5, 6, 1, 7]),
     // Only in the first scan: WordFrom[3] is D200 + 1 before D200 is written.
@@ -62,7 +74,7 @@ const directory = mkdtempSync(join(tmpdir(), 'gx3-bit-args-'));
 try {
   for (const [name, [both, first = {}, bits = {}, converted]] of Object.entries(samples)) {
     const xml = join(directory, `${name}.xml`);
-    execFileSync(process.execPath, [fileURLToPath(new URL(`../samples/${name}/build.mjs`, import.meta.url)), xml, ...(converted?.programs ?? [])]);
+    execFileSync(process.execPath, [fileURLToPath(new URL(`../samples/${converted?.source ?? name}/build.mjs`, import.meta.url)), xml, ...(converted?.programs ?? [])]);
     for (const project of [xml, fileURLToPath(new URL(`../samples/${name}.gx3`, import.meta.url))]) {
       const words = project === xml ? both : { ...both, ...converted?.words };
       await withMonitor(executable, project, [], async ({ command, read }) => {
@@ -81,4 +93,4 @@ try {
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
-console.log('Bit arguments and whole copies passed: the XML and the converted GX3 give the values of GX Works3 for 3 scans.');
+console.log('Bit arguments, whole copies and instance reads passed: the XML and the converted GX3 give the values of GX Works3 for 3 scans.');

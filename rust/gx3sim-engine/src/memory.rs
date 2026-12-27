@@ -500,7 +500,7 @@ fn declared_array_place(raw: &str, code: &str, labels: &gx3sim_ir::LabelShapes) 
             && constant_array_index(index)
                 .and_then(|i| i64::from(i).checked_sub(*first))
                 .is_some_and(|offset| (0..*length).contains(&offset)))
-        .then(|| Place::Label(raw.into()));
+        .then(|| Place::Label(member_name(raw).as_ref().into()));
     }
     let base = base.strip_prefix("l{id=")?.strip_suffix('}')?;
     if code == "Abl" && scalar_label_id(base) {
@@ -1372,8 +1372,8 @@ impl Arg {
                 });
             }
         }
-        // `ITEM.ARR[2]` or `STORE[1].TRACK[2].ID` in LD and FBD has not been compared with GX Works3.
-        if is_member_element(raw) || has_inner_element(raw) {
+        // `ITEM.ARR[2]`, `STORE[1].TRACK[2].ID` or `Inst.List[1]` in LD and FBD has not been compared with GX Works3.
+        if is_member_element(raw) || has_inner_element(raw) || raw.starts_with("A{a=I{") {
             return Err(format!("unsupported LD label shape: {raw}"));
         }
         if code == "Ar64" {
@@ -1484,12 +1484,14 @@ impl Arg {
             // STORE[1].ARR[2] or ITEM.ARR[2]: one label cell, as STORE[1].ID.
             Place::Label(member_name(raw).as_ref().into())
         } else if raw.starts_with("A{") {
-            let (base, _) = constant_element(raw).ok_or_else(invalid)?;
+            // Outside its FB, `Inst.List[1]` has the member itself as the base.
+            let raw = member_name(raw);
+            let (base, _) = constant_element(&raw).ok_or_else(invalid)?;
             if !base.starts_with("_lid/") && member_fields(base).is_none() {
                 return Err(invalid());
             }
             Self::parse(base, type_code, target)?;
-            Place::Label(raw.into())
+            Place::Label(raw.as_ref().into())
         } else if raw.starts_with("M{") {
             let node = node_fields(raw, "M")
                 .filter(|fields| fields.len() == 2)
@@ -4059,7 +4061,8 @@ mod tests {
         let own = "I{b=l{id=_lid/10/1}:m=l{id=_lid/20/2}}";
         let element = |base: &str| format!("A{{a={base}:i=[c{{s=K_1:v=1:t=1:si=s}}]}}");
         let member = |base: &str| format!("I{{b={base}:m=pl{{id=_lid/30/1}}}}");
-        let paths: [fn(&dyn Fn(&str) -> String, &dyn Fn(&str) -> String, &str) -> String; 4] = [
+        let paths: [fn(&dyn Fn(&str) -> String, &dyn Fn(&str) -> String, &str) -> String; 5] = [
+            |_, element, base| element(base),
             |member, _, base| member(base),
             |member, _, base| member(&member(base)),
             |member, element, base| element(&member(base)),
