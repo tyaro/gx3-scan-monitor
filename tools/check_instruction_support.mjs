@@ -101,7 +101,7 @@ try {
   assert.match(text, /^汎用FUN\tSEL\t照合あり\tFBD: Abl,A16,A16 .*; ST: Abl,A16,A16→A16\*$/m);
   const [compared, ...others] = found['汎用FUN SEL'].compared;
   assert.deepEqual([compared.language, compared.types, others.length], ['ST', 'Abl,A16,A16→A16', 0]);
-  assert.equal(records[compared.records[0]].method, 'gxworks3-simulator');
+  assert.equal(records[Object.keys(compared.records)[0]].method, 'gxworks3-simulator');
   assert.deepEqual(found['命令 DMAX'].compared, []);
 
   // Without a CPU, one line for each CPU and kind.

@@ -327,12 +327,12 @@ GX Works3に付属する命令ライブラリ（`MlibDB.db`）と汎用FB・汎�
 - `--cpu` を付けないと、ライブラリのCPU番号ごとに、種類（命令・専用命令・汎用FUN・汎用FB）別の件数を出します。付けると、そのCPUで使える名前を1行ずつ、言語と型の一覧と一緒に出します。`--json`（`--cpu` と一緒に使います）には、同じ内容を機械で読める形で新しいファイルに書きます。既にあるファイルには書きません。`SlibDB.db` は省けます。
 - CPU番号はライブラリの中の番号です。CPUの型式との対応は確かめていません。番号は、そのCPUで使える名前を選ぶだけです。動く言語と型の登録は、CPUによらず同じです。
 - **「仮登録」は、試走で動かせる形が1つ以上あることだけを表します。** すべての型と言語で動くことも、GX Works3や実機と同じ動きになることも表しません。どの言語のどの型が動くかは、行の右の一覧（`A16` は16ビット、`A32` は32ビット、`Ar32` は単精度実数、末尾の `s`・`u` は符号の有無など、変換後のプログラムの型の記号）で見てください。
-- **「照合あり」は、`*` か `**` を付けた形だけを、見本の値で比べたことを表します。** `*` はGX Works3のCPUシミュレータ、`**` は実機です。印の無い形、別の入力の値、根拠と違うCPU、演算エラーのときの動きは確かめていません。根拠（見本のGX3、確認スクリプト、CPU、分かるときはGX Works3の版）は、`--json` の `compared` と `records` に出ます。いまは27個の名前だけで、実機と比べた形はまだありません。
+- **「照合あり」は、`*` か `**` を付けた形だけを、見本の値で比べたことを表します。** `*` はGX Works3のCPUシミュレータ、`**` は実機です。印の無い形、別の入力の値、根拠と違うCPU、演算エラーのときの動きは確かめていません。STから呼ぶ `BMOV`・`FMOV` は、`[ ]` の中の型だけを比べました。根拠（見本のGX3、確認スクリプト、CPU、分かるときはGX Works3の版、その形を壊すと変わる比較値の番地）は、`--json` の `compared` と `records` に出ます。いまは27個の名前だけで、実機と比べた形はまだありません。
 - 「未登録」の名前を使うGX3は、その場所を示して試走を止めます。
 - `G.`・`GP.`・`J.`・`Z.`・`D.`・`M.` などで始まる命令を「専用命令」に数えます（`S.`・`SP.` は「命令」）。LDの名前は、`MAX` と `DMAX`、`MOV` と `MOVP` のように1つずつ区別します。
 - 数えるのはGX3の試走です。PLCopen XMLをそのまま試走するときに使える書き方は、上の章を見てください。STの演算子（`+`・`AND` など）と、LDから呼ぶ汎用FUNは、この表に出ません。
 
-[`tools/check_instruction_support.mjs`](tools/check_instruction_support.mjs) は、その場で作った小さなライブラリで、この表を確かめます。照合の根拠は [`rust/gx3sim/src/instruction_evidence.json`](rust/gx3sim/src/instruction_evidence.json) にあります。その形をわざと壊すと、見本の確認が落ちるものだけを載せています。[`tools/check_instruction_evidence.mjs`](tools/check_instruction_evidence.mjs) は、載せた形が見本のGX3に入っていることを確かめます。
+[`tools/check_instruction_support.mjs`](tools/check_instruction_support.mjs) は、その場で作った小さなライブラリで、この表を確かめます。照合の根拠は [`rust/gx3sim/src/instruction_evidence.json`](rust/gx3sim/src/instruction_evidence.json) にあります。その形をわざと壊すと、見本の確認が落ちるものだけを載せています。[`tools/check_instruction_evidence.mjs`](tools/check_instruction_evidence.mjs) は、載せた形が見本のGX3に入っていることを確かめます。見本か確認スクリプトが変わると、照合をやり直すまで失敗します。
 
 ## SCADA向けの読取り割付を検証する
 

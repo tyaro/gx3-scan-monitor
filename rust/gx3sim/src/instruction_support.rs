@@ -30,6 +30,9 @@ struct Record {
     #[serde(skip_serializing_if = "Option::is_none")]
     tree_from: Option<String>,
     check: String,
+    /// The files as they were when the forms were broken. A change means that
+    /// the comparison has to be made again (`check_instruction_evidence.mjs`).
+    sha256: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -47,7 +50,10 @@ struct EvidenceRow {
     name: String,
     language: String,
     types: String,
-    records: Vec<String>,
+    /// The operand types compared, where `types` is only the name (`BMOV` in ST).
+    operands: Option<String>,
+    /// The records, each with a compared device that is wrong if the form is broken.
+    records: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -171,8 +177,26 @@ impl View<'_> {
 
     /// The strongest comparison of one form.
     fn method(&self, language: &str, types: &str) -> Option<Method> {
-        let rows = self.compared.iter().filter(|row| row.language == language && row.types == types);
-        rows.flat_map(|row| &row.records).map(|id| evidence().records[id].method).max()
+        self.compared_rows(language, types)
+            .flat_map(|row| row.records.keys())
+            .map(|id| evidence().records[id].method)
+            .max()
+    }
+
+    fn compared_rows<'b>(&'b self, language: &'b str, types: &'b str) -> impl Iterator<Item = &'static EvidenceRow> + 'b {
+        self.compared.iter().copied().filter(move |row| row.language == language && row.types == types)
+    }
+
+    /// One form as text, with the mark of its comparison.
+    fn marked(&self, language: &str, types: &str) -> String {
+        let mark = match self.method(language, types) {
+            Some(Method::Plc) => "**",
+            Some(Method::GxWorks3Simulator) => "*",
+            None => return types.to_owned(),
+        };
+        let operands: Vec<_> =
+            self.compared_rows(language, types).filter_map(|row| row.operands.as_deref()).collect();
+        if operands.is_empty() { format!("{types}{mark}") } else { format!("{types}[{}]{mark}", operands.join(" / ")) }
     }
 
     fn json(&self) -> Value {
@@ -180,7 +204,7 @@ impl View<'_> {
             "kind": self.row.kind, "name": self.row.name, "library_names": self.library_names,
             "state": self.state(), "forms": self.forms,
             "compared": self.compared.iter().map(|row| json!({
-                "language": row.language, "types": row.types, "records": row.records,
+                "language": row.language, "types": row.types, "operands": row.operands, "records": row.records,
             })).collect::<Vec<_>>(),
         })
     }
@@ -193,11 +217,7 @@ impl View<'_> {
                 let types: Vec<_> = types
                     .iter()
                     .filter(|types| !types.is_empty())
-                    .map(|types| match self.method(language, types) {
-                        Some(Method::Plc) => format!("{types}**"),
-                        Some(Method::GxWorks3Simulator) => format!("{types}*"),
-                        None => types.clone(),
-                    })
+                    .map(|types| self.marked(language, types))
                     .collect();
                 if types.is_empty() { (*language).to_owned() } else { format!("{language}: {}", types.join(" / ")) }
             })
@@ -305,7 +325,7 @@ mod tests {
             assert!(method.is_some(), "{} {} {}", evidence.name, evidence.language, evidence.types);
             assert_eq!(found.state(), "照合あり");
         }
-        let used: BTreeSet<_> = evidence().rows.iter().flat_map(|row| &row.records).collect();
+        let used: BTreeSet<_> = evidence().rows.iter().flat_map(|row| row.records.keys()).collect();
         assert_eq!(used, evidence().records.keys().collect());
     }
 }
