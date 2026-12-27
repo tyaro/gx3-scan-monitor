@@ -662,14 +662,12 @@ impl<'a> Lower<'a> {
             (None, None) => Ok(false),
             (Some(target), Some(from)) if target.shape == from.shape => {
                 // Only labels with addresses can lie across each other.
-                let across = target.lies_across(&from);
-                let fixed = target.indexes.is_empty() && from.indexes.is_empty();
-                if across && fixed && matches!(&target.shape, Shape::Array { element, .. } if matches!(**element, Shape::Scalar(Type::Int | Type::Word))) {
-                    return self.copy_at_once(&from, &target, steps).map(|()| true);
-                }
-                // The members of a structure are copied one by one.
-                if across && !(fixed && target.shape.only_scalars()) {
-                    return Err(format!("{name}: 番地が一部重なる配列・構造体の代入は未対応です"));
+                if target.lies_across(&from) {
+                    let mut blocks = Vec::new();
+                    if !(target.indexes.is_empty() && from.indexes.is_empty() && target.shape.blocks(&mut blocks)) {
+                        return Err(format!("{name}: 番地が一部重なる配列・構造体の代入は未対応です"));
+                    }
+                    return self.copy_blocks(&from, &target, &blocks, steps).map(|()| true);
                 }
                 let from = self.pin(from, steps)?;
                 let target = self.pin(target, steps)?;
@@ -1318,16 +1316,19 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Copy an array that can lie across the other: GX Works3 reads all of it first.
-    fn copy_at_once(&mut self, source: &Located, target: &Located, steps: &mut Vec<Step>) -> Result<()> {
+    /// Copy between two that lie across each other. All of a block is read before it is written.
+    fn copy_blocks(&mut self, source: &Located, target: &Located, blocks: &[u32], steps: &mut Vec<Step>) -> Result<()> {
         let mut leaves = Vec::new();
         source.shape.leaves(&mut leaves);
-        let mut values = Vec::new();
-        for (offset, ty) in (0..).zip(&leaves) {
-            values.push(self.capture(source.read(offset, *ty), steps)?);
-        }
-        for ((offset, ty), value) in (0..).zip(leaves).zip(values) {
-            steps.push(target.write(offset, ty, value));
+        let mut leaves = (0..).zip(leaves);
+        for count in blocks {
+            let mut values = Vec::new();
+            for (offset, ty) in leaves.by_ref().take(*count as usize) {
+                let value = source.read(offset, ty);
+                let value = if *count == 1 { value } else { self.capture(value, steps)? };
+                values.push(target.write(offset, ty, value));
+            }
+            steps.append(&mut values);
         }
         Ok(())
     }
