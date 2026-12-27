@@ -156,7 +156,7 @@ impl Block {
                 name,
             )
         };
-        if i.ld_operation != expected || expected == "BKCMP>=P_U" {
+        if i.ld_operation != expected {
             return Err("unregistered block form".into());
         }
         Ok(Self {

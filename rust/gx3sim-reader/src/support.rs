@@ -136,7 +136,8 @@ mod tests {
             assert!(!ld(name).is_empty(), "{name}");
         }
         // DMAX shares its operation with MAX, which is a different instruction.
-        assert!(!ld("DMAX").is_empty());
+        assert_eq!(ld("DMAX"), set(&["A32s,A32sa,A16"]));
+        assert_eq!(ld("MAX"), set(&["A16s,A16sa,A16"]));
         for name in ["AddOpe", "a", "c", "LDX", "LDD", "ANDE<_U", "OUT__16", "NOT_AN_INSTRUCTION"] {
             assert!(ld(name).is_empty(), "{name}");
         }
