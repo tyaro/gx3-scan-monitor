@@ -1,19 +1,75 @@
 //! List the instructions, functions and FBs of the GX Works3 libraries and
 //! say which of them the simulator has registered.
 use gx3sim_reader::library_catalog::{entries, Entry};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-const NOTE: &str = "「仮登録」は、試走で動かせる形が 1 つ以上あることだけを表します。GX Works3 や実機と同じ動きかは確かめていません。登録は CPU によらず、CPU 番号は、その CPU で使える名前を選ぶだけです。";
+const NOTE: &str = "「仮登録」は、試走で動かせる形が 1 つ以上あることだけを表します。GX Works3 や実機と同じ動きかは確かめていません。登録は CPU によらず、CPU 番号は、その CPU で使える名前を選ぶだけです。\n「照合あり」は、印（* は GX Works3 の CPU シミュレータ、** は実機）を付けた形だけを、根拠の見本の CPU と値で比べたことを表します。ほかの形・入力・CPU では確かめていません。";
+
+/// Results compared with GX Works3 or a PLC. A row is here only when the
+/// compared values change if that form is broken.
+#[derive(Deserialize)]
+struct Evidence {
+    records: BTreeMap<String, Record>,
+    rows: Vec<EvidenceRow>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    method: Method,
+    cpu: String,
+    /// Not every record says which version it was.
+    gx_works3: Option<String>,
+    projects: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tree_from: Option<String>,
+    check: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Method {
+    #[serde(rename = "gxworks3-simulator")]
+    GxWorks3Simulator,
+    Plc,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvidenceRow {
+    library: Library,
+    name: String,
+    language: String,
+    types: String,
+    records: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Library {
+    Instruction,
+    Standard,
+}
+
+fn evidence() -> &'static Evidence {
+    static EVIDENCE: OnceLock<Evidence> = OnceLock::new();
+    EVIDENCE.get_or_init(|| {
+        serde_json::from_str(include_str!("instruction_evidence.json")).expect("valid instruction evidence")
+    })
+}
 
 /// The registered operand types, by language.
 type Forms = BTreeMap<&'static str, BTreeSet<String>>;
 
 struct Row {
     kind: &'static str,
+    library: Library,
     name: String,
     /// The forms that belong to the name itself.
     forms: Forms,
@@ -68,7 +124,8 @@ impl Row {
                 Variant { name, cpus, forms }
             })
             .collect();
-        Self { kind, name: entry.name, forms, variants }
+        let library = if standard { Library::Standard } else { Library::Instruction };
+        Self { kind, library, name: entry.name, forms, variants }
     }
 
     /// What a CPU has of this row, or nothing.
@@ -85,7 +142,13 @@ impl Row {
         }
         forms.retain(|_, types| !types.is_empty());
         let library_names = variants.iter().map(|variant| variant.name.as_str()).collect();
-        Some(View { row: self, library_names, forms })
+        let compared = evidence()
+            .rows
+            .iter()
+            .filter(|row| row.library == self.library && row.name == self.name)
+            .filter(|row| forms.get(row.language.as_str()).is_some_and(|types| types.contains(&row.types)))
+            .collect();
+        Some(View { row: self, library_names, forms, compared })
     }
 }
 
@@ -93,17 +156,32 @@ struct View<'a> {
     row: &'a Row,
     library_names: Vec<&'a str>,
     forms: Forms,
+    /// The forms that were compared, with their records.
+    compared: Vec<&'static EvidenceRow>,
 }
 
 impl View<'_> {
     fn state(&self) -> &'static str {
-        if self.forms.is_empty() { "未登録" } else { "仮登録" }
+        match (self.forms.is_empty(), self.compared.is_empty()) {
+            (true, _) => "未登録",
+            (false, true) => "仮登録",
+            (false, false) => "照合あり",
+        }
+    }
+
+    /// The strongest comparison of one form.
+    fn method(&self, language: &str, types: &str) -> Option<Method> {
+        let rows = self.compared.iter().filter(|row| row.language == language && row.types == types);
+        rows.flat_map(|row| &row.records).map(|id| evidence().records[id].method).max()
     }
 
     fn json(&self) -> Value {
         json!({
             "kind": self.row.kind, "name": self.row.name, "library_names": self.library_names,
             "state": self.state(), "forms": self.forms,
+            "compared": self.compared.iter().map(|row| json!({
+                "language": row.language, "types": row.types, "records": row.records,
+            })).collect::<Vec<_>>(),
         })
     }
 
@@ -112,7 +190,15 @@ impl View<'_> {
             .forms
             .iter()
             .map(|(language, types)| {
-                let types: Vec<_> = types.iter().filter(|types| !types.is_empty()).map(String::as_str).collect();
+                let types: Vec<_> = types
+                    .iter()
+                    .filter(|types| !types.is_empty())
+                    .map(|types| match self.method(language, types) {
+                        Some(Method::Plc) => format!("{types}**"),
+                        Some(Method::GxWorks3Simulator) => format!("{types}*"),
+                        None => types.clone(),
+                    })
+                    .collect();
                 if types.is_empty() { (*language).to_owned() } else { format!("{language}: {}", types.join(" / ")) }
             })
             .collect();
@@ -120,13 +206,11 @@ impl View<'_> {
     }
 }
 
-/// The registered and the total number of each kind.
-fn count(views: &[View]) -> BTreeMap<&'static str, (usize, usize)> {
-    let mut counts = BTreeMap::new();
+/// The number of each kind in each state.
+fn count(views: &[View]) -> BTreeMap<&'static str, BTreeMap<&'static str, usize>> {
+    let mut counts = BTreeMap::<_, BTreeMap<_, _>>::new();
     for view in views {
-        let (registered, total) = counts.entry(view.row.kind).or_insert((0, 0));
-        *registered += usize::from(!view.forms.is_empty());
-        *total += 1;
+        *counts.entry(view.row.kind).or_default().entry(view.state()).or_default() += 1;
     }
     counts
 }
@@ -180,7 +264,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
         }
         let views: Vec<_> = rows.iter().filter_map(|row| row.on(cpu)).collect();
         if let Some(output) = output {
-            let document = json!({ "note": NOTE, "cpu_id": cpu, "rows": views.iter().map(View::json).collect::<Vec<_>>() });
+            let document = json!({ "note": NOTE, "cpu_id": cpu, "records": evidence().records, "rows": views.iter().map(View::json).collect::<Vec<_>>() });
             let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
             write_new(&output, &(text + "\n"))?;
         }
@@ -190,13 +274,38 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
         }
         println!();
     }
-    println!("CPU番号\t種類\t仮登録\t未登録\t合計");
+    println!("CPU番号\t種類\t照合あり\t仮登録\t未登録\t合計");
     for id in cpu.map_or(known, |cpu| [cpu].into()) {
         let views: Vec<_> = rows.iter().filter_map(|row| row.on(id)).collect();
-        for (kind, (registered, total)) in count(&views) {
-            println!("{id}\t{kind}\t{registered}\t{}\t{total}", total - registered);
+        for (kind, states) in count(&views) {
+            let [compared, registered, missing] =
+                ["照合あり", "仮登録", "未登録"].map(|state| states.get(state).copied().unwrap_or_default());
+            println!("{id}\t{kind}\t{compared}\t{registered}\t{missing}\t{}", compared + registered + missing);
         }
     }
     println!("{NOTE}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compared_forms_are_registered_and_have_records() {
+        for evidence in &evidence().rows {
+            let entry = Entry {
+                name: evidence.name.clone(),
+                library_names: [(evidence.name.clone(), BTreeSet::from([1]))].into(),
+                fb: false,
+            };
+            let row = Row::new(entry, evidence.library == Library::Standard);
+            let found = row.on(1).unwrap();
+            let method = found.method(&evidence.language, &evidence.types);
+            assert!(method.is_some(), "{} {} {}", evidence.name, evidence.language, evidence.types);
+            assert_eq!(found.state(), "照合あり");
+        }
+        let used: BTreeSet<_> = evidence().rows.iter().flat_map(|row| &row.records).collect();
+        assert_eq!(used, evidence().records.keys().collect());
+    }
 }

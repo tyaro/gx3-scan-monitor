@@ -1,0 +1,43 @@
+{
+  "records": {
+    "st-index": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/st-fb-index.gx3", "samples/st-long-index.gx3", "samples/far-index.gx3", "samples/st-nested-index.gx3", "samples/st-multi-dim.gx3"], "check": "tools/check_st_index.mjs"},
+    "st-data-access": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/st-data-access.gx3"], "check": "tools/check_st_data_access.mjs"},
+    "st-dword": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/st-dword.gx3"], "check": "tools/check_st_dword.mjs"},
+    "st-for-limit": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/st-for-limit.gx3"], "check": "tools/check_st_for_limit.mjs"},
+    "st-function-struct": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/st-function-struct.gx3"], "check": "tools/check_st_function_struct.mjs"},
+    "st-operation-order": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/st-operation-order.gx3"], "check": "tools/check_st_operation_order.mjs"},
+    "iec-word": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/iec-word.gx3"], "check": "tools/check_iec_word.mjs"},
+    "iec-struct-addresses": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/iec-struct-addresses.gx3"], "check": "tools/check_iec_struct_addresses.mjs"},
+    "struct-array-addresses": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/struct-array-addresses.gx3", "samples/struct-array-addresses-word-bits.gx3"], "check": "tools/check_struct_array_addresses.mjs"},
+    "iec-tank-pump": {"method": "gxworks3-simulator", "cpu": "R04", "gx_works3": "1.130", "projects": ["samples/iec-tank-pump.gx3"], "check": "tools/check_iec_tank_pump.mjs", "tree_from": "samples/iec-tank-pump/companion.gx3"}
+  },
+  "rows": [
+    {"library": "standard", "name": "BOOL_TO_DINT", "language": "ST", "types": "Abl→A32", "records": ["st-for-limit", "iec-word"]},
+    {"library": "standard", "name": "BOOL_TO_INT", "language": "ST", "types": "Abl→A16", "records": ["st-for-limit", "iec-word", "struct-array-addresses"]},
+    {"library": "standard", "name": "BOOL_TO_WORD", "language": "ST", "types": "Abl→A16", "records": ["st-for-limit", "iec-word"]},
+    {"library": "standard", "name": "DINT_TO_BOOL", "language": "ST", "types": "A32→Abl", "records": ["iec-word"]},
+    {"library": "standard", "name": "DINT_TO_DWORD", "language": "ST", "types": "A32→A32", "records": ["st-dword"]},
+    {"library": "standard", "name": "DINT_TO_INT", "language": "ST", "types": "A32→A16", "records": ["st-for-limit", "iec-word", "iec-struct-addresses", "struct-array-addresses"]},
+    {"library": "standard", "name": "DINT_TO_WORD", "language": "ST", "types": "A32→A16", "records": ["iec-word"]},
+    {"library": "standard", "name": "DWORD_TO_DINT", "language": "ST", "types": "A32→A32", "records": ["st-dword"]},
+    {"library": "standard", "name": "DWORD_TO_WORD", "language": "ST", "types": "A32→A16", "records": ["st-dword"]},
+    {"library": "standard", "name": "INT_TO_BOOL", "language": "ST", "types": "A16→Abl", "records": ["iec-word"]},
+    {"library": "standard", "name": "INT_TO_DINT", "language": "ST", "types": "A16→A32", "records": ["st-index", "st-function-struct", "iec-word", "iec-struct-addresses"]},
+    {"library": "standard", "name": "INT_TO_DWORD", "language": "ST", "types": "A16→A32", "records": ["st-dword"]},
+    {"library": "standard", "name": "INT_TO_WORD", "language": "ST", "types": "A16→A16", "records": ["st-index", "st-data-access", "st-function-struct", "st-operation-order", "iec-word"]},
+    {"library": "standard", "name": "SEL", "language": "ST", "types": "Abl,A16,A16→A16", "records": ["st-index"]},
+    {"library": "standard", "name": "WORD_TO_BOOL", "language": "ST", "types": "A16→Abl", "records": ["iec-word"]},
+    {"library": "standard", "name": "WORD_TO_DINT", "language": "ST", "types": "A16→A32", "records": ["iec-word"]},
+    {"library": "standard", "name": "WORD_TO_DWORD", "language": "ST", "types": "A16→A32", "records": ["st-dword"]},
+    {"library": "standard", "name": "WORD_TO_INT", "language": "ST", "types": "A16→A16", "records": ["st-index", "st-for-limit", "st-operation-order", "iec-word"]},
+    {"library": "standard", "name": "ADD", "language": "FBD", "types": "A16,A16", "records": ["iec-tank-pump"]},
+    {"library": "instruction", "name": "ANI", "language": "LD", "types": "Abl", "records": ["iec-tank-pump"]},
+    {"library": "instruction", "name": "BMOV", "language": "ST", "types": "BMOV", "records": ["st-index", "st-data-access"]},
+    {"library": "instruction", "name": "DMOV", "language": "LD", "types": "A32,A32", "records": ["st-index"]},
+    {"library": "instruction", "name": "FMOV", "language": "ST", "types": "FMOV", "records": ["st-index", "st-data-access"]},
+    {"library": "instruction", "name": "LD", "language": "LD", "types": "Abl", "records": ["st-index", "iec-tank-pump"]},
+    {"library": "instruction", "name": "MOV", "language": "LD", "types": "A16,A16", "records": ["st-index"]},
+    {"library": "instruction", "name": "OR", "language": "LD", "types": "Abl", "records": ["iec-tank-pump"]},
+    {"library": "instruction", "name": "OUT", "language": "LD", "types": "Abl", "records": ["iec-tank-pump"]}
+  ]
+}

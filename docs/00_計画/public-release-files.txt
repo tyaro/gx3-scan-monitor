@@ -503,3 +503,5 @@ rust/gx3sim-engine/src/support.rs
 rust/gx3sim-reader/src/support.rs
 rust/gx3sim/src/instruction_support.rs
 tools/check_instruction_support.mjs
+rust/gx3sim/src/instruction_evidence.json
+tools/check_instruction_evidence.mjs
