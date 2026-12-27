@@ -1,10 +1,10 @@
-//! Generate a parameter-matched R08ENCPU GX3 skeleton from PLCopen source.
+//! Generate a parameter-matched GX3 skeleton from PLCopen source.
 mod container;
 mod labels;
 mod navigation;
 mod parameters;
 
-use super::{structs::parse_pous_for_gx3, read_xml_for_gx3, schedule, Kind, Node, Pou};
+use super::{gx3_write::pair_cpu, structs::parse_pous_for_gx3, read_xml_for_gx3, schedule, Kind, Node, Pou};
 use crate::{
     archive::Archive,
     database::{Database, Value},
@@ -200,17 +200,20 @@ fn groups<'a>(root: &'a Node, pous: &'a BTreeMap<String, Pou>) -> Result<Vec<Fil
     Ok(result)
 }
 
-fn input_archive(path: &Path, tree: &Tree) -> Result<Archive> {
+fn input_archive(role: &str, path: &Path, tree: &Tree) -> Result<(Archive, &'static str)> {
     let archive = Archive::open(path)?;
-    if archive.archive_type != "0"
-        || archive.unit != "R08EN"
-        || archive.unit_id != "4105"
-        || archive.unit != tree.unit
-        || archive.unit_id != tree.unit_id
-    {
-        return Err("R08ENCPUの標準・圧縮GX3ペアを指定してください".into());
+    let cpu = pair_cpu(&archive, tree).map_err(|err| format!("{role}: {err}"))?;
+    Ok((archive, cpu))
+}
+
+/// The sheets and tables copied from the format sample must be those of the template's CPU.
+fn same_cpu(template: &'static str, format: &str) -> Result<&'static str> {
+    if template != format {
+        return Err(format!(
+            "書式見本のCPU（{format}）がテンプレートのCPU（{template}）と違います"
+        ));
     }
-    Ok(archive)
+    Ok(template)
 }
 
 fn empty_body(seed: &Archive, entry: &GeneratedPou<'_>) -> Result<(String, Vec<u8>)> {
@@ -303,8 +306,9 @@ pub fn build_skeleton(
         fs::read(compressed).map_err(|e| format!("圧縮テンプレートを開けません: {e}"))?;
     let (template_tree, template_xml) = Tree::from_compressed_bytes(&template)?;
     let (seed_tree, seed_xml) = Tree::open_with_xml(seed_compressed)?;
-    let standard = input_archive(standard, &template_tree)?;
-    let seed = input_archive(seed_standard, &seed_tree)?;
+    let (standard, template_cpu) = input_archive("テンプレート", standard, &template_tree)?;
+    let (seed, format_cpu) = input_archive("書式見本", seed_standard, &seed_tree)?;
+    let cpu = same_cpu(template_cpu, format_cpu)?;
     let mut target = Element::parse(&template_xml)?;
     let reference = Element::parse(&seed_xml)?;
     let xml_sha256 = hex::encode(Sha256::digest(raw));
@@ -405,7 +409,7 @@ pub fn build_skeleton(
         bytes,
         SkeletonReport {
             state: "awaiting_gx_works3_standard_save",
-            cpu: "R08ENCPU",
+            cpu,
             xml_sha256,
             template_standard_sha256: standard.sha256().into(),
             template_compressed_sha256: template_tree.sha256,
@@ -417,4 +421,39 @@ pub fn build_skeleton(
             pou_count: generated.len(),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_format_sample_has_the_cpu_of_the_template() {
+        assert_eq!(same_cpu("R04CPU", "R04CPU").unwrap(), "R04CPU");
+        let error = same_cpu("R04CPU", "R08ENCPU").unwrap_err();
+        assert!(error.contains("R08ENCPU") && error.contains("R04CPU"), "{error}");
+    }
+
+    #[test]
+    fn rejects_a_standard_and_a_compressed_save_of_different_cpus() {
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");
+        let mut tree = Tree::open(&samples.join("st-diagrams/companion.gx3")).unwrap();
+        let standard = samples.join("st-dword.gx3");
+        assert_eq!(input_archive("見本", &standard, &tree).unwrap().1, "R08ENCPU");
+        (tree.unit, tree.unit_id) = ("R04".into(), "4097".into());
+        let error = input_archive("見本", &standard, &tree).err().unwrap();
+        assert!(error.contains("R08EN") && error.contains("R04"), "{error}");
+    }
+
+    #[test]
+    fn rejects_a_cpu_that_was_not_compared() {
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");
+        let mut tree = Tree::open(&samples.join("st-diagrams/companion.gx3")).unwrap();
+        let mut archive = Archive::open(&samples.join("st-dword.gx3")).unwrap();
+        for (unit, id, cpu) in [("R04", "4097", Some("R04CPU")), ("R08", "4097", None), ("R08", "4098", None)] {
+            (archive.unit, archive.unit_id) = (unit.into(), id.into());
+            (tree.unit, tree.unit_id) = (unit.into(), id.into());
+            assert_eq!(pair_cpu(&archive, &tree).ok(), cpu, "{unit} {id}");
+        }
+    }
 }

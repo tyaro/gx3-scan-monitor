@@ -1,5 +1,5 @@
 //! Read back the source sheets written by the PLCopen GX3 generator.
-use super::{check_pair, diagram, parse_pous_for_gx3, read_xml, Archive, Database, Kind, Tree, Value};
+use super::{check_pair, diagram, pair_cpu, parse_pous_for_gx3, read_xml, Archive, Database, Kind, Tree, Value};
 use crate::{project, symbols::Symbols, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -177,7 +177,7 @@ pub fn readback(
         None,
     )?;
     Ok(Readback {
-        cpu: "R08ENCPU",
+        cpu: pair_cpu(&archive, &tree)?,
         archive_type: archive.archive_type,
         companion_app_version: tree.app_version,
         sha256,

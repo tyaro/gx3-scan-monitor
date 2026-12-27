@@ -1,4 +1,4 @@
-//! Name checks for the R08ENCPU GX3 generation workflow.
+//! Name checks for the GX3 generation workflow.
 use super::{Node, Result};
 
 // Common IEC names and MELSEC instructions used in this workflow. GX Works3

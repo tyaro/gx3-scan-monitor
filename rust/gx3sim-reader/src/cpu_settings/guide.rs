@@ -12,9 +12,8 @@ use std::path::Path;
 
 /// The item for a trigger by a bit.
 const BIT_ON: &str = "ビットデータのON(TRUE)";
-/// Screen names were read from this version with these CPUs.
+/// Screen names were read from this version with the CPUs of `WRITABLE_CPUS`.
 const SCREEN_VERSION: &str = "1.130L";
-const SCREEN_UNIT_IDS: [&str; 2] = super::WRITABLE_UNIT_IDS;
 
 /// (symbol, name on the device settings screen, numbered in hexadecimal, can be latched)
 const DEVICES: [(&str, &str, bool, bool); 16] = [
@@ -279,7 +278,7 @@ pub(super) fn from_archive(
         before_sha256: before.map(|before| before.sha256().into()),
         only_requested_changes,
         screen_names_from: SCREEN_VERSION,
-        screen_names_checked_for_cpu: SCREEN_UNIT_IDS.contains(&archive.unit_id.as_str()),
+        screen_names_checked_for_cpu: super::writable_cpu(&archive.unit, &archive.unit_id).is_some(),
         steps,
         conversion,
     })
