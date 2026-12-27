@@ -1,6 +1,6 @@
 //! Prepared ST program statements over the same memory as LD/FBD. All name
 //! lookups and checks of source ranges against saved MIL happen at compile time.
-mod bit_array;
+pub(crate) mod bit_array;
 mod case;
 mod clock;
 pub(crate) mod chained;
@@ -924,6 +924,7 @@ impl<'a> Compiler<'a> {
             "DATERD" => Ok(Statement::ClockRead(Box::new(self.clock_read(call, binding)?))),
             _ => self.conversion(call, binding),
         }
+        .inspect(|_| debug_assert!(crate::support::st_instruction(&binding.callee), "{}", binding.callee))
     }
 
     fn take_edge(&mut self) -> Result<usize> {

@@ -9,6 +9,13 @@ use std::sync::OnceLock;
 
 type Registry = BTreeMap<String, (String, String, bool, bool)>;
 
+pub(crate) fn registry() -> &'static Registry {
+    static REGISTRY: OnceLock<Registry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        serde_json::from_str(include_str!("ld_registry.json")).expect("valid LD model registry")
+    })
+}
+
 pub(crate) fn model(step: &mil::Step) -> Result<(&'static str, &'static str, bool)> {
     // SFC operands use separate device addressing. The engine validates the
     // exact reference shape, widths and the instruction's model on load.
@@ -30,10 +37,6 @@ pub(crate) fn model(step: &mil::Step) -> Result<(&'static str, &'static str, boo
             return Ok((name, "ld-sfc-provisional-1", step.condition == "p"));
         }
     }
-    static REGISTRY: OnceLock<Registry> = OnceLock::new();
-    let registry = REGISTRY.get_or_init(|| {
-        serde_json::from_str(include_str!("ld_registry.json")).expect("valid LD model registry")
-    });
     let key = [
         step.kind.as_str(),
         &step.ld_category,
@@ -44,7 +47,7 @@ pub(crate) fn model(step: &mil::Step) -> Result<(&'static str, &'static str, boo
         &step.operand_types.join(","),
     ]
     .join("\t");
-    let (name, version, pulse, annunciator) = registry.get(&key).ok_or_else(|| {
+    let (name, version, pulse, annunciator) = registry().get(&key).ok_or_else(|| {
         format!(
             "未対応命令 {} / {} {:?} / セル {}",
             step.ld_operation, step.operation, step.operand_types, step.site

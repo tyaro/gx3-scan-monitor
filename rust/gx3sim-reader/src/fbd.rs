@@ -16,6 +16,8 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) use frames::registry as frame_registry;
+
 pub(crate) const VERSION: &str = "fbd-mil-provisional-1";
 
 #[derive(Default)]

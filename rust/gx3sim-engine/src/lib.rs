@@ -34,6 +34,7 @@ pub mod scan_boundary;
 mod st;
 mod st_expression;
 mod subroutine;
+pub mod support;
 pub use subroutine::call_argument_fits;
 mod units;
 

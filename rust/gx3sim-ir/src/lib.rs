@@ -365,7 +365,7 @@ pub struct TimerLimits {
 
 pub type LabelShape = (Option<i64>, Vec<(i64, i64)>);
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct LabelShapes {
     pub declarations: BTreeMap<String, LabelShape>,
     pub fb_tables: Vec<String>,

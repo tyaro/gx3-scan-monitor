@@ -499,3 +499,7 @@ samples/iec-tank-pump/build.mjs
 samples/iec-tank-pump/companion.gx3
 samples/iec-tank-pump.gx3
 tools/check_iec_tank_pump.mjs
+rust/gx3sim-engine/src/support.rs
+rust/gx3sim-reader/src/support.rs
+rust/gx3sim/src/instruction_support.rs
+tools/check_instruction_support.mjs

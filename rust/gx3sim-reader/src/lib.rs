@@ -14,6 +14,7 @@ mod ld;
 mod ld_layout;
 pub use ld_layout::LdLayoutReader;
 pub mod library_catalog;
+pub mod support;
 mod library_fb_ports;
 mod mil;
 pub mod network;

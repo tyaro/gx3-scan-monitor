@@ -1,5 +1,5 @@
 //! ST expressions whose source spans and MIL operand types were bound in the IR.
-mod strings;
+pub(crate) mod strings;
 use crate::ethernet_socket::{Call as SocketCall, Instruction as SocketInstruction};
 use crate::memory::{Arg, Code, Memory, Scalar, TransferValue, UnwrittenValue};
 use crate::real::Real32;
@@ -1035,7 +1035,8 @@ impl Expression {
                 bindings,
                 calls,
                 scope,
-            );
+            )
+            .inspect(|_| debug_assert!(crate::support::st_instruction(&call.callee), "{}", call.callee));
         }
         let ([callee, arguments @ ..], [(read, temporary)], [result_types]) = (
             node.children.as_slice(),
@@ -1161,7 +1162,6 @@ impl Expression {
                 site: format!("ST · 文字位置 {}", call.start + 1),
             })));
         }
-        let mut binary = None;
         let name = call.callee.to_ascii_uppercase();
         let base = name.strip_suffix("_E").unwrap_or(&name);
         let (enable, offset) = if name != base {
@@ -1213,242 +1213,18 @@ impl Expression {
                 op.compile(code, call, &arguments[offset..], bindings, calls, scope)?;
             return Ok(Self::with_enable(expression, name, enable));
         }
-        let (conversion, src, dest, formals): (_, _, _, &[&str]) = match base {
-            "BOOL_TO_INT" | "BOOL_TO_WORD" => {
-                (Some(UnaryCall::BoolToInteger), "Abl", "A16", &["IN"])
-            }
-            "BOOL_TO_DINT" | "BOOL_TO_DWORD" | "BOOL_TO_TIME" => {
-                (Some(UnaryCall::BoolToInteger), "Abl", "A32", &["IN"])
-            }
-            "WORD_TO_DWORD" | "WORD_TO_DINT" | "INT_TO_DWORD" | "WORD_TO_TIME" => {
-                (Some(UnaryCall::LowWord), "A16", "A32", &["IN"])
-            }
-            "DWORD_TO_WORD" | "DINT_TO_WORD" | "TIME_TO_INT" | "TIME_TO_WORD" => {
-                (Some(UnaryCall::LowWord), "A32", "A16", &["IN"])
-            }
-            "DWORD_TO_BOOL" | "DINT_TO_BOOL" | "TIME_TO_BOOL" => {
-                (Some(UnaryCall::IntegerToBool), "A32", "Abl", &["IN"])
-            }
-            "GET_INT_ADDR" | "GET_WORD_ADDR" => (Some(UnaryCall::LowWord), "A32", "A16", &["s"]),
-            // As an operand of an INT operation the result is the signed value.
-            "WORD_TO_INT" if code == "A16s" => (Some(UnaryCall::SignedLowWord), "A16", "A16", &["IN"]),
-            "WORD_TO_INT" | "INT_TO_WORD" => (Some(UnaryCall::LowWord), "A16", "A16", &["IN"]),
-            "INT_TO_DINT" | "INT_TO_TIME" => (
-                Some(UnaryCall::SignExtendWord(Code::parse(code)?)),
-                "A16",
-                "A32",
-                &["IN"],
-            ),
-            "WORD_TO_BOOL" | "INT_TO_BOOL" => {
-                (Some(UnaryCall::IntegerToBool), "A16", "Abl", &["IN"])
-            }
-            "INT_TO_REAL" => (Some(UnaryCall::FromSignedWord), "A16", "Ar32", &["IN"]),
-            "DINT_TO_REAL" => (
-                Some(UnaryCall::FromSignedDoubleWord),
-                "A32",
-                "Ar32",
-                &["IN"],
-            ),
-            "INT_TO_LREAL" => (
-                Some(UnaryCall::SignedToLreal(Code::Signed16)),
-                "A16",
-                "Ar64",
-                &["IN"],
-            ),
-            "DINT_TO_LREAL" => (
-                Some(UnaryCall::SignedToLreal(Code::Signed32)),
-                "A32",
-                "Ar64",
-                &["IN"],
-            ),
-            "LREAL_TO_INT" => (
-                Some(UnaryCall::RealToInteger {
-                    wide: true,
-                    result: Code::parse(code)?,
-                }),
-                "Ar64",
-                "A16",
-                &["IN"],
-            ),
-            "REAL_TO_INT" | "REAL_TO_DINT" | "LREAL_TO_DINT" if enable.is_some() => {
-                let wide = base == "LREAL_TO_DINT";
-                (
-                    Some(UnaryCall::RealToInteger {
-                        wide,
-                        result: Code::parse(code)?,
-                    }),
-                    if wide { "Ar64" } else { "Ar32" },
-                    if base == "REAL_TO_INT" { "A16" } else { "A32" },
-                    &["IN"],
-                )
-            }
-            "REAL_TO_LREAL" | "LREAL_TO_REAL" if enable.is_some() => {
-                let wide = base == "REAL_TO_LREAL";
-                (
-                    Some(UnaryCall::CheckedReal(Code::parse(code)?)),
-                    if wide { "Ar32" } else { "Ar64" },
-                    if wide { "Ar64" } else { "Ar32" },
-                    &["IN"],
-                )
-            }
-            "DWORD_TO_INT" if enable.is_some() => (Some(UnaryCall::LowWord), "A32", "A16", &["IN"]),
-            "DWORD_TO_DINT" if enable.is_some() => {
-                (Some(UnaryCall::Identity), "A32", "A32", &["IN"])
-            }
-            "REAL_TO_INT" => (Some(UnaryCall::RealToInt), "Ar32", "A16", &["IN"]),
-            "REAL_TO_LREAL" => (Some(UnaryCall::Widen), "Ar32", "Ar64", &["IN"]),
-            "LREAL_TO_REAL" => (Some(UnaryCall::Narrow), "Ar64", "Ar32", &["IN"]),
-            "LREAL_TO_DINT" => (
-                Some(UnaryCall::LongRealToDint {
-                    signed_read: code == "A32s",
-                }),
-                "Ar64",
-                "A32",
-                &["IN"],
-            ),
-            name @ ("LN" | "LOG" | "EXP" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN") => {
-                let op = match name {
-                    "LN" => RealFunction::Ln,
-                    "LOG" => RealFunction::Log,
-                    "EXP" => RealFunction::Exp,
-                    "SIN" => RealFunction::Sin,
-                    "COS" => RealFunction::Cos,
-                    "TAN" => RealFunction::Tan,
-                    "ASIN" => RealFunction::Asin,
-                    "ACOS" => RealFunction::Acos,
-                    _ => RealFunction::Atan,
-                };
-                (Some(UnaryCall::RealFunction(op)), "Ar32", "Ar32", &["IN"])
-            }
-            "DINT_TO_DWORD" | "DWORD_TO_TIME" | "TIME_TO_DWORD" | "DINT_TO_TIME"
-            | "TIME_TO_DINT" => (Some(UnaryCall::Identity), "A32", "A32", &["IN"]),
-            name @ ("ADD_TIME" | "SUB_TIME" | "MUL_TIME" | "DIV_TIME") => {
-                let op = match name {
-                    "ADD_TIME" => TimeArithmetic::Add,
-                    "SUB_TIME" => TimeArithmetic::Subtract,
-                    "MUL_TIME" => TimeArithmetic::Multiply,
-                    _ => TimeArithmetic::Divide,
-                };
-                binary = Some(BinaryOp::TimeArithmetic(op));
-                (None, "A32", "A32", &["IN1", "IN2"])
-            }
-            name @ ("INT_TO_BCD" | "DINT_TO_BCD") => {
-                let (src, signed) = if name == "INT_TO_BCD" {
-                    ("A16", Code::Signed16)
-                } else {
-                    ("A32", Code::Signed32)
-                };
-                let dest =
-                    if name == "DINT_TO_BCD" && result_types.first().is_some_and(|s| s == "A32") {
-                        "A32"
-                    } else {
-                        "A16"
-                    };
-                (
-                    Some(UnaryCall::ToBcd {
-                        source: signed,
-                        digits: if dest == "A32" { 8 } else { 4 },
-                    }),
-                    src,
-                    dest,
-                    &["IN"],
-                )
-            }
-            name @ ("BCD_TO_INT" | "BCD_TO_DINT") => {
-                let wide = name == "BCD_TO_DINT"
-                    && call.arguments[offset..]
-                        .first()
-                        .and_then(|a| a.move_types.first())
-                        .is_some_and(|s| s == "A32");
-                (
-                    Some(UnaryCall::FromBcd {
-                        digits: if wide { 8 } else { 4 },
-                    }),
-                    if wide { "A32" } else { "A16" },
-                    if name == "BCD_TO_INT" { "A16" } else { "A32" },
-                    &["IN"],
-                )
-            }
-            name @ ("AND" | "OR" | "XOR" | "MAX" | "MIN" | "MUL" | "MOD" | "GT" | "GE" | "LT"
-            | "LE" | "EQ" | "NE")
-                if enable.is_some() =>
-            {
-                let comp = matches!(name, "GT" | "GE" | "LT" | "LE" | "EQ" | "NE");
-                let op = match name {
-                    "AND" => WordFun::And,
-                    "OR" => WordFun::Or,
-                    "XOR" => WordFun::Xor,
-                    "MAX" => WordFun::Max,
-                    "MIN" => WordFun::Min,
-                    "MUL" => WordFun::Multiply,
-                    "MOD" => WordFun::Mod,
-                    "GT" => WordFun::Gt,
-                    "GE" => WordFun::Ge,
-                    "LT" => WordFun::Lt,
-                    "LE" => WordFun::Le,
-                    "EQ" => WordFun::Eq,
-                    _ => WordFun::Ne,
-                };
-                binary = Some(BinaryOp::WordFun(op));
-                (
-                    None,
-                    "A16",
-                    if comp { "Abl" } else { "A16" },
-                    &["IN1", "IN2"],
-                )
-            }
-            "NOT" if enable.is_some() => (Some(UnaryCall::NotWord), "A16", "A16", &["IN"]),
-            "SEL" => (None, "A16", "A16", &["G", "IN0", "IN1"]),
-            "SET_BIT_OF_INT" if source_kind == "call_result" => (None, "A16", "A16", &["s", "n"]),
-            "CPY_BIT_OF_INT" if source_kind == "call_result" => {
-                (None, "A16", "A16", &["s", "n1", "n2"])
-            }
-            "MUX" => (None, "A16", "A16", &["K", "IN0", "IN1", "IN2"]),
-            "MAX" => {
-                binary = Some(BinaryOp::AmbiguousMax);
-                (None, "A16", "A16", &["IN1", "IN2"])
-            }
-            "ABS" if code == "Ar64" => (Some(UnaryCall::AbsLongReal), "Ar64", "Ar64", &["IN"]),
-            "ABS" => (Some(UnaryCall::AbsWord), "A16", "A16", &["IN"]),
-            "MOVE" if enable.is_none() => (Some(UnaryCall::Identity), "A16", "A16", &["IN"]),
-            name @ ("SHL" | "SHR" | "ROR" | "ROL")
-                if matches!(code, "A16" | "A32") && (name != "ROL" || enable.is_some()) =>
-            {
-                let operation = match name {
-                    "SHL" => Shift::Left,
-                    "SHR" => Shift::Right,
-                    "ROL" => Shift::RotateLeft,
-                    _ => Shift::RotateRight,
-                };
-                binary = Some(BinaryOp::Shift(
-                    operation,
-                    if code == "A16" { 16 } else { 32 },
-                ));
-                (None, code, code, &["IN", "N"])
-            }
-            "GET_BIT_OF_INT" => {
-                binary = Some(BinaryOp::GetBit);
-                (None, "A16", "Abl", &["s", "n"])
-            }
-            "EXPT" => {
-                binary = Some(BinaryOp::Exponent);
-                (None, "Ar32", "Ar32", &["IN1", "IN2"])
-            }
-            // The bits stay; an operation of DINT reads them signed.
-            "DWORD_TO_DINT" if code == "A32s" => (Some(UnaryCall::AsDouble(Code::Signed32)), "A32", "A32", &["IN"]),
-            "DWORD_TO_DINT" => (Some(UnaryCall::Identity), "A32", "A32", &["IN"]),
-            "DINT_TO_INT" => (Some(UnaryCall::DintToInt(code == "A16s")), "A32", "A16", &["IN"]),
-            "SQRT" => (Some(UnaryCall::SquareRoot), "Ar32", "Ar32", &["IN"]),
-            "LIMIT" if code == "A16" => (None, "A16", "A16", &["MN", "IN", "MX"]),
-            "LIMIT" if enable.is_none() => (None, "Ar32", "Ar32", &["MN", "IN", "MX"]),
-            _ => return Err(format!("unsupported ST expression call {}", call.callee)),
-        };
-        let operand_of_typed_operation = matches!(
-            (call.callee.as_str(), code),
-            ("DINT_TO_INT" | "WORD_TO_INT" | "BOOL_TO_INT", "A16s") | ("INT_TO_WORD" | "BOOL_TO_WORD", "A16u")
-        );
+        let wide = |types: &[String]| types.first().is_some_and(|code| code == "A32");
+        let Signature { binary, conversion, src, dest, formals } = signature(
+            base,
+            code,
+            enable.is_some(),
+            source_kind,
+            wide(result_types),
+            call.arguments[offset..].first().is_some_and(|arg| wide(&arg.move_types)),
+        )?
+        .ok_or_else(|| format!("unsupported ST expression call {}", call.callee))?;
         if call.callee_origin != "external"
-            || !(code == dest || dest == "A32" && code == "A32s" || operand_of_typed_operation)
+            || !accepts(&call.callee, code, dest)
             || result_types.as_slice() != [dest, dest]
             || arguments.len() != formals.len() + offset
         {
@@ -1468,25 +1244,7 @@ impl Expression {
             let [input] = syntax.children.as_slice() else {
                 return Err("invalid ST call argument".into());
             };
-            let src = if matches!(
-                binary,
-                Some(
-                    BinaryOp::Exponent
-                        | BinaryOp::TimeArithmetic(
-                            TimeArithmetic::Multiply | TimeArithmetic::Divide
-                        )
-                )
-            ) && index == 1
-            {
-                "A16"
-            } else {
-                src
-            };
-            let src = if matches!(base, "SEL" | "SET_BIT_OF_INT") && index == 0 {
-                "Abl"
-            } else {
-                src
-            };
+            let src = input_type(base, src, index);
             if enable.is_some()
                 && matches!(
                     base,
@@ -2281,6 +2039,298 @@ pub(crate) fn word_limit(low: u16, value: u16, high: u16) -> Result<Scalar> {
         return Err("signedness_unresolved: LIMIT".into());
     }
     Ok(Scalar::Int(i64::from(unsigned)))
+}
+
+/// Whether a value of `code` can be read from a function that returns `dest`.
+fn accepts(name: &str, code: &str, dest: &str) -> bool {
+    code == dest
+        || dest == "A32" && code == "A32s"
+        || matches!(
+            (name, code),
+            ("DINT_TO_INT" | "WORD_TO_INT" | "BOOL_TO_INT", "A16s") | ("INT_TO_WORD" | "BOOL_TO_WORD", "A16u")
+        )
+}
+
+fn input_type(base: &str, src: &'static str, index: usize) -> &'static str {
+    match (base, index) {
+        ("EXPT" | "MUL_TIME" | "DIV_TIME", 1) => "A16",
+        ("SEL" | "SET_BIT_OF_INT", 0) => "Abl",
+        _ => src,
+    }
+}
+
+/// The input types and the result type of each registered form of a library
+/// function, found by asking the function the trial uses.
+pub(crate) fn library_forms(name: &str) -> Vec<(Vec<&'static str>, &'static str)> {
+    let base = name.strip_suffix("_E").unwrap_or(name);
+    let mut forms = std::collections::BTreeSet::new();
+    for code in ["Abl", "A16", "A16s", "A16u", "A32", "A32s", "Ar32", "Ar64", "Ass", "Awa"] {
+        for (wide_result, wide_input) in [(false, false), (false, true), (true, false), (true, true)] {
+            if let Ok(Some(found)) = signature(base, code, base != name, "call_result", wide_result, wide_input) {
+                // A result of A32 is what makes the wide result.
+                if accepts(name, code, found.dest) && (found.dest == "A32" || !wide_result) {
+                    let inputs = (0..found.formals.len()).map(|index| input_type(base, found.src, index)).collect();
+                    forms.insert((inputs, found.dest));
+                }
+            }
+        }
+        forms.extend(strings::forms(base, code));
+    }
+    forms.extend(crate::st::bit_array::signature(name).map(|(src, dest, _)| {
+        (if name.starts_with("GET_") { vec![src] } else { vec![src, "A16"] }, dest)
+    }));
+    forms.into_iter().collect()
+}
+
+/// The types and the operation of a library function called in ST.
+struct Signature {
+    binary: Option<BinaryOp>,
+    conversion: Option<UnaryCall>,
+    src: &'static str,
+    dest: &'static str,
+    formals: &'static [&'static str],
+}
+
+/// `None` when the function is not registered with these types. The support
+/// table asks this function too, so the table and the trial cannot differ.
+fn signature(
+    base: &str,
+    code: &str,
+    enabled: bool,
+    source_kind: &str,
+    wide_result: bool,
+    wide_input: bool,
+) -> Result<Option<Signature>> {
+    let mut binary = None;
+    let (conversion, src, dest, formals): (_, _, _, &'static [&'static str]) = match base {
+        "BOOL_TO_INT" | "BOOL_TO_WORD" => {
+            (Some(UnaryCall::BoolToInteger), "Abl", "A16", &["IN"])
+        }
+        "BOOL_TO_DINT" | "BOOL_TO_DWORD" | "BOOL_TO_TIME" => {
+            (Some(UnaryCall::BoolToInteger), "Abl", "A32", &["IN"])
+        }
+        "WORD_TO_DWORD" | "WORD_TO_DINT" | "INT_TO_DWORD" | "WORD_TO_TIME" => {
+            (Some(UnaryCall::LowWord), "A16", "A32", &["IN"])
+        }
+        "DWORD_TO_WORD" | "DINT_TO_WORD" | "TIME_TO_INT" | "TIME_TO_WORD" => {
+            (Some(UnaryCall::LowWord), "A32", "A16", &["IN"])
+        }
+        "DWORD_TO_BOOL" | "DINT_TO_BOOL" | "TIME_TO_BOOL" => {
+            (Some(UnaryCall::IntegerToBool), "A32", "Abl", &["IN"])
+        }
+        "GET_INT_ADDR" | "GET_WORD_ADDR" => (Some(UnaryCall::LowWord), "A32", "A16", &["s"]),
+        // As an operand of an INT operation the result is the signed value.
+        "WORD_TO_INT" if code == "A16s" => (Some(UnaryCall::SignedLowWord), "A16", "A16", &["IN"]),
+        "WORD_TO_INT" | "INT_TO_WORD" => (Some(UnaryCall::LowWord), "A16", "A16", &["IN"]),
+        "INT_TO_DINT" | "INT_TO_TIME" => (
+            Some(UnaryCall::SignExtendWord(Code::parse(code)?)),
+            "A16",
+            "A32",
+            &["IN"],
+        ),
+        "WORD_TO_BOOL" | "INT_TO_BOOL" => {
+            (Some(UnaryCall::IntegerToBool), "A16", "Abl", &["IN"])
+        }
+        "INT_TO_REAL" => (Some(UnaryCall::FromSignedWord), "A16", "Ar32", &["IN"]),
+        "DINT_TO_REAL" => (
+            Some(UnaryCall::FromSignedDoubleWord),
+            "A32",
+            "Ar32",
+            &["IN"],
+        ),
+        "INT_TO_LREAL" => (
+            Some(UnaryCall::SignedToLreal(Code::Signed16)),
+            "A16",
+            "Ar64",
+            &["IN"],
+        ),
+        "DINT_TO_LREAL" => (
+            Some(UnaryCall::SignedToLreal(Code::Signed32)),
+            "A32",
+            "Ar64",
+            &["IN"],
+        ),
+        "LREAL_TO_INT" => (
+            Some(UnaryCall::RealToInteger {
+                wide: true,
+                result: Code::parse(code)?,
+            }),
+            "Ar64",
+            "A16",
+            &["IN"],
+        ),
+        "REAL_TO_INT" | "REAL_TO_DINT" | "LREAL_TO_DINT" if enabled => {
+            let wide = base == "LREAL_TO_DINT";
+            (
+                Some(UnaryCall::RealToInteger {
+                    wide,
+                    result: Code::parse(code)?,
+                }),
+                if wide { "Ar64" } else { "Ar32" },
+                if base == "REAL_TO_INT" { "A16" } else { "A32" },
+                &["IN"],
+            )
+        }
+        "REAL_TO_LREAL" | "LREAL_TO_REAL" if enabled => {
+            let wide = base == "REAL_TO_LREAL";
+            (
+                Some(UnaryCall::CheckedReal(Code::parse(code)?)),
+                if wide { "Ar32" } else { "Ar64" },
+                if wide { "Ar64" } else { "Ar32" },
+                &["IN"],
+            )
+        }
+        "DWORD_TO_INT" if enabled => (Some(UnaryCall::LowWord), "A32", "A16", &["IN"]),
+        "DWORD_TO_DINT" if enabled => {
+            (Some(UnaryCall::Identity), "A32", "A32", &["IN"])
+        }
+        "REAL_TO_INT" => (Some(UnaryCall::RealToInt), "Ar32", "A16", &["IN"]),
+        "REAL_TO_LREAL" => (Some(UnaryCall::Widen), "Ar32", "Ar64", &["IN"]),
+        "LREAL_TO_REAL" => (Some(UnaryCall::Narrow), "Ar64", "Ar32", &["IN"]),
+        "LREAL_TO_DINT" => (
+            Some(UnaryCall::LongRealToDint {
+                signed_read: code == "A32s",
+            }),
+            "Ar64",
+            "A32",
+            &["IN"],
+        ),
+        name @ ("LN" | "LOG" | "EXP" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN") => {
+            let op = match name {
+                "LN" => RealFunction::Ln,
+                "LOG" => RealFunction::Log,
+                "EXP" => RealFunction::Exp,
+                "SIN" => RealFunction::Sin,
+                "COS" => RealFunction::Cos,
+                "TAN" => RealFunction::Tan,
+                "ASIN" => RealFunction::Asin,
+                "ACOS" => RealFunction::Acos,
+                _ => RealFunction::Atan,
+            };
+            (Some(UnaryCall::RealFunction(op)), "Ar32", "Ar32", &["IN"])
+        }
+        "DINT_TO_DWORD" | "DWORD_TO_TIME" | "TIME_TO_DWORD" | "DINT_TO_TIME"
+        | "TIME_TO_DINT" => (Some(UnaryCall::Identity), "A32", "A32", &["IN"]),
+        name @ ("ADD_TIME" | "SUB_TIME" | "MUL_TIME" | "DIV_TIME") => {
+            let op = match name {
+                "ADD_TIME" => TimeArithmetic::Add,
+                "SUB_TIME" => TimeArithmetic::Subtract,
+                "MUL_TIME" => TimeArithmetic::Multiply,
+                _ => TimeArithmetic::Divide,
+            };
+            binary = Some(BinaryOp::TimeArithmetic(op));
+            (None, "A32", "A32", &["IN1", "IN2"])
+        }
+        name @ ("INT_TO_BCD" | "DINT_TO_BCD") => {
+            let (src, signed) = if name == "INT_TO_BCD" {
+                ("A16", Code::Signed16)
+            } else {
+                ("A32", Code::Signed32)
+            };
+            let dest =
+                if name == "DINT_TO_BCD" && wide_result {
+                    "A32"
+                } else {
+                    "A16"
+                };
+            (
+                Some(UnaryCall::ToBcd {
+                    source: signed,
+                    digits: if dest == "A32" { 8 } else { 4 },
+                }),
+                src,
+                dest,
+                &["IN"],
+            )
+        }
+        name @ ("BCD_TO_INT" | "BCD_TO_DINT") => {
+            let wide = name == "BCD_TO_DINT"
+                && wide_input;
+            (
+                Some(UnaryCall::FromBcd {
+                    digits: if wide { 8 } else { 4 },
+                }),
+                if wide { "A32" } else { "A16" },
+                if name == "BCD_TO_INT" { "A16" } else { "A32" },
+                &["IN"],
+            )
+        }
+        name @ ("AND" | "OR" | "XOR" | "MAX" | "MIN" | "MUL" | "MOD" | "GT" | "GE" | "LT"
+        | "LE" | "EQ" | "NE")
+            if enabled =>
+        {
+            let comp = matches!(name, "GT" | "GE" | "LT" | "LE" | "EQ" | "NE");
+            let op = match name {
+                "AND" => WordFun::And,
+                "OR" => WordFun::Or,
+                "XOR" => WordFun::Xor,
+                "MAX" => WordFun::Max,
+                "MIN" => WordFun::Min,
+                "MUL" => WordFun::Multiply,
+                "MOD" => WordFun::Mod,
+                "GT" => WordFun::Gt,
+                "GE" => WordFun::Ge,
+                "LT" => WordFun::Lt,
+                "LE" => WordFun::Le,
+                "EQ" => WordFun::Eq,
+                _ => WordFun::Ne,
+            };
+            binary = Some(BinaryOp::WordFun(op));
+            (
+                None,
+                "A16",
+                if comp { "Abl" } else { "A16" },
+                &["IN1", "IN2"],
+            )
+        }
+        "NOT" if enabled => (Some(UnaryCall::NotWord), "A16", "A16", &["IN"]),
+        "SEL" => (None, "A16", "A16", &["G", "IN0", "IN1"]),
+        "SET_BIT_OF_INT" if source_kind == "call_result" => (None, "A16", "A16", &["s", "n"]),
+        "CPY_BIT_OF_INT" if source_kind == "call_result" => {
+            (None, "A16", "A16", &["s", "n1", "n2"])
+        }
+        "MUX" => (None, "A16", "A16", &["K", "IN0", "IN1", "IN2"]),
+        "MAX" => {
+            binary = Some(BinaryOp::AmbiguousMax);
+            (None, "A16", "A16", &["IN1", "IN2"])
+        }
+        "ABS" if code == "Ar64" => (Some(UnaryCall::AbsLongReal), "Ar64", "Ar64", &["IN"]),
+        "ABS" => (Some(UnaryCall::AbsWord), "A16", "A16", &["IN"]),
+        "MOVE" if !enabled => (Some(UnaryCall::Identity), "A16", "A16", &["IN"]),
+        name @ ("SHL" | "SHR" | "ROR" | "ROL")
+            if matches!(code, "A16" | "A32") && (name != "ROL" || enabled) =>
+        {
+            let operation = match name {
+                "SHL" => Shift::Left,
+                "SHR" => Shift::Right,
+                "ROL" => Shift::RotateLeft,
+                _ => Shift::RotateRight,
+            };
+            binary = Some(BinaryOp::Shift(
+                operation,
+                if code == "A16" { 16 } else { 32 },
+            ));
+            let code = if code == "A16" { "A16" } else { "A32" };
+            (None, code, code, &["IN", "N"])
+        }
+        "GET_BIT_OF_INT" => {
+            binary = Some(BinaryOp::GetBit);
+            (None, "A16", "Abl", &["s", "n"])
+        }
+        "EXPT" => {
+            binary = Some(BinaryOp::Exponent);
+            (None, "Ar32", "Ar32", &["IN1", "IN2"])
+        }
+        // The bits stay; an operation of DINT reads them signed.
+        "DWORD_TO_DINT" if code == "A32s" => (Some(UnaryCall::AsDouble(Code::Signed32)), "A32", "A32", &["IN"]),
+        "DWORD_TO_DINT" => (Some(UnaryCall::Identity), "A32", "A32", &["IN"]),
+        "DINT_TO_INT" => (Some(UnaryCall::DintToInt(code == "A16s")), "A32", "A16", &["IN"]),
+        "SQRT" => (Some(UnaryCall::SquareRoot), "Ar32", "Ar32", &["IN"]),
+        "LIMIT" if code == "A16" => (None, "A16", "A16", &["MN", "IN", "MX"]),
+        "LIMIT" if !enabled => (None, "Ar32", "Ar32", &["MN", "IN", "MX"]),
+        _ => return Ok(None),
+    };
+    Ok(Some(Signature { binary, conversion, src, dest, formals }))
 }
 
 #[cfg(test)]
