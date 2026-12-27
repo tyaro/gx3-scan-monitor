@@ -494,3 +494,8 @@ samples/struct-array-addresses/word-layout.mjs
 samples/struct-array-addresses-word-bits.gx3
 samples/struct-array-addresses-word-marks.gx3
 samples/struct-array-addresses-word-layout.gx3
+rust/gx3sim-reader/src/plcopen/guide.rs
+samples/iec-tank-pump/build.mjs
+samples/iec-tank-pump/companion.gx3
+samples/iec-tank-pump.gx3
+tools/check_iec_tank_pump.mjs

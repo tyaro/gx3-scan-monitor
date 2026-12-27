@@ -316,6 +316,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_real.mjs rust/target/release/gx3sim.exe
 
+      - name: Check a GX3 made from a PLCopen XML with ST, LD and FBD bodies
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_iec_tank_pump.mjs rust/target/release/gx3sim.exe
+
       - name: Check latched labels with addresses in PLCopen XML trials
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_latch_address.mjs rust/target/release/gx3sim.exe

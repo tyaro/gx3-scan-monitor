@@ -195,6 +195,10 @@ pub(super) fn bind(
     if blocks.len() > 1
         || !diagram.negated_inputs.is_empty()
         || diagram.variables.values().any(|v| v.in_out)
+        // A variable wired straight to another one is a transfer outside the call frame.
+        || diagram.variables.values().any(|v| {
+            v.reference.as_ref().is_some_and(|link| diagram.variables.contains_key(&link.source))
+        })
         || saved.iter().any(|e|matches!(e,MilEntry::Instruction{operation,operand_types,..} if operation=="MOV" && operand_types.as_slice()!=["A16","A16"]))
         || blocks.iter().any(|(_, b)| {
             b.outputs.len() != 1

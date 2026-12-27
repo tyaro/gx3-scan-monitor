@@ -60,37 +60,48 @@ pub(super) type Arm = (Vec<(i16, i16)>, Vec<Statement>);
 
 /// Whether the body has something that only the direct trial reads.
 pub(super) fn trial_only(body: &[Statement]) -> bool {
-    fn element(expr: &Expr) -> bool {
+    beyond(body, false)
+}
+
+/// Whether the body has something that is not written into a GX3 or compared with one. Division and
+/// the other three comparisons were compared with the CPU simulator, on INT values.
+pub(super) fn not_for_gx3(body: &[Statement]) -> bool {
+    beyond(body, true)
+}
+
+fn beyond(body: &[Statement], gx3: bool) -> bool {
+    fn element(expr: &Expr, gx3: bool) -> bool {
         match expr {
             Expr::Element(_) => true,
-            Expr::Not(inner) => element(inner),
+            Expr::Not(inner) => element(inner, gx3),
             Expr::Binary(op, left, right) => {
-                !matches!(
+                let known = matches!(
                     op,
                     Binary::Add | Binary::Subtract | Binary::Multiply | Binary::And | Binary::Or
                         | Binary::Equal | Binary::Less | Binary::Greater
-                ) || element(left)
-                    || element(right)
+                ) || gx3
+                    && matches!(op, Binary::Divide | Binary::NotEqual | Binary::LessEqual | Binary::GreaterEqual);
+                !known || element(left, gx3) || element(right, gx3)
             }
-            Expr::Call(_, args) => arguments(args),
+            Expr::Call(_, args) => arguments(args, gx3),
             Expr::Convert(..) | Expr::Word(_) | Expr::Real(_) => true,
             Expr::Number { value, hex } => *hex || i16::try_from(*value).is_err(),
             Expr::Bool(_) | Expr::Int(_) | Expr::Dint(_) | Expr::Name(_) => false,
         }
     }
-    fn arguments(args: &[Argument]) -> bool {
+    fn arguments(args: &[Argument], gx3: bool) -> bool {
         args.iter().any(|arg| match arg {
-            Argument::Input(_, value) | Argument::InOut(_, value) | Argument::Output(_, value) => element(value),
+            Argument::Input(_, value) | Argument::InOut(_, value) | Argument::Output(_, value) => element(value, gx3),
         })
     }
     body.iter().any(|statement| match statement {
         Statement::AssignElement(..) | Statement::For { .. } | Statement::Case(..) => true,
         Statement::Assign(_, value) | Statement::DiagramSource(_, value) | Statement::DiagramSink(_, value) => {
-            element(value)
+            element(value, gx3)
         }
-        Statement::Call(target, args) => matches!(target.as_str(), "EI" | "DI" | "DATERD") || arguments(args),
+        Statement::Call(target, args) => matches!(target.as_str(), "EI" | "DI" | "DATERD") || arguments(args, gx3),
         Statement::BlockType(..) => false,
-        Statement::If(condition, yes, no) => element(condition) || trial_only(yes) || trial_only(no),
+        Statement::If(condition, yes, no) => element(condition, gx3) || beyond(yes, gx3) || beyond(no, gx3),
     })
 }
 
