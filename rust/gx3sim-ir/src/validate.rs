@@ -181,22 +181,33 @@ impl TrialIr {
                 "duplicate unit number",
             )?;
         }
-        // A plain label, or a member reached from it through structures only.
+        // A plain label, or a member reached from it through structures and elements of arrays of them.
+        // The kind and the dimensions of what the key names.
         let shape = |key: &str| {
             let path = crate::alias::label_path(key)?;
             let (leaf, owners) = path.split_last()?;
-            let declared = |id: &str| self.labels.declarations.get(id);
+            let named = |(id, element): &crate::alias::PathStep| {
+                let (kind, dims) = self.labels.declarations.get(*id)?;
+                match (element, dims.as_slice()) {
+                    (None, dims) => Some((*kind, dims)),
+                    (Some(at), [(first, count)]) => i64::from(*at)
+                        .checked_sub(*first)
+                        .is_some_and(|at| (0..*count).contains(&at))
+                        .then_some((*kind, &[][..])),
+                    _ => None,
+                }
+            };
             (crate::alias::label_path_key(&path) == key
-                && owners.iter().all(|id| declared(id).is_some_and(|(kind, dims)| *kind == Some(99) && dims.is_empty())))
-            .then(|| declared(leaf))?
+                && owners.iter().all(|step| named(step).is_some_and(|(kind, dims)| kind == Some(99) && dims.is_empty())))
+            .then(|| named(leaf))?
         };
         for (key, (area, address)) in &self.label_device_aliases {
-            if !shape(key).is_some_and(|(kind, dims)| crate::valid_dimensions_device_alias(area, *kind, dims, *address)) {
+            if !shape(key).is_some_and(|(kind, dims)| crate::valid_dimensions_device_alias(area, kind, dims, *address)) {
                 return Err(format!("invalid label device alias: {key} -> {area}"));
             }
         }
         for (key, (area, _, bit)) in &self.label_bit_aliases {
-            if !shape(key).is_some_and(|(kind, dims)| crate::alias::valid_bit_alias(area, *kind, dims, *bit)) {
+            if !shape(key).is_some_and(|(kind, dims)| crate::alias::valid_bit_alias(area, kind, dims, *bit)) {
                 return Err(format!("invalid label bit alias: {key} -> {area}"));
             }
         }

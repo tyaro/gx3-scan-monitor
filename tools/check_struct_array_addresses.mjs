@@ -1,5 +1,6 @@
 // Arrays of structures with device addresses: the start and the distance of the words and of the bits, arrays in
-// arrays, and BOOLs on bits of the words. samples/struct-array-addresses/*.mjs write the XML.
+// arrays, and BOOLs on bits of the words. samples/struct-array-addresses/*.mjs write the XML,
+// and samples/struct-array-addresses*.gx3 are the same converted.
 // The values are those of the CPU simulator of GX Works3 1.130 (R08EN) with the same XML imported and converted as a whole.
 // Usage: node tools/check_struct_array_addresses.mjs <gx3sim>
 import assert from 'node:assert/strict';
@@ -72,8 +73,10 @@ try {
     const xml = join(directory, `${name}.xml`);
     execFileSync(process.execPath, [fileURLToPath(new URL(`../samples/struct-array-addresses/${name}.mjs`, import.meta.url)), xml]);
     await check(xml, expected);
+    const suffix = name === 'build' ? '' : `-${name}`;
+    await check(fileURLToPath(new URL(`../samples/struct-array-addresses${suffix}.gx3`, import.meta.url)), expected);
   }
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
-console.log('Addresses of arrays of structures passed: the XML gives the values of GX Works3 for 3 scans.');
+console.log('Addresses of arrays of structures passed: the XML and the converted GX3 give the values of GX Works3 for 3 scans.');

@@ -4,34 +4,62 @@ use std::{
     ops::Bound::{Included, Unbounded},
 };
 
-/// The label and the members of `A.B.C`, which circuits spell `I{b=I{b=l{id=A}:m=pl{id=B}}:m=pl{id=C}}`.
-/// The base may be wrapped as `l{id=...}` once more. An element of an array is not a path.
-pub fn label_path(raw: &str) -> Option<Vec<&str>> {
-    let mut members = Vec::new();
+/// A label or a member, and the constant element of it that the path goes through.
+pub type PathStep<'a> = (&'a str, Option<i32>);
+
+/// The label and the members of `A.B[1].C`, which circuits spell
+/// `I{b=A{a=I{b=l{id=A}:m=pl{id=B}}:i=[c{s=K_1:v=1:t=1:si=s}]}:m=pl{id=C}}`.
+/// The base may be wrapped as `l{id=...}` once more. The last one can be an element too.
+pub fn label_path(raw: &str) -> Option<Vec<PathStep<'_>>> {
+    let mut path = Vec::new();
     let mut rest = raw;
     loop {
-        rest = rest.strip_prefix("l{id=").and_then(|id| id.strip_suffix('}')).unwrap_or(rest);
+        rest = unwrapped(rest);
+        let mut element = None;
+        if let Some(inner) = rest.strip_prefix("A{a=") {
+            let (base, index) = inner.strip_suffix("]}")?.rsplit_once(":i=[")?;
+            element = Some(constant_index(index)?);
+            rest = unwrapped(base);
+        }
         let Some(inner) = rest.strip_prefix("I{b=") else {
+            path.push((rest, element));
             break;
         };
         let (base, member) = inner.strip_suffix('}')?.rsplit_once(":m=")?;
-        members.push(member.strip_prefix('p').unwrap_or(member).strip_prefix("l{id=")?.strip_suffix('}')?);
+        let member = member.strip_prefix('p').unwrap_or(member).strip_prefix("l{id=")?.strip_suffix('}')?;
+        path.push((member, element));
         rest = base;
     }
-    members.push(rest);
-    members.reverse();
-    members.iter().all(|id| is_label_id(id)).then_some(members)
+    path.reverse();
+    path.iter().all(|(id, _)| is_label_id(id)).then_some(path)
+}
+
+fn unwrapped(raw: &str) -> &str {
+    raw.strip_prefix("l{id=").and_then(|id| id.strip_suffix('}')).unwrap_or(raw)
+}
+
+/// `c{s=K_1:v=2:t=2:si=s}`. The size and the display text can differ from one place to another.
+fn constant_index(index: &str) -> Option<i32> {
+    let fields = index.strip_prefix("c{s=K_")?.strip_suffix(":si=s}")?;
+    let (_, value) = fields.split_once(":v=")?;
+    value.split_once(":t=").map_or(value, |(value, _)| value).parse().ok()
 }
 
 /// The one spelling of a path that keys an assignment.
-pub fn label_path_key(path: &[&str]) -> String {
-    let Some((label, members)) = path.split_first() else {
-        return String::new();
+pub fn label_path_key(path: &[PathStep]) -> String {
+    let element = |base: String, element: Option<i32>| match element {
+        Some(index) => format!("A{{a={base}:i=[c{{s=K_1:v={index}:t={index}:si=s}}]}}"),
+        None => base,
     };
-    if members.is_empty() {
-        return (*label).to_owned();
+    match path {
+        [] => String::new(),
+        [(label, None)] => (*label).to_owned(),
+        [(label, first), members @ ..] => members
+            .iter()
+            .fold(element(format!("l{{id={label}}}"), *first), |base, (member, at)| {
+                element(format!("I{{b={base}:m=pl{{id={member}}}}}"), *at)
+            }),
     }
-    members.iter().fold(format!("l{{id={label}}}"), |base, member| format!("I{{b={base}:m=pl{{id={member}}}}}"))
 }
 
 fn is_label_id(id: &str) -> bool {
@@ -46,12 +74,11 @@ pub fn assigned<'a, T>(assignments: &'a BTreeMap<String, T>, raw: &str) -> Optio
         return Some(found);
     }
     // Most projects assign no members, and most operands are none.
-    if !id.starts_with("I{")
-        || !assignments
-            .range::<str, _>((Included("I{"), Unbounded))
-            .next()
-            .is_some_and(|(key, _)| key.starts_with("I{"))
-    {
+    let any = |start: &str| {
+        id.starts_with(start)
+            && assignments.range::<str, _>((Included(start), Unbounded)).next().is_some_and(|(key, _)| key.starts_with(start))
+    };
+    if !any("I{") && !any("A{") {
         return None;
     }
     assignments.get(&label_path_key(&label_path(id)?))
@@ -91,11 +118,21 @@ mod tests {
         for raw in [
             "I{b=l{id=_lid/1/2}:m=pl{id=_lid/3/4}}",
             "I{b=A{a=l{id=_lid/1/2}:i=[c{s=K_1:v=1:t=1:si=s}]}:m=pl{id=_lid/3/4}}",
+            "I{b=A{a=l{id=_lid/1/2}:i=[c{s=K_1:v=1:t=1:si=s}:c{s=K_1:v=1:t=1:si=s}]}:m=pl{id=_lid/3/4}}",
+            "I{b=A{a=l{id=_lid/1/2}:i=[l{id=_lid/7/8}]}:m=pl{id=_lid/3/4}}",
             "I{b=l{id=_iid/1}:m=pl{id=_lid/3/4}}",
             "_lid/1/2",
         ] {
             assert_eq!(assigned(&assignments, raw), None, "{raw}");
         }
         assert_eq!(label_path_key(&label_path(key).unwrap()), key);
+
+        let key = "A{a=I{b=A{a=I{b=l{id=_lid/1/2}:m=pl{id=_lid/3/4}}:i=[c{s=K_1:v=-1:t=-1:si=s}]}:m=pl{id=_lid/5/6}}:i=[c{s=K_1:v=2:t=2:si=s}]}";
+        let path = label_path(key).unwrap();
+        assert_eq!(path, [("_lid/1/2", None), ("_lid/3/4", Some(-1)), ("_lid/5/6", Some(2))]);
+        assert_eq!(label_path_key(&path), key);
+        let assignments = BTreeMap::from([(key.to_owned(), 7)]);
+        let other = "A{a=I{b=A{a=l{id=I{b=l{id=_lid/1/2}:m=l{id=_lid/3/4}}}:i=[c{s=K_2:v=-1:si=s}]}:m=l{id=_lid/5/6}}:i=[c{s=K_1:v=2:si=s}]}";
+        assert_eq!(assigned(&assignments, other), Some(&7));
     }
 }
