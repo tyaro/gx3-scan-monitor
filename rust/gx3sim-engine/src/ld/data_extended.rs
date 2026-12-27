@@ -45,7 +45,7 @@ impl DataExtended {
         let operation = match (mil, types) {
             ("SQRT", [src, dst])
                 if src == dst
-                    && (*src == "A32" || *src == "A16" && pulse == "P")
+                    && matches!(*src, "A16" | "A32")
                     && named(prefix(*src)) =>
             {
                 Operation::Sqrt(arg(0, *src, false)?, arg(1, *dst, true)?)

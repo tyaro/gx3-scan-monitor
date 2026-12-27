@@ -1262,6 +1262,79 @@ mod tests {
     }
 
     #[test]
+    fn word_block_searches_comparison_and_square_root_give_their_values() {
+        // The rung X0 -> one instruction, and the D and M devices after the scan.
+        let run = |names: [&str; 3], model: [&str; 2], types: &[&str], operands: &[&str]| {
+            let mut doc = fixture("relay.json");
+            let [written, operation, condition] = names;
+            let coil = &mut doc.rows[0].instructions[1];
+            coil.ld_operation = written.into();
+            coil.operation = operation.into();
+            coil.condition = condition.into();
+            coil.operands = operands
+                .iter()
+                .zip(types)
+                .map(|(operand, code)| gx3sim_ir::Operand { operand: (*operand).into(), type_code: (*code).into() })
+                .collect();
+            coil.model = serde_json::from_value(
+                serde_json::json!({"name": model[0], "version": model[1], "pulse": condition == "p"}),
+            )
+            .unwrap();
+            doc.rows[0].instructions[0].condition = "a".into();
+            doc.rows[0].instructions[0].model = doc.rows[1].instructions[0].model.clone();
+            doc.model_versions.push(model[1].into());
+            doc.rows.truncate(1);
+            doc.plan.sheets.truncate(1);
+            doc.trial.inputs.clear();
+            doc.trial.timed_inputs.clear();
+            let mut cpu = ScanRunner::new(Engine::new(&doc).unwrap());
+            let io = cpu.io();
+            let on = DeviceWrite { area: "X".into(), start: 0, values: vec![1], unit: AccessUnit::Bit };
+            io.accept(&[words(10, &[0x8000, 7, 0xffff, 7]), words(20, &[0x7fff, 7, 0, 8]), words(30, &[4]), on]).unwrap();
+            let bits = |area: &str, start, points| DeviceRange { area: area.into(), start, points, unit: AccessUnit::Bit };
+            let mut read = || {
+                // The writes go in at the end of a scan.
+                cpu.scan_observed(&[]).unwrap();
+                let result = cpu.scan_observed(&[bits("M", 100, 4), bits("SM", 704, 1)]).unwrap().1;
+                let bits: Vec<_> = result.into_iter().flat_map(Result::unwrap).collect();
+                (read_words(&io, "D", 40, 3), bits)
+            };
+            let first = read();
+            // Held on with other data, only the form without P runs again.
+            io.accept(&[words(10, &[9, 9, 9, 9])]).unwrap();
+            (first, read())
+        };
+        let zero = vec![0; 5];
+
+        // Unsigned: 8000H >= 7FFFH and FFFFH >= 0. Not all are ON.
+        let types = ["A16u", "A16u", "Abl", "A16"];
+        let block = ["cpu_block", "ld-r08p-block-provisional-1"];
+        let compared = (vec![0; 3], vec![1, 1, 1, 0, 0]);
+        assert_eq!(
+            run(["BKCMP>=P_U", "BKCMP_LE", "p"], block, &types, &["D10", "D20", "M100", "D30"]),
+            (compared.clone(), compared)
+        );
+
+        // Signed: the value, the position of the first one and how many there are.
+        let types = ["A16s", "A16sa", "A16"];
+        let search = ["cpu_transfer_clock", "ld-r08p-transfer-clock-provisional-1"];
+        for (name, expected) in [("MAX", vec![7, 2, 2]), ("MIN", vec![0x8000, 1, 1])] {
+            assert_eq!(
+                run([name, name, "a"], search, &types, &["D10", "D40", "D30"]),
+                ((expected, zero.clone()), (vec![9, 1, 4], zero.clone())),
+                "{name}"
+            );
+        }
+
+        // The source is unsigned and the fraction is cut off: 181.02 for 8000H.
+        let root = ["cpu_data_extended", "ld-r08en-data-extended-provisional-1"];
+        assert_eq!(
+            run(["SQRT", "SQRT", "a"], root, &["A16", "A16"], &["D10", "D40"]),
+            ((vec![181, 0, 0], zero.clone()), (vec![3, 0, 0], zero))
+        );
+    }
+
+    #[test]
     fn run_pulse_and_clocks_are_published_at_end_and_survive_restore() {
         let mut doc = fixture("relay.json");
         doc.trial.scan_ms = 5.0;

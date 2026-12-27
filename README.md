@@ -39,7 +39,9 @@ ST の見本として [`samples/st-data-access.gx3`](samples/st-data-access.gx3)
 
 GX Works3 の変換の設定「ステップ数を最適化する」が「いいえ」の GX3 と、「最適化レベル」が 2 の GX3 も読めます。見本は、上の見本などの写しを、設定だけ変えて全変換した [`samples/st-operation-order-level2.gx3`](samples/st-operation-order-level2.gx3)・[`samples/st-operation-order-none.gx3`](samples/st-operation-order-none.gx3)・[`samples/st-fb-index-level2.gx3`](samples/st-fb-index-level2.gx3)・[`samples/iec-tank-pump-none.gx3`](samples/iec-tank-pump-none.gx3) です。[`tools/check_compile_options.mjs`](tools/check_compile_options.mjs) は、`st-operation-order` の 2 本を GX Works3 の CPU シミュレータの値と、残りの 2 本を元の見本の値と比べます。最適化しない GX3 には、変換結果の行がどの本文のものかが保存されません。本文の回路の番号から求め、1 つに決められない行があるプログラム（FBD の一部で起こりえます）は、理由を示して止めます。
 
-[`samples/st-for-range.gx3`](samples/st-for-range.gx3)（同じく R08EN）は、`FOR` の範囲にラベルを書く見本です。始まりの値に書いた定数ラベル・変数・配列の要素（`List[Pos + 1]` のような添字も含む）・構造体のメンバー・デバイスと、`BY` に書いた定数ラベル・変数・配列の要素を、[`tools/check_st_for_range.mjs`](tools/check_st_for_range.mjs) で同じように確かめています。始まりの値は 1 回だけ読みます。`BY` の値は回るたびに読み、その符号で回る向きを決めます。`BY` に書いた計算式と、`BY` にラベルを書いた `FOR` の終わりの値に書いた関数の呼出しは読めず、読込みで止まります。
+[`samples/ld-search.gx3`](samples/ld-search.gx3)（R04）は、ラダーの `MAX`・`MIN`・`SQRT`・`BKCMP>=P_U` の見本です。[`tools/check_ld_search.mjs`](tools/check_ld_search.mjs) で、GX Works3 の CPU シミュレータの値と比べています。
+
+[`samples/st-for-range.gx3`](samples/st-for-range.gx3)（R08EN）は、`FOR` の範囲にラベルを書く見本です。始まりの値に書いた定数ラベル・変数・配列の要素（`List[Pos + 1]` のような添字も含む）・構造体のメンバー・デバイスと、`BY` に書いた定数ラベル・変数・配列の要素を、[`tools/check_st_for_range.mjs`](tools/check_st_for_range.mjs) で同じように確かめています。始まりの値は 1 回だけ読みます。`BY` の値は回るたびに読み、その符号で回る向きを決めます。`BY` に書いた計算式と、`BY` にラベルを書いた `FOR` の終わりの値に書いた関数の呼出しは読めず、読込みで止まります。
 
 [`samples/st-for-limit.gx3`](samples/st-for-limit.gx3)（同じく R08EN）は、`FOR` の終わりの値に配列の要素・構造体のメンバー・デバイスを書く見本です。`List[Pos + 1]` や `List[List[1] + 1]` のような添字も含め、[`tools/check_st_for_limit.mjs`](tools/check_st_for_limit.mjs) で同じように確かめています。終わりの値は回るたびに読むので、本文がその要素や添字を変えると、次の回から効きます。`BOOL_TO_INT(Bits.0) + 2 * BOOL_TO_INT(Bits.1)` のように、ビットを数に直した値をそのまま計算に使う形も、この見本で確かめています。`BY` にラベルを書いた `FOR` の終わりの値に、計算した添字の要素（`List[Pos + 1]` など）を書いた形は確かめていません。
 
@@ -329,7 +331,7 @@ GX Works3に付属する命令ライブラリ（`MlibDB.db`）と汎用FB・汎�
 - `--cpu` を付けないと、ライブラリのCPU番号ごとに、種類（命令・専用命令・汎用FUN・汎用FB）別の件数を出します。付けると、そのCPUで使える名前を1行ずつ、言語と型の一覧と一緒に出します。`--json`（`--cpu` と一緒に使います）には、同じ内容を機械で読める形で新しいファイルに書きます。既にあるファイルには書きません。`SlibDB.db` は省けます。
 - CPU番号はライブラリの中の番号です。CPUの型式との対応は確かめていません。番号は、そのCPUで使える名前を選ぶだけです。動く言語と型の登録は、CPUによらず同じです。
 - **「仮登録」は、試走で動かせる形が1つ以上あることだけを表します。** すべての型と言語で動くことも、GX Works3や実機と同じ動きになることも表しません。どの言語のどの型が動くかは、行の右の一覧（`A16` は16ビット、`A32` は32ビット、`Ar32` は単精度実数、末尾の `s`・`u` は符号の有無など、変換後のプログラムの型の記号）で見てください。
-- **「照合あり」は、`*` か `**` を付けた形だけを、見本の値で比べたことを表します。** `*` はGX Works3のCPUシミュレータ、`**` は実機です。印の無い形、別の入力の値、根拠と違うCPU、演算エラーのときの動きは確かめていません。STから呼ぶ `BMOV`・`FMOV` は、`[ ]` の中の型だけを比べました。根拠（見本のGX3、確認スクリプト、CPU、分かるときはGX Works3の版、その形を壊すと変わる比較値の番地）は、`--json` の `compared` と `records` に出ます。いまは27個の名前だけで、実機と比べた形はまだありません。
+- **「照合あり」は、`*` か `**` を付けた形だけを、見本の値で比べたことを表します。** `*` はGX Works3のCPUシミュレータ、`**` は実機です。印の無い形、別の入力の値、根拠と違うCPU、演算エラーのときの動きは確かめていません。STから呼ぶ `BMOV`・`FMOV` は、`[ ]` の中の型だけを比べました。根拠（見本のGX3、確認スクリプト、CPU、分かるときはGX Works3の版、その形を壊すと変わる比較値の番地）は、`--json` の `compared` と `records` に出ます。いまは31個の名前だけで、実機と比べた形はまだありません。
 - 「未登録」の名前を使うGX3は、その場所を示して試走を止めます。
 - `G.`・`GP.`・`J.`・`Z.`・`D.`・`M.` などで始まる命令を「専用命令」に数えます（`S.`・`SP.` は「命令」）。LDの名前は、`MAX` と `DMAX`、`MOV` と `MOVP` のように1つずつ区別します。
 - 数えるのはGX3の試走です。PLCopen XMLをそのまま試走するときに使える書き方は、上の章を見てください。STの演算子（`+`・`AND` など）と、LDから呼ぶ汎用FUNは、この表に出ません。

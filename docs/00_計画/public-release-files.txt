@@ -512,3 +512,5 @@ samples/st-operation-order-none.gx3
 samples/st-fb-index-level2.gx3
 samples/iec-tank-pump-none.gx3
 tools/check_compile_options.mjs
+samples/ld-search.gx3
+tools/check_ld_search.mjs

@@ -44,7 +44,7 @@ impl Search {
             }
             (op @ ("MAX" | "MIN" | "WSUM"), [a, b, "A16"])
                 if matches!(*a, "A32s" | "A32u")
-                    || op != "WSUM" && (*a == "A16u" || *a == "A16s" && pulse == "P") =>
+                    || op != "WSUM" && matches!(*a, "A16s" | "A16u") =>
             {
                 let expected = if op == "WSUM" {
                     "A32a".into()
