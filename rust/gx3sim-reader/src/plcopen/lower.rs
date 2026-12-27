@@ -64,6 +64,8 @@ impl Located {
     fn read(&self, offset: i64, ty: Type) -> Value {
         if self.indexes.is_empty() {
             Value::Read(self.place(offset, ty))
+        } else if let Some(bit) = self.cells.bit(self.row + offset) {
+            Value::Bit(Box::new(Value::Element(Box::new(self.element(offset, Type::Int)))), bit)
         } else {
             Value::Element(Box::new(self.element(offset, ty)))
         }
@@ -72,6 +74,8 @@ impl Located {
     fn write(&self, offset: i64, ty: Type, value: Value) -> Step {
         if self.indexes.is_empty() {
             Step::Assign { target: self.place(offset, ty), value }
+        } else if self.cells.bit(self.row + offset).is_some() {
+            Step::AssignBit { target: self.read(offset, ty), value }
         } else {
             Step::AssignElement { target: self.element(offset, ty), value }
         }
@@ -695,6 +699,11 @@ impl<'a> Lower<'a> {
             if !matches!(value.ty()?, Type::Int | Type::Word | Type::Dint) {
                 return Err(format!("{name}: 添字には INT・WORD・DINT が必要です"));
             }
+            // An index moves by words, and only an element of an array of structures keeps its bit.
+            let bit = |row: i64| cells.bit(row);
+            if span.count > 1 && (row..row + i64::from(shape.size())).any(|row| bit(row) != bit(row + i64::from(span.stride))) {
+                return Err(format!("{name}: ワードのビットに割り付けた BOOL の配列の添字には、整数定数が必要です"));
+            }
             indexes.push(Index { value, lower: span.lower, count: span.count, stride: span.stride });
         }
         Ok(Located { name: name.clone(), cells, shape, row, indexes })
@@ -778,6 +787,9 @@ impl<'a> Lower<'a> {
         let Shape::Scalar(ty) = located.shape else {
             return Err(format!("{target}: 配列・構造体を渡す {name} の添字には整数定数が必要です"));
         };
+        if located.cells.bit(located.row).is_some() {
+            return Err(format!("{target}: 出力とVAR_IN_OUTに渡す {name} はワードのビットに割り付けられているため、添字には整数定数が必要です"));
+        }
         Ok(located.element(0, ty))
     }
 

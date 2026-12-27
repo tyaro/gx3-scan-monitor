@@ -4,8 +4,8 @@ import { writeFileSync } from 'node:fs';
 
 const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const data = (kind, body) => `<Data name="http://www.mitsubishielectric.com/xml/${kind}" handleUnknown="implementation">${body}</Data>`;
-// 構造体の番地は { メンバー: 番地 か、中の構造体の { ... } }
-const memberAddresses = (own) => Object.entries(own).map(([name, at]) => typeof at === 'string'
+// 構造体の番地は { メンバー: 番地 か、中の構造体の { ... } }。構造体の配列は { array: { wordAddress, wordOffset, bitAddress, bitOffset, isBitDesignation } }
+const memberAddresses = (own) => own.array ? `<Array ${Object.entries(own.array).map(([key, value]) => `${key}="${value}"`).join(' ')}/>` : Object.entries(own).map(([name, at]) => typeof at === 'string'
   ? `<Member name="${name}" address="${at}"/>` : `<Member name="${name}"><Struct>${memberAddresses(at)}</Struct></Member>`).join('');
 // 変数は [名前, 型, 初期値, 番地, 外部機器からのアクセス]
 const variable = ([name, type, init, at, external], line, tag, order) => `<${tag} name="${name}"${order ? ` orderWithinParamSet="${line}"` : ''}><AddData>${data('VariableLineNumber', `<VariableLineNumber number="${line}"/>`)}${external ? data('VariableExternalDeviceAccess', '<VariableExternalDeviceAccess isAccess="true"/>') : ''}${at && typeof at === 'object' ? data('VariableStructDeviceAssignment', `<VariableStructDeviceAssignment>${memberAddresses(at)}</VariableStructDeviceAssignment>`) : ''}</AddData>`

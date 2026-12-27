@@ -150,6 +150,11 @@ fn xml(raw: &[u8]) -> Result<Node> {
         "resourceTypeName",
         "taskName",
         "address",
+        "isBitDesignation",
+        "wordAddress",
+        "wordOffset",
+        "bitAddress",
+        "bitOffset",
         "retain",
         "constant",
         "value",
@@ -685,8 +690,9 @@ fn parse_project(root: &Node, parse_body: bool) -> Result<(BTreeMap<String, Pou>
             return Err(format!("POU名 {name} が重複しています"));
         }
     }
-    if let Some(name) = pous.keys().find(|name| globals.contains(name)) {
-        return Err(format!("グローバルラベル {name} と同じ名前のPOUがあります"));
+    // No ST names a program, and GX Works3 converts a label with the name of one.
+    if let Some((name, _)) = pous.iter().find(|(name, pou)| pou.kind != Kind::Program && globals.contains(name)) {
+        return Err(format!("グローバルラベル {name} と同じ名前のFBかFUNがあります"));
     }
     Ok((pous, globals))
 }
