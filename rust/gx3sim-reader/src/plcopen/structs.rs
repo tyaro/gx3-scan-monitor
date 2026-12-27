@@ -247,6 +247,9 @@ pub(super) fn parse_pous_for_gx3(root: &Node, parse_body: bool) -> Result<BTreeM
         if pou.declarations.iter().any(|decl| decl.retain) {
             return Err(format!("{}: 停電保持を含むPLCopen XMLは、GX3への書込みと照合に未対応です", pou.name));
         }
+        if pou.declarations.iter().any(|decl| decl.class == Class::Output && matches!(decl.ty, DeclType::Array { .. })) {
+            return Err(format!("{}: 出力の配列を含むPLCopen XMLは、GX3への書込みと照合に未対応です", pou.name));
+        }
         let word = |ty: &DeclType| matches!(ty, DeclType::Scalar(Type::Word) | DeclType::Array { element: Type::Word, .. });
         if pou.declarations.iter().any(|decl| word(&decl.ty)) {
             return Err(format!("{}: WORDの変数を含むPLCopen XMLは、GX3への書込みと照合に未対応です", pou.name));

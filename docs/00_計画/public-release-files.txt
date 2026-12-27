@@ -475,3 +475,7 @@ samples/macro-structs/build.mjs
 samples/macro-structs.gx3
 samples/struct-ports/build.mjs
 samples/struct-ports.gx3
+samples/instance-reads/build.mjs
+samples/instance-reads.gx3
+samples/instance-reads-whole.gx3
+samples/instance-reads-order.gx3

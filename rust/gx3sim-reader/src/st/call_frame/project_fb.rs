@@ -5,6 +5,20 @@ use std::collections::BTreeMap;
 
 type Move = (usize, Vec<String>, Vec<String>);
 
+/// Whether the call names its ports, `Inst(In := 1, Out => D0)`. Without names, it gives every port in the declared order.
+fn named(text: &Source<'_>) -> Result<bool> {
+    let mut ahead = Source { rest: text.rest, offset: text.offset };
+    ahead.spaces()?;
+    if ahead.rest.starts_with(')') {
+        return Ok(true);
+    }
+    if ahead.operand().is_err() {
+        return Ok(false);
+    }
+    ahead.spaces()?;
+    Ok(ahead.rest.starts_with(":=") || ahead.rest.starts_with("=>"))
+}
+
 fn transfers(entries: &mut Entries, member: &str, output: bool) -> Result<BTreeMap<i64, Move>> {
     let mut moves = BTreeMap::new();
     while matches!(entries.peek(), Some(MilEntry::Instruction { operation, .. }) if operation == "MOV")
@@ -39,6 +53,15 @@ pub(super) fn bind(
         .ok_or("ST FB declaration table missing")?;
     let symbols = bindings.symbols.ok_or("ST FB symbols missing")?;
     text.punctuation("(")?;
+    let mut declared: Vec<_> = symbols.declarations().map(|(_, row)| row).filter(|row| row.table == table).collect();
+    let mut in_order = None;
+    if !named(text)? {
+        declared.retain(|row| {
+            matches!(row.class.as_str(), "VAR_INPUT" | "VAR_IN_OUT" | "VAR_OUTPUT" | "VAR_OUTPUT_RETAIN")
+        });
+        declared.sort_by_key(|row| row.row);
+        in_order = Some(declared.iter());
+    }
     let mut ports = Vec::new();
     let mut calculated = Vec::new();
     loop {
@@ -49,10 +72,18 @@ pub(super) fn bind(
         if !ports.is_empty() {
             text.punctuation(",")?;
         }
-        let name = text.operand()?;
-        text.spaces()?;
-        let output = text.rest.starts_with("=>");
-        text.punctuation(if output { "=>" } else { ":=" })?;
+        let (written, formal, output) = if let Some(rows) = &mut in_order {
+            let formal = *rows.next().ok_or_else(|| format!("too many ST FB arguments: {}", pou.name))?;
+            ("", formal, formal.class.starts_with("VAR_OUTPUT"))
+        } else {
+            let name = text.operand()?.raw;
+            text.spaces()?;
+            let output = text.rest.starts_with("=>");
+            text.punctuation(if output { "=>" } else { ":=" })?;
+            let formal = *declared.iter().find(|row| row.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| format!("unknown ST FB port {}.{name}", pou.name))?;
+            (name, formal, output)
+        };
         let (span, computed) = if output {
             // The saved index of an output is calculated here, before the call.
             text.spaces()?;
@@ -62,7 +93,10 @@ pub(super) fn bind(
         } else {
             expression_argument(text, entries, bindings, arithmetic)?
         };
-        ports.push((name, output, span, computed));
+        ports.push((written, formal, output, span, computed));
+    }
+    if in_order.is_some_and(|mut rows| rows.next().is_some()) {
+        return Err(format!("too few ST FB arguments: {}", pou.name));
     }
     text.punctuation(")")?;
     for indexes in &calculated {
@@ -116,21 +150,16 @@ pub(super) fn bind(
     let mut args = vec![];
     let mut rows = vec![];
     let mut nodes = vec![node("name", callee.start, callee.end(), callee.raw, vec![])];
-    for (index, (name, output, span, computed)) in ports.into_iter().enumerate() {
-        let formal = symbols
-            .declarations()
-            .map(|(_, row)| row)
-            .find(|row| row.table == table && row.name.eq_ignore_ascii_case(name.raw))
-            .ok_or_else(|| format!("unknown ST FB port {}.{}", pou.name, name.raw))?;
+    for (index, (written, formal, output, span, computed)) in ports.into_iter().enumerate() {
         let inout = formal.class == "VAR_IN_OUT";
         let direction = if output { "VAR_OUTPUT" } else { "VAR_INPUT" };
         let retained = output && formal.class == "VAR_OUTPUT_RETAIN";
         if !(inout && !output || retained || formal.class == direction) {
-            return Err(format!("ST FB port direction mismatch: {}", name.raw));
+            return Err(format!("ST FB port direction mismatch: {}", formal.name));
         }
         let (at, ops, types) = if output { &mut outputs } else { &mut inputs }
             .remove(&formal.row)
-            .ok_or_else(|| format!("ST FB port move missing: {}", name.raw))?;
+            .ok_or_else(|| format!("ST FB port move missing: {}", formal.name))?;
         let code = &types[0];
         let actual = &ops[usize::from(output)];
         let post = if inout {
@@ -161,7 +190,7 @@ pub(super) fn bind(
             {
                 return Err(format!(
                     "ST FB array shape or source mismatch: {}",
-                    name.raw
+                    formal.name
                 ));
             }
             if formal.type_id == 9 {
@@ -177,12 +206,12 @@ pub(super) fn bind(
         } else if code == "Ast" {
             // The engine compares the structure and the bounds of both sides.
             if formal.type_id != 99 || computed.is_some() {
-                return Err(format!("ST FB structure source mismatch: {}", name.raw));
+                return Err(format!("ST FB structure source mismatch: {}", formal.name));
             }
             span.whole(actual, code, bindings)?.0
         } else {
             if !formal.matches_code(code) {
-                return Err(format!("ST FB port type mismatch: {} ({code})", name.raw));
+                return Err(format!("ST FB port type mismatch: {} ({code})", formal.name));
             }
             if code == "Ass" {
                 let formal_id = format!("_lid/{table}/{}", formal.row);
@@ -224,7 +253,7 @@ pub(super) fn bind(
         };
         rows.push(formal.row);
         nodes.push(node("argument", span.start, span.end(), "", vec![value]));
-        args.push(json!({"index":index,"kind":"argument","formal_name_written":name.raw,
+        args.push(json!({"index":index,"kind":"argument","formal_name_written":written,
             "start":span.start,"end":span.end(),"direction":if output { "output" } else if inout { "inout" } else { "input" },
             "formal_row":formal.row,"formal_name":formal.name,"formal_class":formal.class,"move_position":at,
             "post_move_position":post,"string_capacity":capacity,"actual_operand":actual,"actual_source":source,"move_types":types}));

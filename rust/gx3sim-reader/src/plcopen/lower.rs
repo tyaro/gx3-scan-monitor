@@ -101,6 +101,8 @@ struct Scope {
     instances: BTreeMap<String, String>,
     /// The inputs of a macro type FB whose argument is a bit of a word: the word and its bit.
     bits: BTreeMap<String, (Place, u8)>,
+    /// The inputs of a macro type FB that are an output of an FB instance itself, not a copy.
+    read_only: BTreeSet<String>,
 }
 
 pub(super) struct Lower<'a> {
@@ -190,7 +192,20 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn frame(&self, pou: &Pou, id: usize) -> Result<Scope> {
+    /// The scope of an FB instance in the scope `owner`.
+    fn instance(&mut self, owner: usize, name: &str, pou: &Pou) -> Result<usize> {
+        let key = (owner, name.to_owned());
+        if let Some(&id) = self.instances.get(&key) {
+            return Ok(id);
+        }
+        let id = self.new_scope();
+        self.instances.insert(key, id);
+        let own = Self::scope(id, &pou.declarations, |_| Ok(()))?;
+        retain(&mut self.retained, id, &pou.declarations, &own)?;
+        Ok(id)
+    }
+
+    fn frame(&mut self, pou: &Pou, id: usize) -> Result<Scope> {
         let mut frame = Self::scope(id, &pou.declarations, |name| {
             let known = pou.kind != Kind::Function && self.pous.get(name).is_some_and(|p| p.kind == Kind::Fb);
             known.then_some(()).ok_or_else(|| format!("{}: 未対応のFB宣言 {name}", pou.name))
@@ -199,6 +214,22 @@ impl<'a> Lower<'a> {
         let Scope { variables, aggregates, .. } = &self.globals;
         frame.variables.extend(variables.iter().map(|(name, place)| (name.clone(), place.clone())));
         frame.aggregates.extend(aggregates.iter().map(|(name, own)| (name.clone(), own.clone())));
+        // The outputs of the FBs its body reads them from, by names such as `UNIT.DEST`.
+        let mut named = syntax::Named::default();
+        syntax::named(&pou.body, &mut named);
+        for (name, ty) in frame.instances.clone().into_iter().filter(|(name, _)| named.labels.contains(name.as_str())) {
+            let pous = self.pous;
+            let fb = pous.get(&ty).ok_or_else(|| format!("{}: 未対応のFB宣言 {ty}", pou.name))?;
+            let mut own = Self::scope(self.instance(id, &name, fb)?, &fb.declarations, |_| Ok(()))?;
+            for decl in fb.declarations.iter().filter(|decl| decl.class == Class::Output) {
+                let path = format!("{name}.{}", decl.name);
+                if let Some(place) = own.variables.remove(&decl.name) {
+                    frame.variables.insert(path, place);
+                } else if let Some(part) = own.aggregates.remove(&decl.name) {
+                    frame.aggregates.insert(path, part);
+                }
+            }
+        }
         Ok(frame)
     }
 
@@ -208,6 +239,7 @@ impl<'a> Lower<'a> {
             variables: BTreeMap::new(),
             aggregates: BTreeMap::new(),
             bits: BTreeMap::new(),
+            read_only: BTreeSet::new(),
             instances: BTreeMap::new(),
         };
         let mut next_array_row = declarations.len() as i64 + 1;
@@ -271,8 +303,11 @@ impl<'a> Lower<'a> {
         if pou.language != "ST" {
             let mut named = syntax::Named::default();
             syntax::named(&pou.body, &mut named);
-            if let Some(name) = named.labels.into_iter().find(|name| Self::indexed(frame, name).is_some()) {
+            if let Some(name) = named.labels.iter().find(|name| Self::indexed(frame, name).is_some()) {
                 return Err(format!("{}: {name}: Z で修飾したデバイスは、ST の中だけに書けます", pou.name));
+            }
+            if let Some(name) = named.labels.into_iter().find(|name| frame.instances.contains_key(*name)) {
+                return Err(format!("{}: {name}: FBのインスタンスの出力は、ST の中だけで読めます", pou.name));
             }
         }
         self.active.push(&pou.name);
@@ -290,6 +325,12 @@ impl<'a> Lower<'a> {
         let input_types = self.diagram_input_types(source, frame)?;
         for statement in source {
             self.tick()?;
+            if let Statement::Assign(name, _)
+            | Statement::AssignElement(syntax::Element { path: name, .. }, _)
+            | Statement::For { control: name, .. } = statement
+            {
+                Self::writable(frame, name)?;
+            }
             match statement {
                 Statement::Assign(name, source) if Self::bit(frame, name).is_some() => {
                     let target = self.value(&Expr::Name(name.clone()), frame, steps)?;
@@ -524,13 +565,36 @@ impl<'a> Lower<'a> {
         device::indexed(name).filter(|_| !frame.variables.contains_key(name) && !frame.aggregates.contains_key(name))
     }
 
+    /// `LANES[?].ID` as the label and the rest. The label of `UNIT.DEST[1]`, in an FB instance, is `UNIT.DEST`.
+    fn label<'n>(frame: &Scope, name: &'n str) -> (&'n str, &'n str) {
+        let end = |from: usize| name[from..].find(['[', '.']).map_or(name.len(), |at| from + at);
+        let first = end(0);
+        let of_instance = name[first..].starts_with('.') && frame.instances.contains_key(&name[..first]);
+        name.split_at(if of_instance { end(first + 1) } else { first })
+    }
+
+    fn of_instance(frame: &Scope, name: &str) -> bool {
+        Self::label(frame, name).0.contains('.')
+    }
+
+    /// Only the body of an FB writes its outputs. GX Works3 has not been compared for the others.
+    fn writable(frame: &Scope, name: &str) -> Result<()> {
+        if Self::of_instance(frame, name) {
+            return Err(format!("{name}: FBのインスタンスの中へ、外から書くことは未対応です"));
+        }
+        if frame.read_only.contains(Self::label(frame, name).0) {
+            return Err(format!("{name}: FBのインスタンスの出力を渡した入力へ、マクロ型のFBの本文で書くことは未対応です"));
+        }
+        Ok(())
+    }
+
     /// `LABEL.3`, `LANES[?].ID.F` or `D0.3` as the word and its bit. A member can have the name `F`,
     /// so it is a bit only after an elementary value.
     fn bit<'n>(frame: &Scope, name: &'n str) -> Option<(&'n str, u8)> {
         let (word, bit) = name.rsplit_once('.')?;
         let bit = u8::from_str_radix(Some(bit).filter(|bit| bit.len() == 1)?, 16).ok()?;
         let elementary = || {
-            let (label, path) = word.split_at(word.find(['[', '.']).unwrap_or(word.len()));
+            let (label, path) = Self::label(frame, word);
             let root = frame.aggregates.get(label)?;
             root.shape.follow(word, path).ok().filter(|(_, shape, _)| matches!(shape, Shape::Scalar(_)))
         };
@@ -565,12 +629,14 @@ impl<'a> Lower<'a> {
 
     /// The rows of `LABEL[1].MEMBER`. None: not an array or a structure.
     fn part(frame: &Scope, name: &str) -> Result<Option<Aggregate>> {
-        if Self::bit(frame, name).is_some() {
+        if Self::bit(frame, name).is_some() || frame.variables.contains_key(name) {
             return Ok(None);
         }
-        let (label, path) = name.split_at(name.find(['[', '.']).unwrap_or(name.len()));
+        let (label, path) = Self::label(frame, name);
         let Some(root) = frame.aggregates.get(label) else {
-            return if path.is_empty() {
+            return if label.contains('.') {
+                Err(format!("{name}: FBのインスタンスから読めるのは出力だけです"))
+            } else if path.is_empty() {
                 Ok(None)
             } else if device::indexed(label).is_some() {
                 Err(format!("{name}: Z で修飾したデバイスのビットと添字は未対応です"))
@@ -606,7 +672,7 @@ impl<'a> Lower<'a> {
 
     /// The label that `LANES[?].TRACK[2]` starts with.
     fn root<'f>(frame: &'f Scope, path: &str) -> Result<&'f Aggregate> {
-        let label = path.split(['[', '.']).next().unwrap_or(path);
+        let (label, _) = Self::label(frame, path);
         frame
             .aggregates
             .get(label)
@@ -617,7 +683,7 @@ impl<'a> Lower<'a> {
         let name = &element.path;
         let (row, shape, spans, cells) = {
             let root = Self::root(frame, name)?;
-            let (row, shape, spans) = root.shape.follow(name, &name[name.find(['[', '.']).unwrap_or(name.len())..])?;
+            let (row, shape, spans) = root.shape.follow(name, Self::label(frame, name).1)?;
             (root.row + i64::from(row), shape.clone(), spans, root.cells.clone())
         };
         let mut indexes = Vec::new();
@@ -757,6 +823,7 @@ impl<'a> Lower<'a> {
         steps: &mut Vec<Step>,
     ) -> Result<()> {
         self.tick()?;
+        Self::writable(frame, name)?;
         let ty = value.ty()?;
         if name.starts_with('$') && !frame.variables.contains_key(name) {
             frame.variables.insert(name.to_owned(), self.cell(ty));
@@ -954,6 +1021,7 @@ impl<'a> Lower<'a> {
             if self.active.last().is_some_and(|name| self.pous[*name].kind == Kind::Function) {
                 return Err("ファンクションの中の DATERD は未対応です".into());
             }
+            Self::writable(caller, name)?;
             let words = Self::part(caller, name)?.filter(|_| !name.contains(['[', '.']));
             let (words, ty) = match words.as_ref().map(|own| (own, &own.shape)) {
                 Some((own, Shape::Array { element, count: 7.., .. })) => match **element {
@@ -984,24 +1052,18 @@ impl<'a> Lower<'a> {
         {
             return Err(format!("無効な呼出し {target}"));
         }
-        let mut first_call = false;
-        let id = if pou.kind == Kind::Fb {
-            let key = (caller.id, target.to_owned());
-            if let Some(&id) = self.instances.get(&key) {
-                id
-            } else {
-                let id = self.new_scope();
-                self.instances.insert(key, id);
-                first_call = true;
-                id
-            }
+        // Only a call from ST to ST has been compared with GX Works3 for much of what follows.
+        let from_st = self.active.last().is_some_and(|name| self.pous[*name].language == "ST");
+        let named;
+        let unnamed = !args.is_empty() && args.iter().all(|arg| matches!(arg, Argument::Input(None, _)));
+        let args = if pou.kind == Kind::Fb && from_st && unnamed {
+            named = in_order(target, pou, args)?;
+            &named
         } else {
-            self.new_scope()
+            args
         };
+        let id = if pou.kind == Kind::Fb { self.instance(caller.id, target, pou)? } else { self.new_scope() };
         let mut callee = self.frame(pou, id)?;
-        if first_call {
-            retain(&mut self.retained, id, &pou.declarations, &callee)?;
-        }
         let inputs = pou
             .declarations
             .iter()
@@ -1015,13 +1077,12 @@ impl<'a> Lower<'a> {
         let (mut structure_inputs, mut structure_outputs) = (Vec::new(), Vec::new());
         let (mut fed_outputs, mut structure_rows) = (BTreeSet::new(), Vec::new());
         let mut inout_rows = Vec::new();
-        // The body of a macro type FB works on an argument that is one variable, not on a copy. Only a
-        // call from ST to ST has been compared with GX Works3.
-        let from_st = self.active.last().is_some_and(|name| self.pous[*name].language == "ST");
+        // The body of a macro type FB works on an argument that is one variable, not on a copy.
         let expanded = pou.macro_type && pou.language == "ST" && from_st;
         let mut direct = Vec::new();
         let mut structures = Vec::new();
         let mut bits = BTreeMap::new();
+        let mut read_only = BTreeSet::new();
         for arg in args {
             let port = match arg {
                 Argument::Input(Some(pin), value) | Argument::Output(pin, value) => Some((pin, value)),
@@ -1030,6 +1091,16 @@ impl<'a> Lower<'a> {
             };
             if let Some((pin, value)) = port {
                 let output = matches!(arg, Argument::Output(..));
+                let own = pou.declarations.iter().find(|decl| decl.name == *pin);
+                if output || own.is_some_and(|decl| decl.class == Class::InOut) {
+                    if let Expr::Name(name) | Expr::Element(syntax::Element { path: name, .. }) = value {
+                        Self::writable(caller, name)?;
+                    }
+                }
+                let array = matches!(callee.aggregates.get(pin), Some(Aggregate { shape: Shape::Array { .. }, .. }));
+                if output && array {
+                    return Err(format!("{target}: 出力 {pin} の配列は渡せません（呼出しの後で {target}.{pin} から読んでください）"));
+                }
                 let decl = pou.declarations.iter().find(|decl| {
                     decl.name == *pin
                         && decl.class == if output { Class::Output } else { Class::Input }
@@ -1054,6 +1125,9 @@ impl<'a> Lower<'a> {
                     }
                     // A retained output stays in the instance, as below.
                     if expanded && !decl.retain {
+                        if matches!(value, Expr::Name(name) if Self::writable(caller, name).is_err()) {
+                            read_only.insert(pin.clone());
+                        }
                         structures.push((pin.clone(), actual));
                     } else {
                         let ports = if output { &mut structure_outputs } else { &mut structure_inputs };
@@ -1166,9 +1240,12 @@ impl<'a> Lower<'a> {
                     if Self::place(&callee, &decl.name)?.ty != value.ty()? {
                         return Err(format!("{}: 代入先と値の型が一致しません", decl.name));
                     }
-                    if let (true, Argument::Input(_, Expr::Name(_)) | Argument::InOut(_, Expr::Name(_)), Value::Read(place)) =
+                    if let (true, Argument::Input(_, Expr::Name(name)) | Argument::InOut(_, Expr::Name(name)), Value::Read(place)) =
                         (expanded, arg, &value)
                     {
+                        if Self::writable(caller, name).is_err() {
+                            read_only.insert(decl.name.clone());
+                        }
                         direct.push((decl.name.as_str(), place.clone()));
                         continue;
                     }
@@ -1260,6 +1337,7 @@ impl<'a> Lower<'a> {
         }
         callee.aggregates.extend(structures);
         callee.bits = bits;
+        callee.read_only = read_only;
         self.body(pou, &mut callee, steps)?;
         for (actual, formal) in aggregate_ports.iter().chain(&structure_outputs) {
             self.copy(formal, actual, steps)?;
@@ -1463,6 +1541,37 @@ impl<'a> Lower<'a> {
         }
         Ok(Some(result))
     }
+}
+
+/// The arguments of an FB call without names, with those of its ports. GX Works3 takes them in the declared
+/// order, and only when all of them are given.
+fn in_order(target: &str, pou: &Pou, args: &[Argument]) -> Result<Vec<Argument>> {
+    let ports: Vec<_> = pou
+        .declarations
+        .iter()
+        .filter(|decl| matches!(decl.class, Class::Input | Class::InOut | Class::Output))
+        .collect();
+    if ports.len() != args.len() {
+        return Err(format!("{target}: 引数の数が一致しません（名前を書かない呼出しには、入力と出力の {} 個が全部要ります）", ports.len()));
+    }
+    let has = |class| ports.iter().any(|decl| decl.class == class);
+    if has(Class::InOut) && has(Class::Output) {
+        return Err(format!("{target}: VAR_IN_OUTと出力のあるFBの呼出しには、引数の名前を書いてください"));
+    }
+    ports
+        .iter()
+        .zip(args)
+        .map(|(decl, arg)| match arg {
+            Argument::Input(_, value) if decl.class == Class::Output => {
+                if !matches!(value, Expr::Name(_) | Expr::Element(_)) {
+                    return Err(format!("{target}: 出力ピン {} には変数が必要です", decl.name));
+                }
+                Ok(Argument::Output(decl.name.clone(), value.clone()))
+            }
+            Argument::Input(_, value) => Ok(Argument::Input(Some(decl.name.clone()), value.clone())),
+            _ => Ok(arg.clone()),
+        })
+        .collect()
 }
 
 /// Add the rows of the retained declarations of scope `id`.

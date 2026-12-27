@@ -182,8 +182,7 @@ impl<'a> Compiler<'a> {
     /// The saved operand a node names and, with an index in it, the address of the element.
     fn whole_operand(&mut self, node: &StNode) -> Result<(&'a str, Option<Address>)> {
         let (raw, kind) = self.name_binding(node)?;
-        // A member of an FB instance is stored under another name.
-        if kind == "device" || raw.contains(":m=l{id=") {
+        if kind == "device" {
             return Err(format!("unsupported ST array or structure {raw}"));
         }
         let indexes = all_index_nodes(node).ok_or("unsupported ST array or structure")?;
