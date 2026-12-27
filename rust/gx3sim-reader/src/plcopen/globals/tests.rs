@@ -536,6 +536,49 @@ fn a_macro_type_fb_works_on_the_structure_itself() {
 }
 
 #[test]
+fn a_structure_is_given_to_an_input_and_an_output() {
+    let compile = |macro_type: bool, language: &'static str, st: &str| {
+        let ports = |section: &str, name: &str, ty: &str| {
+            format!(r#"<{section}><Variable name="{name}" orderWithinParamSet="{}"><Type><TypeName>{ty}</TypeName></Type></Variable></{section}>"#, name.len())
+        };
+        let block = format!(
+            r#"<FunctionBlock name="Ports"><Parameters>{}{}</Parameters><MainBody><BodyContent xsi:type="ST"><ST>Dest.PX := Src.PY;</ST></BodyContent></MainBody></FunctionBlock><Program "#,
+            ports("InputVars", "Src", "Spot"), ports("OutputVars", "Dest", "Spot")
+        );
+        let source = with_members(&[LONE, NESTED], st)
+            .replacen("<Program ", &block, 1)
+            .replace("<TypeName>Swap</TypeName>", "<TypeName>Ports</TypeName>");
+        let (mut pous, globals) = parse_project(&xml(source.as_bytes()).unwrap(), true)?;
+        pous.values_mut().filter(|pou| pou.name.eq_ignore_ascii_case("Ports")).for_each(|pou| (pou.macro_type, pou.language) = (macro_type, language));
+        Lower::new(&pous, &globals).unwrap().program(&pous["TRIAL"])
+    };
+    let lowered = |macro_type: bool, st: &str| compile(macro_type, "ST", st);
+    let call = "Unit(Src := Pair[1], Dest => Nested.In);";
+    // Two members in, the body, two members out. The macro type has the body only.
+    assert_eq!([false, true].map(|own| lowered(own, call).unwrap().len()), [5, 1]);
+    for own in [false, true] {
+        let steps = |st: &str| format!("{:?}", lowered(own, st).unwrap());
+        assert_eq!(steps(call), steps("Unit(Pair[1], Dest => Nested.In);"));
+    }
+    let itself = format!("{:?}", lowered(true, call).unwrap());
+    assert!(itself.contains("target: Place { name: \"D60\""), "{itself}");
+    for macro_type in [false, true] {
+        assert!(compile(macro_type, "LD", call).err().unwrap().contains("STからST"));
+        for (st, reason) in [
+            ("Unit(Dest => Nested.In);", "接続されていない"),
+            ("Unit(Src := Pair[1], Src := Pair[0], Dest => Nested.In);", "重複"),
+            ("Unit(Pair[1], Src := Pair[0], Dest => Nested.In);", "重複"),
+            ("Unit(Src := Nested, Dest => Nested.In);", "型が一致しません"),
+            ("Unit(Src := Pair[1], Dest => D0);", "型が一致しません"),
+            ("Unit(Src := 1, Dest => Nested.In);", "構造体のラベルが必要です"),
+        ] {
+            let error = lowered(macro_type, st).err().unwrap_or_else(|| panic!("accepted {macro_type} {st}"));
+            assert!(error.contains(reason), "{macro_type} {st}: {error}");
+        }
+    }
+}
+
+#[test]
 fn parts_of_one_label_can_lie_across_each_other() {
     let nested = |first: [&str; 2], second: [&str; 2]| {
         let spot = |name: &str, [px, py]: [&str; 2]| {
