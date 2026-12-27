@@ -26,14 +26,6 @@ pub(super) enum Expr<'a> {
 }
 
 impl<'a> Expr<'a> {
-    pub(super) fn is_boolean_contact_tree(&self) -> bool {
-        match self {
-            Self::Leaf(_) => true,
-            Self::Op { op: "NOT", children, .. } => matches!(children.as_slice(), [Self::Leaf(_)]),
-            Self::Op { op: "AND" | "&", children, .. } => children.iter().all(Self::is_boolean_contact_tree),
-            _ => false,
-        }
-    }
     pub(super) fn leaf(&self) -> Option<&Span<'a>> {
         match self {
             Self::Leaf(span) => Some(span),

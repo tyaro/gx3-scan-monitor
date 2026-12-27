@@ -505,3 +505,10 @@ rust/gx3sim/src/instruction_support.rs
 tools/check_instruction_support.mjs
 rust/gx3sim/src/instruction_evidence.json
 tools/check_instruction_evidence.mjs
+rust/gx3sim-reader/src/step_info.rs
+rust/gx3sim-reader/src/st/contacts.rs
+samples/st-operation-order-level2.gx3
+samples/st-operation-order-none.gx3
+samples/st-fb-index-level2.gx3
+samples/iec-tank-pump-none.gx3
+tools/check_compile_options.mjs

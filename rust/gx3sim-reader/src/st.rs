@@ -2,6 +2,7 @@
 mod call_frame;
 mod chain;
 mod conditional;
+mod contacts;
 mod expression;
 mod inline;
 pub(crate) mod path;
@@ -1208,6 +1209,61 @@ mod tests {
         .join(":");
         let mil = format!("V1:0:ms{{el=[{entries}]}}");
         worksheet("branches", source, &mil, "", None).unwrap();
+    }
+
+    /// Contacts as `A M0 l`, and `ORB` or `ANB`, bound to the condition of `M9 := ...;`.
+    fn contacts(condition: &str, saved: &str) -> std::result::Result<serde_json::Value, String> {
+        let contact = |text: &str| {
+            let parts: Vec<_> = text.split(' ').collect();
+            let entry = |kind: &str, op: &str, logic: &str, ty: &str, operands: &str| {
+                let types = vec![format!("as{{vt={ty}}}"); operands.split(':').count()].join(":");
+                format!("mc{{op={kind}{{op={op}{logic}:ct=a:as=[{types}]}}:as=[{operands}]}}")
+            };
+            match parts.as_slice() {
+                [op, operands, logic] => {
+                    let ty = if matches!(*op, "A" | "B") { "Abl" } else { "A16s" };
+                    entry("lct", op, &format!(":lt={logic}"), ty, &operands.replace(',', ":"))
+                }
+                [op, target] => entry("cl", op, "", "Abl", target),
+                _ => format!("mc{{op=sct{{op={text}:ct=a}}}}"),
+            }
+        };
+        let entries: Vec<_> = format!("A SM400 l;{saved};OUT M9").split(';').map(contact).collect();
+        let mil = format!("V1:0:ms{{el=[{}]}}", entries.join(":"));
+        worksheet("level2", &format!("M9 := {condition};"), &mil, "", None)
+    }
+
+    #[test]
+    fn contacts_bind_in_any_saved_order() {
+        for (condition, saved) in [
+            ("NOT M0 AND D1 <> D2 AND D3 <> D2", "NE D3,D2 l;NE D1,D2 a;B M0 a"),
+            ("D1 < D2 OR (D1 = D2 AND D3 < D4)", "EQ D1,D2 l;LT D3,D4 a;LT D1,D2 o"),
+            ("D3 < D4 AND (D1 < D2 OR D5 = D6)", "EQ D5,D6 l;LT D1,D2 o;LT D3,D4 a"),
+            ("M0 AND M1 OR M2 AND M3", "A M2 l;A M3 a;A M0 l;A M1 a;ORB"),
+            ("(M0 OR M1) AND (M2 OR M3)", "A M0 l;A M1 o;A M2 l;A M3 o;ANB"),
+            ("M0 AND (M1 AND M0)", "A M0 l;A M0 a;A M1 a"),
+        ] {
+            contacts(condition, saved).unwrap_or_else(|error| panic!("{condition}: {error}"));
+        }
+    }
+
+    #[test]
+    fn contacts_of_another_condition_do_not_bind() {
+        for (condition, saved) in [
+            ("M0 AND M1 AND M2", "A M0 l;A M1 a"),
+            ("M0 AND M1", "A M0 l;A M1 a;A M2 a"),
+            ("M0 AND M1", "A M0 l;A M1 o"),
+            ("M0 AND NOT M1", "A M0 l;A M1 a"),
+            ("M0 AND M1 AND M1", "A M0 l;A M0 a;A M1 a"),
+            ("D1 < D2 AND M0", "LT D2,D1 l;A M0 a"),
+            ("D1 < D2 AND M0", "LE D1,D2 l;A M0 a"),
+            // (M0 OR M1) AND M2 is not M0 OR (M1 AND M2).
+            ("M0 OR M1 AND M2", "A M0 l;A M1 o;A M2 a"),
+            ("M0 OR M1", "A M0 l;A M1 l"),
+            ("M0 OR M1", "A M0 l;ORB"),
+        ] {
+            assert!(contacts(condition, saved).is_err(), "{condition}: {saved}");
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::fs::{self, File, Metadata};
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 
 #[derive(Debug)]
 pub struct Member {
@@ -32,6 +33,7 @@ pub struct Archive {
     by_name: HashMap<String, Vec<usize>>,
     central_offset: usize,
     sha256: String,
+    block_bodies: OnceLock<HashMap<String, u64>>,
     pub archive_type: String,
     pub unit: String,
     pub unit_id: String,
@@ -138,6 +140,7 @@ impl Archive {
             by_name,
             central_offset,
             sha256,
+            block_bodies: OnceLock::new(),
             archive_type: String::new(),
             unit: String::new(),
             unit_id: String::new(),
@@ -145,6 +148,11 @@ impl Archive {
         (archive.archive_type, archive.unit, archive.unit_id) =
             parse_config(&archive.read("Config.xml")?)?;
         Ok(archive)
+    }
+
+    /// The body of each block, for the projects whose StepInfo does not tell it.
+    pub(crate) fn block_bodies(&self) -> &HashMap<String, u64> {
+        self.block_bodies.get_or_init(|| crate::step_info::block_bodies(self))
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {

@@ -20,7 +20,10 @@ pub(super) fn diagram(
         .map(|r| {
             r[2].integer()
                 .map(|i| i as u64)
-                .ok_or("invalid StepInfo BodyID")
+                .ok_or_else(|| {
+                    let block = r[1].text().unwrap_or_default();
+                    format!("StepInfoの本文を決められない {block}（最適化しない変換では本文番号が保存されない）")
+                })
         })
         .collect::<Result<HashSet<_>, _>>()?;
     let mut ids = body_ids
