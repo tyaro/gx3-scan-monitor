@@ -1,0 +1,43 @@
+{
+  "records": {
+    "st-index": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/st-fb-index.gx3", "samples/st-long-index.gx3", "samples/far-index.gx3", "samples/st-nested-index.gx3", "samples/st-multi-dim.gx3"], "check": "tools/check_st_index.mjs", "sha256": {"tools/check_st_index.mjs": "a90b330eb6f3f0cf1b66583558cf9c855139cf262688d24c088a561bfd9cd2a5", "samples/st-fb-index.gx3": "e75b37729b4265943302d344d6ba18b52bad4e3281678214943c439ad0989eb7", "samples/st-long-index.gx3": "6e511fd1af0a0bc5939a3e5e4305be6eea274e117aaf8c352ed316f61aa48396", "samples/far-index.gx3": "239f1395252b9197e80073fbb58d7ff1e8f3ea7a39bab59b4658776f4f37d9d0", "samples/st-nested-index.gx3": "e11518fe90dbe329e499ba191a9ea14c6183461e09947eb8b857761fb4858683", "samples/st-multi-dim.gx3": "2755a129337de119e402c005ff65990a20703e652f662b4fcaee2833b9ff3c49"}},
+    "st-data-access": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/st-data-access.gx3"], "check": "tools/check_st_data_access.mjs", "sha256": {"tools/check_st_data_access.mjs": "559be1487ff3245f63c668427d23deed488560adb19f7e8a500f607f20976531", "samples/st-data-access.gx3": "2379435adddd4c4aaace29fdd3190f2972e4939f8e4b0845f5fe570d11847a95"}},
+    "st-dword": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/st-dword.gx3"], "check": "tools/check_st_dword.mjs", "sha256": {"tools/check_st_dword.mjs": "4c7ae11006d55ebde7a3c8938fec02b813db73bd89f3ece1de872b27810e2f3e", "samples/st-dword.gx3": "6d105f839e88e16f1b4937637723caeb2439615bde1fc6c71c5da3668e5930a2"}},
+    "st-for-limit": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/st-for-limit.gx3"], "check": "tools/check_st_for_limit.mjs", "sha256": {"tools/check_st_for_limit.mjs": "e8b030e38734304244a27349599fc22380e86a53bf4ef8bb823800aba1a3d455", "samples/st-for-limit.gx3": "79d6d6d2f9397dd04fc1dc34df6cb4c2aa8281fff5415883f47c96d95c63b510"}},
+    "st-function-struct": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/st-function-struct.gx3"], "check": "tools/check_st_function_struct.mjs", "sha256": {"tools/check_st_function_struct.mjs": "6207f637e1a8dde3860dcb05fa9905a177a0cba3c2d4e08070fd8d17d462375e", "samples/st-function-struct.gx3": "1cdc160f5c2db9a6aee32736269b763de20356d3b3f0d24e0ab153f6f871a986"}},
+    "st-operation-order": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/st-operation-order.gx3"], "check": "tools/check_st_operation_order.mjs", "sha256": {"tools/check_st_operation_order.mjs": "1b93421f734ef93495b9a9ab646befab74d2927291d51dd7549b32191a3c73fa", "samples/st-operation-order.gx3": "3845c91e824514e39368d3c4750f9f31726ccabafc6b621af25eef304fcf32de"}},
+    "iec-word": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": null, "projects": ["samples/iec-word.gx3"], "check": "tools/check_iec_word.mjs", "sha256": {"tools/check_iec_word.mjs": "100c8345dcacbfaf8293f4c0d703661d1dc9e8229a6682179f0d63783ee97f3e", "samples/iec-word.gx3": "71d08b60873aa0455d8baf8bc7e2dd6b20f850b4e21d27d9fa9df77d6b6e76ad"}},
+    "iec-struct-addresses": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/iec-struct-addresses.gx3"], "check": "tools/check_iec_struct_addresses.mjs", "sha256": {"tools/check_iec_struct_addresses.mjs": "b9ebc29c2e73c2821d36e61da6a2116317ad1e3ef44e6be54eb6bc92b96c567e", "samples/iec-struct-addresses.gx3": "83666bc121c3f9cdb817d1d8f8e43654340b1ae812c68f4ecd76c93521de6cb4"}},
+    "struct-array-addresses": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/struct-array-addresses.gx3", "samples/struct-array-addresses-word-bits.gx3"], "check": "tools/check_struct_array_addresses.mjs", "sha256": {"tools/check_struct_array_addresses.mjs": "463860e98807226e718e94363a1727079d8074a4c79bfd8e2c36748a9451f801", "samples/struct-array-addresses.gx3": "ff4bb57e015b1ac57d4bcd0443532efcbf04e47327e4a9342741f106bfdc87b7", "samples/struct-array-addresses-word-bits.gx3": "87855c949d57483d2cd4ed78ee300a46648cf5717e394f6d58e95816d1a6b3f4"}},
+    "iec-tank-pump": {"method": "gxworks3-simulator", "cpu": "R04", "gx_works3": "1.130", "projects": ["samples/iec-tank-pump.gx3"], "check": "tools/check_iec_tank_pump.mjs", "tree_from": "samples/iec-tank-pump/companion.gx3", "sha256": {"tools/check_iec_tank_pump.mjs": "60bcba12bc96d68fd24a334a35a4be3224c7f618a3faaf0cbbeaadc20fe48797", "samples/iec-tank-pump.gx3": "92ab19f40f154accd1ac44e261fd912d63a64534756d85804ae5cf629f027ecd", "samples/iec-tank-pump/companion.gx3": "ac20f4da8525ece95262d3f8b002ccd575fd17eda008746707ee5766a8347b19"}}
+  },
+  "rows": [
+    {"library": "standard", "name": "BOOL_TO_DINT", "language": "ST", "types": "Abl→A32", "records": {"st-for-limit": "D158", "iec-word": "D178"}},
+    {"library": "standard", "name": "BOOL_TO_INT", "language": "ST", "types": "Abl→A16", "records": {"st-for-limit": "D150", "iec-word": "D111", "struct-array-addresses": "D1520"}},
+    {"library": "standard", "name": "BOOL_TO_WORD", "language": "ST", "types": "Abl→A16", "records": {"st-for-limit": "D157", "iec-word": "D142"}},
+    {"library": "standard", "name": "DINT_TO_BOOL", "language": "ST", "types": "A32→Abl", "records": {"iec-word": "M172"}},
+    {"library": "standard", "name": "DINT_TO_DWORD", "language": "ST", "types": "A32→A32", "records": {"st-dword": "D182"}},
+    {"library": "standard", "name": "DINT_TO_INT", "language": "ST", "types": "A32→A16", "records": {"st-for-limit": "D158", "iec-word": "D114", "iec-struct-addresses": "D318", "struct-array-addresses": "D1210"}},
+    {"library": "standard", "name": "DINT_TO_WORD", "language": "ST", "types": "A32→A16", "records": {"iec-word": "D115"}},
+    {"library": "standard", "name": "DWORD_TO_DINT", "language": "ST", "types": "A32→A32", "records": {"st-dword": "D202"}},
+    {"library": "standard", "name": "DWORD_TO_WORD", "language": "ST", "types": "A32→A16", "records": {"st-dword": "D204"}},
+    {"library": "standard", "name": "INT_TO_BOOL", "language": "ST", "types": "A16→Abl", "records": {"iec-word": "M170"}},
+    {"library": "standard", "name": "INT_TO_DINT", "language": "ST", "types": "A16→A32", "records": {"st-function-struct": "D12", "iec-word": "D176", "iec-struct-addresses": "D130"}},
+    {"library": "standard", "name": "INT_TO_DWORD", "language": "ST", "types": "A16→A32", "records": {"st-dword": "D184"}},
+    {"library": "standard", "name": "INT_TO_WORD", "language": "ST", "types": "A16→A16", "records": {"st-index": "D300", "st-data-access": "D0", "st-function-struct": "D0", "st-operation-order": "D22", "iec-word": "D133"}},
+    {"library": "standard", "name": "SEL", "language": "ST", "types": "Abl,A16,A16→A16", "records": {"st-index": "D360"}},
+    {"library": "standard", "name": "WORD_TO_BOOL", "language": "ST", "types": "A16→Abl", "records": {"iec-word": "M171"}},
+    {"library": "standard", "name": "WORD_TO_DINT", "language": "ST", "types": "A16→A32", "records": {"iec-word": "D174"}},
+    {"library": "standard", "name": "WORD_TO_DWORD", "language": "ST", "types": "A16→A32", "records": {"st-dword": "D180"}},
+    {"library": "standard", "name": "WORD_TO_INT", "language": "ST", "types": "A16→A16", "records": {"st-index": "D60", "st-for-limit": "D157", "st-operation-order": "D20", "iec-word": "D110"}},
+    {"library": "standard", "name": "ADD", "language": "FBD", "types": "A16,A16", "records": {"iec-tank-pump": "D6120"}},
+    {"library": "instruction", "name": "ANI", "language": "LD", "types": "Abl", "records": {"iec-tank-pump": "M6021"}},
+    {"library": "instruction", "name": "BMOV", "language": "ST", "types": "BMOV", "records": {"st-index": "D30", "st-data-access": "D1100"}, "operands": "Abl,A16,A16,A16"},
+    {"library": "instruction", "name": "DMOV", "language": "LD", "types": "A32,A32", "records": {"st-index": "D36"}},
+    {"library": "instruction", "name": "FMOV", "language": "ST", "types": "FMOV", "records": {"st-index": "D32", "st-data-access": "D1150"}, "operands": "Abl,A16,A16,A16"},
+    {"library": "instruction", "name": "LD", "language": "LD", "types": "Abl", "records": {"st-index": "D30", "iec-tank-pump": "M6020"}},
+    {"library": "instruction", "name": "MOV", "language": "LD", "types": "A16,A16", "records": {"st-index": "D30"}},
+    {"library": "instruction", "name": "OR", "language": "LD", "types": "Abl", "records": {"iec-tank-pump": "M6020"}},
+    {"library": "instruction", "name": "OUT", "language": "LD", "types": "Abl", "records": {"iec-tank-pump": "M6021"}}
+  ]
+}
