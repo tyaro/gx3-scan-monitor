@@ -6,7 +6,9 @@ use crate::st_expression::Expression;
 use crate::units::fields as node_fields;
 use gx3sim_ir::st::{StCallBinding, StNode};
 
-const PLACEHOLDER: &str = "c{s=K_1:v=0:t=0:si=s}";
+/// Stands for an index of the reference while its labels are bound. No operand has it: an argument of a
+/// macro type FB such as `STORE[0]` brings in indexes of its own.
+const PLACEHOLDER: &str = "\0";
 
 /// A saved operand whose indexes are evaluated at each access.
 pub(crate) struct Chained {
@@ -543,7 +545,7 @@ impl Compiler<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{advance, closing_bracket, has_calculated_index, must_stay, named, saved_count, Chained};
+    use super::{advance, closing_bracket, has_calculated_index, must_stay, named, saved_count, Chained, PLACEHOLDER};
     use gx3sim_ir::st::StNode;
     use crate::memory::{Memory, Scalar};
     use crate::st_expression::Expression;
@@ -591,6 +593,23 @@ mod tests {
         // Past the end, and an index that is out of range already: both are reported by the element.
         assert_eq!(moved([4, 1, 7], 1), [4, 2, 5]);
         assert_eq!(moved([4, 0, 8], 1), [4, 0, 9]);
+    }
+
+    /// `Item.SLOT[1]` in the body of a macro type FB called with `Item := STORE[0]`.
+    #[test]
+    fn the_index_of_an_argument_is_not_one_of_the_reference() {
+        let store = "A{a=l{id=_lid/7/1}:i=[c{s=K_1:v=0:t=0:si=s}]}";
+        let template = format!("A{{a=I{{b=l{{id=_lid/9/2}}:m=pl{{id=_lid/3/5}}}}:i=[{PLACEHOLDER}]}}");
+        let arguments = [(2, store.to_owned())].into();
+        let bound = crate::fb::bind_macro_operand(&template, "9", "_lid/5/1", &arguments).unwrap();
+        let parts: Vec<_> = bound.split(PLACEHOLDER).map(str::to_owned).collect();
+        assert_eq!(parts.len(), 2, "{bound}");
+        let chained = Chained { parts, indexes: vec![(constant(1), 0, 4)], rank: 1, code: "A16s".into() };
+        let element = chained.element(&mut Memory::default(), 0).unwrap();
+        assert_eq!(
+            element.label_name(),
+            Some(format!("A{{a=I{{b={store}:m=pl{{id=_lid/3/5}}}}:i=[c{{s=K_1:v=1:t=1:si=s}}]}}").as_str())
+        );
     }
 
     #[test]
