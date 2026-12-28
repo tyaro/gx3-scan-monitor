@@ -223,23 +223,37 @@ impl<'a> Program<'a> {
                 open.push(at);
             }
         }
-        // Only these can change what an index is.
+        // Only these can change what an index is. Returns the new ones.
         let (mut wanted, mut cells) = (BTreeSet::new(), BTreeSet::new());
-        while let Some(at) = open.pop() {
-            if wanted.insert(at) {
-                for cell in &reads[at] {
-                    if cells.insert(cell.clone()) {
-                        open.extend(writers.get(cell).into_iter().flatten());
-                    }
+        let want = |mut open: Vec<usize>,
+                    reads: &[BTreeSet<Cell>],
+                    wanted: &mut BTreeSet<usize>,
+                    cells: &mut BTreeSet<Cell>| {
+            let mut fresh = BTreeSet::new();
+            while let Some(at) = open.pop() {
+                if wanted.insert(at) {
+                    fresh.insert(at);
+                    open.extend(sources(&reads[at], cells, &writers));
                 }
             }
-        }
+            fresh
+        };
         world.learning = false;
         world.moved.clear();
-        let mut queue = wanted.clone();
+        let mut queue = want(open, &reads, &mut wanted, &mut cells);
         while !queue.is_empty() {
             while let Some(at) = queue.pop_first() {
                 run(world, at);
+                // Some reads only happen once other values are known.
+                let late: BTreeSet<Cell> = world.reads.difference(&reads[at]).cloned().collect();
+                if !late.is_empty() {
+                    for cell in &late {
+                        readers.entry(cell.clone()).or_default().insert(at);
+                    }
+                    let open = sources(&late, &mut cells, &writers);
+                    queue.extend(want(open, &reads, &mut wanted, &mut cells));
+                    reads[at].extend(late);
+                }
                 for cell in std::mem::take(&mut world.moved) {
                     let again = readers.get(&cell).into_iter().flatten();
                     queue.extend(again.filter(|at| wanted.contains(at)));
@@ -256,6 +270,20 @@ impl<'a> Program<'a> {
             run(world, at);
         }
     }
+}
+
+/// The circuits that write the cells which are new in `cells`.
+fn sources(
+    read: &BTreeSet<Cell>,
+    cells: &mut BTreeSet<Cell>,
+    writers: &BTreeMap<Cell, BTreeSet<usize>>,
+) -> Vec<usize> {
+    let fresh = read.iter().filter(|cell| cells.insert((*cell).clone()));
+    fresh
+        .filter_map(|cell| writers.get(cell))
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// A part of a project that runs from its start to its end.

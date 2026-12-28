@@ -827,3 +827,17 @@ fn index_range_does_not_know_what_an_index_register_chooses() {
     // Right after the write it is the same device.
     assert_eq!(text("D210Z0 := 3; R := BUF[D210Z0];"), NOTHING);
 }
+
+#[test]
+fn index_range_follows_what_only_a_comparison_reads() {
+    // D10 can also be D20, which nothing limits.
+    let limits = "LD M0, MOV K9 D10; LD M1, MOV D20 D10";
+    let rungs = format!("{limits}; LD>= D0 K0, AND<= D0 D10, MOV D0 D1");
+    assert_eq!(found(&rungs, "R := BUF[D1];").len(), 1);
+    // The same limit one circuit further away.
+    let limits = "LD M0, MOV K9 D10; LD M1, MOV D11 D10; LD M2, MOV D20 D11";
+    let rungs = format!("{limits}; LD>= D0 K0, AND<= D0 D10, MOV D0 D1");
+    assert_eq!(found(&rungs, "R := BUF[D1];").len(), 1);
+    let rungs = "LD M0, MOV K9 D10; LD M1, MOV K5 D10; LD>= D0 K0, AND<= D0 D10, MOV D0 D1";
+    assert_eq!(found(rungs, "R := BUF[D1];"), NOTHING);
+}
