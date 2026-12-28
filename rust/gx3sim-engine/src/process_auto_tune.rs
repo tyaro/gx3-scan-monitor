@@ -1,12 +1,13 @@
 //! S.AT1 step-response auto-tuning (SH-081749ENG §21.8), including the
-//! provisional countdown and step-withdrawal rules of the Python model.
+//! countdowns and the end of the tuning in the CPU simulator of GX Works3.
 use crate::memory::{Arg, Memory, Scalar};
-use crate::process::{checked_process_reals, process_real, read_process_reals};
+use crate::process::{checked_process_reals, count_period, process_real, read_process_reals};
 use crate::real::Real32;
 use gx3sim_ir::{Instruction, LabelShapes};
 
 type Result<T> = std::result::Result<T, String>;
 const DONE: i64 = 1 << 15;
+const ALARM: i64 = 1;
 const TAG_REALS: [u32; 10] = [12, 18, 20, 52, 54, 56, 70, 72, 74, 76];
 const WORK_REALS: [u32; 7] = [8, 10, 12, 14, 16, 18, 20];
 const SAMPLE: usize = 0;
@@ -122,16 +123,10 @@ impl Updates {
     }
 
     fn reached(&mut self, flags: &[i64; 8], index: usize, count: i64) -> bool {
-        if flags[index] == 0 {
-            self.flag(index, 1);
-            self.flag(index + 1, count);
-            false
-        } else if flags[index + 1] <= 1 {
-            true
-        } else {
-            self.flag(index + 1, flags[index + 1] - 1);
-            false
-        }
+        let (flag, left, ends) = count_period(flags[index], flags[index + 1], count);
+        self.flag(index, flag);
+        self.flag(index + 1, left);
+        ends
     }
 }
 
@@ -151,7 +146,26 @@ impl State {
         Ok(())
     }
 
+    /// Every end with an alarm also sets the summary bit. It was compared for the timeout.
     fn evaluate(&self) -> Result<Updates> {
+        let mut result = self.step()?;
+        if result.bb & DONE != 0 && self.bb & DONE == 0 && result.bb & 0xfe != 0 {
+            result.bb |= ALARM;
+        }
+        Ok(result)
+    }
+
+    /// The timeout and the identification take the step back and clear the flags, with the sampling countdown.
+    fn finish(&self, result: &mut Updates) -> Result<()> {
+        result.bb |= DONE;
+        self.withdraw(result)?;
+        for index in [SAMPLE, SAMPLE + 1, TIMEOUT, AFTER_RAMP] {
+            result.flag(index, 0);
+        }
+        Ok(())
+    }
+
+    fn step(&self) -> Result<Updates> {
         let mut result = Updates {
             bb: self.bb,
             tag: Vec::new(),
@@ -215,7 +229,8 @@ impl State {
         let (sample_count, timeout_count, after_count) =
             (count(period)?, count(timeout)?, count(after_ramp)?);
         if result.reached(&self.flags, TIMEOUT, timeout_count) {
-            result.bb |= DONE | 1 << 5;
+            result.bb |= 1 << 5;
+            self.finish(&mut result)?;
             return Ok(result);
         }
 
@@ -226,8 +241,7 @@ impl State {
             }
             let slope = peak / period;
             let speed = slope.abs() / 100.0;
-            result.bb |= DONE;
-            self.withdraw(&mut result)?;
+            self.finish(&mut result)?;
             if speed == 0.0 {
                 result.bb |= 1 << 7;
                 result.work.push((18, real(speed)?));
@@ -237,7 +251,9 @@ impl State {
                 if dead <= 0.0 {
                     result.bb |= 1 << 7;
                 } else {
-                    let k = step.abs() / 100.0 / (speed * dead);
+                    // In single precision like the CPU, whose P was compared to the last bit.
+                    let k = step.abs() as f32 / 100.0 / (speed as f32 * dead as f32);
+                    let k = f64::from(k);
                     let constants = if i <= 0.0 {
                         [k, 0.0, 0.0]
                     } else if d <= 0.0 {
@@ -277,7 +293,6 @@ impl State {
         }
 
         if result.reached(&self.flags, SAMPLE, sample_count) {
-            result.flag(SAMPLE + 1, sample_count);
             let counter = (self.flags[COUNTER] + 1) & 0xffff;
             result.flag(COUNTER, counter);
             let input = process_real(self.input)?;
@@ -338,7 +353,8 @@ mod tests {
     #[test]
     fn identifies_pid_from_the_sampled_ramp_then_withdraws_the_step() {
         let (op, mut mem) = fixture();
-        for pv in [20.0, 20.0, 20.0, 22.0, 26.0, 28.0, 29.0] {
+        // The step goes out in the first call. The period of one call samples in each of the others.
+        for pv in [20.0, 20.0, 22.0, 26.0, 28.0, 29.0] {
             set_real(&mut mem, 0, pv);
             op.run(&mut mem).unwrap();
             assert_eq!(read(&mem, 3, "A16"), Scalar::Int(0));
@@ -364,16 +380,19 @@ mod tests {
     }
 
     #[test]
-    fn timeout_keeps_mv_until_two_calls_with_start_off() {
+    fn timeout_takes_the_step_back_and_clears_the_flags() {
         let (op, mut mem) = fixture();
-        set_real(&mut mem, 174, 2.0);
-        for bb in [0, 0, DONE | 1 << 5] {
+        set_real(&mut mem, 174, 3.0);
+        for (bb, mv, flag) in [(0, 50.0, 1), (0, 50.0, 1), (DONE | ALARM | 1 << 5, 40.0, 0)] {
             op.run(&mut mem).unwrap();
             assert_eq!(read(&mem, 3, "A16"), Scalar::Int(bb));
-            assert_eq!(read(&mem, 112, "Ar32"), real(50.0).unwrap());
+            assert_eq!(read(&mem, 112, "Ar32"), real(mv).unwrap());
+            for address in [202, 206] {
+                assert_eq!(read(&mem, address, "A16"), Scalar::Int(flag));
+            }
         }
         mem.write(&arg("D2", "A16"), Scalar::Int(0)).unwrap();
-        for (bb, mv) in [(1 << 5, 50.0), (0, 40.0)] {
+        for (bb, mv) in [(ALARM | 1 << 5, 40.0), (0, 40.0)] {
             op.run(&mut mem).unwrap();
             assert_eq!(read(&mem, 3, "A16"), Scalar::Int(bb));
             assert_eq!(read(&mem, 112, "Ar32"), real(mv).unwrap());

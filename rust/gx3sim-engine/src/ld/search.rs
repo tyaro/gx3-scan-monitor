@@ -92,8 +92,8 @@ impl Search {
         let count = mem.read(&self.count)?.integer()? as u32;
         if count == 0 {
             match &self.kind {
-                Kind::Search { .. } => return Ok(()),
-                Kind::Max | Kind::Min => return Err("extreme_empty_unresolved".into()),
+                // MAX and MIN over no points leave all three words of the target, without an error.
+                Kind::Search { .. } | Kind::Max | Kind::Min => return Ok(()),
                 Kind::Sum => {}
             }
         }

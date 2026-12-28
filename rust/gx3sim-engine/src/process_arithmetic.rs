@@ -117,19 +117,21 @@ impl ProcessArithmetic {
                 let flags = word(&self.input, 6)?;
                 let [e1, e2, e3] = read_reals(&real, &self.input)?;
                 let [temperature, bias1, pressure, bias2] = read_reals(&real, &self.constants)?;
-                let mut result = e1;
+                // The CPU multiplies the two ratios first, and rounds every step to single precision.
+                let single = |value: f64| f64::from(value as f32);
+                let mut factor = 1.0;
                 for (mask, numerator, denominator) in [
-                    (1, temperature + bias1, e2 + bias1),
-                    (2, e3 + bias2, pressure + bias2),
+                    (1, single(temperature + bias1), single(e2 + bias1)),
+                    (2, single(e3 + bias2), single(pressure + bias2)),
                 ] {
                     if flags & mask != 0 {
                         if denominator == 0.0 {
                             return Err(format!("process_division_by_zero: {denominator}"));
                         }
-                        result *= numerator / denominator;
+                        factor = single(factor * single(numerator / denominator));
                     }
                 }
-                result
+                e1 * factor
             }
         };
         memory.write(&self.output, Scalar::Float(Real32::new(value)?))
