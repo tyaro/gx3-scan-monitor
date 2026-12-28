@@ -238,6 +238,7 @@ enum Op {
     Grid(Box<Row>),
     InvokeWhenPowered(Box<Row>),
     CopyPort(Arg, Arg),
+    CopyTextPort(Arg, Arg, usize),
     CopyAggregatePort(AggregateMove),
     Invoke(Body),
     Function(Box<FunctionBody>, Box<Row>),
@@ -403,6 +404,11 @@ impl Step {
             clear_edge: false,
             cell,
         })
+    }
+
+    pub fn copy_text_port(from: &str, to: &str, capacity: usize, cell: String) -> Result<Self> {
+        let op = Op::CopyTextPort(Arg::parse(from, "Ass", false)?, Arg::parse(to, "Ass", true)?, capacity);
+        Ok(Self { op, edge: 0, clear_edge: false, cell })
     }
 
     pub fn invoke_when_powered(row: Row) -> Self {
@@ -1980,6 +1986,7 @@ impl Row {
                 Op::Grid(_)
                 | Op::InvokeWhenPowered(_)
                 | Op::CopyPort(..)
+                | Op::CopyTextPort(..)
                 | Op::CopyAggregatePort(_)
                 | Op::Invoke(_)
                 | Op::Function(..) => {
@@ -2057,6 +2064,7 @@ impl Row {
                         Op::Grid(_)
                             | Op::InvokeWhenPowered(_)
                             | Op::CopyPort(..)
+                            | Op::CopyTextPort(..)
                             | Op::CopyAggregatePort(_)
                             | Op::Invoke(_)
                             | Op::Function(..)
@@ -2331,6 +2339,7 @@ impl Row {
                         }
                     }
                     Op::CopyPort(source, dest) => mem.transfer(source, dest)?,
+                    Op::CopyTextPort(source, dest, capacity) => mem.copy_text_with_limit(source, dest, *capacity)?,
                     Op::CopyAggregatePort(transfer) => transfer.run(mem)?,
                     Op::Invoke(body) => body.run(mem, edges)?,
                     Op::Function(body, outputs) => mem.with_function_scope(|mem| {

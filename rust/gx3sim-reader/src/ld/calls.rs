@@ -9,6 +9,21 @@ fn segment(kind: &str, formal: &str, actual: &str, instructions: Vec<Value>) -> 
            "disconnected_cells":[], "grid":null})
 }
 
+/// The size of a STRING argument. As in ST, it has to be a STRING label as long as the port.
+fn string_capacity(symbols: &Symbols, formal: &str, actual: &str) -> Result<usize> {
+    let capacity = |key: &str| {
+        symbols
+            .declaration(key)
+            .filter(|label| label.type_id == 9 && !label.array)
+            .and_then(|label| symbols.scalar_string_capacity(key, label))
+    };
+    match (capacity(formal), capacity(actual)) {
+        (Some(port), Some(argument)) if port == argument => Ok(port),
+        (Some(_), Some(_)) => Err(format!("string_argument_size_differs: {formal}")),
+        _ => Err(format!("string_argument_unsupported: {formal}")),
+    }
+}
+
 fn value_port<'a>(
     code: &mut impl Iterator<Item = &'a MilEntry>,
     direction: &str,
@@ -57,7 +72,7 @@ fn value_port<'a>(
                 && logic_type.is_empty()
                 && condition == "a"
                 && operands == &expected
-                && matches!(operand_types.as_slice(), [src, dst] if src == dst && matches!(src.as_str(), "A" | "A16" | "A32" | "Ar32"))
+                && matches!(operand_types.as_slice(), [src, dst] if src == dst && matches!(src.as_str(), "A" | "A16" | "A32" | "Ar32" | "Ass"))
         };
         if !exact {
             return Err(format!("value_transfer_mismatch: {formal}"));
@@ -421,14 +436,18 @@ pub(super) fn bind(
                 segments.push(segment);
                 continue;
             }
-            segments.push(value_port(
+            let mut segment = value_port(
                 &mut code,
                 direction,
                 &formal,
                 &actual,
                 &reference,
                 enable.as_deref(),
-            )?);
+            )?;
+            if segment["instructions"][1]["operand_types"][0] == "Ass" {
+                segment["string_capacity"] = json!(string_capacity(symbols, &formal, &actual)?);
+            }
+            segments.push(segment);
         }
     }
     if code.next().is_some() {

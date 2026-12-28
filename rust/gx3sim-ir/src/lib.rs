@@ -255,6 +255,9 @@ pub struct CallSegment {
     pub instructions: Vec<fbd::MilEntry>,
     pub disconnected_cells: Vec<String>,
     pub grid: Option<Vec<Instruction>>,
+    /// Bytes that a STRING argument and its port hold. Only for a value port of a STRING.
+    #[serde(default)]
+    pub string_capacity: Option<usize>,
 }
 
 // Preserve the distinction between an unavailable row and a runnable empty row.

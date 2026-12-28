@@ -11,6 +11,7 @@ pub(super) struct TimerCoil {
     timer: String,
     kind: TimedDevice,
     setting: Expression,
+    double: bool,
 }
 
 impl TimerCoil {
@@ -18,6 +19,7 @@ impl TimerCoil {
         let memory = caller.shared_memory()?;
         let on = self.enable.read(memory)?.bit()?;
         let setting = self.setting.read(memory)?.integer()?;
+        let setting = if self.double { i64::from(setting as u32) } else { setting };
         memory.timer_coil(&self.timer, self.kind, on, setting, false)?;
         Ok(())
     }
@@ -31,6 +33,9 @@ impl Compiler<'_> {
         let [en, timer, value] = binding.arguments.as_slice() else {
             return Err("invalid ST timer bindings".into());
         };
+        // The form of the library with a 32-bit setting.
+        let double = value.move_types.as_slice() == ["A32", "A32"];
+        let code = if double { "A32" } else { "A16" };
         if call.kind != "call"
             || callee.kind != "name"
             || !callee.value.eq_ignore_ascii_case(&binding.callee)
@@ -38,7 +43,7 @@ impl Compiler<'_> {
             || binding.callee_origin != "external"
             || !binding.result_reads.is_empty()
             || !binding.eno_reads.is_empty()
-            || ![(enable, en, -2, "Abl"), (target, timer, 1, "Ast"), (setting, value, 2, "A16")]
+            || ![(enable, en, -2, "Abl"), (target, timer, 1, "Ast"), (setting, value, 2, code)]
                 .into_iter()
                 .all(|(syntax, actual, row, code)| {
                     syntax.kind == "argument"
@@ -55,7 +60,7 @@ impl Compiler<'_> {
             return Err("ST OUT_T and OUT_C in a function are unsupported".into());
         }
         let enable = self.call_input(&enable.children[0], "Abl", en)?;
-        let setting = self.call_input(&setting.children[0], "A16", value)?;
+        let setting = self.call_input(&setting.children[0], code, value)?;
         let (raw, _) = self.name_binding(&target.children[0])?;
         if raw != timer.actual_operand {
             return Err("ST timer label differs".into());
@@ -66,6 +71,6 @@ impl Compiler<'_> {
         if kind.counter() != binding.callee.eq_ignore_ascii_case("OUT_C") {
             return Err(format!("{} does not take the label {raw}", binding.callee));
         }
-        Ok(TimerCoil { enable, timer: name.to_owned(), kind, setting })
+        Ok(TimerCoil { enable, timer: name.to_owned(), kind, setting, double })
     }
 }
