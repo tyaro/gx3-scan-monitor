@@ -296,7 +296,8 @@ enum Op {
     Out(Operand),
     Move(Operand, Operand),
     AggregateMove(AggregateMove),
-    /// Between STRING labels of the same size, as the reader has checked.
+    /// Between STRING labels of the same size, as the reader has checked. One that has a
+    /// device is held to its declared size by the memory; the others never hold more.
     MoveText(Arg, Arg),
     SaveAggregate(AggregateOperand, usize),
     RestoreAggregate(usize, AggregateOperand),

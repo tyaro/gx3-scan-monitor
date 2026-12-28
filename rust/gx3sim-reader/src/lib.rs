@@ -342,12 +342,34 @@ fn convert_schedule(
     let control_system = hardware.control_system;
     let settings::Labels {
         shapes: labels,
-        aliases: label_device_aliases,
+        aliases: mut label_device_aliases,
         bit_aliases: label_bit_aliases,
         constants: label_constants,
         retained: retained_labels,
-        unsupported: unsupported_labels,
+        unsupported: mut unsupported_labels,
     } = settings::labels(archive)?;
+    // The trial has to know where an assigned STRING ends.
+    let mut assigned_string_sizes = BTreeMap::new();
+    label_device_aliases.retain(|key, (area, address)| {
+        let path = gx3sim_ir::alias::label_path(key).unwrap_or_default();
+        let (Some((label, _)), Some((leaf, _))) = (path.first(), path.last()) else {
+            return true;
+        };
+        let Some(declaration) = symbols.declaration(leaf).filter(|declaration| declaration.type_id == 9) else {
+            return true;
+        };
+        let size = symbols.scalar_string_capacity(leaf, declaration).and_then(|size| u32::try_from(size).ok());
+        match size.filter(|size| gx3sim_ir::valid_string_device_alias(*address, *size)) {
+            Some(size) => {
+                assigned_string_sizes.insert(key.clone(), size);
+                true
+            }
+            None => {
+                unsupported_labels.push(((*label).to_owned(), format!("STRING のデバイス割付 {area}{address}")));
+                false
+            }
+        }
+    });
     let mut st_sheets = Vec::new();
     let mut fbd = fbd::Section::default();
     let mut callees = callees::Callees::default();
@@ -545,6 +567,9 @@ fn convert_schedule(
     }
     if !label_device_aliases.is_empty() {
         doc["label_device_aliases"] = json!(label_device_aliases);
+    }
+    if !assigned_string_sizes.is_empty() {
+        doc["assigned_string_sizes"] = json!(assigned_string_sizes);
     }
     if !label_bit_aliases.is_empty() {
         doc["label_bit_aliases"] = json!(label_bit_aliases);

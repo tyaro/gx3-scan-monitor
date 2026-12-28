@@ -75,6 +75,7 @@ impl Engine {
         }
         memory.r08en_address_layout = engine.state.memory.r08en_address_layout;
         memory.restore_counter_aliases()?;
+        memory.check_assigned_strings(&engine.state.memory)?;
         memory.restore_layout(engine.state.memory);
         memory.first_run_scan = engine.program.first_run_scan(memory.scan_number);
         engine.state.memory = memory;
