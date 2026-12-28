@@ -430,8 +430,10 @@ pub(super) fn actual(raw: &str, s: &Symbols, scope: &str) -> Result<String> {
         .and_then(|x| x.strip_suffix('}'))
         .and_then(|x| x.split_once(":t="))
     {
-        if shown.parse::<f32>().ok().map(f32::to_bits) == u32::from_str_radix(bits, 16).ok()
-            && shown.parse::<f32>().is_ok()
+        let saved = u32::from_str_radix(bits, 16).ok();
+        // GX Works3 converts seven digits of what is written.
+        if saved.is_some()
+            && (shown.parse::<f32>().ok().map(f32::to_bits) == saved || gx3sim_ir::real_constant(shown).map(f32::to_bits) == saved)
         {
             return Ok(canonical(shown));
         }

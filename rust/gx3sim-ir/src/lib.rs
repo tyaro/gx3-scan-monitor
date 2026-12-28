@@ -17,7 +17,8 @@ pub fn valid_word_array_device_alias((first, count): (i64, i64), address: u32) -
 /// consecutive devices: one bit or word per element, or two or four words for
 /// the wider types. The kinds and areas match `valid_scalar_device_alias`.
 pub fn valid_array_device_alias(area: &str, kind: Option<i64>, (first, count): (i64, i64), address: u32) -> bool {
-    valid_word_array_device_alias((first, count), address)
+    kind != Some(9)
+        && valid_word_array_device_alias((first, count), address)
         && u32::try_from(count - 1)
             .ok()
             .and_then(|last| last.checked_mul(alias_stride(kind)))
@@ -50,15 +51,17 @@ pub fn alias_stride(kind: Option<i64>) -> u32 {
 }
 
 /// A scalar global label directly assigned to a plain device is that device.
-/// Kind codes: 1 BOOL, 2 WORD, 3 DWORD, 4 INT, 5 DINT, 6 REAL, 7 LREAL.
+/// Kind codes: 1 BOOL, 2 WORD, 3 DWORD, 4 INT, 5 DINT, 6 REAL, 7 LREAL, 9 STRING.
 /// Bits go to bit areas and words to word areas, special relays (SM) and
 /// special registers (SD) included; index registers (Z) and direct I/O (DX, DY)
 /// stay apart.
+/// A STRING lies in the words from its device on, with NUL after its last byte. Its
+/// size is checked where it is written. An array of STRING is not taken.
 /// A multi-word value must fit below the end of the address space.
 pub fn valid_scalar_device_alias(area: &str, kind: Option<i64>, address: u32) -> bool {
     let words = match kind {
         Some(1) => return matches!(area, "X" | "Y" | "M" | "L" | "F" | "V" | "B" | "SB" | "SM"),
-        Some(2 | 4) => 1,
+        Some(2 | 4 | 9) => 1,
         Some(3 | 5 | 6) => 2,
         Some(7) => 4,
         _ => return false,
@@ -76,6 +79,8 @@ fn array_assignments_must_fit_the_device_area() {
     assert!(!valid_dimensions_device_alias("D", Some(5), &[(0, 2), (-1, 3)], u32::MAX - 10));
     assert!(!valid_dimensions_device_alias("D", Some(4), &[(0, 2), (0, 0)], 0));
     assert!(!valid_array_device_alias("D", Some(1), (0, 8), 100));
+    assert!(valid_scalar_device_alias("D", Some(9), 100));
+    assert!(!valid_array_device_alias("D", Some(9), (0, 2), 100));
     assert!(!valid_array_device_alias("D", Some(6), (1, 2), u32::MAX - 2));
 }
 

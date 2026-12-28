@@ -254,6 +254,7 @@ impl Section {
         root: bool,
         archive: &Archive,
     ) -> Result<Value> {
+        check_text_moves(saved, symbols)?;
         let bound = if diagram.blocks.is_empty() {
             if diagram.variables.is_empty() {
                 return Err("FBD worksheet has no source nodes for executable MIL".into());
@@ -528,6 +529,28 @@ fn verify_body_id(saved: &[mil::MilEntry], source_id: u64) -> Result<()> {
                     "FBD BODYSTART differs from source body ID {source_id}"
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// A STRING goes to and from a call as a whole: both sides have to be labels of the same size.
+fn check_text_moves(saved: &[mil::MilEntry], symbols: &Symbols) -> Result<()> {
+    for entry in saved {
+        let mil::MilEntry::Instruction { operation, operands, operand_types, .. } = entry else {
+            continue;
+        };
+        if operation != "MOV" || operand_types.first().is_none_or(|code| code != "Ass") {
+            continue;
+        }
+        let capacity = |raw: &str| {
+            let leaf = raw.rsplit("l{id=").next()?.trim_end_matches('}');
+            let label = symbols.declaration(leaf).filter(|label| label.type_id == 9 && !label.array)?;
+            symbols.scalar_string_capacity(leaf, label)
+        };
+        let sizes: Vec<_> = operands.iter().map(|raw| capacity(raw)).collect();
+        if !matches!(sizes.as_slice(), [Some(from), Some(to)] if from == to) {
+            return Err(format!("unsupported FBD STRING transfer: {operands:?}"));
         }
     }
     Ok(())

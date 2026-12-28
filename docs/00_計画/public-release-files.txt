@@ -516,3 +516,9 @@ samples/ld-search.gx3
 tools/check_ld_search.mjs
 samples/st-exp-ln.gx3
 tools/check_st_exp_ln.mjs
+samples/call-forms.gx3
+samples/call-forms/companion.gx3
+tools/check_call_forms.mjs
+samples/timer-restart.gx3
+samples/timer-restart/companion.gx3
+tools/check_timer_restart.mjs

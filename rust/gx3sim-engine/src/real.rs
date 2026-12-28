@@ -7,9 +7,10 @@ type Result<T> = std::result::Result<T, String>;
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Real32(f32);
 
-/// The LREAL constant `c{s=E_4n:v=...}` saved in MIL, or None when `raw` is something else.
+/// The LREAL constant saved in MIL, `c{s=E_4n:v=...}` or with an exponent `c{s=E_4e:v=...}`, or None when `raw` is something else.
 pub(crate) fn long_constant(raw: &str) -> Option<Result<f64>> {
-    let hex = raw.strip_prefix("c{s=E_4n:v=")?.strip_suffix('}')?.split(':').next()?;
+    let raw = raw.strip_prefix("c{s=E_4n:v=").or_else(|| raw.strip_prefix("c{s=E_4e:v="))?;
+    let hex = raw.strip_suffix('}')?.split(':').next()?;
     if hex.len() > 16 {
         return Some(Err("constant_type_mismatch".into()));
     }
@@ -123,6 +124,7 @@ mod tests {
         assert_eq!(negative_zero.bits(), 0x80000000);
         assert_eq!(negative_zero.as_f64().to_bits(), 0x8000000000000000);
         assert_eq!(long_constant("c{s=E_4n:v=3FE0000000000000}"), Some(Ok(0.5)));
+        assert_eq!(long_constant("c{s=E_4e:v=AB61482FE8C52729}"), Some(Ok(-9.876_543_210_987_65e-100)));
         assert_eq!(long_constant("c{s=E_4n:v=}"), Some(Ok(0.0)));
         assert_eq!(long_constant("c{s=E_2n:v=3F000000}"), None);
         let value = Real32::from_constant("E_2n", "42C80000").unwrap();

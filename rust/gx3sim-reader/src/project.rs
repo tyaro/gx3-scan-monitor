@@ -175,7 +175,7 @@ fn groups(a: &Archive, tree: Option<&crate::tree::Tree>) -> Result<Vec<Group>, S
                 });
                 continue;
             }
-            return Err(format!("missing link order for allocated group {g}"));
+            return Err(format!("missing link order for allocated group {g}. {TREE_HINT}"));
         };
         let bytes = a.read(path)?;
         let ids = std::str::from_utf8(&bytes)
@@ -289,11 +289,16 @@ fn binding<'a>(
     match candidates.as_slice() {
         [one] => Ok(*one),
         _ => Err(format!(
-            "{name}: {} candidate conversion groups among {} allocated groups ({} multi-block). CPU.PRM and W3PA identify the program by name; PouLinkOrder identifies blocks by ID. Provide the matching compressed project tree to verify the program file ID.",
+            "{name}: {} candidate conversion groups among {} allocated groups ({} multi-block). CPU.PRM and W3PA identify the program by name; PouLinkOrder identifies blocks by ID. Provide the matching compressed project tree to verify the program file ID. {TREE_HINT}",
             candidates.len(),groups.len(),groups.iter().filter(|g|g.blocks.len()>1).count()
         )),
     }
 }
+
+/// How to make the file that a project with program files of no or several POUs needs.
+const TREE_HINT: &str = "標準GX3だけではプログラムファイルを特定できません。GX Works3で、このGX3の写しを開き、\
+    プロジェクトのプロパティでファイルサイズを「圧縮」にして保存し、その写しを対応する圧縮GX3（--tree-from）に指定してください。\
+    写しは全変換し直さないでください。";
 
 pub(crate) fn guid(value: &str) -> Result<String, String> {
     let lower = value.to_ascii_lowercase();

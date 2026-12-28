@@ -232,6 +232,14 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_exp_ln.mjs rust/target/release/gx3sim.exe
 
+      - name: Verify OUT_T and OUT_C, number constants and STRING arguments against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_call_forms.mjs rust/target/release/gx3sim.exe
+
+      - name: Verify the restart of timer and counter labels against GX Works3
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_timer_restart.mjs rust/target/release/gx3sim.exe
+
       - name: Verify projects converted with other optimization options
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_compile_options.mjs rust/target/release/gx3sim.exe
