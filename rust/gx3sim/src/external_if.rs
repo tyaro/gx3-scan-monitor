@@ -1046,6 +1046,8 @@ mod tests {
             (pointer.kind, pointer.base.as_str(), pointer.index.as_str()),
             ("pointer", "R2", "Z0")
         );
+        let plain = addressing::indirect("M{b=d{s=D:a=210:vt=nn}:m=c{s=Ats:v=0}}").unwrap();
+        assert_eq!((plain.kind, plain.base.as_str(), plain.index.as_str()), ("pointer", "D210", ""));
     }
 
     #[test]

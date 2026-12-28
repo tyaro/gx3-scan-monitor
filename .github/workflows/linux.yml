@@ -156,6 +156,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_call_forms.mjs rust/target/release/gx3sim
 
+      - name: Verify the arguments of CALL and @ in ladders against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_ld_call_arguments.mjs rust/target/release/gx3sim
+
       - name: Verify the restart of timer and counter labels against GX Works3
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_timer_restart.mjs rust/target/release/gx3sim

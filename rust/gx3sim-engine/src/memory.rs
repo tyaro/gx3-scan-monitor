@@ -1584,7 +1584,7 @@ impl Arg {
                 }
                 (Some(&"Ats"), code) if number == 0 && code != Code::Bool => {
                     let pointer = Self::parse(base, "A32", false)?;
-                    if !matches!(&pointer.place, Place::Indexed { base: (area, _), word: true, .. }
+                    if !matches!(&pointer.place, Place::Indexed { base: (area, _), word: true, .. } | Place::Word((area, _))
                         if area != "Z")
                     {
                         return Err(invalid());
@@ -4599,6 +4599,12 @@ mod tests {
             memory.write(&operand, Scalar::Int(42)).unwrap();
             memory.read(&operand).unwrap()
         });
+        // The pointer can stand without an index too.
+        for (raw, plain) in [("M{b=d{s=R:a=2:vt=nn}:m=c{s=Ats:v=0}}", true), ("M{b=d{s=Z:a=2:vt=nn}:m=c{s=Ats:v=0}}", false), ("M{b=d{s=M:a=2:vt=nn}:m=c{s=Ats:v=0}}", false)] {
+            let read = Arg::parse(raw, "A16s", false).and_then(|operand| memory.read(&operand));
+            assert_eq!(read.is_ok(), plain, "{raw}");
+            assert!(!plain || read == Ok(Scalar::Int(42)));
+        }
         assert_eq!(value, Scalar::Int(42));
         assert_eq!(memory.read(&Arg::parse("D103", "A16s", false).unwrap()), Ok(value));
         let trace = serde_json::to_value(trace).unwrap();
