@@ -2,7 +2,7 @@
 //! into it. An instruction that is not followed makes its results unknown;
 //! it never makes a value look closer than it is.
 use super::value::{limits, Cell, Origin, Range};
-use crate::cause_table::{constant, span};
+use crate::cause_table::{constant, is_indirect, span};
 use gx3sim_ir::TrialIr;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -141,6 +141,27 @@ pub(super) fn width(name: &str, inputs: &[Option<Range>]) -> Option<u32> {
         "DATERD" => Some(7),
         _ => Some(1),
     }
+}
+
+/// The device that an index register moves on from: the first one in
+/// `D210Z0`, and in the saved form of a ladder.
+fn moved_from(operand: &str) -> Option<&str> {
+    if is_indirect(operand) {
+        return None;
+    }
+    if ["s=Zs:", "s=LZs:"].iter().any(|by| operand.contains(by)) {
+        let base = &operand[operand.find("d{s=")?..];
+        return Some(&base[..=base.find('}')?]);
+    }
+    let (base, by) = operand.rsplit_once('Z')?;
+    let base = base.strip_suffix('L').unwrap_or(base);
+    let whole = !by.is_empty() && by.bytes().all(|digit| digit.is_ascii_digit());
+    (whole && base.ends_with(|c: char| c.is_ascii_hexdigit())).then_some(base)
+}
+
+/// Whether only a run says which device the operand is.
+fn is_chosen(operand: &str) -> bool {
+    ids(operand).next().is_none() && (is_indirect(operand) || moved_from(operand).is_some())
 }
 
 /// The number of items that a constant says.
@@ -348,6 +369,10 @@ impl<'a> World<'a> {
         } else {
             code
         };
+        if is_chosen(operand) {
+            self.blur(operand, code, Some(1));
+            return;
+        }
         let range = range.map(|range| range.stored(if code.is_empty() { "Ar64" } else { code }));
         if self.learning && operand.contains("I{b=A{") {
             // The devices of one element, if it has any.
@@ -382,7 +407,9 @@ impl<'a> World<'a> {
             return;
         }
         let (code, items) = self.several(operand, code, items);
-        if let Some(found) = span(self.ir, operand, code, items) {
+        // Of the devices that an index register can choose only the first.
+        let first = moved_from(operand).filter(|_| ids(operand).next().is_none());
+        if let Some(found) = span(self.ir, first.unwrap_or(operand), code, items) {
             // Without a known width it can reach the end of the area.
             let end = found
                 .units
@@ -470,9 +497,13 @@ impl<'a> World<'a> {
             (None, None) => {
                 let (one, two) = (folded(target), folded(part));
                 let (one, two): (Vec<_>, Vec<_>) = (ids(&one).collect(), ids(&two).collect());
+                if one.is_empty() && !two.is_empty() {
+                    // An index register only moves on to other devices, and a
+                    // label without one is none. A pointer can reach it.
+                    return is_indirect(target);
+                }
                 // An index register or a pointer chooses the device.
-                one.is_empty()
-                    || two.is_empty()
+                two.is_empty()
                     || one.starts_with(&two)
                     || two.starts_with(&one)
                     || one.last() == two.last()
@@ -608,7 +639,7 @@ impl<'a> World<'a> {
         if self.learning {
             return None;
         }
-        if self.is_blurred(&cell) {
+        if is_chosen(operand) || self.is_blurred(&cell) {
             return Some(Range::any(code, Origin::Untracked(cell)));
         }
         if let Some(held) = self.held.get(&cell) {
@@ -757,6 +788,20 @@ mod tests {
         assert_eq!(found[0].1, ["A{a=l{id=_lid/1/5}:i=[tl{id=_iid/1}]}"]);
         assert_eq!(found[1], ("l{id=_lid/1/5}", vec!["tl{id=_iid/1}"]));
         assert_eq!(folded(two), "I{b=l{id=_lid/1/2}:m=pl{id=_lid/9/1}}");
+    }
+
+    #[test]
+    fn index_range_finds_the_device_before_an_index_register() {
+        assert_eq!(moved_from("D210Z0"), Some("D210"));
+        assert_eq!(moved_from("W1FLZ2"), Some("W1F"));
+        assert_eq!(moved_from("ZR100Z1"), Some("ZR100"));
+        let saved = "M{b=d{s=D:a=212:vt=nn}:m=d{s=Zs:a=1:vt=nn}}";
+        assert_eq!(moved_from(saved), Some("d{s=D:a=212:vt=nn}"));
+        for other in ["Z0", "LZ0", "ZR100", "D210", "@D0", "c{s=K_1:v=4:si=s}"] {
+            assert_eq!(moved_from(other), None, "{other}");
+        }
+        let far = "M{b=M{b=d{s=R:a=8:vt=nn}:m=d{s=Zs:a=1:vt=nn}}:m=c{s=Ats:v=0}}";
+        assert!(moved_from(far).is_none() && is_chosen(far));
     }
 
     #[test]

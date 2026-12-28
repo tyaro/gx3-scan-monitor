@@ -577,7 +577,9 @@ impl<'b> Text<'_, '_, 'b> {
         let items = width(callee, &[]);
         for (at, argument) in arguments.iter().enumerate() {
             let port = call.and_then(|call| call.arguments.iter().find(|p| p.index == at as i64));
-            if outputs && port.is_some_and(|port| port.direction == "input") {
+            // An instruction without a result can write into its inputs, too.
+            let read = outputs || call.is_some_and(|call| !call.result_types.is_empty());
+            if read && port.is_some_and(|port| port.direction == "input") {
                 continue;
             }
             let actual = actual(argument);
@@ -790,7 +792,7 @@ impl<'b> Text<'_, '_, 'b> {
         // The end is read again in every turn, so the body can move it.
         let last = self.value(end, &before);
         let step = match step.children.as_slice() {
-            [by] => self.value(by, &before),
+            [by] if by.kind != "implicit_step" => self.value(by, &before),
             _ => Some(Range::point(1.0)),
         };
         let (Some(first), Some(last), Some(step)) = (first, last, step) else {

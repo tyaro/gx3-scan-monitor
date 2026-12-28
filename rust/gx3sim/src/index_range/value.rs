@@ -260,6 +260,12 @@ impl Range {
         }
         found.real = real;
         if real {
+            if code == "Ar32" {
+                // Rounding keeps the order, so the ends stay the ends.
+                #[allow(clippy::cast_possible_truncation)]
+                let short = |value: f64| f64::from(value as f32);
+                (found.lo, found.hi) = (short(found.lo), short(found.hi));
+            }
             return found;
         }
         if self.real {

@@ -245,7 +245,9 @@ impl Source {
                 let step = self.expression(0);
                 self.node("for_step", by, "BY", vec![step])
             } else {
-                self.node("implicit_step", by, "", vec![])
+                // The reader puts the step that nobody wrote into a node as well.
+                let step = self.node("implicit_step", by, "1", vec![]);
+                self.node("for_step", by, "", vec![step])
             });
             self.need("DO");
             children.push(self.block());
@@ -769,4 +771,59 @@ fn index_range_keeps_the_sign_of_a_comparison_and_a_calculation() {
     assert_eq!(text(signed), NOTHING);
     let signed = "Y := D0 / 10000; R := BUF[Y + 4];";
     assert_eq!(text(signed), NOTHING);
+}
+
+#[test]
+fn index_range_follows_the_st_of_a_real_project() {
+    let checked = |name: &str| {
+        let path = format!("{}/../../samples/{name}", env!("CARGO_MANIFEST_DIR"));
+        let options = gx3sim_reader::Options::default();
+        let (_, ir) = gx3sim_reader::convert(path.as_ref(), &options).unwrap();
+        let report = check(&ir, &Labels::new(), &Comments(DeviceComments::default()));
+        let findings = report["findings"].as_array().unwrap().iter();
+        let place = |at: &serde_json::Value| format!("{} {}", at["block"], at["place"]);
+        let places: Vec<_> = findings.map(|found| place(&found["at"])).collect();
+        (report["checked"].as_i64().unwrap(), places)
+    };
+    // Loops without a `BY`, whose ends are the ends of the arrays.
+    // `D210Z0 := ...` in the loop does not move the label that counts.
+    let (found, places) = checked("iec-index-register.gx3");
+    assert_eq!((found, places), (3, vec![r#""Z_LOOP" "9行目""#.to_owned()]));
+    // `INT_TO_DINT(Pos)` only reads the counter.
+    let (_, places) = checked("st-nested-index.gx3");
+    let set = places.iter().filter(|place| place.contains("NEST_SET"));
+    assert_eq!(set.count(), 0);
+    assert_eq!(checked("st-case-label.gx3"), (11, vec![]));
+    assert_eq!(checked("st-for-range.gx3"), (3, vec![]));
+}
+
+#[test]
+fn index_range_rounds_a_real_as_the_engine_does() {
+    let real = |value: f64| Range {
+        real: true,
+        ..Range::point(value)
+    };
+    // 16777227 has no REAL of its own.
+    let far = real(16_777_218.0);
+    let sum = far.plus(&real(9.0)).stored("Ar32");
+    let found = sum.minus(&far).stored("Ar32").stored("A16s");
+    assert_eq!((found.lo, found.hi), (10.0, 10.0));
+    let long = far.plus(&real(9.0)).stored("Ar64").minus(&far);
+    assert_eq!((long.lo, long.hi), (9.0, 9.0));
+    // A whole number that becomes a REAL, and one that is too large for it.
+    let whole = Range::point(16_777_217.0).stored("Ar32");
+    assert_eq!((whole.lo, whole.hi), (16_777_216.0, 16_777_216.0));
+    assert_eq!(real(1e300).stored("Ar32").hi, f64::INFINITY);
+}
+
+#[test]
+fn index_range_does_not_know_what_an_index_register_chooses() {
+    // Z0 = 2 reads D212, wherever else D210Z0 was written.
+    let read = "D210Z0 := 3; D212 := 20; Z0 := 2; R := BUF[D210Z0];";
+    assert_eq!(text(read).len(), 1);
+    // The device that is written is not known, but it can be the first one.
+    let written = "D210 := 3; D210Z0 := 20; R := BUF[D210];";
+    assert_eq!(text(written).len(), 1);
+    // Right after the write it is the same device.
+    assert_eq!(text("D210Z0 := 3; R := BUF[D210Z0];"), NOTHING);
 }
