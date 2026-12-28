@@ -56,7 +56,7 @@ pub fn alias_stride(kind: Option<i64>) -> u32 {
 /// special registers (SD) included; index registers (Z) and direct I/O (DX, DY)
 /// stay apart.
 /// A STRING lies in the words from its device on, with NUL after its last byte. Its
-/// size is checked where it is written. An array of STRING is not taken.
+/// size is in `TrialIr::assigned_string_sizes`. An array of STRING is not taken.
 /// A multi-word value must fit below the end of the address space.
 pub fn valid_scalar_device_alias(area: &str, kind: Option<i64>, address: u32) -> bool {
     let words = match kind {
@@ -67,6 +67,11 @@ pub fn valid_scalar_device_alias(area: &str, kind: Option<i64>, address: u32) ->
         _ => return false,
     };
     matches!(area, "D" | "W" | "R" | "ZR" | "SW" | "SD") && address.checked_add(words - 1).is_some()
+}
+
+/// Whether a STRING of so many bytes and its NUL fit below the end of the address space.
+pub fn valid_string_device_alias(address: u32, size: u32) -> bool {
+    (1..=255).contains(&size) && address.checked_add(size / 2).is_some()
 }
 
 #[cfg(test)]
@@ -80,6 +85,10 @@ fn array_assignments_must_fit_the_device_area() {
     assert!(!valid_dimensions_device_alias("D", Some(4), &[(0, 2), (0, 0)], 0));
     assert!(!valid_array_device_alias("D", Some(1), (0, 8), 100));
     assert!(valid_scalar_device_alias("D", Some(9), 100));
+    // Ten bytes and NUL take six words.
+    assert!(valid_string_device_alias(u32::MAX - 5, 10));
+    assert!(!valid_string_device_alias(u32::MAX - 4, 10));
+    assert!(!valid_string_device_alias(0, 0) && !valid_string_device_alias(0, 256));
     assert!(!valid_array_device_alias("D", Some(9), (0, 2), 100));
     assert!(!valid_array_device_alias("D", Some(6), (1, 2), u32::MAX - 2));
 }
@@ -116,6 +125,9 @@ pub struct TrialIr {
     pub labels: LabelShapes,
     #[serde(default)]
     pub label_device_aliases: BTreeMap<String, (String, u32)>,
+    /// The bytes that each STRING of `label_device_aliases` is declared with, without its NUL.
+    #[serde(default)]
+    pub assigned_string_sizes: BTreeMap<String, u32>,
     /// BOOL labels and members assigned to a bit of a word (`D10.5`).
     #[serde(default)]
     pub label_bit_aliases: BTreeMap<String, (String, u32, u8)>,
