@@ -20,8 +20,11 @@ for (const [sample, { scans, D }] of Object.entries(samples)) {
     for (const { start, words } of D) {
       for (let at = 0; at < words.length; at += 64) {
         const names = words.slice(at, at + 64).map((_, i) => `D${start + at + i}`);
-        for (const [i, value] of (await read(names, 'word')).entries()) {
-          if (Number(value) !== words[at + i]) wrong.push(`${names[i]}: ${value}, expected ${words[at + i]}`);
+        const values = await read(names, 'word');
+        assert.equal(values.length, names.length, `${sample}: ${names[0]} and after`);
+        for (const [i, value] of values.entries()) {
+          assert.ok(Number.isInteger(value), `${sample}: ${names[i]} is ${value}`);
+          if (value !== words[at + i]) wrong.push(`${names[i]}: ${value}, expected ${words[at + i]}`);
         }
       }
       compared += words.length;
