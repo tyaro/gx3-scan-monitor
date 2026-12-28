@@ -1,6 +1,7 @@
 //! Ladder instructions and the saved steps of an FBD, one circuit at a time.
 use super::value::{library, Cell, Origin, Range};
-use super::world::{plain, World};
+use super::world::{fixed, plain, width, World};
+use crate::cause_table::{written_operands, Count};
 use crate::comment_check::uses::{access, Access};
 use gx3sim_ir::fbd::{FbdRow, FunctionFrame, MilEntry, MilInstruction};
 use gx3sim_ir::Row;
@@ -241,6 +242,30 @@ pub(super) fn mirrored(operation: &str) -> &str {
     }
 }
 
+/// The operands that a step may write, and how many items of each.
+fn written(world: &World, step: &Step) -> Vec<(usize, Option<u32>)> {
+    let codes: Vec<&str> = step.operands.iter().map(|(_, code)| *code).collect();
+    let constant = |at: usize| fixed(&world.constant(step.operands.get(at)?.0)?);
+    if let Some(known) = written_operands(step.operation, &codes) {
+        let items = |count| match count {
+            Count::One => Some(1),
+            Count::Operand(at) => constant(at),
+            // In words, whatever the type of the operand says.
+            Count::Words(words) => Some(words),
+        };
+        return known
+            .into_iter()
+            .map(|(at, count)| (at, items(count)))
+            .collect();
+    }
+    let roles = access(step.operation, step.operands.len());
+    let roles = roles.into_iter().enumerate();
+    roles
+        .filter(|(_, role)| *role != Access::Read)
+        .map(|(at, role)| (at, (role == Access::Write).then_some(1)))
+        .collect()
+}
+
 impl Circuit {
     fn passes(&self, world: &World, operand: &str) -> bool {
         operand.starts_with("tl{")
@@ -328,6 +353,37 @@ impl Circuit {
         } else {
             world.store(operand, code, range);
         }
+        self.forget(world, operand, code, Some(1));
+    }
+
+    fn blur(&mut self, world: &mut World, operand: &str, code: &str, items: Option<u32>) {
+        world.blur(operand, code, items);
+        self.forget(world, operand, code, items);
+    }
+
+    /// A comparison says nothing about a value that is written after it.
+    fn forget(&mut self, world: &World, operand: &str, code: &str, items: Option<u32>) {
+        let passing = self.passes(world, operand);
+        let changed = |side: &str| {
+            plain(side) == plain(operand) || (!passing && world.touches(operand, code, items, side))
+        };
+        for guards in self.stack.iter_mut().chain(&mut self.branches) {
+            guards.retain(|guard| !changed(&guard.left.0) && !changed(&guard.right.0));
+        }
+    }
+
+    /// Another body ran, which can write everything but the temporaries.
+    fn forget_all(&mut self, world: &World) {
+        let mut stacks = std::mem::take(&mut self.stack);
+        let mut branches = std::mem::take(&mut self.branches);
+        for guards in stacks.iter_mut().chain(&mut branches) {
+            guards.retain(|guard| {
+                [&guard.left.0, &guard.right.0]
+                    .into_iter()
+                    .all(|side| self.passes(world, side) || world.constant(side).is_some())
+            });
+        }
+        (self.stack, self.branches) = (stacks, branches);
     }
 
     fn condition(&mut self, step: &Step) -> bool {
@@ -438,26 +494,21 @@ impl Circuit {
             ("RST", [(target, code)]) if scalar(code) => {
                 self.store(world, target, code, Some(Range::point(0.0)));
             }
-            ("FUNCALL" | "FBCALL" | "CJ" | "CALL", _) => {}
+            // The caller of this looks at the function of a `FUNCALL`.
+            ("FUNCALL" | "CJ", _) => {}
+            ("FBCALL" | "CALL", _) => self.forget_all(world),
             _ => {
-                let roles = access(operation, step.operands.len());
-                for ((operand, code), role) in step.operands.iter().zip(roles) {
-                    if role == Access::Read || self.passes(world, operand) {
+                for (at, items) in written(world, step) {
+                    let (operand, code) = step.operands[at];
+                    if self.passes(world, operand) {
                         continue;
                     }
-                    if *code == "Abl" {
+                    if code == "Abl" {
                         world.blur_bit(operand);
+                        self.forget(world, operand, code, items);
                         continue;
                     }
-                    let count = match operation {
-                        "BMOV" | "FMOV" => {
-                            step.operands.get(2).and_then(|(n, _)| world.constant(n))
-                        }
-                        _ => None,
-                    };
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let items = count.map_or(1, |count| count.hi.clamp(1.0, 65535.0) as u32);
-                    world.blur(operand, code, Some(items));
+                    self.blur(world, operand, code, items);
                 }
             }
         }
@@ -510,6 +561,20 @@ impl Circuit {
                 _ => self.passing.get(&row(*at)).cloned().flatten(),
             })
             .collect();
+        let given = model.inputs.iter().filter(|(at, _)| *at > 0);
+        let given: Vec<_> = given
+            .map(|(at, _)| {
+                let source = frame.sources.iter().find(|(row, ..)| row == at);
+                let source = source.and_then(|(_, operand, _)| world.constant(operand));
+                source.or_else(|| self.passing.get(&row(*at)).cloned().flatten())
+            })
+            .collect();
+        let items = width(&model.name, &given);
+        if items != Some(1) {
+            for (_, operand, _) in &frame.targets {
+                self.blur(world, operand, "A16", items);
+            }
+        }
         for (at, code) in &model.outputs {
             let found = match &inputs {
                 None if world.learning => None,
@@ -540,6 +605,9 @@ pub(super) fn ladder(world: &mut World, row: &Row) {
                 .collect(),
         };
         circuit.run(world, &step);
+        if step.operation == "FUNCALL" {
+            circuit.forget_all(world);
+        }
     }
     // Arguments of a call are moved by steps of their own.
     for segment in row.call.iter().flat_map(|call| &call.segments) {
@@ -576,8 +644,15 @@ fn entries(
             circuit.run(world, &step);
         }
         let at = entry.position();
+        let mut library = false;
         for frame in frames.iter().filter(|frame| frame.position == at) {
+            library |= frame.model.is_some();
             circuit.call(world, frame);
+        }
+        if let (MilEntry::Instruction(step), false) = (entry, library) {
+            if step.operation == "FUNCALL" {
+                circuit.forget_all(world);
+            }
         }
     }
 }

@@ -12,11 +12,32 @@ fn id(name: &str) -> Option<String> {
     Some(format!("_lid/1/{}", at + 1))
 }
 
+/// A call of the library that writes into its last argument.
+fn called(node: &StNode) -> serde_json::Value {
+    let name = &node.children[0].value;
+    let last = node.children.len() - 2;
+    let writes = matches!(name.as_str(), "BMOV" | "DATERD");
+    let arguments: Vec<_> = (0..=last)
+        .map(|at| {
+            let output = writes && at == last;
+            json!({"index": at, "start": 0, "end": 0, "kind": "", "formal_name_written": "",
+                "formal_name": "", "formal_class": "", "move_position": 0, "actual_operand": "",
+                "actual_source": [], "move_types": [], "formal_row": at + 1,
+                "direction": if output { "output" } else { "input" }})
+        })
+        .collect();
+    json!({"start": node.start, "end": node.end, "callee": name, "callee_pou": "",
+        "callee_table": "77", "status": "", "reason": "", "frame_start": 0, "funcall_position": 0,
+        "frame_end": 0, "result_reads": [], "formal_rows": [], "result_uses": [], "result_types": [],
+        "callee_origin": "", "eno_reads": [], "eno_types": [], "arguments": arguments})
+}
+
 /// Reads the few forms of ST that the tests use.
 struct Source {
     tokens: Vec<String>,
     at: usize,
     labels: Vec<(i64, i64, String)>,
+    calls: Vec<serde_json::Value>,
     devices: Vec<(i64, i64, String)>,
 }
 
@@ -30,6 +51,7 @@ impl Source {
             tokens: spaced.split_whitespace().map(str::to_owned).collect(),
             at: 0,
             labels: vec![],
+            calls: vec![],
             devices: vec![],
         }
     }
@@ -93,7 +115,9 @@ impl Source {
                 children.push(self.expression(0));
                 self.eat(",");
             }
-            return self.node("call", start, "", children);
+            let found = self.node("call", start, "", children);
+            self.calls.push(called(&found));
+            return found;
         }
         if self.eat("[") {
             let index = self.expression(0);
@@ -127,7 +151,10 @@ impl Source {
     fn block(&mut self) -> StNode {
         let start = self.at;
         let mut nodes = vec![];
-        while !matches!(self.peek(), "" | "ELSIF" | "ELSE" | "END_IF" | "END_FOR") {
+        while !matches!(
+            self.peek(),
+            "" | "ELSIF" | "ELSE" | "END_IF" | "END_FOR" | "END_WHILE" | "UNTIL"
+        ) {
             nodes.push(self.statement());
         }
         self.node("block", start, "", nodes)
@@ -138,6 +165,26 @@ impl Source {
         if self.eat("RETURN") {
             self.need(";");
             return self.node("return", start, "", vec![]);
+        }
+        if self.eat("EXIT") {
+            self.need(";");
+            return self.node("exit", start, "", vec![]);
+        }
+        if self.eat("WHILE") {
+            let condition = self.expression(0);
+            self.need("DO");
+            let block = self.block();
+            self.need("END_WHILE");
+            self.need(";");
+            return self.node("while", start, "", vec![condition, block]);
+        }
+        if self.eat("REPEAT") {
+            let block = self.block();
+            self.need("UNTIL");
+            let until = self.expression(0);
+            self.need("END_REPEAT");
+            self.need(";");
+            return self.node("repeat", start, "", vec![block, until]);
         }
         if self.eat("FOR") {
             let variable = self.atom();
@@ -178,6 +225,10 @@ impl Source {
             return self.node("if", start, "", branches);
         }
         let target = self.atom();
+        if target.kind == "call" {
+            self.need(";");
+            return self.node("call_statement", start, "", vec![target]);
+        }
         self.need(":=");
         let value = self.expression(0);
         self.need(";");
@@ -205,7 +256,7 @@ fn project(rung: &str, text: &str) -> TrialIr {
             "status": "", "operators": [], "construct_operations": [], "constructs": [],
             "assignments": [], "control": null
         },
-        "calls": null,
+        "calls": {"status": "", "calls": source.calls, "implicit_frames": [], "temporaries": null, "implicit_calls": []},
         "labels": source.labels, "members": [], "devices": source.devices,
         "shapes": {}, "lines": [0],
     });
@@ -387,4 +438,99 @@ fn index_range_prints_the_place_and_the_signal() {
         ),
         "{shown}"
     );
+}
+
+#[test]
+fn index_range_keeps_the_ways_out_of_a_loop() {
+    let outside = ["outside_value -32768..32767 outside D0"];
+    let guarded = "WHILE X < 0 OR X > 9 DO EXIT; END_WHILE; R := BUF[X];";
+    assert_eq!(text(guarded), outside);
+    let repeated = "REPEAT IF Y = 1 THEN EXIT; END_IF; R := 0; UNTIL X >= 0 AND X <= 9 END_REPEAT; R := BUF[X];";
+    assert_eq!(text(repeated), outside);
+    // The statement after a loop that is always left by its `EXIT`.
+    assert_eq!(
+        text("N := 20; WHILE N > 9 DO EXIT; END_WHILE; R := BUF[N];"),
+        ["computed_value 20..20 "]
+    );
+    // An `EXIT` leaves the inner loop only.
+    let inner =
+        "WHILE X < 0 OR X > 9 DO FOR I := 0 TO 3 DO EXIT; END_FOR; X := 0; END_WHILE; R := BUF[X];";
+    assert_eq!(text(inner), NOTHING);
+    // What holds at the `EXIT` as well as after the loop still counts.
+    assert_eq!(
+        text("X := 3; WHILE Y > 0 DO EXIT; END_WHILE; R := BUF[X];"),
+        NOTHING
+    );
+}
+
+#[test]
+fn index_range_drops_a_comparison_when_its_operand_changes() {
+    let limited = "LD>= D0 K0, AND<= D0 K9";
+    let rung = format!("{limited}, MOV D10 D0, MOV D0 D1");
+    assert_eq!(found(&rung, "R := BUF[D1];").len(), 1);
+    // The same through a saved branch, and for the other operand.
+    let rung = format!("{limited}, MPS, MOV D10 D0, MPP, MOV D0 D1");
+    assert_eq!(found(&rung, "R := BUF[D1];").len(), 1);
+    let rung = "LD>= D0 K0, AND<= D0 D5, MOV K500 D5, MOV D0 D1; LD M0, MOV K9 D5";
+    assert_eq!(found(rung, "R := BUF[D1];").len(), 1);
+    // A write that is not followed changes it too.
+    let rung = format!("{limited}, BMOV D100 D0 K5, MOV D0 D1");
+    assert_eq!(found(&rung, "R := BUF[D1];").len(), 1);
+    // Another place does not matter.
+    let rung = format!("{limited}, MOV D10 D20, MOV D0 D1");
+    assert_eq!(found(&rung, "R := BUF[D1];"), NOTHING);
+}
+
+#[test]
+fn index_range_knows_how_far_a_write_reaches() {
+    let untracked = ["untracked_value -32768..32767 untracked D1"];
+    for rung in [
+        "LD M0, MOV K3 D1, DATERD D0",
+        "LD M0, MOV K3 D1, BMOV D100 D0 D50",
+        "LD M0, MOV K3 D1, FMOV D100 D0 D50",
+        "LD M0, MOV K3 D1, FROM K0 K0 D0 K4",
+    ] {
+        assert_eq!(found(rung, "R := BUF[D1];"), untracked, "{rung}");
+    }
+    assert_eq!(
+        found("LD M0, MOV K3 D6, DATERD D0", "R := BUF[D6];"),
+        ["untracked_value -32768..32767 untracked D6"]
+    );
+    // Behind the last word that is written.
+    for rung in [
+        "LD M0, MOV K3 D7, DATERD D0",
+        "LD M0, MOV K3 D7, BMOV D100 D0 K7",
+        "LD M0, MOV K3 D7, BMOV D7 D100 D50",
+    ] {
+        assert_eq!(found(rung, "R := BUF[D7];"), NOTHING, "{rung}");
+    }
+    // The same instructions in ST.
+    let still = "LD M0, MOV K3 D1";
+    for call in ["DATERD(D0);", "BMOV(D100, 5, D0);", "BMOV(D100, D50, D0);"] {
+        let text = format!("{call} R := BUF[D1];");
+        assert_eq!(found(still, &text), untracked, "{call}");
+    }
+    assert_eq!(found(still, "BMOV(D100, 1, D0); R := BUF[D1];"), NOTHING);
+}
+
+/// `I` is assigned to `D0`, as a label with a device is.
+fn aliased(text: &str) -> usize {
+    let mut ir = project("LD M0, MOV D9 D8", text);
+    let device = ("D".to_owned(), 0);
+    ir.label_device_aliases.insert(id("I").unwrap(), device);
+    let report = check(&ir, &Labels::new(), &Comments(DeviceComments::default()));
+    report["findings"].as_array().unwrap().len()
+}
+
+#[test]
+fn index_range_knows_a_device_by_all_its_names() {
+    assert_eq!(aliased("D0 := 3; I := 20; R := BUF[D0];"), 1);
+    assert_eq!(aliased("I := 3; D0 := 20; R := BUF[I];"), 1);
+    assert_eq!(aliased("D0 := 3; D1 := 20; R := BUF[D0];"), 0);
+    // In a loop the later write counts for the next turn.
+    let turns = "D0 := 3; WHILE X > 0 DO R := BUF[D0]; I := 20; END_WHILE;";
+    assert_eq!(aliased(turns), 1);
+    assert_eq!(aliased("D0 := 3; DATERD(I); R := BUF[D0];"), 1);
+    // One bit of the word.
+    assert_eq!(aliased("D0 := 3; D0.4 := 1; R := BUF[I];"), 1);
 }

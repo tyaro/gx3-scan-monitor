@@ -2,9 +2,9 @@
 //! a value limited just before an index counts for that index.
 use super::steps::{mirrored, narrowed};
 use super::value::{library, Origin, Range};
-use super::world::{elements, number, World};
+use super::world::{elements, number, width, World};
 use gx3sim_ir::st::{StBody, StCallBinding, StNode};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 type Place = (i64, i64);
 /// Values that hold at this point of the text, by the operand.
@@ -15,7 +15,12 @@ struct Text<'w, 'a, 'b> {
     body: &'b StBody,
     bound: BTreeMap<Place, &'b str>,
     calls: BTreeMap<Place, &'b StCallBinding>,
+    /// What is known at the `EXIT`s of each loop around this point.
+    exits: Vec<Option<Known>>,
 }
+
+/// A write: the operand, its type and how many items.
+type Write<'b> = (&'b str, &'static str, Option<u32>);
 
 fn place(node: &StNode) -> Place {
     (node.start, node.end)
@@ -26,6 +31,11 @@ fn stripped(mut node: &StNode) -> &StNode {
         node = inner;
     }
     node
+}
+
+/// One bit of a word device, such as `D0.4`.
+fn is_bit(operand: &str) -> bool {
+    operand.contains("s=Dots") || (!operand.contains(['{', '/']) && operand.contains('.'))
 }
 
 /// Values known on both ways; what only one of them knows is dropped.
@@ -77,11 +87,12 @@ pub(super) fn body(world: &mut World, body: &StBody) {
         body,
         bound,
         calls,
+        exits: Vec::new(),
     };
     text.statements(&body.statements, Some(Known::new()));
 }
 
-impl Text<'_, '_, '_> {
+impl<'b> Text<'_, '_, 'b> {
     fn mark(&mut self, node: &StNode) {
         let lines = &self.body.lines;
         self.world.spot.place = match lines.partition_point(|start| *start <= node.start) {
@@ -199,30 +210,30 @@ impl Text<'_, '_, '_> {
         &mut self,
         target: &StNode,
         range: Option<Range>,
+        items: Option<u32>,
         known: &Known,
         after: &mut Option<&mut Known>,
     ) {
         self.indexes(target, known);
-        let whole = stripped(target);
-        let operand = self.bound.get(&place(whole)).copied().or_else(|| {
-            // An element of an array counts as the array.
-            let base = whole.children.first().filter(|_| whole.kind == "index")?;
-            self.bound.get(&place(base)).copied()
-        });
-        let Some(operand) = operand else {
+        let write = self.target(target, items);
+        if let Some(after) = after {
+            self.forget(after, write);
+        }
+        let Some((operand, code, _)) = write else {
             return;
         };
-        let code = self.code(operand);
-        if code.is_empty() {
-            self.world.blur(operand, code, Some(1));
+        if code.is_empty() || items != Some(1) {
+            self.world.blur(operand, code, items);
             return;
+        }
+        if is_bit(operand) {
+            self.world.blur_bit(operand);
         }
         self.world.store(operand, code, range.clone());
         if let Some(after) = after {
-            match range.filter(|_| self.named(target).is_some()) {
-                Some(range) => after.insert(operand.to_owned(), range.stored(code)),
-                None => after.remove(operand),
-            };
+            if let Some(range) = range.filter(|_| self.named(target).is_some()) {
+                after.insert(operand.to_owned(), range.stored(code));
+            }
         }
     }
 
@@ -260,6 +271,11 @@ impl Text<'_, '_, '_> {
             }
         }
         let callee = call.map_or(name.value.as_str(), |call| call.callee.as_str());
+        let items = if project {
+            Some(1)
+        } else {
+            width(callee, &inputs)
+        };
         let inputs: Option<Vec<Range>> = inputs.into_iter().collect();
         let result = if project {
             let own = call.map(|call| format!("_lid/{}/-1", call.callee_table));
@@ -279,7 +295,7 @@ impl Text<'_, '_, '_> {
             };
             let writable = matches!(stripped(actual).kind.as_str(), "name" | "index" | "member");
             if writable {
-                self.assign(actual, value, known, after);
+                self.assign(actual, value, items, known, after);
             }
         }
         result
@@ -337,32 +353,92 @@ impl Text<'_, '_, '_> {
         }
     }
 
-    /// The operands that the statements may write.
-    fn written(&self, nodes: &[StNode], found: &mut BTreeSet<String>) {
-        for node in nodes {
-            let targets = match node.kind.as_str() {
-                "assign" | "for" => &node.children[..1],
-                "call" => node.children.get(1..).unwrap_or_default(),
-                _ => &[],
-            };
-            for target in targets {
-                let target = match target.children.as_slice() {
-                    [value] if target.kind.ends_with("argument") => value,
-                    _ => target,
-                };
-                found.extend(self.named(target).map(str::to_owned));
+    /// What a write into this node reaches; `None` when that is not known.
+    fn target(&self, node: &StNode, items: Option<u32>) -> Option<Write<'b>> {
+        let whole = stripped(node);
+        let operand = self.bound.get(&place(whole)).copied().or_else(|| {
+            // An element of an array counts as the array.
+            let base = whole.children.first().filter(|_| whole.kind == "index")?;
+            self.bound.get(&place(base)).copied()
+        })?;
+        Some((operand, self.code(operand), items))
+    }
+
+    /// Drops what a write can change, whatever name it was known by.
+    fn forget(&self, known: &mut Known, write: Option<Write>) {
+        match write {
+            Some((target, code, items)) => {
+                known.retain(|operand, _| !self.world.touches(target, code, items, operand));
             }
-            self.written(&node.children, found);
+            None => known.clear(),
+        }
+    }
+
+    /// Drops what another body can change.
+    fn forget_shared(&self, known: &mut Known) {
+        known.retain(|operand, _| self.world.is_local(operand, &self.body.table));
+    }
+
+    /// Whether the node itself, without the statements in it, calls a body
+    /// that can write labels and devices of its own.
+    fn runs_a_body(&self, node: &StNode) -> bool {
+        if node.kind == "call" {
+            let call = self.calls.get(&place(node));
+            let library = call.is_some_and(|call| {
+                !self.world.is_followed(&call.callee_table) && call.fb_type.is_empty()
+            });
+            if !library {
+                return true;
+            }
+        }
+        node.kind != "block" && node.children.iter().any(|child| self.runs_a_body(child))
+    }
+
+    /// Drops everything that the statements may write.
+    fn forget_written(&self, nodes: &[StNode], known: &mut Known) {
+        for node in nodes {
+            match (node.kind.as_str(), node.children.as_slice()) {
+                ("assign" | "for", [target, ..]) => {
+                    self.forget(known, self.target(target, Some(1)));
+                }
+                ("call", [name, arguments @ ..]) => self.forget_call(node, name, arguments, known),
+                _ => {}
+            }
+            self.forget_written(&node.children, known);
+        }
+    }
+
+    fn forget_call(&self, node: &StNode, name: &StNode, arguments: &[StNode], known: &mut Known) {
+        if self.runs_a_body(node) {
+            self.forget_shared(known);
+        }
+        let callee = self.calls.get(&place(node));
+        let callee = callee.map_or(name.value.as_str(), |call| call.callee.as_str());
+        // The count of a block transfer is not looked at here.
+        let items = width(callee, &[]);
+        for argument in arguments {
+            let actual = match argument.children.as_slice() {
+                [value] if argument.kind.ends_with("argument") => value,
+                _ => argument,
+            };
+            if matches!(stripped(actual).kind.as_str(), "name" | "index" | "member") {
+                self.forget(known, self.target(actual, items));
+            }
         }
     }
 
     /// What stays true however often the statements have run.
     fn before_loop(&self, nodes: &[StNode], known: &Known) -> Known {
-        let mut written = BTreeSet::new();
-        self.written(nodes, &mut written);
         let mut found = known.clone();
-        found.retain(|operand, _| !written.contains(operand));
+        self.forget_written(nodes, &mut found);
         found
+    }
+
+    /// Runs the body of a loop. Returns what is known where an `EXIT` left it.
+    fn looped(&mut self, block: &StNode, known: Option<Known>) -> Option<Known> {
+        self.exits.push(None);
+        self.block(block, known);
+        self.exits.pop().flatten()
     }
 
     fn statements(&mut self, nodes: &[StNode], mut known: Option<Known>) -> Option<Known> {
@@ -383,11 +459,14 @@ impl Text<'_, '_, '_> {
 
     fn statement(&mut self, node: &StNode, mut known: Known) -> Option<Known> {
         self.mark(node);
+        if self.runs_a_body(node) {
+            self.forget_shared(&mut known);
+        }
         match (node.kind.as_str(), node.children.as_slice()) {
             ("assign", [target, value]) => {
                 let before = known.clone();
                 let value = self.value(value, &before);
-                self.assign(target, value, &before, &mut Some(&mut known));
+                self.assign(target, value, Some(1), &before, &mut Some(&mut known));
                 Some(known)
             }
             ("call_statement", [call]) => {
@@ -461,16 +540,24 @@ impl Text<'_, '_, '_> {
                 let before = self.before_loop(std::slice::from_ref(block), &known);
                 self.value(condition, &before);
                 let inside = self.given(condition, true, &before);
-                self.block(block, inside);
-                self.given(condition, false, &before)
+                let left = self.looped(block, inside);
+                let done = self.given(condition, false, &before);
+                merged(done, left)
             }
             ("repeat", [block, until]) => {
                 let before = self.before_loop(std::slice::from_ref(block), &known);
-                self.block(block, Some(before.clone()));
+                let left = self.looped(block, Some(before.clone()));
                 self.value(until, &before);
-                self.given(until, true, &before)
+                let done = self.given(until, true, &before);
+                merged(done, left)
             }
-            ("return" | "exit" | "continue", _) => None,
+            ("exit", _) => {
+                if let Some(exit) = self.exits.last_mut() {
+                    *exit = merged(exit.take(), Some(known));
+                }
+                None
+            }
+            ("return" | "continue", _) => None,
             ("block", nodes) => self.statements(nodes, Some(known)),
             (_, children) => {
                 for child in children {
@@ -516,9 +603,9 @@ impl Text<'_, '_, '_> {
             before.remove(operand);
         }
         let (Some(first), Some(last), Some(step)) = (first, last, step) else {
-            self.assign(variable, None, known, &mut None);
-            self.block(block, Some(before.clone()));
-            return Some(before);
+            self.assign(variable, None, Some(1), known, &mut None);
+            let left = self.looped(block, Some(before.clone()));
+            return merged(Some(before), left);
         };
         let up = |from: &Range, to: &Range| {
             let mut found = from.join(to);
@@ -538,6 +625,7 @@ impl Text<'_, '_, '_> {
         }
         // The count is one step past its end when the loop is done.
         let mut done = first.clone();
+        let mut left = None;
         if let Some(counted) = &counted {
             done = done.join(&counted.plus(&step));
             let mut inside = before.clone();
@@ -546,12 +634,12 @@ impl Text<'_, '_, '_> {
             if let Some(operand) = &operand {
                 inside.insert(operand.clone(), counted.clone());
             }
-            self.block(block, Some(inside));
+            left = self.looped(block, Some(inside));
         }
         self.world.store_as(operand.as_deref(), Some(done.clone()));
         if let Some(operand) = operand {
             before.insert(operand, done);
         }
-        Some(before)
+        merged(Some(before), left)
     }
 }

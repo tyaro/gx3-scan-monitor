@@ -129,6 +129,24 @@ pub(super) fn elements(operand: &str) -> Vec<(&str, Vec<&str>)> {
         .collect()
 }
 
+/// How many items a function writes through each of its outputs. `inputs` are
+/// the ones after the enable input; `None` when the number is not known.
+pub(super) fn width(name: &str, inputs: &[Option<Range>]) -> Option<u32> {
+    let name = name.to_ascii_uppercase();
+    let name = name.strip_suffix("_E").unwrap_or(&name);
+    match name.strip_suffix('P').unwrap_or(name) {
+        "BMOV" | "FMOV" | "WTOB" | "BTOW" => fixed(inputs.get(1)?.as_ref()?),
+        "DATERD" => Some(7),
+        _ => Some(1),
+    }
+}
+
+/// The number of items that a constant says.
+pub(super) fn fixed(count: &Range) -> Option<u32> {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    (count.lo >= count.hi).then(|| count.hi.clamp(0.0, 65535.0) as u32)
+}
+
 /// The operand with every element replaced by its array.
 fn folded(operand: &str) -> String {
     let Some(at) = operand.find("A{a=") else {
@@ -350,17 +368,12 @@ impl<'a> World<'a> {
         if !self.learning {
             return;
         }
-        // `A16a` is several items of `A16`.
-        let (code, items) = match code.strip_suffix('a') {
-            Some(element) => (
-                element,
-                Some(self.items(operand).or(items).unwrap_or(2).max(2)),
-            ),
-            None => (code, items),
-        };
+        let (code, items) = self.several(operand, code, items);
         if let Some(found) = span(self.ir, operand, code, items) {
-            let reach = found.units.unwrap_or(1).max(1);
-            let end = found.start.saturating_add(reach);
+            // Without a known width it can reach the end of the area.
+            let end = found
+                .units
+                .map_or(u32::MAX, |units| found.start.saturating_add(units.max(1)));
             let known = self.blurred.entry((found.area, found.start)).or_insert(0);
             *known = end.max(*known);
             return;
@@ -379,6 +392,88 @@ impl<'a> World<'a> {
         };
         self.blurred_labels.insert(label);
         self.blurred_labels.insert(row);
+    }
+
+    /// `A16a` is several items of `A16`.
+    fn several<'c>(
+        &self,
+        operand: &str,
+        code: &'c str,
+        items: Option<u32>,
+    ) -> (&'c str, Option<u32>) {
+        match code.strip_suffix('a') {
+            Some(element) => {
+                let element = if element == "Aw" { "A16" } else { element };
+                (element, self.items(operand).or(items))
+            }
+            None => (code, items),
+        }
+    }
+
+    /// The devices that an operand covers: from and to in an area.
+    fn extent(&self, operand: &str, code: &str, items: Option<u32>) -> Option<(String, u32, u32)> {
+        let (code, mut items) = self.several(operand, code, items);
+        let whole = folded(operand);
+        if whole != operand {
+            items = self.items(operand);
+        }
+        let found = span(self.ir, &whole, code, items)?;
+        let end = found
+            .units
+            .map_or(u32::MAX, |units| found.start.saturating_add(units.max(1)));
+        Some((found.area, found.start, end))
+    }
+
+    /// Whether a write of `items` items through `target` can change what
+    /// `operand` reads, or which element or device it is.
+    pub fn touches(&self, target: &str, code: &str, items: Option<u32>, operand: &str) -> bool {
+        let chosen = elements(operand).into_iter().flat_map(|(_, by)| by);
+        std::iter::once(operand)
+            .chain(chosen)
+            .any(|part| self.overlaps(target, code, items, part))
+    }
+
+    fn overlaps(&self, target: &str, code: &str, items: Option<u32>, part: &str) -> bool {
+        if part.starts_with("c{") || part.starts_with("tl{") {
+            return false;
+        }
+        let own = self.code(target).filter(|own| !own.is_empty());
+        let code = if code.is_empty() {
+            own.unwrap_or_default()
+        } else {
+            code
+        };
+        // A whole structure, whose members can be devices.
+        if code.is_empty() {
+            return true;
+        }
+        let read = self.code(part).unwrap_or_default();
+        let one = self.extent(target, code, items);
+        let two = self.extent(part, read, Some(1));
+        match (one, two) {
+            (Some((area, start, end)), Some((other, from, to))) => {
+                area == other && start < to && from < end
+            }
+            (None, None) => {
+                let (one, two) = (folded(target), folded(part));
+                let (one, two): (Vec<_>, Vec<_>) = (ids(&one).collect(), ids(&two).collect());
+                // An index register or a pointer chooses the device.
+                one.is_empty()
+                    || two.is_empty()
+                    || one.starts_with(&two)
+                    || two.starts_with(&one)
+                    || one.last() == two.last()
+            }
+            (Some(_), None) => ids(part).next().is_none(),
+            (None, Some(_)) => ids(target).next().is_none(),
+        }
+    }
+
+    /// Whether only the body with this label table can write the operand.
+    pub fn is_local(&self, operand: &str, table: &str) -> bool {
+        let code = self.code(operand).unwrap_or_default();
+        self.extent(operand, code, Some(1)).is_none()
+            && ids(operand).next().and_then(self::table) == Some(table)
     }
 
     /// A bit is no index itself, but it can be a part of a word that is one.
