@@ -241,6 +241,19 @@ pub(super) struct Arithmetic {
     pub calls: Vec<Value>,
 }
 
+/// `OUT target` of a BOOL port.
+fn coil(entries: &mut Entries) -> Result<(usize, String)> {
+    match entries.next() {
+        Some(MilEntry::Instruction { position, kind, operation, logic_type, condition, operands, operand_types })
+            if kind == "cl" && operation == "OUT" && logic_type.is_empty() && condition == "a" && operand_types == ["Abl"] =>
+        {
+            let [operand] = <[String; 1]>::try_from(operands).map_err(|_| "invalid ST BOOL port")?;
+            Ok((position, operand))
+        }
+        other => Err(format!("expected ST BOOL port, found {other:?}")),
+    }
+}
+
 /// Temporaries holding calculated indexes and the positions that wrote them.
 #[derive(Default)]
 pub(super) struct Calculated(Vec<(String, usize)>);
@@ -275,6 +288,7 @@ impl Arithmetic {
                 "DWORD" => "A32",
                 "INT" => "A16s",
                 "DINT" => "A32s",
+                "TIME" => "A32",
                 "STRING" => "Ass",
                 _ => return Err(format!("unsupported ST temporary type: {t}")),
             };
@@ -343,8 +357,35 @@ impl Arithmetic {
         let mut rows = vec![0; args.len()];
         let mut table: Option<&str> = None;
         let mut enabled_procedure = false;
+        // `Result := SIN_E(En, Eno, x)`: EN and ENO are coils, and the result is read only while EN is ON.
+        let mut enabled_value = None;
+        if callee.raw.to_ascii_uppercase().ends_with("_E")
+            && matches!(entries.peek(), Some(MilEntry::Instruction { kind, .. }) if kind == "lct")
+        {
+            let [Expr::Leaf(en), Expr::Leaf(eno), ..] = args else {
+                return Err("unsupported ST EN/ENO argument".into());
+            };
+            let (at, saved) = super::conditional::load(entries)?;
+            let formal = coil(entries)?.1;
+            let frame = formal
+                .strip_prefix("_lid/")
+                .and_then(|id| id.strip_suffix("/-2"))
+                .ok_or("ST function has no EN")?
+                .to_owned();
+            let declared = |row: i64, name: &str| {
+                symbols.declaration(&format!("_lid/{frame}/{row}")).is_some_and(|port| port.name == name && port.type_id == 1)
+            };
+            if coil(entries)?.1 != format!("_lid/{frame}/-3") || !declared(-2, "EN") || !declared(-3, "ENO") {
+                return Err("ST function EN/ENO differ from declaration".into());
+            }
+            nodes[1] = node("argument", en.start, en.end(), "", vec![en.source(&saved, "Abl", bindings)?.0]);
+            rows[0] = -2;
+            arguments[0] = json!({"index":0,"kind":"argument","formal_name_written":"","start":en.start,"end":en.end(),"direction":"input","formal_row":-2,"formal_name":"EN","formal_class":"","move_position":at,"actual_operand":saved,"actual_source":[],"move_types":["Abl","Abl"]});
+            enabled_value = Some((frame, eno));
+        }
+        let offset = if enabled_value.is_some() { 2 } else { 0 };
         let mut outputs = Vec::new();
-        for (i, (arg, (input, index))) in args.iter().zip(inputs).enumerate() {
+        for (i, (arg, (input, index))) in args.iter().zip(inputs).enumerate().skip(offset) {
             if let Some(table) = table.filter(|_| enabled_procedure) {
                 let decl = symbols
                     .declaration(&format!("_lid/{table}/{i}"))
@@ -380,7 +421,11 @@ impl Arithmetic {
                             || formal.type_id == 220 && (types[0] == "A16"
                                 || callee.raw.eq_ignore_ascii_case("BMOV") && formal.row == 1 && types[0] == "Asd"))
                 }
-                (false, _) => formal.row == i as i64 + 1 && formal.class == "VAR_INPUT",
+                (false, _) => {
+                    formal.row == (i - offset) as i64 + 1
+                        && formal.class == "VAR_INPUT"
+                        && enabled_value.as_ref().is_none_or(|(frame, _)| *frame == formal.table)
+                }
             };
             if !valid_input
                 || table
@@ -420,6 +465,10 @@ impl Arithmetic {
             nodes[i + 1] = node("argument", start, end, "", vec![value]);
             rows[i] = formal.row;
             arguments[i] = json!({"index":i,"kind":"argument","formal_name_written":"","start":start,"end":end,"direction":"input","formal_row":formal.row,"formal_name":formal.name,"formal_class":formal.class,"move_position":at,"actual_operand":ops[0],"actual_source":source,"move_types":types});
+            let label = ops[0].strip_prefix("A{a=l{id=").and_then(|rest| rest.split_once('}')).map_or(ops[0].as_str(), |(id, _)| id);
+            if symbols.declaration(label).is_some_and(|label| label.type_id == 4) {
+                arguments[i]["signed"] = json!(true);
+            }
         }
         let table = table.ok_or("ST expression function has no formal table")?;
         let header = symbols
@@ -467,7 +516,20 @@ impl Arithmetic {
         } else {
             "external"
         };
-        super::conditional::enabled(entries)?;
+        if let Some((frame, eno)) = &enabled_value {
+            let (_, read) = super::conditional::load(entries)?;
+            let (at, saved) = coil(entries)?;
+            let (_, enable) = super::conditional::load(entries)?;
+            if read != format!("_lid/{frame}/-3") || enable != format!("_lid/{frame}/-2") {
+                return Err("ST function EN/ENO differ from declaration".into());
+            }
+            let (value, _) = eno.address(&saved, "Abl", bindings)?;
+            nodes[2] = node("argument", eno.start, eno.end(), "", vec![value]);
+            rows[1] = -3;
+            arguments[1] = json!({"index":1,"kind":"argument","formal_name_written":"","start":eno.start,"end":eno.end(),"direction":"output","formal_row":-3,"formal_name":"ENO","formal_class":"","move_position":at,"actual_operand":saved,"actual_source":[],"move_types":["Abl","Abl"]});
+        } else {
+            super::conditional::enabled(entries)?;
+        }
         for (i, formal, span) in outputs {
             let (at, ops, types) = move_entry(entries)?;
             let socket_done = formal.type_id == 246 && types.as_slice() == ["Aba", "Aba"]

@@ -78,7 +78,8 @@ pub(crate) enum BinaryOp {
     DintDivide,
     Shift(Shift, u32),
     WordFun(WordFun),
-    AmbiguousMax,
+    /// MAX or MIN of words whose declaration, and so the sign, is not known.
+    AmbiguousExtreme { max: bool },
     GetBit,
     Exponent,
     TimeArithmetic(TimeArithmetic),
@@ -287,12 +288,13 @@ impl BinaryOp {
                 };
                 Scalar::Int(i64::from(result as u32))
             }
-            Self::AmbiguousMax => {
+            Self::AmbiguousExtreme { max } => {
                 let (a, b) = (left.integer()? as u16, right.integer()? as u16);
-                if (a as i16).max(b as i16) as u16 != a.max(b) {
-                    return Err("signedness_unresolved: MAX".into());
+                // Both readings order the two alike exactly when the signs are equal.
+                if (a ^ b) & 0x8000 != 0 {
+                    return Err(format!("signedness_unresolved: {}", if *max { "MAX" } else { "MIN" }));
                 }
-                Scalar::Int(i64::from(a.max(b)))
+                Scalar::Int(i64::from(if *max { a.max(b) } else { a.min(b) }))
             }
             Self::WordFun(op) => {
                 let a = left.integer()? as i16;
@@ -1249,12 +1251,15 @@ impl Expression {
                     base,
                     "MAX" | "MIN" | "LIMIT" | "MOD" | "GT" | "GE" | "LE" | "LT"
                 )
+                // The saved call does not say INT or WORD. The declaration of a label does.
+                && !arg.signed
+                && !(arg.actual_operand.starts_with("c{s=K_") && call.arguments[offset..].iter().any(|other| other.signed))
                 && !arg
                     .actual_operand
                     .strip_prefix('D')
                     .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             {
-                return Err("ST signed device FUN requires bare D inputs".into());
+                return Err("ST signed device FUN requires INT labels or bare D inputs".into());
             }
             let row = index as i64 + 1;
             if arg.index != (offset + index) as i64
@@ -1275,7 +1280,12 @@ impl Expression {
             previous_move = arg.move_position;
             inputs.push(Self::call_input(input, src, arg, bindings, calls, scope)?);
         }
+        let signed = src == "A16" && call.arguments[offset..].iter().any(|arg| arg.signed);
         let expression = if let Some(op) = binary {
+            let op = match op {
+                BinaryOp::AmbiguousExtreme { max } if signed => BinaryOp::WordFun(if max { WordFun::Max } else { WordFun::Min }),
+                op => op,
+            };
             let [left, right] = inputs
                 .try_into()
                 .map_err(|_| "invalid ST binary call arity")?;
@@ -1305,7 +1315,7 @@ impl Expression {
             ))
         } else {
             let inputs = Box::new(inputs.try_into().map_err(|_| "invalid ST LIMIT arity")?);
-            if src == "A16" && enable.is_some() {
+            if signed || src == "A16" && enable.is_some() {
                 Self::SignedLimit(inputs)
             } else if src == "A16" {
                 Self::WordLimit(inputs)
@@ -2160,7 +2170,7 @@ fn signature(
             "A16",
             &["IN"],
         ),
-        "REAL_TO_INT" | "REAL_TO_DINT" | "LREAL_TO_DINT" if enabled => {
+        name @ ("REAL_TO_INT" | "REAL_TO_DINT" | "LREAL_TO_DINT") if enabled || name == "REAL_TO_DINT" => {
             let wide = base == "LREAL_TO_DINT";
             (
                 Some(UnaryCall::RealToInteger {
@@ -2290,13 +2300,13 @@ fn signature(
             (None, "A16", "A16", &["s", "n1", "n2"])
         }
         "MUX" => (None, "A16", "A16", &["K", "IN0", "IN1", "IN2"]),
-        "MAX" => {
-            binary = Some(BinaryOp::AmbiguousMax);
+        "MAX" | "MIN" => {
+            binary = Some(BinaryOp::AmbiguousExtreme { max: base == "MAX" });
             (None, "A16", "A16", &["IN1", "IN2"])
         }
         "ABS" if code == "Ar64" => (Some(UnaryCall::AbsLongReal), "Ar64", "Ar64", &["IN"]),
         "ABS" => (Some(UnaryCall::AbsWord), "A16", "A16", &["IN"]),
-        "MOVE" if !enabled => (Some(UnaryCall::Identity), "A16", "A16", &["IN"]),
+        "MOVE" => (Some(UnaryCall::Identity), "A16", "A16", &["IN"]),
         name @ ("SHL" | "SHR" | "ROR" | "ROL")
             if matches!(code, "A16" | "A32") && (name != "ROL" || enabled) =>
         {

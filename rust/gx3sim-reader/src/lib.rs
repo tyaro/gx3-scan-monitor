@@ -347,7 +347,30 @@ fn convert_schedule(
         constants: label_constants,
         retained: retained_labels,
         unsupported: mut unsupported_labels,
+        string_arrays,
     } = settings::labels(archive)?;
+    // Each element starts at a word of its own: its bytes and NUL.
+    for array in string_arrays {
+        let place = || {
+            let size = symbols.scalar_string_capacity(&array.label, symbols.declaration(&array.label)?)?;
+            let words = u32::try_from(size / 2 + 1).ok()?;
+            let count = u32::try_from(array.count).ok().filter(|count| (1..=1 << 16).contains(count))?;
+            (0..count)
+                .map(|at| {
+                    let index = i32::try_from(array.first.checked_add(at.into())?).ok()?;
+                    let key = gx3sim_ir::alias::label_path_key(&[(&array.label, Some(index))]);
+                    Some((key, (array.area.clone(), array.address.checked_add(at.checked_mul(words)?)?)))
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        match place() {
+            Some(elements) => label_device_aliases.extend(elements),
+            None => {
+                let reason = format!("配列ラベルのデバイス割付 {}{}", array.area, array.address);
+                unsupported_labels.push((array.label, reason));
+            }
+        }
+    }
     // The trial has to know where an assigned STRING ends.
     let mut assigned_string_sizes = BTreeMap::new();
     label_device_aliases.retain(|key, (area, address)| {

@@ -264,7 +264,8 @@ impl Prepared {
                     cv = pv
                 } else if rising_up && cv < pv {
                     cv += 1
-                } else if rising_down && !rising_up && cv > 0 {
+                } else if rising_down && cv > 0 {
+                    // Also when CU rises at the preset, where it does not count.
                     cv -= 1
                 }
                 for (port, signal, q) in
@@ -425,6 +426,27 @@ mod tests {
             fb_tables: vec![],
             member_locations: vec![],
             member_at: vec![],
+        }
+    }
+
+    /// The CPU simulator of GX Works3 went from 3 to 2 when CU and CD rose together at PV.
+    #[test]
+    fn ctud_counts_down_when_both_inputs_rise_at_the_preset() {
+        let names = ["PV", "CV", "CU", "PREV_CU", "R", "CD", "PREV_CD", "LD", "QU", "QD"];
+        let definition = LibraryFb {
+            table: "20".into(),
+            rows: names.iter().zip(1..).map(|(name, row)| ((*name).into(), row)).collect(),
+        };
+        let counter = Prepared::compile("CTUD", &definition, "_lid/10/1", &labels()).unwrap();
+        let port = |row: i64, code| Arg::parse(&format!("I{{b=l{{id=_lid/10/1}}:m=l{{id=_lid/20/{row}}}}}"), code, true).unwrap();
+        let mut memory = Memory::default();
+        memory.write(&port(1, "A16s"), Scalar::Int(3)).unwrap();
+        for (up, down, load, expected) in [(true, false, true, 3), (false, false, false, 3), (true, true, false, 2)] {
+            for (row, on) in [(3, up), (6, down), (8, load)] {
+                memory.write(&port(row, "Abl"), Scalar::Bool(on)).unwrap();
+            }
+            counter.run(&mut memory).unwrap();
+            assert_eq!(memory.read(&port(2, "A16s")).unwrap(), Scalar::Int(expected));
         }
     }
 

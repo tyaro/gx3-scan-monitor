@@ -1,0 +1,31 @@
+// Standard functions and function blocks called in ST of R08P: numeric functions, conversions and string functions that
+// write into arrays with devices (BOOL, INT, WORD, DINT, DWORD, REAL, LREAL and STRING), and SR, RS, R_TRIG, F_TRIG, CTU,
+// CTD, CTUD, COUNTER_FB_M, TIMER_10_FB_M and TIMER_100_FB_M. The blocks are recorded for 24 scans.
+// The expected words were read from the CPU simulator of GX Works3 1.130 running a project with the same statements.
+// Of a STRING, the words up to its NUL are compared.
+// Usage: node tools/check_st_library_calls.mjs <gx3sim>
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { withMonitor } from './gx3_monitor.mjs';
+
+const [, , executable] = process.argv;
+assert.ok(executable, 'Usage: node tools/check_st_library_calls.mjs <gx3sim>');
+
+const { scans, D, M } = JSON.parse(readFileSync('samples/st-library-calls/expected.json', 'utf8'));
+const expected = [[D, 'D', 'word'], [M, 'M', 'auto']].map(([runs, area, kind]) =>
+  [kind, runs.flatMap(({ start, words }) => words.map((word, i) => [`${area}${start + i}`, word]))]);
+await withMonitor(executable, 'samples/st-library-calls.gx3', ['--scan-ms', '10'], async ({ command, read }) => {
+  for (let scan = 0; scan < scans; scan++) await command('step');
+  const wrong = [];
+  for (const [kind, places] of expected) {
+    for (let at = 0; at < places.length; at += 64) {
+      const part = places.slice(at, at + 64);
+      for (const [i, value] of (await read(part.map(([name]) => name), kind)).entries()) {
+        if ((Number(value) & 0xffff) !== part[i][1]) wrong.push(`${part[i][0]}: ${value}, expected ${part[i][1]}`);
+      }
+    }
+  }
+  assert.deepEqual(wrong.slice(0, 20), [], `${wrong.length} values differ`);
+});
+const [words, bits] = expected.map(([, places]) => places.length);
+console.log(`ST library calls passed: ${words} words and ${bits} bits match the CPU simulator of GX Works3.`);

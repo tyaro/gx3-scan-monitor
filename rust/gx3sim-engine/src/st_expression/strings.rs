@@ -402,9 +402,11 @@ impl FormatAs {
                     "0".into()
                 }
             }
-            Self::Word | Self::Dword | Self::Bcd(_) => {
+            Self::Word => format!("{:04X}", value.integer()?),
+            Self::Dword => format!("{:08X}", value.integer()?),
+            Self::Bcd(_) => {
                 let result = format!("{:X}", value.integer()?);
-                if matches!(self, Self::Bcd(_)) && !result.bytes().all(|c| c.is_ascii_digit()) {
+                if !result.bytes().all(|c| c.is_ascii_digit()) {
                     return Err(format!("bcd_digit_invalid: {result}H"));
                 }
                 result
@@ -565,10 +567,16 @@ impl ParseAs {
                 let digits = if matches!(self, Self::Time) {
                     s.replace(' ', "")
                 } else {
-                    s.trim_matches(' ').to_string()
+                    // Spaces may stand between the sign and the digits: '-   45'.
+                    let text = s.trim_matches(' ');
+                    match text.strip_prefix('-') {
+                        Some(rest) => format!("-{}", rest.trim_start_matches(' ')),
+                        None => text.to_string(),
+                    }
                 };
                 let unsigned = digits.strip_prefix('-').unwrap_or(&digits);
-                if s.len() > max
+                // The CPU stops with 3401H at '123': INT needs all its six characters. DINT was not tried.
+                if s.len() > max || matches!(self, Self::Int) && s.len() != max
                     || unsigned.is_empty()
                     || !unsigned.bytes().all(|b| b.is_ascii_digit())
                 {
@@ -588,5 +596,18 @@ impl ParseAs {
             }
         };
         Ok(Scalar::Int(integer))
+    }
+}
+
+/// The values are those of the CPU simulator of GX Works3. It stops with 3401H at '123'.
+#[cfg(test)]
+#[test]
+fn string_conversions_keep_the_widths_of_the_cpu() {
+    assert_eq!(FormatAs::Word.convert(Scalar::Int(0xAF)).unwrap(), b"00AF");
+    assert_eq!(FormatAs::Dword.convert(Scalar::Int(0x12_ABCD)).unwrap(), b"0012ABCD");
+    assert_eq!(ParseAs::Int.convert(b"   123"), Ok(Scalar::Int(123)));
+    assert_eq!(ParseAs::Int.convert(b"-   45"), Ok(Scalar::Int(0xFFD3)));
+    for refused in [&b"123"[..], b"- 4 5 ", b"     -"] {
+        assert!(ParseAs::Int.convert(refused).is_err());
     }
 }

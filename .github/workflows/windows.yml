@@ -244,6 +244,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_ld_process.mjs rust/target/release/gx3sim.exe
 
+      - name: Verify standard functions and function blocks in ST against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_st_library_calls.mjs rust/target/release/gx3sim.exe
+
       - name: Verify the restart of timer and counter labels against GX Works3
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_timer_restart.mjs rust/target/release/gx3sim.exe

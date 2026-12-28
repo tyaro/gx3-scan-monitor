@@ -43,7 +43,7 @@ impl Call {
             || callee.kind != "name"
             || !callee.value.eq_ignore_ascii_case(&call.callee)
             || scope.name_binding(callee)? != (call.fb_instance.as_str(), "label")
-            || section.fb_instances.get(&call.fb_instance) != Some(&call.fb_type)
+            || section.fb_instances.get(&call.fb_instance).is_some_and(|name| *name != call.fb_type)
             || definition.table != call.callee_table
             || call.status != "bound"
             || !call.result_reads.is_empty()
@@ -159,6 +159,8 @@ impl Call {
                 let text = actual.value.to_ascii_uppercase();
                 let (width, digits) = match (actual.kind.as_str(), source.as_str()) {
                     ("number", "A16") => ("K_1", text.as_str()),
+                    // The reader gives `T#200ms` as its milliseconds.
+                    ("number", "A32") => ("K_2", text.as_str()),
                     ("typed", "A32") => (
                         "K_2",
                         text.strip_prefix("T#")

@@ -324,6 +324,9 @@ pub struct StArgumentBinding {
     pub actual_operand: String,
     pub actual_source: ActualSource,
     pub move_types: Vec<String>,
+    /// The actual is a label, or an element of an array, declared as INT. The saved type A16 does not tell.
+    #[serde(default)]
+    pub signed: bool,
 }
 
 #[derive(Debug, Deserialize)]

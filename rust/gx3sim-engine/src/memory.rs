@@ -983,6 +983,7 @@ fn manually_assigned_word_array_and_direct_device_share_storage() {
 fn assigned_arrays_of_every_plain_type_share_the_device_cells() {
     let cases = [
         (1, "M", 100, 0, "Abl", 2, "M102", Scalar::Bool(true)),
+        (7, "D", 1400, 0, "Ar64", 2, "D1408", Scalar::LongReal(1.0000000000000002)),
         (2, "W", 0x200, 1, "A16u", 3, "W202", Scalar::Int(65000)),
         (4, "ZR", 40, -1, "A16s", 1, "ZR42", Scalar::Int(-7)),
         (5, "D", 1200, 0, "A32s", 2, "D1204", Scalar::Int(-70_001)),
@@ -1000,6 +1001,7 @@ fn assigned_arrays_of_every_plain_type_share_the_device_cells() {
         let cleared = match value {
             Scalar::Bool(_) => Scalar::Bool(false),
             Scalar::Int(_) => Scalar::Int(0),
+            Scalar::LongReal(_) => Scalar::LongReal(0.0),
             _ => Scalar::Float(Real32::new(0.0).unwrap()),
         };
         memory.write(&device, cleared.clone()).unwrap();
@@ -1482,6 +1484,7 @@ impl Arg {
             && label.is_none()
             && member_fields(raw).is_none()
             && !direct_word()
+            && constant_element(raw).is_none()
             && !is_member_element(raw)
         {
             return Err(invalid());
@@ -4792,7 +4795,6 @@ mod tests {
             "D4294967293",
             "M{b=d{s=D:a=1:vt=nn}:m=d{s=Zs:a=0:vt=nn}}",
             "B{b=d{s=Us:a=14:vt=nn}:e=d{s=G:a=42:vt=nn}}",
-            &element_key("_lid/1/1", 0),
         ] {
             for target in [false, true] {
                 assert!(Arg::parse(raw, "Ar64", target).is_err());
