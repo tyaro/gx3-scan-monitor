@@ -327,6 +327,9 @@ pub struct StArgumentBinding {
     /// The actual is a label, or an element of an array, declared as INT. The saved type A16 does not tell.
     #[serde(default)]
     pub signed: bool,
+    /// EN saved as a contact, under which the result moves to its destination too.
+    #[serde(default)]
+    pub gates_result: bool,
 }
 
 #[derive(Debug, Deserialize)]

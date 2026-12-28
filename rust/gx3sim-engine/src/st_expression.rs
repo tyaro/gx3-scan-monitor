@@ -33,6 +33,8 @@ pub(crate) enum Expression {
         enable: Box<Expression>,
         eno: Address,
         call: Box<Expression>,
+        /// EN also gates the move of the result: the destination keeps its value while EN is FALSE.
+        gated: bool,
     },
     EnoCall(Box<Expression>, Box<EnoAction>),
     Mux(Box<[Expression; 4]>),
@@ -1209,10 +1211,11 @@ impl Expression {
         } else {
             (None, 0)
         };
+        let gated = enable.is_some() && call.arguments[0].gates_result;
         if let Some(op) = strings::Op::named(base, code, &call.arguments[offset..]) {
             let expression =
                 op.compile(code, call, &arguments[offset..], bindings, calls, scope)?;
-            return Ok(Self::with_enable(expression, name, enable));
+            return Ok(Self::with_enable(expression, name, enable, gated));
         }
         let wide = |types: &[String]| types.first().is_some_and(|code| code == "A32");
         let Signature { binary, conversion, src, dest, formals } = signature(
@@ -1323,7 +1326,7 @@ impl Expression {
                 Self::Limit(inputs)
             }
         };
-        Ok(Self::with_enable(expression, name, enable))
+        Ok(Self::with_enable(expression, name, enable, gated))
     }
 
     fn eno_call(
@@ -1599,13 +1602,14 @@ impl Expression {
         Ok(Self::EnoCall(Box::new(enable), Box::new(action)))
     }
 
-    fn with_enable(expression: Self, name: String, enable: Option<(Self, Address)>) -> Self {
+    fn with_enable(expression: Self, name: String, enable: Option<(Self, Address)>, gated: bool) -> Self {
         if let Some((enable, eno)) = enable {
             Self::Enabled {
                 name,
                 enable: Box::new(enable),
                 eno,
                 call: Box::new(expression),
+                gated,
             }
         } else {
             expression
@@ -1772,11 +1776,11 @@ impl Expression {
 
     pub fn assign(&self, mem: &mut impl StMemory, destination: &Address) -> Result<()> {
         if let Self::Enabled {
-            enable, eno, call, ..
+            enable, eno, call, gated, ..
         } = self
         {
-            if matches!(call.as_ref(), Self::SetBit(_) | Self::CopyBit(_)) {
-                // In these IN_OUT frames EN gates the direct result MOV.
+            if *gated || matches!(call.as_ref(), Self::SetBit(_) | Self::CopyBit(_)) {
+                // EN gates the MOV of the result in these frames.
                 if !enable.read(mem)?.bit()? {
                     return mem.store(eno, Scalar::Bool(false));
                 }
@@ -1800,6 +1804,7 @@ impl Expression {
                 enable,
                 eno,
                 call,
+                ..
             } => {
                 let (value, normal) = if enable.read(mem)?.bit()? {
                     call.call_result(mem, destination)?
@@ -2576,5 +2581,30 @@ mod tests {
                 .unwrap_err(),
             "real_overflow: Ar64"
         );
+    }
+
+    #[test]
+    fn a_result_gated_by_en_stays_while_en_is_false() {
+        let place = |raw: &str, code| Address::Shared(crate::memory::Arg::parse(raw, code, true).unwrap());
+        let call = |value| Expression::Enabled {
+            name: "MOVE_E".into(),
+            enable: Box::new(Expression::Address(place("M0", "Abl"))),
+            eno: place("M1", "Abl"),
+            call: Box::new(value),
+            gated: true,
+        };
+        let (number, target) = (call(Expression::Literal(Scalar::Int(5))), place("D0", "A16s"));
+        let (text, label) = (call(Expression::StringLiteral(b"new".to_vec())), place("l{id=_lid/1/1}", "Ass"));
+        let mut memory = Memory::default();
+        memory.store(&target, Scalar::Int(7)).unwrap();
+        memory.write_text(&label, b"old".to_vec(), 32).unwrap();
+        for (en, expected, expected_text) in [(false, 7, b"old"), (true, 5, b"new"), (false, 5, b"new")] {
+            memory.store(&place("M0", "Abl"), Scalar::Bool(en)).unwrap();
+            number.assign(&mut memory, &target).unwrap();
+            text.store_text(&label, &mut memory, 32).unwrap();
+            assert_eq!(memory.load(&target).unwrap(), Scalar::Int(expected));
+            assert_eq!(memory.load_text(&label).unwrap(), expected_text);
+            assert_eq!(memory.load(&place("M1", "Abl")).unwrap(), Scalar::Bool(en));
+        }
     }
 }

@@ -333,6 +333,7 @@ impl Expression {
             enable,
             eno,
             call,
+            gated,
         } = self
         {
             if enable.read(mem)?.bit()? {
@@ -341,6 +342,9 @@ impl Expression {
                 mem.write_text(target, value, capacity)
             } else {
                 mem.store(eno, Scalar::Bool(false))?;
+                if *gated {
+                    return Ok(());
+                }
                 mem.store_transfer(
                     target,
                     TransferValue::Unknown(UnwrittenValue::whole(format!("{name} EN is FALSE"))),
@@ -361,6 +365,7 @@ impl Expression {
                 enable,
                 eno,
                 call,
+                ..
             } => {
                 let enabled = enable.read(mem)?.bit()?;
                 if enabled {

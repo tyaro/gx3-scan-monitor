@@ -380,7 +380,7 @@ impl Arithmetic {
             }
             nodes[1] = node("argument", en.start, en.end(), "", vec![en.source(&saved, "Abl", bindings)?.0]);
             rows[0] = -2;
-            arguments[0] = json!({"index":0,"kind":"argument","formal_name_written":"","start":en.start,"end":en.end(),"direction":"input","formal_row":-2,"formal_name":"EN","formal_class":"","move_position":at,"actual_operand":saved,"actual_source":[],"move_types":["Abl","Abl"]});
+            arguments[0] = json!({"index":0,"kind":"argument","formal_name_written":"","start":en.start,"end":en.end(),"direction":"input","formal_row":-2,"formal_name":"EN","formal_class":"","gates_result":true,"move_position":at,"actual_operand":saved,"actual_source":[],"move_types":["Abl","Abl"]});
             enabled_value = Some((frame, eno));
         }
         let offset = if enabled_value.is_some() { 2 } else { 0 };
