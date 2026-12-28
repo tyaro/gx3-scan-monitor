@@ -4,6 +4,9 @@ use super::text_conversion::write_words;
 use super::{Arg, LabelShapes, Memory, Result, Scalar};
 use gx3sim_ir::Instruction;
 
+/// The first word of the text that SJIS2WSB writes, as the CPU simulator of GX Works3 has it.
+const BYTE_ORDER_MARK: u16 = 0xfffe;
+
 pub(super) enum Register {
     Wide(Arg, Arg, bool),
     Narrow(StringSource, Arg, bool),
@@ -160,11 +163,10 @@ impl Register {
                     result.extend(words.iter().map(|&w| i64::from(w)));
                     result.push(0)
                 } else {
-                    if words.first() == Some(&0xfffe) {
-                        return Err("string_byte_order".into());
-                    }
-                    let text = String::from_utf16(&words).map_err(|_| "string_encoding")?;
-                    let mut bytes = encode_jis(text.strip_prefix('\u{feff}').unwrap_or(&text))?;
+                    // FFFEH at the head is the mark that SJIS2WSB writes. FEFFH there is an error (3405H).
+                    let text = words.strip_prefix(&[BYTE_ORDER_MARK]).unwrap_or(&words);
+                    let text = String::from_utf16(text).map_err(|_| "string_encoding")?;
+                    let mut bytes = encode_jis(&text)?;
                     if bytes.len() > MAX_STRING {
                         return Err("string_too_long".into());
                     }
@@ -187,7 +189,7 @@ impl Register {
                 let bytes = source.read(mem, None)?;
                 let mut result = Vec::new();
                 if *bom {
-                    result.push(0xfeff)
+                    result.push(i64::from(BYTE_ORDER_MARK))
                 }
                 result.extend(decode_jis(&bytes)?.encode_utf16().map(i64::from));
                 result.push(0);
@@ -261,5 +263,34 @@ impl Register {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_text_with_a_byte_order_mark_goes_both_ways() {
+        let arg = |raw: &str, target| Arg::parse(raw, "A16", target).unwrap();
+        let mut memory = Memory::default();
+        let mut write = |start: u32, words: &[i64]| {
+            for (i, word) in (0..).zip(words) {
+                memory.write(&arg(&format!("D{}", start + i), true), Scalar::Int(*word)).unwrap();
+            }
+        };
+        write(0, &[0x4241, 0x43]); // "ABC"
+        write(50, &[0xfeff, 0x41, 0]);
+        let words = |memory: &Memory, start: u32, count: u32| -> Vec<_> {
+            (start..start + count).map(|n| memory.read(&arg(&format!("D{n}"), false)).unwrap().integer().unwrap() & 0xffff).collect()
+        };
+        let source = StringSource::compile("D0", &LabelShapes::default());
+        Register::Narrow(source, arg("D20", true), true).run(&mut memory).unwrap();
+        // Read from the CPU simulator of GX Works3 1.130.
+        assert_eq!(words(&memory, 20, 5), [0xfffe, 0x41, 0x42, 0x43, 0]);
+        Register::Wide(arg("D20", false), arg("D40", true), false).run(&mut memory).unwrap();
+        assert_eq!(words(&memory, 40, 2), [0x4241, 0x43]);
+        // The other byte order is no mark: GX Works3 stops with 3405H.
+        assert!(Register::Wide(arg("D50", false), arg("D60", true), false).run(&mut memory).is_err());
     }
 }

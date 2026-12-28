@@ -269,6 +269,7 @@ impl Operation {
             (Command::Set(false), None) => {
                 b.active.clear();
                 b.paused = false;
+                b.held = true;
             }
             (Command::Pause(p), None) => b.paused = *p,
             _ => unreachable!(),
@@ -319,6 +320,9 @@ struct BlockState {
     initial: Vec<u32>,
     active: BTreeSet<u32>,
     paused: bool,
+    /// RST of the block ran after the last scan of the SFC program: block 0 does not start by itself.
+    #[serde(default)]
+    held: bool,
     outputs: BTreeMap<u32, Vec<Arg>>,
 }
 impl BlockState {
@@ -452,7 +456,7 @@ impl Program {
         let result = (|| {
             for (&n, steps) in &self.blocks {
                 let b = mem.sfc.blocks.get_mut(&n).unwrap();
-                if n == 0 && self.auto {
+                if !std::mem::take(&mut b.held) && n == 0 && self.auto {
                     b.start();
                 }
                 if b.paused {
@@ -517,5 +521,47 @@ impl Program {
         mem.sfc.selected = 0;
         mem.sfc.in_transition = false;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_0_stays_inactive_while_its_reset_is_on() {
+        let coil = |raw: &str| Arg::parse(raw, "Abl", false).unwrap();
+        let program = Program {
+            auto: true,
+            blocks: BTreeMap::from([(
+                0,
+                vec![GraphStep { number: 0, actions: vec![], condition: Condition::Direct(coil("M0")), target: None }],
+            )]),
+        };
+        let mut memory = Memory::default();
+        memory.write(&coil("M0"), Scalar::Bool(false)).unwrap();
+        let block = BlockState { initial: vec![0], outputs: BTreeMap::from([(0, vec![])]), ..Default::default() };
+        memory.sfc.blocks.insert(0, block);
+        memory.sfc.loaded = true;
+        let reset = Operation {
+            reference: device("d{s=SfcBL:a=0:vt=nn}"),
+            command: Command::Set(false),
+            pulse: false,
+        };
+        // The SFC program, then RST BL0 in the ladder. Whether the block is active at both places.
+        let mut scan = |on: bool| {
+            program.scan(&mut memory, &mut []).unwrap();
+            let after_sfc = !memory.sfc.blocks[&0].active.is_empty();
+            let mut rail = Rail { power: Some(on), blocks: vec![], memory: vec![] };
+            reset.run(&mut memory, &mut rail, false, |power| power).unwrap();
+            (after_sfc, !memory.sfc.blocks[&0].active.is_empty())
+        };
+        assert_eq!(scan(false), (true, true));
+        assert_eq!(scan(true), (true, false));
+        // As in the CPU simulator of GX Works3, the block does not come back while RST is ON.
+        assert_eq!(scan(true), (false, false));
+        assert_eq!(scan(false), (false, false));
+        // It starts by itself after RST turns OFF.
+        assert_eq!(scan(false), (true, true));
     }
 }

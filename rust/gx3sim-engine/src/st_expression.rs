@@ -515,12 +515,11 @@ impl RealFunction {
         {
             return Err(format!("real_operand_invalid: {value:?}"));
         }
-        // SH081226AG specifies this five-decimal base for LN and EXP.
-        let base = 271828.0_f64 / 100000.0;
         let result = match self {
-            Self::Ln => value.log(base),
+            // SH081226AG writes the base as 2.71828, but the CPU simulator of GX Works3 uses e.
+            Self::Ln => value.ln(),
             Self::Log => value.log10(),
-            Self::Exp => base.powf(value),
+            Self::Exp => value.exp(),
             Self::Sin => value.sin(),
             Self::Cos => value.cos(),
             Self::Tan => value.tan(),
@@ -2350,6 +2349,21 @@ mod tests {
         assert_eq!(double(Unsigned::Divide, 0xF000_0005, 3), Ok(Scalar::Int(0x5000_0001)));
         assert_eq!(double(Unsigned::Divide, 1, 0), Err("division_by_zero: StDivOp".into()));
         assert_eq!(double(Unsigned::Remainder, 1, 0), Err("division_by_zero: StModOp".into()));
+    }
+
+    #[test]
+    fn natural_exponential_and_logarithm_use_the_base_e() {
+        let apply = |op: RealFunction, x: f32| {
+            let source = Real32::from_bits(x.to_bits()).unwrap();
+            f32::from_bits(op.evaluate(source).unwrap().real().unwrap().bits())
+        };
+        // Read from the CPU simulator of GX Works3 1.130. The base 2.71828 gives other values.
+        for (x, y) in [(0.5, 1.648_721_2), (1.0, 2.718_281_7), (-1.0, 0.367_879_45), (10.0, 22_026.465), (80.0, 5.540_622_5e34)] {
+            assert_eq!(apply(RealFunction::Exp, x), y);
+        }
+        for (x, y) in [(0.5, -0.693_147_2), (1.0, 0.0), (2.5, 0.916_290_76), (10.0, 2.302_585_1), (80.0, 4.382_026_7)] {
+            assert_eq!(apply(RealFunction::Ln, x), y);
+        }
     }
 
     #[test]

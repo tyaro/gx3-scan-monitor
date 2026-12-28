@@ -42,8 +42,8 @@ impl RealInstruction {
         let op = self.op.as_str();
         let mut result = match op {
             "ESQRT" => x.sqrt(),
-            // Decimal base specified in SH081226AG, section 11.1.
-            "EXP" => (271828.0_f64 / 100000.0).powf(x),
+            // SH081226AG, section 11.1, writes the base as 2.71828, but the CPU simulator of GX Works3 uses e.
+            "EXP" => x.exp(),
             "LOG" => x.ln(),
             "LOG10" => x.log10(),
             "RAD" => x.to_radians(),

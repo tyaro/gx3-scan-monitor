@@ -514,3 +514,5 @@ samples/iec-tank-pump-none.gx3
 tools/check_compile_options.mjs
 samples/ld-search.gx3
 tools/check_ld_search.mjs
+samples/st-exp-ln.gx3
+tools/check_st_exp_ln.mjs
