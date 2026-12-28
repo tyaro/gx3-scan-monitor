@@ -244,19 +244,24 @@ impl Caller<'_, '_> {
                     };
                     if mov.operation != "MOV"
                         || a != b
-                        || !matches!(a.as_str(), "A" | "A16" | "A32" | "Ar32")
+                        || !matches!(a.as_str(), "A" | "A16" | "A32" | "Ar32" | "Ass")
                     {
                         return Err(format!("value_port_unobserved: {}", mov.operation));
                     }
                     let source = self.bind(source)?;
                     let target = self.bind(target)?;
-                    Step::copy_port(
-                        &source,
-                        &target,
-                        a,
-                        self.compiler.doc,
-                        segment.formal.clone(),
-                    )?
+                    if a == "Ass" {
+                        let capacity = segment.string_capacity.ok_or("string_argument_size_missing")?;
+                        Step::copy_text_port(&source, &target, capacity, segment.formal.clone())?
+                    } else {
+                        Step::copy_port(
+                            &source,
+                            &target,
+                            a,
+                            self.compiler.doc,
+                            segment.formal.clone(),
+                        )?
+                    }
                 }
                 "call" if is_function => {
                     let section = self.compiler.doc.fbd.as_ref().ok_or("fc_body_unresolved")?;

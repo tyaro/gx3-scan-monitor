@@ -296,6 +296,9 @@ enum Op {
     Out(Operand),
     Move(Operand, Operand),
     AggregateMove(AggregateMove),
+    /// Between STRING labels of the same size, as the reader has checked. One that has a
+    /// device is held to its declared size by the memory; the others never hold more.
+    MoveText(Arg, Arg),
     SaveAggregate(AggregateOperand, usize),
     RestoreAggregate(usize, AggregateOperand),
     Complement(Operand, Operand),
@@ -325,6 +328,10 @@ impl Op {
             | Self::Complement(a, b) => {
                 a.bind_labels(compiler);
                 b.bind_labels(compiler);
+            }
+            Self::MoveText(a, b) => {
+                compiler.bind_arg(a);
+                compiler.bind_arg(b);
             }
             Self::For { count, .. } => compiler.bind_arg(count),
             Self::Call(function) => function.bind_labels(compiler),
@@ -1078,6 +1085,11 @@ impl FbdRow {
                             transfer.run(mem)?;
                         }
                     }
+                    Op::MoveText(source, target) => {
+                        if known_condition(&loaded)? {
+                            mem.copy_text_with_limit(source, target, 255)?;
+                        }
+                    }
                     Op::SaveAggregate(source, slot) => {
                         if known_condition(&loaded)? {
                             temps[*slot] = Some(Temporary::Aggregate(source.read(mem)?));
@@ -1625,6 +1637,9 @@ fn compile_instruction(
                 if a == b && matches!(*a, "Abl" | "A16" | "A32" | "Ar32") =>
             {
                 Op::Move(arg(0, false)?, arg(1, true)?)
+            }
+            ("cl", "MOV", "", "a", ["Ass", "Ass"]) => {
+                Op::MoveText(Arg::parse(&i.operands[0], "Ass", false)?, Arg::parse(&i.operands[1], "Ass", true)?)
             }
             ("cl", "MOV", "", "a", [code @ ("Aba" | "Awa" | "Ast"), b]) if code == b => {
                 let shapes = aggregates.ok_or("aggregate_shape_unresolved")?;

@@ -191,6 +191,9 @@ enum Place {
     Buffer(BufferRef),
     Formal(usize, Option<u32>),
     Constant(Scalar),
+    // A checkpoint has the number of the variant: new ones go to the end.
+    /// Whether the last OUT of a timer or counter label was ON.
+    TimerCoil(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -868,6 +871,7 @@ fn alias_place(key: &str, device: &Device, code: Code, storage: Option<Code>) ->
         )
         | (Code::Real32, Some(Code::Real32))
         | (Code::Real64, Some(Code::Real64))
+        | (Code::Text, None)
             if word_area =>
         {
             Ok(Place::Word(device.clone()))
@@ -1076,7 +1080,7 @@ impl Arg {
                 device(area, *address),
                 if *long { LONG_REGISTERS } else { "Z" }
             )),
-            Place::Timer(name, _) => Some(name.clone()),
+            Place::Timer(name, _) | Place::TimerCoil(name) => Some(name.clone()),
             _ => None,
         }
     }
@@ -1287,8 +1291,8 @@ impl Arg {
         })
     }
 
-    /// `Label.S` (contact) and `Label.N` (current value) of a timer or counter label. GX Works3
-    /// saves them as members of a structure, whose rows are S, C and N. Other paths through such
+    /// `Label.S` (contact), `Label.C` (coil) and `Label.N` (current value) of a timer or counter
+    /// label. GX Works3 saves them as members of a structure, whose rows are S, C and N. Other paths through such
     /// a label have no cell here, so they are refused instead of being read as 0. A write is refused
     /// too: it has not been compared with GX Works3, and it is not the reset of the timer itself.
     pub(crate) fn timer_member(
@@ -1328,6 +1332,9 @@ impl Arg {
         let code = Code::parse(code)?;
         match (member.rsplit_once('/').map(|(_, row)| row), code) {
             (Some("1"), Code::Bool) => {}
+            (Some("2"), Code::Bool) => {
+                return Ok(Some(Self { place: Place::TimerCoil(owner.into()), code }))
+            }
             (Some("3"), Code::Word | Code::Unsigned16 | Code::Signed16) if !kind.long() => {}
             (Some("3"), Code::Double | Code::Unsigned32 | Code::Signed32) if kind.long() => {}
             _ => return Err(unsupported()),
@@ -2113,6 +2120,9 @@ pub(crate) struct Memory {
     labels: LabelBank,
     #[serde(skip)]
     pub(crate) label_device_aliases: BTreeMap<String, Device>,
+    /// The declared bytes of the assigned labels of STRING.
+    #[serde(skip)]
+    pub(crate) assigned_string_sizes: BTreeMap<String, u32>,
     #[serde(skip)]
     pub(crate) label_bit_aliases: BTreeMap<String, (Device, u8)>,
     #[serde(skip)]
@@ -2223,7 +2233,20 @@ impl Memory {
         Ok(())
     }
 
+    /// An earlier version kept an assigned STRING apart from its devices, where this one does not look.
+    pub(crate) fn check_assigned_strings(&self, initial: &Self) -> Result<()> {
+        if initial.assigned_string_sizes.is_empty() {
+            return Ok(());
+        }
+        let apart = |key: &str| gx3sim_ir::alias::assigned(&initial.assigned_string_sizes, key).is_some();
+        match self.labels.ordered().find(|(key, _)| apart(key)) {
+            Some((key, _)) => Err(format!("checkpoint of an earlier version: the assigned STRING {key} is not in its devices")),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn restore_layout(&mut self, initial: Self) {
+        self.assigned_string_sizes = initial.assigned_string_sizes;
         self.skip_zero_only = initial.skip_zero_only;
         self.install_label_slots(initial.labels.into_slots());
         self.label_device_aliases = initial.label_device_aliases;
@@ -3441,6 +3464,7 @@ impl Memory {
                     }
                 }
             }
+            Place::TimerCoil(raw) => Scalar::Bool(self.timers.get(raw).is_some_and(|s| s.counter_on)),
             Place::Timer(raw, _) => {
                 let state = self.timers.get(raw);
                 if arg.code == Code::Bool {
@@ -3814,6 +3838,7 @@ impl Memory {
                 }
             }
             Place::Constant(_) => return Err("constant_target".into()),
+            Place::TimerCoil(raw) => return Err(format!("unsupported write to a timer or counter coil: {raw}")),
             Place::Formal(index, offset) => {
                 return self.write(&self.actual(*index, arg.code, *offset)?, value);
             }
@@ -3857,8 +3882,44 @@ impl Memory {
         Ok(())
     }
 
+    /// The words of a STRING label that is assigned to a device.
+    fn text_word(&self, arg: &Arg, offset: usize) -> Result<Option<Arg>> {
+        let Some(Arg { place: Place::Word((area, first)), .. }) = self.device_alias(arg)? else {
+            return Ok(None);
+        };
+        let address = u32::try_from(offset).ok().and_then(|n| first.checked_add(n)).ok_or("device_out_of_range")?;
+        Ok(Some(Arg { place: Place::Word((area, address)), code: Code::Word }))
+    }
+
+    /// The declared size of a STRING label that is assigned to a device.
+    fn assigned_string_size(&self, arg: &Arg) -> Result<Option<usize>> {
+        if self.text_word(arg, 0)?.is_none() {
+            return Ok(None);
+        }
+        let Place::Label(key) = &arg.place else {
+            return Err("STRING label required".into());
+        };
+        let size = gx3sim_ir::alias::assigned(&self.assigned_string_sizes, key).ok_or("size of an assigned STRING is unknown")?;
+        Ok(Some(*size as usize))
+    }
+
     pub fn read_text(&self, arg: &Arg) -> Result<Vec<u8>> {
-        self.device_alias(arg)?;
+        if let Some(size) = self.assigned_string_size(arg)? {
+            let mut text = Vec::new();
+            for offset in 0..=size / 2 {
+                let word = self.text_word(arg, offset)?.ok_or("STRING label required")?;
+                for byte in (self.read(&word)?.integer()? as u16).to_le_bytes() {
+                    if byte == 0 {
+                        return Ok(text);
+                    }
+                    if text.len() == size {
+                        return Err("string_not_terminated: no NUL within the declared size".into());
+                    }
+                    text.push(byte);
+                }
+            }
+            return Err("string_not_terminated: no NUL within the declared size".into());
+        }
         let Place::Label(key) = &arg.place else {
             return Err("STRING label required".into());
         };
@@ -3876,7 +3937,8 @@ impl Memory {
         let Place::Label(key) = &from.place else {
             return Err("STRING label required".into());
         };
-        if let Some((LabelValue::Unknown(value), Some(Code::Text))) = self.labels.get(key) {
+        let unassigned = self.text_word(from, 0)?.is_none() && self.text_word(to, 0)?.is_none();
+        if let Some((LabelValue::Unknown(value), Some(Code::Text))) = self.labels.get(key).filter(|_| unassigned) {
             return self.write_transfer(to, TransferValue::Unknown(value.clone()));
         }
         let value = self.read_text(from)?;
@@ -3884,15 +3946,25 @@ impl Memory {
     }
 
     pub fn write_text_with_limit(&mut self, arg: &Arg, bytes: Vec<u8>, capacity: usize) -> Result<()> {
-        self.device_alias(arg)?;
+        let assigned = self.assigned_string_size(arg)?;
         let Place::Label(key) = &arg.place else {
             return Err("STRING label required".into());
         };
-        if bytes.len() > capacity {
+        if bytes.len() > assigned.map_or(capacity, |size| size.min(capacity)) {
             return Err(format!("string_too_long: {key}"));
         }
         if bytes.contains(&0) {
             return Err("type_mismatch: NUL in STRING".into());
+        }
+        if assigned.is_some() {
+            // Up to the word with NUL. The words behind it stay.
+            for offset in 0..=bytes.len() / 2 {
+                let byte = |at: usize| bytes.get(at).copied().unwrap_or(0);
+                let word = u16::from_le_bytes([byte(2 * offset), byte(2 * offset + 1)]);
+                let target = self.text_word(arg, offset)?.ok_or("STRING label required")?;
+                self.write(&target, Scalar::Int(word.into()))?;
+            }
+            return Ok(());
         }
         self.labels
             .insert(key, (LabelValue::Bytes(bytes), Some(Code::Text)));
@@ -3903,6 +3975,76 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The words are those that the CPU simulator of GX Works3 showed for 'AbCdE'.
+    #[test]
+    fn a_string_label_with_a_device_lies_in_its_words() {
+        let mut memory = Memory::default();
+        memory.label_device_aliases.insert("_lid/1/1".into(), ("D".into(), 1500));
+        memory.assigned_string_sizes.insert("_lid/1/1".into(), 10);
+        let text = |raw| Arg::parse(raw, "Ass", true).unwrap();
+        let word = |n: u32| Arg::parse(&format!("D{n}"), "A16u", true).unwrap();
+        let words = |memory: &Memory| (1500..1504).map(|n| memory.read(&word(n)).unwrap().integer().unwrap()).collect::<Vec<_>>();
+        let assigned = text("l{id=_lid/1/1}");
+        memory.write(&word(1503), Scalar::Int(7)).unwrap();
+        memory.write_text_with_limit(&assigned, b"AbCdE".to_vec(), 10).unwrap();
+        assert_eq!(words(&memory), [25153, 25667, 69, 7]);
+        assert_eq!(memory.read_text(&assigned).unwrap(), b"AbCdE");
+        // NUL takes a word of its own after an even number of bytes.
+        memory.write_text_with_limit(&assigned, b"Ab".to_vec(), 10).unwrap();
+        assert_eq!(words(&memory), [25153, 0, 69, 7]);
+        // What the program writes into the devices is the text.
+        memory.write(&word(1500), Scalar::Int(0x0058)).unwrap();
+        let plain = text("l{id=_lid/1/2}");
+        memory.copy_text_with_limit(&assigned, &plain, 10).unwrap();
+        assert_eq!(memory.read_text(&plain).unwrap(), b"X");
+        assert!(memory.write_text_with_limit(&assigned, vec![b'a'; 11], 10).unwrap_err().starts_with("string_too_long"));
+        // The size holds even if the caller allows more, and the word behind the label stays.
+        memory.write(&word(1506), Scalar::Int(7)).unwrap();
+        assert!(memory.write_text_with_limit(&assigned, vec![b'a'; 11], 255).unwrap_err().starts_with("string_too_long"));
+        memory.write_text_with_limit(&assigned, vec![b'a'; 10], 255).unwrap();
+        assert_eq!(memory.read_text(&assigned).unwrap(), [b'a'; 10]);
+        assert_eq!([1505, 1506].map(|n| memory.read(&word(n)).unwrap()), [Scalar::Int(0), Scalar::Int(7)]);
+        // A program that writes the devices can take the NUL away.
+        memory.write(&word(1505), Scalar::Int(0x41)).unwrap();
+        assert!(memory.read_text(&assigned).unwrap_err().starts_with("string_not_terminated"));
+        assert!(memory.copy_text_with_limit(&assigned, &plain, 255).is_err());
+        assert_eq!(memory.read_text(&plain).unwrap(), b"X");
+        // An odd size ends within a word.
+        memory.assigned_string_sizes.insert("_lid/1/1".into(), 5);
+        memory.write(&word(1503), Scalar::Int(7)).unwrap();
+        memory.write_text_with_limit(&assigned, b"AbCdE".to_vec(), 255).unwrap();
+        assert_eq!(words(&memory), [25153, 25667, 69, 7]);
+        memory.write(&word(1502), Scalar::Int(0x4545)).unwrap();
+        assert!(memory.read_text(&assigned).unwrap_err().starts_with("string_not_terminated"));
+        // The last words of the address space.
+        memory.label_device_aliases.insert("_lid/1/1".into(), ("D".into(), u32::MAX - 2));
+        memory.write_text_with_limit(&assigned, b"AbCdE".to_vec(), 255).unwrap();
+        assert_eq!(memory.read_text(&assigned).unwrap(), b"AbCdE");
+    }
+
+    #[test]
+    fn a_checkpoint_keeps_the_numbers_of_the_places() {
+        let number = |place: &Place| bincode::serialize(place).unwrap()[..4].to_vec();
+        assert_eq!(number(&Place::Label("_lid/1/1".into())), [9, 0, 0, 0]);
+        assert_eq!(number(&Place::Timer("T0".into(), TimedDevice::Timer)), [11, 0, 0, 0]);
+        assert_eq!(number(&Place::Formal(0, None)), [13, 0, 0, 0]);
+        assert_eq!(number(&Place::Constant(Scalar::Int(0))), [14, 0, 0, 0]);
+        assert_eq!(number(&Place::TimerCoil("T0".into())), [15, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_checkpoint_with_an_assigned_string_apart_from_its_devices_is_refused() {
+        let mut initial = Memory::default();
+        let mut saved = Memory::default();
+        let text = Arg::parse("l{id=_lid/1/1}", "Ass", true).unwrap();
+        saved.write_text_with_limit(&text, b"A".to_vec(), 10).unwrap();
+        assert!(saved.check_assigned_strings(&initial).is_ok());
+        initial.label_device_aliases.insert("_lid/1/1".into(), ("D".into(), 1500));
+        initial.assigned_string_sizes.insert("_lid/1/1".into(), 10);
+        assert!(saved.check_assigned_strings(&initial).unwrap_err().starts_with("checkpoint of an earlier version"));
+        assert!(Memory::default().check_assigned_strings(&initial).is_ok());
+    }
 
     #[test]
     fn a_saved_word_device_is_matched_by_its_address() {
@@ -5441,8 +5583,9 @@ mod tests {
         assert!(Arg::for_ld(&member(timer, 1), "Abl", true, &labels).is_err());
         assert!(Arg::for_ld(&member(timer, 3), "A16", true, &labels).is_err());
         assert!(Arg::for_ld("_lid/1/1", "Abl", true, &labels).unwrap().timer().is_some());
-        // The coil, a width that differs, and an element of an array of timers.
-        assert!(parse(&member(timer, 2), "Abl").is_err());
+        assert_eq!(read(&member(timer, 2), "Abl"), Scalar::Bool(true));
+        assert!(Arg::for_ld(&member(timer, 2), "Abl", true, &labels).is_err());
+        // A width that differs, and an element of an array of timers.
         assert!(parse(&member(timer, 3), "A32").is_err());
         assert!(parse(&member("A{a=l{id=_lid/1/3}:i=[c{s=K_1:v=1:si=s}]}", 3), "A16").is_err());
     }

@@ -487,7 +487,7 @@ impl Span<'_> {
             "Ar32" if matches!(saved_kind, "E_2n" | "E_2e") => gx3sim_ir::real_constant(value)
                 .zip(u32::from_str_radix(saved_value, 16).ok())
                 .is_some_and(|(a, b)| a.to_bits() == b),
-            "Ar64" if saved_kind == "E_4n" => value
+            "Ar64" if matches!(saved_kind, "E_4n" | "E_4e") => value
                 .parse::<f64>()
                 .ok()
                 .zip(u64::from_str_radix(saved_value, 16).ok())

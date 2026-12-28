@@ -101,10 +101,12 @@ fn timer_coil(
     }
     let mut args = vec![];
     let mut nodes = vec![node("name", callee.start, callee.end(), callee.raw, vec![])];
+    // The library has a form with a 32-bit setting, for the long timers and counters.
+    let double = moves[2].2[0] == "A32";
     let ports = [
         (enable, enable_result, -2, "Abl", 0),
         (timer, None, 1, "Ast", 201),
-        (setting, setting_result, 2, "A16", 212),
+        (setting, setting_result, 2, if double { "A32" } else { "A16" }, 212),
     ];
     for (i, ((span, computed, row, code, type_id), (at, ops, types))) in
         ports.into_iter().zip(moves).enumerate()
@@ -115,7 +117,7 @@ fn timer_coil(
         } else {
             let f = symbols.declaration(&formal).ok_or("missing ST formal")?;
             if f.type_id != type_id || f.class != "VAR_INPUT" {
-                return Err("ST procedure formal class or type mismatch".into());
+                return Err(format!("ST procedure formal class or type mismatch: {} {}", f.class, f.type_id));
             }
             (f.name.as_str(), f.class.as_str())
         };

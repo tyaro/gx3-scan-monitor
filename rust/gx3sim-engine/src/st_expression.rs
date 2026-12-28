@@ -1673,6 +1673,7 @@ impl Expression {
                 let literal = Self::compile(input, src, "constant", None, bindings, calls, scope)?;
                 let expected = literal.read(&mut Memory::default())?.long_real()?.to_bits();
                 let saved = arg.actual_operand.strip_prefix("c{s=E_4n:v=")
+                    .or_else(|| arg.actual_operand.strip_prefix("c{s=E_4e:v="))
                     .and_then(|raw| raw.strip_suffix('}'))
                     .and_then(|hex| u64::from_str_radix(hex, 16).ok());
                 if saved != Some(expected) {
@@ -2111,7 +2112,8 @@ fn signature(
         "WORD_TO_DWORD" | "WORD_TO_DINT" | "INT_TO_DWORD" | "WORD_TO_TIME" => {
             (Some(UnaryCall::LowWord), "A16", "A32", &["IN"])
         }
-        "DWORD_TO_WORD" | "DINT_TO_WORD" | "TIME_TO_INT" | "TIME_TO_WORD" => {
+        "DWORD_TO_INT" if code == "A16s" => (Some(UnaryCall::SignedLowWord), "A32", "A16", &["IN"]),
+        "DWORD_TO_WORD" | "DWORD_TO_INT" | "DINT_TO_WORD" | "TIME_TO_INT" | "TIME_TO_WORD" => {
             (Some(UnaryCall::LowWord), "A32", "A16", &["IN"])
         }
         "DWORD_TO_BOOL" | "DINT_TO_BOOL" | "TIME_TO_BOOL" => {
@@ -2179,7 +2181,6 @@ fn signature(
                 &["IN"],
             )
         }
-        "DWORD_TO_INT" if enabled => (Some(UnaryCall::LowWord), "A32", "A16", &["IN"]),
         "DWORD_TO_DINT" if enabled => {
             (Some(UnaryCall::Identity), "A32", "A32", &["IN"])
         }
