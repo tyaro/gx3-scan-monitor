@@ -20,7 +20,10 @@ await withMonitor(executable, 'samples/st-library-calls.gx3', ['--scan-ms', '10'
   for (const [kind, places] of expected) {
     for (let at = 0; at < places.length; at += 64) {
       const part = places.slice(at, at + 64);
-      for (const [i, value] of (await read(part.map(([name]) => name), kind)).entries()) {
+      const values = await read(part.map(([name]) => name), kind);
+      assert.equal(values.length, part.length, `${part[0][0]} and after`);
+      for (const [i, value] of values.entries()) {
+        assert.ok(typeof value === 'boolean' || Number.isInteger(value), `${part[i][0]} is ${value}`);
         if ((Number(value) & 0xffff) !== part[i][1]) wrong.push(`${part[i][0]}: ${value}, expected ${part[i][1]}`);
       }
     }
