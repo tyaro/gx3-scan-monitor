@@ -18,16 +18,17 @@ fn called(node: &StNode) -> serde_json::Value {
     let name = node.children[0].value.as_str();
     let last = node.children.len() - 2;
     let (gated, moved) = (name.ends_with("_E"), name == "MOV");
+    let enabled = moved || name == "SWAP";
     let arguments: Vec<_> = (0..=last)
         .map(|at| {
             let row = match (gated, at as i64) {
                 (true, 0) => -2,
                 (true, 1) => -3,
                 (true, at) => at - 1,
-                (_, 0) if moved => -2,
-                (_, at) => at + i64::from(!moved),
+                (_, 0) if enabled => -2,
+                (_, at) => at + i64::from(!enabled),
             };
-            let last = at == last && (moved || matches!(name, "BMOV" | "DATERD"));
+            let last = at == last && (moved || matches!(name, "BMOV" | "DATERD" | "SWAP"));
             let output = last || row == -3;
             json!({"index": at, "start": 0, "end": 0, "kind": "", "formal_name_written": "",
                 "formal_name": "", "formal_class": "", "move_position": 0, "actual_operand": "",
@@ -125,7 +126,17 @@ impl Source {
         }
         if token == "-" || token == "NOT" {
             let inner = self.atom();
-            return self.node("unary", start, &token, vec![inner]);
+            let found = self.node("unary", start, &token, vec![inner]);
+            if token == "NOT" {
+                // A single value is a word here, anything else a condition.
+                let word = matches!(found.children[0].kind.as_str(), "name" | "number");
+                let code = if word { "A16u" } else { "Abl" };
+                let mut binding = operator(&found);
+                binding["arity"] = json!(1);
+                binding["operand_types"] = json!([code, code]);
+                self.operators.push(binding);
+            }
+            return found;
         }
         if token.starts_with(|c: char| c.is_ascii_digit()) {
             return self.node("number", start, &token, vec![]);
@@ -677,4 +688,48 @@ fn index_range_keeps_the_target_of_a_call_that_is_not_enabled() {
     // In the middle of an expression nothing says what the result is.
     let inside = "X := 1 + MOVE_E(M0, D50, 3); R := BUF[X];";
     assert_eq!(found("LD M0, MOV D9 D8", inside).len(), 1);
+}
+
+#[test]
+fn index_range_turns_every_bit_of_a_word() {
+    let turned = "X := 0; I := WORD_TO_INT(NOT X); R := BUF[I];";
+    assert_eq!(text(turned).len(), 1);
+    let limited = "X := 0; I := (NOT X) MOD 10; R := BUF[I];";
+    assert_eq!(text(limited), NOTHING);
+}
+
+#[test]
+fn index_range_sees_what_a_call_in_an_expression_writes() {
+    for written in [
+        "X := 3; IF SWAP(TRUE, X) THEN R := BUF[X]; END_IF;",
+        "X := 3; IF SWAP(TRUE, X) THEN R := 0; ELSE R := BUF[X]; END_IF;",
+        "X := 3; IF SWAP(TRUE, X) THEN R := 0; END_IF; R := BUF[X];",
+        "X := 3; IF N > 0 THEN R := 0; ELSIF SWAP(TRUE, X) THEN R := BUF[X]; END_IF;",
+        "X := 3; IF X >= 0 AND X < 10 AND SWAP(TRUE, X) THEN R := BUF[X]; END_IF;",
+        "X := 3; Y := SWAP(TRUE, X); R := BUF[X];",
+        "X := 3; MOV(SWAP(TRUE, X), 1, Y); R := BUF[X];",
+        "X := 3; WHILE SWAP(TRUE, X) DO R := BUF[X]; END_WHILE;",
+        "X := 3; REPEAT R := 0; UNTIL SWAP(TRUE, X) END_REPEAT; R := BUF[X];",
+        "X := 3; FOR I := 0 TO SWAP(TRUE, X) DO R := BUF[X]; END_FOR;",
+        "FOR I := 0 TO 9 BY SWAP(TRUE, I) DO R := BUF[I]; END_FOR;",
+    ] {
+        assert!(!text(written).is_empty(), "{written}");
+    }
+    // What a call only reads stays known.
+    for read in [
+        "X := 3; IF MAX(X, 0) > 0 THEN R := BUF[X]; END_IF;",
+        "X := D50; IF X >= 0 AND X < 10 AND MAX(X, 0) > 0 THEN R := BUF[X]; END_IF;",
+        "X := 3; IF SWAP(TRUE, Y) THEN R := BUF[X]; END_IF;",
+    ] {
+        assert_eq!(text(read), NOTHING, "{read}");
+    }
+}
+
+#[test]
+fn index_range_takes_eno_for_a_bit() {
+    // ENO is off when the call did not run, whatever the result is.
+    let source = "Y := MOVE_E(M0, X, 1); R := BUF[9 + X];";
+    assert_eq!(found("LD M0, MOV D9 D8", source).len(), 1);
+    let source = "Y := MOVE_E(M0, X, 5); R := BUF[8 + X];";
+    assert_eq!(found("LD M0, MOV D9 D8", source), NOTHING);
 }

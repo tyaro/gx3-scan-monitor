@@ -1,7 +1,7 @@
 //! ST bodies. Statements are followed in their order, so an `IF`, a `FOR` or
 //! a value limited just before an index counts for that index.
 use super::steps::{mirrored, narrowed};
-use super::value::{library, Origin, Range};
+use super::value::{library, limits, Origin, Range};
 use super::world::{elements, number, width, World};
 use gx3sim_ir::st::{StBody, StCallBinding, StNode};
 use std::collections::BTreeMap;
@@ -37,6 +37,9 @@ fn stripped(mut node: &StNode) -> &StNode {
 
 /// The row of the EN input in the table of a function.
 const EN: i64 = -2;
+
+/// The row of the ENO output there.
+const ENO: i64 = -3;
 
 /// What a call puts into this argument.
 fn actual(argument: &StNode) -> &StNode {
@@ -203,7 +206,7 @@ impl<'b> Text<'_, '_, 'b> {
                 Some(match node.value.as_str() {
                     "-" => self.fitted(node, value.negated()),
                     "+" => value,
-                    _ => Range::new(0.0, 1.0),
+                    _ => return self.complement(node, &value),
                 })
             }
             ("binary", [left, right]) => {
@@ -246,6 +249,17 @@ impl<'b> Text<'_, '_, 'b> {
             Some(code) => range.stored(code),
             None => range,
         }
+    }
+
+    /// `NOT` of a bit, or of every bit of a word.
+    fn complement(&self, node: &StNode, value: &Range) -> Option<Range> {
+        let code = self.results.get(&place(node)).copied().unwrap_or("");
+        let (lowest, highest, real) = limits(code);
+        if real {
+            return self.unknown("NOT");
+        }
+        // The lowest pattern and the highest one always add up to the same.
+        Some(Range::point(lowest + highest).minus(&value.stored(code)))
     }
 
     /// Whether a call always runs: it has no EN, or one that is always on.
@@ -345,7 +359,7 @@ impl<'b> Text<'_, '_, 'b> {
                 }
             }
             if call.is_some() && direction != "input" {
-                outputs.push((actual, formal));
+                outputs.push((actual, formal, row));
             }
         }
         let callee = call.map_or(name.value.as_str(), |call| call.callee.as_str());
@@ -368,9 +382,10 @@ impl<'b> Text<'_, '_, 'b> {
                     .or_else(|| self.unknown(callee)),
             }
         };
-        for (actual, formal) in outputs {
+        for (actual, formal, row) in outputs {
             let value = match formal.filter(|_| project) {
                 Some(formal) => self.world.load(&formal, self.code(&formal)),
+                None if row == ENO => Some(Range::new(0.0, 1.0)),
                 None => result.clone(),
             };
             let writable = matches!(stripped(actual).kind.as_str(), "name" | "index" | "member");
@@ -389,8 +404,35 @@ impl<'b> Text<'_, '_, 'b> {
         }
     }
 
+    /// Drops what the calls in an expression write, also in other bodies.
+    /// Nothing says when in the expression they do.
+    fn settle(&self, node: &StNode, known: &mut Known) {
+        if self.runs_a_body(node) {
+            self.forget_shared(known);
+        }
+        self.forget_outputs(node, known);
+    }
+
+    fn forget_outputs(&self, node: &StNode, known: &mut Known) {
+        if let ("call", [name, arguments @ ..]) = (node.kind.as_str(), node.children.as_slice()) {
+            self.forget_call(node, name, arguments, true, known);
+        }
+        for child in &node.children {
+            // The statements inside are followed on their own.
+            if child.kind != "block" {
+                self.forget_outputs(child, known);
+            }
+        }
+    }
+
     /// What is known where the condition is `truth`; `None` when it cannot be.
     fn given(&mut self, condition: &StNode, truth: bool, known: &Known) -> Option<Known> {
+        let mut found = self.narrowed_by(condition, truth, known)?;
+        self.settle(condition, &mut found);
+        Some(found)
+    }
+
+    fn narrowed_by(&mut self, condition: &StNode, truth: bool, known: &Known) -> Option<Known> {
         let node = stripped(condition);
         let sign = node.value.to_ascii_uppercase();
         match (node.kind.as_str(), node.children.as_slice()) {
@@ -487,7 +529,7 @@ impl<'b> Text<'_, '_, 'b> {
                     if called && self.runs_a_body(node) {
                         self.forget_shared(known);
                     }
-                    self.forget_call(node, name, arguments, known);
+                    self.forget_call(node, name, arguments, false, known);
                 }
                 _ => {}
             }
@@ -495,12 +537,24 @@ impl<'b> Text<'_, '_, 'b> {
         }
     }
 
-    fn forget_call(&self, node: &StNode, name: &StNode, arguments: &[StNode], known: &mut Known) {
-        let callee = self.calls.get(&place(node));
-        let callee = callee.map_or(name.value.as_str(), |call| call.callee.as_str());
+    /// With `outputs` only what the call says that it writes.
+    fn forget_call(
+        &self,
+        node: &StNode,
+        name: &StNode,
+        arguments: &[StNode],
+        outputs: bool,
+        known: &mut Known,
+    ) {
+        let call = self.calls.get(&place(node));
+        let callee = call.map_or(name.value.as_str(), |call| call.callee.as_str());
         // The count of a block transfer is not looked at here.
         let items = width(callee, &[]);
-        for argument in arguments {
+        for (at, argument) in arguments.iter().enumerate() {
+            let port = call.and_then(|call| call.arguments.iter().find(|p| p.index == at as i64));
+            if outputs && port.is_some_and(|port| port.direction == "input") {
+                continue;
+            }
             let actual = actual(argument);
             if matches!(stripped(actual).kind.as_str(), "name" | "index" | "member") {
                 self.forget(known, self.target(actual, items));
@@ -544,6 +598,15 @@ impl<'b> Text<'_, '_, 'b> {
             self.forget_shared(&mut known);
         }
         match (node.kind.as_str(), node.children.as_slice()) {
+            // The call itself writes when its operands have been read.
+            ("call_statement", [call]) if call.kind == "call" => {
+                for argument in &call.children {
+                    self.forget_outputs(argument, &mut known);
+                }
+            }
+            _ => self.forget_outputs(node, &mut known),
+        }
+        match (node.kind.as_str(), node.children.as_slice()) {
             ("assign", [target, value]) => {
                 let before = known.clone();
                 let source = stripped(value);
@@ -576,7 +639,8 @@ impl<'b> Text<'_, '_, 'b> {
                 for branch in branches {
                     match (branch.kind.as_str(), branch.children.as_slice()) {
                         ("if_branch" | "elsif_branch", [condition, block]) => {
-                            let Some(before) = rest else { break };
+                            let Some(mut before) = rest else { break };
+                            self.settle(condition, &mut before);
                             self.value(condition, &before);
                             let inside = self.given(condition, true, &before);
                             let left = self.block(block, inside);
@@ -692,6 +756,8 @@ impl<'b> Text<'_, '_, 'b> {
         known: &Known,
     ) -> Option<Known> {
         let body = std::slice::from_ref(block);
+        // Everything that runs again in every turn.
+        let turned = [block, end, step].map(std::slice::from_ref);
         let mut before = self.before_loop(body, known);
         self.forget(&mut before, self.target(variable, Some(1)));
         let operand = self.named(variable).map(str::to_owned);
@@ -740,7 +806,7 @@ impl<'b> Text<'_, '_, 'b> {
         let mut done = first.clone();
         let moved = operand
             .as_deref()
-            .filter(|counter| self.moves(body, counter));
+            .filter(|counter| turned.iter().any(|nodes| self.moves(nodes, counter)));
         let moved = moved.and_then(|counter| self.world.load(counter, ""));
         // The next turn goes on from where the body put the counter.
         for from in [moved, counted.clone()].into_iter().flatten() {
