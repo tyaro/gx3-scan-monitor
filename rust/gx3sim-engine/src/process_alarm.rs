@@ -1,6 +1,6 @@
 //! S.PHPL and S.PHPL2 upper and lower process alarms (SH-081749ENG, 21.4).
 use crate::memory::{Arg, Memory, Scalar};
-use crate::process::process_real;
+use crate::process::{count_period, process_real};
 use crate::real::Real32;
 use gx3sim_ir::{Instruction, LabelShapes};
 
@@ -34,7 +34,7 @@ impl ProcessAlarm {
         let tag = Arg::word_block(&operands[3].operand, "A16", true, labels)?;
         work.word_at(2)?;
         let power_factor = i.operation == "S_PHPL2";
-        tag.word_at(if power_factor { 127 } else { 45 })?;
+        tag.word_at(127)?;
         let parameter = &operands[2].operand;
         Ok(Self {
             input: Arg::for_ld(&operands[0].operand, "Ar32", false, labels)?,
@@ -56,7 +56,7 @@ impl ProcessAlarm {
         if let Some(mode) = &self.output_mode {
             return self.run_power_factor(memory, mode);
         }
-        memory.validate_word_block(&self.tag, 46)?;
+        memory.validate_word_block(&self.tag, 128)?;
         let input = memory.read(&self.input)?.real()?;
         let mut constants = [0.0; 9];
         for (value, offset) in constants.iter_mut().zip(CONSTANT_OFFSETS) {
@@ -69,6 +69,9 @@ impl ProcessAlarm {
         let bb_word = memory.block_word_arg(&self.work, 2)?;
         let alm_word = memory.block_word_arg(&self.tag, 3)?;
         let pv_word = memory.block_real_arg(&self.tag, 10)?;
+        let flag_word = memory.block_word_arg(&self.tag, 124)?;
+        let left_word = memory.block_word_arg(&self.tag, 125)?;
+        let last_word = memory.block_real_arg(&self.tag, 126)?;
         let pv = memory.read(&pv_word)?.real()?;
         let mut bb = memory.read(&bb_word)?.integer()? & !0b11111;
         let mut alm = memory.read(&alm_word)?.integer()?;
@@ -79,6 +82,7 @@ impl ProcessAlarm {
             return Err(format!("process_division_by_zero: {high} - {low}"));
         }
         let percent = |value| 100.0 / (high - low) * (value - low);
+        let mut countdown = None;
         let (output, next_pv) = if alm & LOOP_STOP != 0 {
             alm &= !ALARMS;
             (Real32::new(percent(process_real(pv)?))?, None)
@@ -97,11 +101,23 @@ impl ProcessAlarm {
             if count > 32767.0 {
                 return Err(format!("process_count_range: {count}"));
             }
-            // A shorter window keeps the rate bits. The reference stops for
-            // longer windows because the work-memory update is unspecified.
+            // Every call compares with the reference input, which is replaced when a countdown starts. A window
+            // shorter than the cycle keeps the rate bits, and replaces the reference in every call.
+            let mut flag = memory.read(&flag_word)?.integer()?;
+            let mut left = memory.read(&left_word)?.integer()?;
+            let replace = flag == 0 || count < 1.0;
             if count >= 1.0 {
-                return Err(format!("process_rate_check_unmodelled: {count}"));
+                let change = e1 - process_real(memory.read(&last_word)?.real()?)?;
+                alm &= !(DPPA | DPNA);
+                if inhibit & (INHIBIT_ALL | DPPA) == 0 && change >= rate_limit {
+                    alm |= DPPA;
+                }
+                if inhibit & (INHIBIT_ALL | DPNA) == 0 && change <= -rate_limit {
+                    alm |= DPNA;
+                }
+                (flag, left, _) = count_period(flag, left, (count + 0.5) as i64);
             }
+            countdown = Some((flag, left, replace));
             for (mask, limit, upper) in [
                 (PHA, ph, true),
                 (PLA, pl, false),
@@ -131,6 +147,13 @@ impl ProcessAlarm {
         memory.write(&alm_word, Scalar::Int(alm))?;
         if let Some(value) = next_pv {
             memory.write(&pv_word, Scalar::Float(value))?;
+        }
+        if let Some((flag, left, replace)) = countdown {
+            memory.write(&flag_word, Scalar::Int(flag))?;
+            memory.write(&left_word, Scalar::Int(left))?;
+            if replace {
+                memory.write(&last_word, Scalar::Float(input))?;
+            }
         }
         Ok(())
     }
@@ -352,11 +375,33 @@ mod tests {
     }
 
     #[test]
+    fn the_rate_check_compares_in_every_call_with_the_input_at_the_start_of_the_countdown() {
+        let (op, mut mem) = fixture();
+        mem.write(&arg("D142", "Ar32"), real(3.0)).unwrap();
+        mem.write(&arg("D144", "Ar32"), real(5.0)).unwrap();
+        // The input, INH, the rate alarms, the flag, what is left, and the reference after the call.
+        for (e1, inhibit, rate, flag, left, reference) in [
+            (50.0, 0, DPPA, 1, 2, 50.0),
+            (52.0, 0, 0, 1, 1, 50.0),
+            (60.0, 0, DPPA, 0, 0, 50.0),
+            (60.0, 0, DPPA, 1, 2, 60.0),
+            (54.0, 0, DPNA, 1, 1, 60.0),
+            (54.0, DPNA, 0, 0, 0, 60.0),
+        ] {
+            mem.write(&op.input, real(e1)).unwrap();
+            mem.write(&arg("D104", "A16"), Scalar::Int(inhibit)).unwrap();
+            op.run(&mut mem).unwrap();
+            assert_eq!(mem.read(&arg("D103", "A16")).unwrap(), Scalar::Int(rate));
+            assert_eq!(mem.read(&arg("D224", "A16")).unwrap(), Scalar::Int(flag));
+            assert_eq!(mem.read(&arg("D225", "A16")).unwrap(), Scalar::Int(left));
+            assert_eq!(mem.read(&arg("D226", "Ar32")).unwrap(), real(reference));
+        }
+    }
+
+    #[test]
     fn rate_window_errors_leave_outputs_untouched() {
         let (op, mut mem) = fixture();
         for (time, cycle, error) in [
-            (1.0, 1.0, "process_rate_check_unmodelled"),
-            (32767.0, 1.0, "process_rate_check_unmodelled"),
             (32767.5, 1.0, "process_count_range"),
             (-1.0, 1.0, "process_time_negative"),
             (0.0, 0.0, "process_division_by_zero"),

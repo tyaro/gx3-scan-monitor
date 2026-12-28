@@ -14,6 +14,14 @@ pub(crate) fn process_real(real: Real32) -> Result<f64> {
     Ok(value)
 }
 
+/// One call of a countdown that a process instruction keeps in two words, a flag and what is left: returns the new
+/// words and whether the period ends in this call. The first call already counts, and a period of up to one call ends in
+/// every call without touching the words (CPU simulator of GX Works3 1.130).
+pub(crate) fn count_period(flag: i64, left: i64, period: i64) -> (i64, i64, bool) {
+    let left = if flag == 0 { period } else { left } - 1;
+    if left > 0 { (1, left, false) } else { (0, 0, true) }
+}
+
 pub(crate) fn read_process_reals<const N: usize>(
     memory: &Memory,
     block: &Arg,
@@ -262,7 +270,8 @@ impl Conversion {
             Self::InverseEngineering => 100.0 / (first - second) * (input - second),
             Self::SquareRoot if input < 0.0 => 0.0,
             Self::SquareRoot => {
-                let value = second * input.sqrt();
+                // The CPU rounds the root to single precision before it multiplies.
+                let value = second * f64::from(input.sqrt() as f32);
                 if value <= first {
                     0.0
                 } else {
@@ -363,7 +372,10 @@ impl ProcessLeadLag {
         } else if lag + cycle == 0.0 {
             0.0
         } else {
-            (lead * (e1 - previous_e1) + lag * previous_bw + cycle * e1) / (lag + cycle)
+            // The CPU rounds every step to single precision. The difference shows, since each output enters the next.
+            let [lag, lead, cycle, e1, last_e1, last_bw] =
+                [lag, lead, cycle, e1, previous_e1, previous_bw].map(|value| value as f32);
+            f64::from((lead * (e1 - last_e1) + lag * last_bw + cycle * e1) / (lag + cycle))
         };
         memory.write(&self.output, Scalar::Float(Real32::new(output)?))?;
         memory.write(&self.last_input, Scalar::Float(input))

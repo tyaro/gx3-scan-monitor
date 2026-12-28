@@ -527,3 +527,7 @@ tools/check_st_control.mjs
 samples/ld-call-two.gx3
 samples/ld-call-five.gx3
 tools/check_ld_call_arguments.mjs
+samples/ld-process.gx3
+samples/ld-process2.gx3
+samples/ld-process/expected.json
+tools/check_ld_process.mjs

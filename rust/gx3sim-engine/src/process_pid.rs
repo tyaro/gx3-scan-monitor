@@ -1,7 +1,7 @@
 //! S.2PID two-degree-of-freedom PID, following SH-081749ENG §21.4 and
-//! the provisional counter and history layout in Python's ld_process_pid.
+//! the countdown and rounding of the CPU simulator of GX Works3 1.130.
 use crate::memory::{Arg, Memory, Scalar};
-use crate::process::{checked_process_reals, process_real, read_process_reals};
+use crate::process::{checked_process_reals, count_period, process_real, read_process_reals};
 use crate::real::Real32;
 use gx3sim_ir::{Instruction, LabelShapes};
 
@@ -219,14 +219,12 @@ impl PidTag {
         if ratio > 32767.0 {
             return Err(format!("process_count_range: {ratio}"));
         }
-        if self.flag != 0 && self.counter > 1 {
-            result.tag.push((COUNTER, Scalar::Int(self.counter - 1)));
+        let (flag, left, ends) = count_period(self.flag, self.counter, (ratio + 0.5) as i64);
+        result.tag.push((FLAG, Scalar::Int(flag)));
+        result.tag.push((COUNTER, Scalar::Int(left)));
+        if !ends {
             return Ok(result);
         }
-        result.tag.push((FLAG, Scalar::Int(1)));
-        result
-            .tag
-            .push((COUNTER, Scalar::Int((ratio + 0.5) as i64)));
 
         if rh == rl {
             return Err(format!("process_division_by_zero: {rh} - {rl}"));
@@ -261,28 +259,33 @@ impl PidTag {
             }
             1.0 - (1.0 - gg) * gw / dv.abs()
         };
-        let [last_b, pv1, pv2, _, dv1, dv2, last_d] = checked_process_reals(self.history)?;
+        // From here the CPU rounds every step to single precision, in the order written below. Both were found by
+        // comparing the last bit of BW and of the history with the CPU simulator of GX Works3 1.130.
+        let [last_b, pv1, pv2, _, dv1, dv2, last_d] =
+            checked_process_reals(self.history)?.map(|value| value as f32);
+        let [ct, p, ti, td, gain, alpha, beta, pv, dv, mtd] =
+            [ct, p, ti, td, gain, alpha, beta, pv, dv, inputs.mtd].map(|value| value as f32);
         let sign = if inputs.direct { 1.0 } else { -1.0 };
         let change = sign * (pv - pv1);
         let (b, d) = if td == 0.0 || self.mode & NO_DERIVATIVE != 0 {
             (0.0, 0.0)
         } else {
-            let denominator = inputs.mtd * ct + td;
+            let denominator = mtd * ct + td;
             if denominator == 0.0 {
                 return Err("process_division_by_zero: derivative filter".into());
             }
-            let factor = inputs.mtd * td / denominator;
+            let filter = |last: f32, change: f32| last + mtd * td * (change - ct * last / td) / denominator;
             let measured = sign * (pv - 2.0 * pv1 + pv2);
             if inputs.two_degree {
                 (
-                    last_b + factor * ((dv - 2.0 * dv1 + dv2) - ct * last_b / td),
-                    last_d + factor * (measured - ct * last_d / td),
+                    filter(last_b, dv - 2.0 * dv1 + dv2),
+                    filter(last_d, measured),
                 )
             } else {
-                (last_b + factor * (measured - ct * last_b / td), 0.0)
+                (filter(last_b, measured), 0.0)
             }
         };
-        let mut integral = if ti == 0.0 { 0.0 } else { ct / ti * dv };
+        let mut integral = if ti == 0.0 { 0.0 } else { ct * dv / ti };
         if self.alarm2 & 0b110 != 0
             && ((mvp > mh && integral > 0.0) || (mvp < ml && integral < 0.0))
         {
@@ -291,7 +294,7 @@ impl PidTag {
         let output = gain
             * p
             * if inputs.two_degree {
-                (1.0 - alpha) * (dv - dv1) + integral + (1.0 - beta) * b + alpha * change + beta * d
+                (1.0 - alpha) * (dv - dv1) + alpha * change + beta * d + integral + (1.0 - beta) * b
             } else {
                 dv - dv1 + integral + b
             };
@@ -303,9 +306,10 @@ impl PidTag {
         {
             result
                 .tag
-                .push((offset, Scalar::Float(Real32::new(value)?)));
+                .push((offset, Scalar::Float(Real32::new(f64::from(value))?)));
         }
         let mut large = self.alarm & DEVIATION_ALARM != 0;
+        let dv = f64::from(dv);
         if dvl < dv.abs() {
             large = true;
         } else if dv.abs() <= dvl - inputs.dvls {
@@ -319,7 +323,7 @@ impl PidTag {
             Scalar::Int((self.alarm & !DEVIATION_ALARM) | (i64::from(large) << 2)),
         ));
         result.bb = (result.bb & !1) | i64::from(large);
-        result.bw = Real32::new(output)?;
+        result.bw = Real32::new(f64::from(output))?;
         Ok(result)
     }
 }
@@ -394,27 +398,24 @@ mod tests {
         real(&mut mem, "D150", 9.0);
         // With an unused E2, even an unreadable value there is immaterial.
         word(&mut mem, "D3", 0x7fc0);
-        for (index, expected_bw) in [22.0, 0.0, 0.0, 0.0, 0.0, -4.6].into_iter().enumerate() {
-            if index == 1 {
+        // The first call only starts the countdown. The PID runs in the call where it reaches zero.
+        for (index, expected_bw) in [0.0, 0.0, 0.0, 0.0, 22.0, 0.0, 0.0, 0.0, 0.0, -4.6].into_iter().enumerate() {
+            if index == 5 {
                 real(&mut mem, "D0", 53.0);
             }
             op.run(&mut mem).unwrap();
             assert_eq!(read_real(&mem, "R0"), Real32::new(expected_bw).unwrap());
-            assert_eq!(read_word(&mem, "D197"), 5 - (index % 5) as i64);
-            assert_eq!(
-                read_real(&mem, "D116").as_f64(),
-                if index < 5 { 10.0 } else { 7.0 }
-            );
-            assert_eq!(read_word(&mem, "R2"), if index < 5 { 0x101 } else { 0x100 });
-            assert_eq!(
-                read_word(&mem, "D103"),
-                if index < 5 { DEVIATION_ALARM } else { 0 }
-            );
+            let left = 4 - (index % 5) as i64;
+            assert_eq!((read_word(&mem, "D197"), read_word(&mem, "D196")), (left, i64::from(left > 0)));
+            let alarm = (4..9).contains(&index);
+            assert_eq!(read_real(&mem, "D116").as_f64(), if index < 4 { 0.0 } else if alarm { 10.0 } else { 7.0 });
+            assert_eq!(read_word(&mem, "R2"), 0x100 | i64::from(alarm));
+            assert_eq!(read_word(&mem, "D103"), if alarm { DEVIATION_ALARM } else { 0 });
         }
     }
 
     #[test]
-    fn cascaded_setpoint_and_two_degree_history_match_python_float_words() {
+    fn cascaded_setpoint_and_two_degree_history_keep_their_float_words() {
         let (op, mut mem) = fixture();
         word(&mut mem, "D101", 1 << 5);
         word(&mut mem, "D15", 1);
@@ -442,10 +443,10 @@ mod tests {
         }
         for expected in [
             [
-                0xc0b61ffd, 0x4115fae1, 0xc1547ae1, 0x42480000, 0x42440000, 0xbf451eb8,
+                0xc0b61ffd, 0x4115fae2, 0xc1547ae2, 0x42480000, 0x42440000, 0xbf451eb8,
             ],
             [
-                0x411be1e4, 0xbf7a1cad, 0x413be76d, 0x426c0000, 0x42480000, 0x3f81947b,
+                0x411be1e3, 0xbf7a1cb0, 0x413be76c, 0x426c0000, 0x42480000, 0x3f81947b,
             ],
         ] {
             op.run(&mut mem).unwrap();
@@ -495,7 +496,9 @@ mod tests {
         word(&mut mem, "D216", 1 << 2);
         real(&mut mem, "D156", 2.0);
         real(&mut mem, "D162", -1.0);
-        op.run(&mut mem).unwrap();
+        for _ in 0..5 {
+            op.run(&mut mem).unwrap();
+        }
         assert_eq!(read_real(&mem, "R0").as_f64(), -20.0);
         assert_eq!(read_real(&mem, "D2").as_f64(), 60.0);
         assert_eq!(read_real(&mem, "D202").as_f64(), 0.0);
