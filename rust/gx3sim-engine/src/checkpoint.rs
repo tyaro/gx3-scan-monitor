@@ -35,6 +35,11 @@ impl Engine {
             if !self.state.triggers.is_empty() {
                 codec().serialize_into(&mut bytes, &self.state.triggers)?;
             }
+            // Only with SFC blocks held by RST, for the same reason.
+            let held = self.state.memory.sfc.held();
+            if !held.is_empty() {
+                codec().serialize_into(&mut bytes, &held)?;
+            }
             Ok(())
         })?;
         Ok(bytes)
@@ -48,20 +53,23 @@ impl Engine {
             return Err("engine checkpoint exceeds size limit".into());
         }
         let mut engine = Self::new(doc)?;
-        let (number, edges, mut memory, triggers): (usize, Vec<bool>, Memory, Vec<_>) = with_origins(|| {
-            if engine.state.triggers.is_empty() {
-                let (number, edges, memory) = codec().deserialize(data)?;
-                Ok((number, edges, memory, Vec::new()))
+        let (number, edges, mut memory, triggers, held) = with_origins(|| {
+            let mut data = data;
+            let (number, edges, memory): (usize, Vec<bool>, Memory) = codec().deserialize_from(&mut data)?;
+            let triggers = if engine.state.triggers.is_empty() {
+                Vec::new()
             } else {
-                // Laid out as the three above and then the triggers.
-                codec().deserialize(data)
-            }
+                codec().deserialize_from(&mut data)?
+            };
+            let held: Option<Vec<u32>> = if data.is_empty() { None } else { Some(codec().deserialize(data)?) };
+            Ok((number, edges, memory, triggers, held))
         })?;
         if number == 0
             || number == usize::MAX
             || memory.scan_number != number - 1
             || edges.len() != engine.state.edges.len()
             || triggers.len() != engine.state.triggers.len()
+            || held.is_some_and(|held| held.is_empty() || !memory.sfc.hold(&held))
         {
             return Err("inconsistent engine checkpoint".into());
         }
