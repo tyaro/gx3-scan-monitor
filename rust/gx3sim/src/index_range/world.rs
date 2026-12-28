@@ -236,6 +236,11 @@ impl<'a> World<'a> {
         })
     }
 
+    /// Whether the operand is a label, which has a type of its own.
+    pub fn is_label(&self, operand: &str) -> bool {
+        ids(operand).next().is_some()
+    }
+
     /// The label or member whose declaration describes the operand.
     fn leaf<'o>(&self, operand: &'o str) -> Option<&'o str> {
         let array = operand.strip_prefix("A{a=");

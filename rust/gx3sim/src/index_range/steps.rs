@@ -1,5 +1,5 @@
 //! Ladder instructions and the saved steps of an FBD, one circuit at a time.
-use super::value::{library, Cell, Origin, Range};
+use super::value::{library, limits, Cell, Origin, Range};
 use super::world::{fixed, plain, width, World};
 use crate::cause_table::{written_operands, Count};
 use crate::comment_check::uses::{access, Access};
@@ -242,6 +242,14 @@ pub(super) fn mirrored(operation: &str) -> &str {
     }
 }
 
+/// The value as an instruction reads it that says whether it has a sign.
+fn signed(value: Range, code: &str) -> Range {
+    match code {
+        "A16s" | "A16u" | "A32s" | "A32u" => value.stored(code),
+        _ => value,
+    }
+}
+
 /// The operands that a step may write, and how many items of each.
 fn written(world: &World, step: &Step) -> Vec<(usize, Option<u32>)> {
     let codes: Vec<&str> = step.operands.iter().map(|(_, code)| *code).collect();
@@ -329,21 +337,41 @@ impl Circuit {
         }
     }
 
+    /// Whether a comparison of `code` items also holds for a read as `other`.
+    /// Two words say nothing about a double word, nor about another sign.
+    fn agrees(&self, world: &World, operand: &str, code: &str, other: &str) -> bool {
+        // A temporary has one type only.
+        let own = if self.passes(world, operand) {
+            None
+        } else {
+            world.code(operand)
+        };
+        let read = match own {
+            Some(own) if other.is_empty() || world.is_label(operand) => own,
+            _ => other,
+        };
+        read.is_empty() || limits(read) == limits(code)
+    }
+
     fn value(&self, world: &mut World, operand: &str, code: &str) -> Option<Range> {
         let mut found = self.unguarded(world, operand, code)?;
         for guard in self.stack.last().into_iter().flatten() {
-            let (other, operation) = if plain(&guard.left.0) == plain(operand) {
-                (&guard.right, guard.operation.as_str())
+            let (own, other, operation) = if plain(&guard.left.0) == plain(operand) {
+                (&guard.left, &guard.right, guard.operation.as_str())
             } else if plain(&guard.right.0) == plain(operand) {
-                (&guard.left, mirrored(&guard.operation))
+                (&guard.right, &guard.left, mirrored(&guard.operation))
             } else {
                 continue;
             };
-            if let Some(other) = self.unguarded(world, &other.0, &other.1) {
-                found = narrowed(&found, operation, &other).unwrap_or(found);
+            if !self.agrees(world, operand, &own.1, code) {
+                continue;
+            }
+            if let Some(limit) = self.unguarded(world, &other.0, &other.1) {
+                let limit = signed(limit, &other.1);
+                found = narrowed(&found, operation, &limit).unwrap_or(found);
             }
         }
-        Some(found)
+        Some(signed(found, code))
     }
 
     fn store(&mut self, world: &mut World, operand: &str, code: &str, range: Option<Range>) {
@@ -424,6 +452,8 @@ impl Circuit {
                 self.stack.push(vec![]);
                 return true;
             }
+            // A contact that says nothing about a number.
+            _ if matches!(step.logic, "l" | "a" | "o") => vec![],
             _ => return false,
         };
         match step.logic {
@@ -577,6 +607,8 @@ impl Circuit {
         }
         for (at, code) in &model.outputs {
             let found = match &inputs {
+                // ENO is off when the function did not run.
+                _ if code == "Abl" => Some(Range::new(0.0, 1.0)),
                 None if world.learning => None,
                 inputs => Some(
                     inputs
@@ -728,6 +760,24 @@ mod tests {
         }
         assert_eq!(world.checked.len(), 1);
         world.hits.len()
+    }
+
+    #[test]
+    fn index_range_takes_eno_of_a_function_for_a_bit() {
+        let ir = crate::cause_table::tests::program("LD M0, MOV D9 D8");
+        let mut world = World::new(&ir);
+        world.learning = false;
+        let mut called = frame(5, "MOVE_E", &[]);
+        let model = called.model.as_mut().unwrap();
+        model.inputs = vec![(1, "A16".into())];
+        model.outputs = vec![(-3, "Abl".into()), (-1, "A16".into())];
+        let mut circuit = Circuit::default();
+        let one = Some(Range::point(1.0));
+        circuit.passing.insert("_lid/95/1".into(), one.clone());
+        circuit.call(&mut world, &called);
+        assert_eq!(circuit.passing["_lid/95/-1"], one);
+        let eno = Some(Range::new(0.0, 1.0));
+        assert_eq!(circuit.passing["_lid/95/-3"], eno);
     }
 
     #[test]

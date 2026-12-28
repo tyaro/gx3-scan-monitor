@@ -4,8 +4,8 @@ use gx3sim_ir::st::{StNode, StSheet};
 use gx3sim_ir::Sheet;
 use gx3sim_reader::device_comments::DeviceComments;
 
-/// `BUF` is `ARRAY [0..9] OF INT`; the other names are `INT` labels.
-const LABELS: [&str; 7] = ["BUF", "I", "N", "X", "Y", "R", "TABLE"];
+/// `BUF` is `ARRAY [0..9] OF INT` and `W` a `WORD`; the others are `INT`.
+const LABELS: [&str; 8] = ["BUF", "I", "N", "X", "Y", "R", "TABLE", "W"];
 
 fn id(name: &str) -> Option<String> {
     let at = LABELS.iter().position(|label| *label == name)?;
@@ -51,13 +51,15 @@ fn called(node: &StNode) -> serde_json::Value {
         "arguments": arguments})
 }
 
-/// The binding of an operator between `INT` values.
+/// The binding of an operator between `INT` values, or `WORD` ones with `W`.
 fn operator(node: &StNode) -> serde_json::Value {
     let compared = node.value.contains(['=', '<', '>']);
-    let result = if compared { "Abl" } else { "A16s" };
+    let word = node.children.iter().any(|child| child.value == "W");
+    let code = if word { "A16u" } else { "A16s" };
+    let result = if compared { "Abl" } else { code };
     json!({"start": node.start, "end": node.end, "operator": node.value, "arity": 2,
         "status": "bound", "reason": "", "position": 0, "operation": "", "operand_kinds": [],
-        "result": "temp", "operand_types": ["A16s", "A16s", result]})
+        "result": "temp", "operand_types": [code, code, result]})
 }
 
 /// Reads the few forms of ST that the tests use.
@@ -287,7 +289,8 @@ fn project(rung: &str, text: &str) -> TrialIr {
     let mut ir = program(rung);
     for name in LABELS {
         let shape = if name == "BUF" { vec![(0, 10)] } else { vec![] };
-        let declared = (Some(4), shape);
+        let kind = if name == "W" { 2 } else { 4 };
+        let declared = (Some(kind), shape);
         ir.labels.declarations.insert(id(name).unwrap(), declared);
     }
     let mut source = Source::new(text);
@@ -694,7 +697,7 @@ fn index_range_keeps_the_target_of_a_call_that_is_not_enabled() {
 fn index_range_turns_every_bit_of_a_word() {
     let turned = "X := 0; I := WORD_TO_INT(NOT X); R := BUF[I];";
     assert_eq!(text(turned).len(), 1);
-    let limited = "X := 0; I := (NOT X) MOD 10; R := BUF[I];";
+    let limited = "X := 0; W := 10; I := (NOT X) MOD W; R := BUF[I];";
     assert_eq!(text(limited), NOTHING);
 }
 
@@ -732,4 +735,38 @@ fn index_range_takes_eno_for_a_bit() {
     assert_eq!(found("LD M0, MOV D9 D8", source).len(), 1);
     let source = "Y := MOVE_E(M0, X, 5); R := BUF[8 + X];";
     assert_eq!(found("LD M0, MOV D9 D8", source), NOTHING);
+}
+
+/// `R := BUF[TABLE]` with the `DINT` label `TABLE` at D2.
+fn double_at_d2(rung: &str) -> usize {
+    let mut ir = project(rung, "R := BUF[TABLE];");
+    let table = id("TABLE").unwrap();
+    let declared = (Some(5), vec![]);
+    ir.labels.declarations.insert(table.clone(), declared);
+    ir.label_device_aliases.insert(table, ("D".to_owned(), 2));
+    let report = check(&ir, &Labels::new(), &Comments(DeviceComments::default()));
+    report["findings"].as_array().unwrap().len()
+}
+
+#[test]
+fn index_range_compares_as_wide_as_it_reads() {
+    // The comparisons say nothing about D1.
+    let words = "LD>= D0 K0, AND<= D0 K9, DMOV D0 D2";
+    assert_eq!(double_at_d2(words), 1);
+    assert_eq!(double_at_d2("LD M0, DMOV K9 D2"), 0);
+    let word = "LD>= D0 K0, AND<= D0 K9, MOV D0 D2";
+    assert_eq!(found(word, "R := BUF[D2];"), NOTHING);
+}
+
+#[test]
+fn index_range_keeps_the_sign_of_a_comparison_and_a_calculation() {
+    // D0 = -1 is 65535 next to a WORD.
+    let compared = "W := 5; IF D0 >= W AND D0 < 10 THEN R := BUF[D0]; END_IF;";
+    assert_eq!(text(compared).len(), 1);
+    let divided = "W := 10000; Y := D0 / W; R := BUF[Y + 4];";
+    assert_eq!(text(divided).len(), 1);
+    let signed = "N := 5; IF D0 >= N AND D0 < 10 THEN R := BUF[D0]; END_IF;";
+    assert_eq!(text(signed), NOTHING);
+    let signed = "Y := D0 / 10000; R := BUF[Y + 4];";
+    assert_eq!(text(signed), NOTHING);
 }

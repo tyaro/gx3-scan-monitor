@@ -15,8 +15,8 @@ struct Text<'w, 'a, 'b> {
     body: &'b StBody,
     bound: BTreeMap<Place, &'b str>,
     calls: BTreeMap<Place, &'b StCallBinding>,
-    /// The type of the result of each operator.
-    results: BTreeMap<Place, &'b str>,
+    /// The types of the operands and of the result of each operator.
+    types: BTreeMap<Place, &'b [String]>,
     /// What is known at the `EXIT`s of each loop around this point.
     exits: Vec<Option<Known>>,
 }
@@ -99,20 +99,15 @@ pub(super) fn body(world: &mut World, body: &StBody) {
     let calls = body.calls.iter().flat_map(|calls| &calls.calls);
     let calls = calls.map(|call| ((call.start, call.end), call)).collect();
     let operators = body.operators.operators.iter();
-    let results = operators
-        .filter_map(|found| {
-            Some((
-                (found.start, found.end),
-                found.operand_types.last()?.as_str(),
-            ))
-        })
+    let types = operators
+        .map(|found| ((found.start, found.end), found.operand_types.as_slice()))
         .collect();
     let mut text = Text {
         world,
         body,
         bound,
         calls,
-        results,
+        types,
         exits: Vec::new(),
     };
     text.statements(&body.statements, Some(Known::new()));
@@ -203,6 +198,7 @@ impl<'b> Text<'_, '_, 'b> {
             }
             ("unary", [value]) => {
                 let value = self.value(value, known)?;
+                let value = self.read_by(node, 0, value);
                 Some(match node.value.as_str() {
                     "-" => self.fitted(node, value.negated()),
                     "+" => value,
@@ -216,6 +212,7 @@ impl<'b> Text<'_, '_, 'b> {
                     return Some(Range::new(0.0, 1.0));
                 }
                 let (left, right) = left.zip(right)?;
+                let (left, right) = (self.read_by(node, 0, left), self.read_by(node, 1, right));
                 let found = match sign.as_str() {
                     "+" => Some(left.plus(&right)),
                     "-" => Some(left.minus(&right)),
@@ -245,15 +242,33 @@ impl<'b> Text<'_, '_, 'b> {
 
     /// The result of an operator, which keeps to its type before the next one.
     fn fitted(&self, node: &StNode, range: Range) -> Range {
-        match self.results.get(&place(node)) {
+        match self.types.get(&place(node)).and_then(|types| types.last()) {
             Some(code) => range.stored(code),
             None => range,
         }
     }
 
+    /// An operand as the operator reads it, which can be without its sign.
+    fn read_by(&self, node: &StNode, at: usize, range: Range) -> Range {
+        match self.types.get(&place(node)).and_then(|types| types.get(at)) {
+            Some(code) => range.stored(code),
+            None => range,
+        }
+    }
+
+    /// Whether the operator compares the value of a label or a device as it is.
+    fn agrees(&self, node: &StNode, at: usize, operand: &str) -> bool {
+        let Some(code) = self.types.get(&place(node)).and_then(|types| types.get(at)) else {
+            return true;
+        };
+        let ((lo, hi, _), (from, to, _)) = (limits(code), limits(self.code(operand)));
+        lo <= from && to <= hi
+    }
+
     /// `NOT` of a bit, or of every bit of a word.
     fn complement(&self, node: &StNode, value: &Range) -> Option<Range> {
-        let code = self.results.get(&place(node)).copied().unwrap_or("");
+        let code = self.types.get(&place(node)).and_then(|types| types.last());
+        let code = code.map_or("", String::as_str);
         let (lowest, highest, real) = limits(code);
         if real {
             return self.unknown("NOT");
@@ -355,7 +370,11 @@ impl<'b> Text<'_, '_, 'b> {
                 }
                 // The enable input is no operand of the function.
                 if call.is_none() || (row > 0 && direction == "input") {
-                    inputs.push(value);
+                    let code = port.and_then(|port| port.move_types.last());
+                    inputs.push(value.map(|value| match code {
+                        Some(code) => value.stored(code),
+                        None => value,
+                    }));
                 }
             }
             if call.is_some() && direction != "input" {
@@ -448,6 +467,7 @@ impl<'b> Text<'_, '_, 'b> {
                 }
             }
             ("binary", [left, right]) => {
+                let compared = node;
                 let mut found = known.clone();
                 let Some(operation) = comparison(&sign) else {
                     return Some(found);
@@ -461,12 +481,17 @@ impl<'b> Text<'_, '_, 'b> {
                 let (Some(one), Some(two)) = values else {
                     return Some(found);
                 };
-                for (node, value, operation, other) in [
-                    (left, &one, operation, &two),
-                    (right, &two, mirrored(operation), &one),
+                let (one, two) = (
+                    self.read_by(compared, 0, one),
+                    self.read_by(compared, 1, two),
+                );
+                for (at, node, value, operation, other) in [
+                    (0, left, &one, operation, &two),
+                    (1, right, &two, mirrored(operation), &one),
                 ] {
                     let narrow = narrowed(value, operation, other)?;
-                    if let Some(operand) = self.named(node) {
+                    let operand = self.named(node);
+                    if let Some(operand) = operand.filter(|own| self.agrees(compared, at, own)) {
                         found.insert(operand.to_owned(), narrow);
                     }
                 }
