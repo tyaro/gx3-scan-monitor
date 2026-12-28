@@ -15,6 +15,8 @@ struct Text<'w, 'a, 'b> {
     body: &'b StBody,
     bound: BTreeMap<Place, &'b str>,
     calls: BTreeMap<Place, &'b StCallBinding>,
+    /// The type of the result of each operator.
+    results: BTreeMap<Place, &'b str>,
     /// What is known at the `EXIT`s of each loop around this point.
     exits: Vec<Option<Known>>,
 }
@@ -31,6 +33,17 @@ fn stripped(mut node: &StNode) -> &StNode {
         node = inner;
     }
     node
+}
+
+/// The row of the EN input in the table of a function.
+const EN: i64 = -2;
+
+/// What a call puts into this argument.
+fn actual(argument: &StNode) -> &StNode {
+    match argument.children.as_slice() {
+        [value] if argument.kind.ends_with("argument") => value,
+        _ => argument,
+    }
 }
 
 /// One bit of a word device, such as `D0.4`.
@@ -82,11 +95,21 @@ pub(super) fn body(world: &mut World, body: &StBody) {
         .collect();
     let calls = body.calls.iter().flat_map(|calls| &calls.calls);
     let calls = calls.map(|call| ((call.start, call.end), call)).collect();
+    let operators = body.operators.operators.iter();
+    let results = operators
+        .filter_map(|found| {
+            Some((
+                (found.start, found.end),
+                found.operand_types.last()?.as_str(),
+            ))
+        })
+        .collect();
     let mut text = Text {
         world,
         body,
         bound,
         calls,
+        results,
         exits: Vec::new(),
     };
     text.statements(&body.statements, Some(Known::new()));
@@ -158,7 +181,11 @@ impl<'b> Text<'_, '_, 'b> {
             ("number" | "melsec_constant", []) => {
                 number(&node.value).or_else(|| self.unknown("定数"))
             }
-            ("bool", []) => Some(Range::new(0.0, 1.0)),
+            ("bool", []) => Some(match node.value.to_ascii_uppercase().as_str() {
+                "TRUE" => Range::point(1.0),
+                "FALSE" => Range::point(0.0),
+                _ => Range::new(0.0, 1.0),
+            }),
             ("paren", [inner]) => self.value(inner, known),
             ("index", [base, ..]) => {
                 self.indexes(node, known);
@@ -174,7 +201,7 @@ impl<'b> Text<'_, '_, 'b> {
             ("unary", [value]) => {
                 let value = self.value(value, known)?;
                 Some(match node.value.as_str() {
-                    "-" => value.negated(),
+                    "-" => self.fitted(node, value.negated()),
                     "+" => value,
                     _ => Range::new(0.0, 1.0),
                 })
@@ -186,16 +213,24 @@ impl<'b> Text<'_, '_, 'b> {
                     return Some(Range::new(0.0, 1.0));
                 }
                 let (left, right) = left.zip(right)?;
-                match sign.as_str() {
+                let found = match sign.as_str() {
                     "+" => Some(left.plus(&right)),
                     "-" => Some(left.minus(&right)),
                     "*" => Some(left.times(&right)),
                     "/" => left.over(&right).or_else(|| self.unknown("割り算")),
                     "MOD" => left.remainder(&right).or_else(|| self.unknown("MOD")),
                     _ => self.unknown(&sign),
-                }
+                };
+                found.map(|found| self.fitted(node, found))
             }
-            ("call", [name, arguments @ ..]) => self.call(node, name, arguments, known, &mut None),
+            ("call", [name, arguments @ ..]) => {
+                let found = self.call(node, name, arguments, known, &mut None)?;
+                if self.is_enabled(node, known) {
+                    return Some(found);
+                }
+                // Without EN nothing says what the result is.
+                Some(self.unknown(&name.value)?.join(&found))
+            }
             _ => {
                 for child in children {
                     self.value(child, known);
@@ -203,6 +238,52 @@ impl<'b> Text<'_, '_, 'b> {
                 self.unknown(&node.kind)
             }
         }
+    }
+
+    /// The result of an operator, which keeps to its type before the next one.
+    fn fitted(&self, node: &StNode, range: Range) -> Range {
+        match self.results.get(&place(node)) {
+            Some(code) => range.stored(code),
+            None => range,
+        }
+    }
+
+    /// Whether a call always runs: it has no EN, or one that is always on.
+    fn is_enabled(&mut self, node: &StNode, known: &Known) -> bool {
+        let call = self.calls.get(&place(node)).copied();
+        let mut enables = call.into_iter().flat_map(|call| &call.arguments);
+        let Some(enable) = enables.find(|port| port.formal_row == EN) else {
+            return true;
+        };
+        let at = usize::try_from(enable.index + 1).unwrap_or(usize::MAX);
+        let Some(argument) = node.children.get(at) else {
+            return false;
+        };
+        let value = self.value(actual(argument), known);
+        value.is_some_and(|value| value.lo >= 1.0)
+    }
+
+    /// What the target of a call holds after it, which can be its old value.
+    fn after_call(
+        &mut self,
+        call: &StNode,
+        target: &StNode,
+        range: Option<Range>,
+        known: &Known,
+    ) -> Option<Range> {
+        if self.is_enabled(call, known) {
+            return range;
+        }
+        match (range, self.value(target, known)) {
+            (Some(new), Some(old)) => Some(new.join(&old)),
+            (new, old) => new.or(old),
+        }
+    }
+
+    /// Whether EN also decides if the result of the call is moved on.
+    fn gates_result(&self, node: &StNode) -> bool {
+        let call = self.calls.get(&place(node));
+        call.is_some_and(|call| call.arguments.iter().any(|port| port.gates_result))
     }
 
     /// Writes into the target. `after` gets what is known from now on.
@@ -249,10 +330,7 @@ impl<'b> Text<'_, '_, 'b> {
         let project = call.is_some_and(|call| self.world.is_followed(&call.callee_table));
         let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
         for (at, argument) in arguments.iter().enumerate() {
-            let actual = match argument.children.as_slice() {
-                [value] if argument.kind.ends_with("argument") => value,
-                _ => argument,
-            };
+            let actual = actual(argument);
             let port = call.and_then(|call| call.arguments.iter().find(|p| p.index == at as i64));
             let (direction, row) = port.map_or(("", 0), |p| (p.direction.as_str(), p.formal_row));
             let formal = call.map(|call| format!("_lid/{}/{row}", call.callee_table));
@@ -277,6 +355,8 @@ impl<'b> Text<'_, '_, 'b> {
             width(callee, &inputs)
         };
         let inputs: Option<Vec<Range>> = inputs.into_iter().collect();
+        let types = call.and_then(|call| call.result_types.first()?.last());
+        let code = types.map_or("", String::as_str);
         let result = if project {
             let own = call.map(|call| format!("_lid/{}/-1", call.callee_table));
             own.and_then(|own| self.world.load(&own, self.code(&own)))
@@ -284,7 +364,7 @@ impl<'b> Text<'_, '_, 'b> {
             match inputs {
                 None if self.world.learning => None,
                 inputs => inputs
-                    .and_then(|inputs| library(callee, &inputs, ""))
+                    .and_then(|inputs| library(callee, &inputs, code))
                     .or_else(|| self.unknown(callee)),
             }
         };
@@ -295,6 +375,7 @@ impl<'b> Text<'_, '_, 'b> {
             };
             let writable = matches!(stripped(actual).kind.as_str(), "name" | "index" | "member");
             if writable {
+                let value = self.after_call(node, actual, value, known);
                 self.assign(actual, value, items, known, after);
             }
         }
@@ -420,10 +501,7 @@ impl<'b> Text<'_, '_, 'b> {
         // The count of a block transfer is not looked at here.
         let items = width(callee, &[]);
         for argument in arguments {
-            let actual = match argument.children.as_slice() {
-                [value] if argument.kind.ends_with("argument") => value,
-                _ => argument,
-            };
+            let actual = actual(argument);
             if matches!(stripped(actual).kind.as_str(), "name" | "index" | "member") {
                 self.forget(known, self.target(actual, items));
             }
@@ -468,7 +546,16 @@ impl<'b> Text<'_, '_, 'b> {
         match (node.kind.as_str(), node.children.as_slice()) {
             ("assign", [target, value]) => {
                 let before = known.clone();
-                let value = self.value(value, &before);
+                let source = stripped(value);
+                let value = match source.children.as_slice() {
+                    [name, arguments @ ..]
+                        if source.kind == "call" && self.gates_result(source) =>
+                    {
+                        let found = self.call(source, name, arguments, &before, &mut None);
+                        self.after_call(source, target, found, &before)
+                    }
+                    _ => self.value(value, &before),
+                };
                 self.assign(target, value, Some(1), &before, &mut Some(&mut known));
                 Some(known)
             }

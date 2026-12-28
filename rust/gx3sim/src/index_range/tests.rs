@@ -12,24 +12,51 @@ fn id(name: &str) -> Option<String> {
     Some(format!("_lid/1/{}", at + 1))
 }
 
-/// A call of the library that writes into its last argument.
+/// A call of the library. Some write into their last argument; `MOV` and the
+/// `_E` ones start with EN, and an `_E` one has ENO next.
 fn called(node: &StNode) -> serde_json::Value {
-    let name = &node.children[0].value;
+    let name = node.children[0].value.as_str();
     let last = node.children.len() - 2;
-    let writes = matches!(name.as_str(), "BMOV" | "DATERD");
+    let (gated, moved) = (name.ends_with("_E"), name == "MOV");
     let arguments: Vec<_> = (0..=last)
         .map(|at| {
-            let output = writes && at == last;
+            let row = match (gated, at as i64) {
+                (true, 0) => -2,
+                (true, 1) => -3,
+                (true, at) => at - 1,
+                (_, 0) if moved => -2,
+                (_, at) => at + i64::from(!moved),
+            };
+            let last = at == last && (moved || matches!(name, "BMOV" | "DATERD"));
+            let output = last || row == -3;
             json!({"index": at, "start": 0, "end": 0, "kind": "", "formal_name_written": "",
                 "formal_name": "", "formal_class": "", "move_position": 0, "actual_operand": "",
-                "actual_source": [], "move_types": [], "formal_row": at + 1,
+                "actual_source": [], "move_types": [], "formal_row": row,
+                "gates_result": gated && at == 0,
                 "direction": if output { "output" } else { "input" }})
         })
         .collect();
+    // The results of these words are words.
+    let word = matches!(name, "ADD" | "ADD_E");
+    let types = if word {
+        json!([["A16", "A16"]])
+    } else {
+        json!([])
+    };
     json!({"start": node.start, "end": node.end, "callee": name, "callee_pou": "",
         "callee_table": "77", "status": "", "reason": "", "frame_start": 0, "funcall_position": 0,
-        "frame_end": 0, "result_reads": [], "formal_rows": [], "result_uses": [], "result_types": [],
-        "callee_origin": "", "eno_reads": [], "eno_types": [], "arguments": arguments})
+        "frame_end": 0, "result_reads": [], "formal_rows": [], "result_uses": [],
+        "result_types": types, "callee_origin": "", "eno_reads": [], "eno_types": [],
+        "arguments": arguments})
+}
+
+/// The binding of an operator between `INT` values.
+fn operator(node: &StNode) -> serde_json::Value {
+    let compared = node.value.contains(['=', '<', '>']);
+    let result = if compared { "Abl" } else { "A16s" };
+    json!({"start": node.start, "end": node.end, "operator": node.value, "arity": 2,
+        "status": "bound", "reason": "", "position": 0, "operation": "", "operand_kinds": [],
+        "result": "temp", "operand_types": ["A16s", "A16s", result]})
 }
 
 /// Reads the few forms of ST that the tests use.
@@ -38,6 +65,7 @@ struct Source {
     at: usize,
     labels: Vec<(i64, i64, String)>,
     calls: Vec<serde_json::Value>,
+    operators: Vec<serde_json::Value>,
     devices: Vec<(i64, i64, String)>,
 }
 
@@ -52,6 +80,7 @@ impl Source {
             at: 0,
             labels: vec![],
             calls: vec![],
+            operators: vec![],
             devices: vec![],
         }
     }
@@ -101,6 +130,9 @@ impl Source {
         if token.starts_with(|c: char| c.is_ascii_digit()) {
             return self.node("number", start, &token, vec![]);
         }
+        if token == "TRUE" {
+            return self.node("bool", start, &token, vec![]);
+        }
         let mut found = self.node("name", start, &token, vec![]);
         match id(&token) {
             Some(id) => self.labels.push((found.start, found.end, id)),
@@ -144,6 +176,9 @@ impl Source {
             let sign = self.take();
             let right = self.expression(level + 1);
             left = self.node("binary", start, &sign, vec![left, right]);
+            if !matches!(sign.as_str(), "AND" | "OR") {
+                self.operators.push(operator(&left));
+            }
         }
         left
     }
@@ -253,7 +288,7 @@ fn project(rung: &str, text: &str) -> TrialIr {
         "models": {"operator": "", "control": "", "call": "", "constant": "", "empty": "", "function": ""},
         "statements": [],
         "operators": {
-            "status": "", "operators": [], "construct_operations": [], "constructs": [],
+            "status": "", "operators": source.operators, "construct_operations": [], "constructs": [],
             "assignments": [], "control": null
         },
         "calls": {"status": "", "calls": source.calls, "implicit_frames": [], "temporaries": null, "implicit_calls": []},
@@ -316,7 +351,7 @@ fn index_range_reports_a_value_from_outside() {
     // As in a delay line that is read `X` places back.
     assert_eq!(
         text("R := BUF[X - 1];"),
-        ["outside_value -32769..32766 outside D0"]
+        ["outside_value -32768..32767 outside D0"]
     );
     assert_eq!(
         text("BUF[X] := 1;"),
@@ -324,7 +359,7 @@ fn index_range_reports_a_value_from_outside() {
     );
     // The last turn of the loop comes from outside.
     assert_eq!(
-        text("FOR I := 0 TO X - 1 DO R := BUF[I]; END_FOR;"),
+        text("IF X > 0 THEN FOR I := 0 TO X - 1 DO R := BUF[I]; END_FOR; END_IF;"),
         ["outside_value 0..32766 outside D0"]
     );
 }
@@ -429,7 +464,7 @@ fn index_range_prints_the_place_and_the_signal() {
     let shown = render(&report);
     assert!(shown.contains("変数の添字 1 か所を調べ"), "{shown}");
     assert!(
-        shown.contains("MAIN／TEXT 1行目: _lid/1/1[0〜9] の添字が -32769〜32766 になりうる"),
+        shown.contains("MAIN／TEXT 1行目: _lid/1/1[0〜9] の添字が -32768〜32767 になりうる"),
         "{shown}"
     );
     assert!(
@@ -612,4 +647,34 @@ fn index_range_turns_a_for_as_the_engine_does() {
     // A step that is zero or more can do both.
     let either = "FOR I := 0 TO 0 BY LIMIT(0, X, 1) DO R := BUF[Y]; EXIT; END_FOR;";
     assert_eq!(text(either).len(), 1);
+}
+
+#[test]
+fn index_range_keeps_every_step_of_a_calculation_in_its_type() {
+    for wrapped in [
+        "X := 32767; Y := (X + 1) / 32767; R := BUF[Y];",
+        "X := 32767; Y := ADD(X, 1) / 32767; R := BUF[Y];",
+        "X := 200; Y := X * X / 10000; R := BUF[Y];",
+        "X := 32767; IF X + 1 > 0 THEN R := 0; ELSE R := BUF[X]; END_IF;",
+    ] {
+        assert_eq!(text(wrapped).len(), 1, "{wrapped}");
+    }
+    let fits = "X := 32766; Y := (X + 1) / 32767; R := BUF[Y];";
+    assert_eq!(text(fits), NOTHING);
+}
+
+#[test]
+fn index_range_keeps_the_target_of_a_call_that_is_not_enabled() {
+    let kept = ["computed_value 3..20 "];
+    for call in ["X := MOVE_E(M0, D50, 3);", "MOV(M0, 3, X);"] {
+        let source = format!("X := 20; {call} R := BUF[X];");
+        assert_eq!(found("LD M0, MOV D9 D8", &source), kept, "{call}");
+    }
+    for call in ["X := MOVE_E(TRUE, D50, 3);", "MOV(TRUE, 3, X);"] {
+        let source = format!("X := 20; {call} R := BUF[X];");
+        assert_eq!(found("LD M0, MOV D9 D8", &source), NOTHING, "{call}");
+    }
+    // In the middle of an expression nothing says what the result is.
+    let inside = "X := 1 + MOVE_E(M0, D50, 3); R := BUF[X];";
+    assert_eq!(found("LD M0, MOV D9 D8", inside).len(), 1);
 }
