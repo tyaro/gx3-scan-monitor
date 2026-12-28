@@ -45,6 +45,8 @@ GX Works3 の変換の設定「ステップ数を最適化する」が「いい�
 
 プロセス制御命令の見本 [`samples/ld-process.gx3`](samples/ld-process.gx3)・[`samples/ld-process2.gx3`](samples/ld-process2.gx3)（R08P）は、`S.IN`・`S.PHPL`・`S.2PID`・`S.AT1`・`S.LLAG` など 15 種を動かします。[`tools/check_ld_process.mjs`](tools/check_ld_process.mjs) で、出力と作業域を、GX Works3 の CPU シミュレータの値と単精度の末尾の桁まで比べています。比べたのは、この見本の設定の範囲です。`S.PID` の周期、`S.PHPL2`、`S.AT1` の時間切れ以外の警報は比べていません。
 
+ST の汎用 FUN・汎用 FB の見本 [`samples/st-library-calls.gx3`](samples/st-library-calls.gx3)（R08EN）は、数値・時間・型変換・文字列の関数（`SIN_E` のような EN・ENO 付きの形を含む。EN は TRUE だけ）と、`SR`・`RS`・`R_TRIG`・`F_TRIG`・`CTU`・`CTD`・`CTUD`・`COUNTER_FB_M`・`TP`・`TON`・`TOF`・`TIMER_10_FB_M`・`TIMER_100_FB_M` を呼びます（時間を計るものは、完了した後だけを比べます）。結果は、デバイスを割り付けた配列（`LREAL`・`STRING` を含む）に入ります。[`tools/check_st_library_calls.mjs`](tools/check_st_library_calls.mjs) で、GX Works3 の CPU シミュレータの値と比べています。`WSTRING` の変数には対応していません。
+
 [`samples/st-exp-ln.gx3`](samples/st-exp-ln.gx3)（R08EN）は、ST の `EXP`・`LN`（REAL）の見本です。[`tools/check_st_exp_ln.mjs`](tools/check_st_exp_ln.mjs) で、GX Works3 の CPU シミュレータの値と比べています。底は e です（プログラミングマニュアルは 2.71828 と書いていますが、シミュレータの値は e と合います）。
 
 [`samples/st-for-range.gx3`](samples/st-for-range.gx3)（R08EN）は、`FOR` の範囲にラベルを書く見本です。始まりの値に書いた定数ラベル・変数・配列の要素（`List[Pos + 1]` のような添字も含む）・構造体のメンバー・デバイスと、`BY` に書いた定数ラベル・変数・配列の要素を、[`tools/check_st_for_range.mjs`](tools/check_st_for_range.mjs) で同じように確かめています。始まりの値は 1 回だけ読みます。`BY` の値は回るたびに読み、その符号で回る向きを決めます。`BY` に書いた計算式と、`BY` にラベルを書いた `FOR` の終わりの値に書いた関数の呼出しは読めず、読込みで止まります。

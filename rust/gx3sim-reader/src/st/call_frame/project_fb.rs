@@ -1,9 +1,16 @@
 //! Match named ST FB ports to the moves surrounding the saved FBCALL.
 use super::*;
-use crate::symbols::{Declaration, Pou};
+use crate::symbols::Declaration;
 use std::collections::BTreeMap;
 
 type Move = (usize, Vec<String>, Vec<String>);
+
+/// The FB that an instance names. A library FB has no body in the project, so no POU ID.
+pub(super) struct Target<'a> {
+    pub name: &'a str,
+    pub table: &'a str,
+    pub pou: Option<&'a str>,
+}
 
 /// Whether the call names its ports, `Inst(In := 1, Out => D0)`. Without names, it gives every port in the declared order.
 fn named(text: &Source<'_>) -> Result<bool> {
@@ -39,18 +46,14 @@ fn transfers(entries: &mut Entries, member: &str, output: bool) -> Result<BTreeM
 pub(super) fn bind(
     callee: Span<'_>,
     instance: &Declaration,
-    id: &str,
-    pou: &Pou,
+    target: Target<'_>,
     text: &mut Source<'_>,
     entries: &mut Entries,
     bindings: &mut Bindings<'_>,
     arithmetic: &mut Arithmetic,
 ) -> Result<(Value, Value)> {
     let instance_id = format!("_lid/{}/{}", instance.table, instance.row);
-    let table = pou
-        .table
-        .as_deref()
-        .ok_or("ST FB declaration table missing")?;
+    let Target { name: fb_name, table, pou } = target;
     let symbols = bindings.symbols.ok_or("ST FB symbols missing")?;
     text.punctuation("(")?;
     let mut declared: Vec<_> = symbols.declarations().map(|(_, row)| row).filter(|row| row.table == table).collect();
@@ -73,7 +76,7 @@ pub(super) fn bind(
             text.punctuation(",")?;
         }
         let (written, formal, output) = if let Some(rows) = &mut in_order {
-            let formal = *rows.next().ok_or_else(|| format!("too many ST FB arguments: {}", pou.name))?;
+            let formal = *rows.next().ok_or_else(|| format!("too many ST FB arguments: {}", fb_name))?;
             ("", formal, formal.class.starts_with("VAR_OUTPUT"))
         } else {
             let name = text.operand()?.raw;
@@ -81,7 +84,7 @@ pub(super) fn bind(
             let output = text.rest.starts_with("=>");
             text.punctuation(if output { "=>" } else { ":=" })?;
             let formal = *declared.iter().find(|row| row.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| format!("unknown ST FB port {}.{name}", pou.name))?;
+                .ok_or_else(|| format!("unknown ST FB port {}.{name}", fb_name))?;
             (name, formal, output)
         };
         let (span, computed) = if output {
@@ -96,7 +99,7 @@ pub(super) fn bind(
         ports.push((written, formal, output, span, computed));
     }
     if in_order.is_some_and(|mut rows| rows.next().is_some()) {
-        return Err(format!("too few ST FB arguments: {}", pou.name));
+        return Err(format!("too few ST FB arguments: {}", fb_name));
     }
     text.punctuation(")")?;
     for indexes in &calculated {
@@ -210,7 +213,7 @@ pub(super) fn bind(
             }
             span.whole(actual, code, bindings)?.0
         } else {
-            if !formal.matches_code(code) {
+            if !(formal.matches_code(code) || pou.is_none() && formal.type_id == 220 && code == "A16") {
                 return Err(format!("ST FB port type mismatch: {} ({code})", formal.name));
             }
             if code == "Ass" {
@@ -252,8 +255,14 @@ pub(super) fn bind(
             }
         };
         rows.push(formal.row);
-        nodes.push(node("argument", span.start, span.end(), "", vec![value]));
-        args.push(json!({"index":index,"kind":"argument","formal_name_written":written,
+        let kind = match (pou, output) {
+            (Some(_), _) => "argument",
+            (None, false) => "input_argument",
+            (None, true) => "output_argument",
+        };
+        let value_name = if pou.is_some() { "" } else { written };
+        nodes.push(node(kind, span.start, span.end(), value_name, vec![value]));
+        args.push(json!({"index":index,"kind":kind,"formal_name_written":written,
             "start":span.start,"end":span.end(),"direction":if output { "output" } else if inout { "inout" } else { "input" },
             "formal_row":formal.row,"formal_name":formal.name,"formal_class":formal.class,"move_position":at,
             "post_move_position":post,"string_capacity":capacity,"actual_operand":actual,"actual_source":source,"move_types":types}));
@@ -261,10 +270,13 @@ pub(super) fn bind(
     if !inputs.is_empty() || !outputs.is_empty() {
         return Err("unmatched saved ST FB port moves".into());
     }
+    if pou.is_none() {
+        bindings.labels.insert((callee.start, callee.end(), instance_id.clone()));
+    }
     let binding = json!({"start":callee.start,"end":end,"callee":callee.raw,"status":"bound","reason":"",
-        "fb_instance":instance_id,"fb_type":pou.name,"callee_table":table,"frame_start":first,"funcall_position":position,
+        "fb_instance":instance_id,"fb_type":fb_name,"callee_table":table,"frame_start":first,"funcall_position":position,
         "frame_end":last,"arguments":args,"result_reads":[],"formal_rows":rows,"result_uses":[],"result_types":[],
-        "callee_pou":id,"callee_origin":"project_fb","eno_reads":[],"eno_types":[]});
+        "callee_pou":pou.unwrap_or_default(),"callee_origin":if pou.is_some() { "project_fb" } else { "native_fb" },"eno_reads":[],"eno_types":[]});
     Ok((
         node(
             "call_statement",

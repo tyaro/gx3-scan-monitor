@@ -21,7 +21,7 @@ pub(crate) struct Callees {
 
 impl Callees {
     pub fn has_references(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || !self.library_fbs.is_empty()
     }
 
     pub(crate) fn add(&mut self, id: &str) {
@@ -83,6 +83,12 @@ impl Callees {
 
     pub fn st_references(&mut self, body: &Value, symbols: &Symbols) -> Result<()> {
         for call in body["calls"]["calls"].as_array().into_iter().flatten() {
+            if call["callee_origin"] == "native_fb" {
+                let name = call["fb_type"].as_str().ok_or("ST library FB has no type")?;
+                let (table, rows) = symbols.library_fb(name).ok_or_else(|| format!("STの汎用FB宣言が不明 {name}"))?;
+                self.library_fbs.entry(name.into()).or_insert_with(|| json!({"table":table,"rows":rows}));
+                continue;
+            }
             let kind = match call["callee_origin"].as_str() {
                 Some("project") => PouKind::Function,
                 Some("project_fb") => PouKind::Fb,

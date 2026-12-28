@@ -132,6 +132,17 @@ type BitAliases = BTreeMap<String, (String, u32, u8)>;
 /// only when a circuit uses the label.
 pub(crate) type Unsupported = (String, String);
 
+/// An array of STRING assigned to words. Where its elements lie depends on the size of the STRING,
+/// which these tables do not give.
+#[derive(Debug, PartialEq)]
+pub(crate) struct StringArray {
+    pub label: String,
+    pub area: String,
+    pub address: u32,
+    pub first: i64,
+    pub count: i64,
+}
+
 pub(crate) struct Labels {
     pub shapes: Json,
     pub aliases: DeviceAliases,
@@ -139,6 +150,7 @@ pub(crate) struct Labels {
     pub constants: Vec<((String, i64), String)>,
     pub retained: Vec<(String, i64)>,
     pub unsupported: Vec<Unsupported>,
+    pub string_arrays: Vec<StringArray>,
 }
 
 /// The decimal (or TRUE/FALSE) text the engine reads as an initial value.
@@ -250,6 +262,7 @@ fn device_aliases(
     declarations: &Shapes,
     bits: &mut BitAliases,
     unsupported: &mut Vec<Unsupported>,
+    string_arrays: &mut Vec<StringArray>,
 ) -> Result<DeviceAliases> {
     let columns = db.query("PRAGMA table_info(DeviceAssignTbl)")?;
     if ![
@@ -294,6 +307,18 @@ fn device_aliases(
         }
         // The trial would otherwise keep such an array apart from its devices.
         if assignment.is_none() && !dims.is_empty() && row[4].integer() == Some(1) && !written.is_empty() {
+            let words = crate::device::parse(&written)
+                .filter(|device| row[3].integer() == Some(0) && gx3sim_ir::valid_scalar_device_alias(device.area, *kind, device.address));
+            if let (Some(9), [(first, count)], Some(device)) = (kind, dims.as_slice(), words) {
+                string_arrays.push(StringArray {
+                    label: key,
+                    area: device.area.to_owned(),
+                    address: device.address,
+                    first: *first,
+                    count: *count,
+                });
+                continue;
+            }
             unsupported.push((key.clone(), format!("配列ラベルのデバイス割付 {written}")));
         }
         candidates
@@ -577,6 +602,7 @@ pub(crate) fn labels(archive: &Archive) -> Result<Labels> {
     let mut constants = Vec::new();
     let mut retained = Vec::new();
     let mut unsupported = Vec::new();
+    let mut string_arrays = Vec::new();
     if archive.names().any(|name| name == "LabelData.db") {
         let db = Database::member(archive, "LabelData.db")?;
         let tables = db.query("SELECT lower(name) FROM sqlite_master WHERE type='table'")?;
@@ -613,7 +639,7 @@ pub(crate) fn labels(archive: &Archive) -> Result<Labels> {
         constants = label_constants(&db, &declarations, &mut unsupported)?;
         retained = retained_labels(&db)?;
         if has("labeltbl") && has("deviceassigntbl") {
-            aliases = device_aliases(&db, &declarations, &mut bit_aliases, &mut unsupported)?;
+            aliases = device_aliases(&db, &declarations, &mut bit_aliases, &mut unsupported, &mut string_arrays)?;
             if has("instancelayertbl") {
                 let columns = db.query("PRAGMA table_info(DeviceAssignTbl)")?;
                 if ["InstanceID", "RelatedLabelID", "RelatedRowID", "UseBit", "MELSECDevice"]
@@ -690,6 +716,7 @@ pub(crate) fn labels(archive: &Archive) -> Result<Labels> {
         constants,
         retained,
         unsupported,
+        string_arrays,
     })
 }
 
@@ -799,7 +826,7 @@ mod special_device_tests {
         let db = Database::open(data, "LabelData.db").unwrap();
         let key = "_lid/669554587792821562/6";
         let declarations = Shapes::from([(key.to_owned(), (Some(kind), Vec::new()))]);
-        device_aliases(&db, &declarations, &mut BitAliases::new(), &mut Vec::new()).unwrap().remove(key)
+        device_aliases(&db, &declarations, &mut BitAliases::new(), &mut Vec::new(), &mut Vec::new()).unwrap().remove(key)
     }
 
     #[test]

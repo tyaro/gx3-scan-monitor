@@ -248,7 +248,13 @@ pub(super) fn statement(
     if let Some(instance) = bindings.names.get(&callee.raw.to_lowercase()).into_iter().flatten().copied().find(|row| bindings.resolves(callee.raw, row)) {
         if instance.type_id == 99 && !instance.array {
             if let Some((id, pou)) = symbols.fb(&instance.type_name) {
-                return project_fb::bind(callee, instance, id, pou, text, entries, bindings, arithmetic);
+                let table = pou.table.as_deref().ok_or("ST FB declaration table missing")?;
+                let target = project_fb::Target { name: &pou.name, table, pou: Some(id) };
+                return project_fb::bind(callee, instance, target, text, entries, bindings, arithmetic);
+            }
+            if let Some((table, _)) = symbols.library_fb(&instance.type_name) {
+                let target = project_fb::Target { name: &instance.type_name, table, pou: None };
+                return project_fb::bind(callee, instance, target, text, entries, bindings, arithmetic);
             }
         }
     }

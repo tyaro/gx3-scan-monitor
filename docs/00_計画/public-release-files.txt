@@ -531,3 +531,6 @@ samples/ld-process.gx3
 samples/ld-process2.gx3
 samples/ld-process/expected.json
 tools/check_ld_process.mjs
+samples/st-library-calls.gx3
+samples/st-library-calls/expected.json
+tools/check_st_library_calls.mjs

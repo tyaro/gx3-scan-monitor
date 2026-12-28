@@ -57,7 +57,7 @@ pub(super) fn marker(entries: &mut Entries, expected: &str) -> Result<usize> {
     }
 }
 
-fn load(entries: &mut Entries) -> Result<(usize, String)> {
+pub(super) fn load(entries: &mut Entries) -> Result<(usize, String)> {
     match entries.next() {
         Some(MilEntry::Instruction {
             position,

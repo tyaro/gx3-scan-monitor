@@ -33,6 +33,8 @@ pub(crate) enum Expression {
         enable: Box<Expression>,
         eno: Address,
         call: Box<Expression>,
+        /// EN also gates the move of the result: the destination keeps its value while EN is FALSE.
+        gated: bool,
     },
     EnoCall(Box<Expression>, Box<EnoAction>),
     Mux(Box<[Expression; 4]>),
@@ -78,7 +80,8 @@ pub(crate) enum BinaryOp {
     DintDivide,
     Shift(Shift, u32),
     WordFun(WordFun),
-    AmbiguousMax,
+    /// MAX or MIN of words whose declaration, and so the sign, is not known.
+    AmbiguousExtreme { max: bool },
     GetBit,
     Exponent,
     TimeArithmetic(TimeArithmetic),
@@ -287,12 +290,13 @@ impl BinaryOp {
                 };
                 Scalar::Int(i64::from(result as u32))
             }
-            Self::AmbiguousMax => {
+            Self::AmbiguousExtreme { max } => {
                 let (a, b) = (left.integer()? as u16, right.integer()? as u16);
-                if (a as i16).max(b as i16) as u16 != a.max(b) {
-                    return Err("signedness_unresolved: MAX".into());
+                // Both readings order the two alike exactly when the signs are equal.
+                if (a ^ b) & 0x8000 != 0 {
+                    return Err(format!("signedness_unresolved: {}", if *max { "MAX" } else { "MIN" }));
                 }
-                Scalar::Int(i64::from(a.max(b)))
+                Scalar::Int(i64::from(if *max { a.max(b) } else { a.min(b) }))
             }
             Self::WordFun(op) => {
                 let a = left.integer()? as i16;
@@ -1207,10 +1211,11 @@ impl Expression {
         } else {
             (None, 0)
         };
+        let gated = enable.is_some() && call.arguments[0].gates_result;
         if let Some(op) = strings::Op::named(base, code, &call.arguments[offset..]) {
             let expression =
                 op.compile(code, call, &arguments[offset..], bindings, calls, scope)?;
-            return Ok(Self::with_enable(expression, name, enable));
+            return Ok(Self::with_enable(expression, name, enable, gated));
         }
         let wide = |types: &[String]| types.first().is_some_and(|code| code == "A32");
         let Signature { binary, conversion, src, dest, formals } = signature(
@@ -1249,12 +1254,15 @@ impl Expression {
                     base,
                     "MAX" | "MIN" | "LIMIT" | "MOD" | "GT" | "GE" | "LE" | "LT"
                 )
+                // The saved call does not say INT or WORD. The declaration of a label does.
+                && !arg.signed
+                && !(arg.actual_operand.starts_with("c{s=K_") && call.arguments[offset..].iter().any(|other| other.signed))
                 && !arg
                     .actual_operand
                     .strip_prefix('D')
                     .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             {
-                return Err("ST signed device FUN requires bare D inputs".into());
+                return Err("ST signed device FUN requires INT labels or bare D inputs".into());
             }
             let row = index as i64 + 1;
             if arg.index != (offset + index) as i64
@@ -1275,7 +1283,12 @@ impl Expression {
             previous_move = arg.move_position;
             inputs.push(Self::call_input(input, src, arg, bindings, calls, scope)?);
         }
+        let signed = src == "A16" && call.arguments[offset..].iter().any(|arg| arg.signed);
         let expression = if let Some(op) = binary {
+            let op = match op {
+                BinaryOp::AmbiguousExtreme { max } if signed => BinaryOp::WordFun(if max { WordFun::Max } else { WordFun::Min }),
+                op => op,
+            };
             let [left, right] = inputs
                 .try_into()
                 .map_err(|_| "invalid ST binary call arity")?;
@@ -1305,7 +1318,7 @@ impl Expression {
             ))
         } else {
             let inputs = Box::new(inputs.try_into().map_err(|_| "invalid ST LIMIT arity")?);
-            if src == "A16" && enable.is_some() {
+            if signed || src == "A16" && enable.is_some() {
                 Self::SignedLimit(inputs)
             } else if src == "A16" {
                 Self::WordLimit(inputs)
@@ -1313,7 +1326,7 @@ impl Expression {
                 Self::Limit(inputs)
             }
         };
-        Ok(Self::with_enable(expression, name, enable))
+        Ok(Self::with_enable(expression, name, enable, gated))
     }
 
     fn eno_call(
@@ -1589,13 +1602,14 @@ impl Expression {
         Ok(Self::EnoCall(Box::new(enable), Box::new(action)))
     }
 
-    fn with_enable(expression: Self, name: String, enable: Option<(Self, Address)>) -> Self {
+    fn with_enable(expression: Self, name: String, enable: Option<(Self, Address)>, gated: bool) -> Self {
         if let Some((enable, eno)) = enable {
             Self::Enabled {
                 name,
                 enable: Box::new(enable),
                 eno,
                 call: Box::new(expression),
+                gated,
             }
         } else {
             expression
@@ -1762,11 +1776,11 @@ impl Expression {
 
     pub fn assign(&self, mem: &mut impl StMemory, destination: &Address) -> Result<()> {
         if let Self::Enabled {
-            enable, eno, call, ..
+            enable, eno, call, gated, ..
         } = self
         {
-            if matches!(call.as_ref(), Self::SetBit(_) | Self::CopyBit(_)) {
-                // In these IN_OUT frames EN gates the direct result MOV.
+            if *gated || matches!(call.as_ref(), Self::SetBit(_) | Self::CopyBit(_)) {
+                // EN gates the MOV of the result in these frames.
                 if !enable.read(mem)?.bit()? {
                     return mem.store(eno, Scalar::Bool(false));
                 }
@@ -1790,6 +1804,7 @@ impl Expression {
                 enable,
                 eno,
                 call,
+                ..
             } => {
                 let (value, normal) = if enable.read(mem)?.bit()? {
                     call.call_result(mem, destination)?
@@ -2160,7 +2175,7 @@ fn signature(
             "A16",
             &["IN"],
         ),
-        "REAL_TO_INT" | "REAL_TO_DINT" | "LREAL_TO_DINT" if enabled => {
+        name @ ("REAL_TO_INT" | "REAL_TO_DINT" | "LREAL_TO_DINT") if enabled || name == "REAL_TO_DINT" => {
             let wide = base == "LREAL_TO_DINT";
             (
                 Some(UnaryCall::RealToInteger {
@@ -2290,13 +2305,13 @@ fn signature(
             (None, "A16", "A16", &["s", "n1", "n2"])
         }
         "MUX" => (None, "A16", "A16", &["K", "IN0", "IN1", "IN2"]),
-        "MAX" => {
-            binary = Some(BinaryOp::AmbiguousMax);
+        "MAX" | "MIN" => {
+            binary = Some(BinaryOp::AmbiguousExtreme { max: base == "MAX" });
             (None, "A16", "A16", &["IN1", "IN2"])
         }
         "ABS" if code == "Ar64" => (Some(UnaryCall::AbsLongReal), "Ar64", "Ar64", &["IN"]),
         "ABS" => (Some(UnaryCall::AbsWord), "A16", "A16", &["IN"]),
-        "MOVE" if !enabled => (Some(UnaryCall::Identity), "A16", "A16", &["IN"]),
+        "MOVE" => (Some(UnaryCall::Identity), "A16", "A16", &["IN"]),
         name @ ("SHL" | "SHR" | "ROR" | "ROL")
             if matches!(code, "A16" | "A32") && (name != "ROL" || enabled) =>
         {
@@ -2566,5 +2581,30 @@ mod tests {
                 .unwrap_err(),
             "real_overflow: Ar64"
         );
+    }
+
+    #[test]
+    fn a_result_gated_by_en_stays_while_en_is_false() {
+        let place = |raw: &str, code| Address::Shared(crate::memory::Arg::parse(raw, code, true).unwrap());
+        let call = |value| Expression::Enabled {
+            name: "MOVE_E".into(),
+            enable: Box::new(Expression::Address(place("M0", "Abl"))),
+            eno: place("M1", "Abl"),
+            call: Box::new(value),
+            gated: true,
+        };
+        let (number, target) = (call(Expression::Literal(Scalar::Int(5))), place("D0", "A16s"));
+        let (text, label) = (call(Expression::StringLiteral(b"new".to_vec())), place("l{id=_lid/1/1}", "Ass"));
+        let mut memory = Memory::default();
+        memory.store(&target, Scalar::Int(7)).unwrap();
+        memory.write_text(&label, b"old".to_vec(), 32).unwrap();
+        for (en, expected, expected_text) in [(false, 7, b"old"), (true, 5, b"new"), (false, 5, b"new")] {
+            memory.store(&place("M0", "Abl"), Scalar::Bool(en)).unwrap();
+            number.assign(&mut memory, &target).unwrap();
+            text.store_text(&label, &mut memory, 32).unwrap();
+            assert_eq!(memory.load(&target).unwrap(), Scalar::Int(expected));
+            assert_eq!(memory.load_text(&label).unwrap(), expected_text);
+            assert_eq!(memory.load(&place("M1", "Abl")).unwrap(), Scalar::Bool(en));
+        }
     }
 }
