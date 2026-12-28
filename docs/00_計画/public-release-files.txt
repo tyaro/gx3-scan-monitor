@@ -534,3 +534,9 @@ tools/check_ld_process.mjs
 samples/st-library-calls.gx3
 samples/st-library-calls/expected.json
 tools/check_st_library_calls.mjs
+rust/gx3sim/src/index_range.rs
+rust/gx3sim/src/index_range/steps.rs
+rust/gx3sim/src/index_range/tests.rs
+rust/gx3sim/src/index_range/text.rs
+rust/gx3sim/src/index_range/value.rs
+rust/gx3sim/src/index_range/world.rs
