@@ -778,7 +778,8 @@ impl Step {
                 "ld-r08p-program-control-provisional-1",
                 true,
             ),
-            ("data", "cl", "CALL", "CALL", "a", ["p"] | ["p", "A", "A", "A", "A", "A"])
+            ("data", "cl", "CALL", "CALL", "a", ["p"] | ["p", "A"] | ["p", "A", "A"] | ["p", "A", "A", "A"]
+                | ["p", "A", "A", "A", "A"] | ["p", "A", "A", "A", "A", "A"])
             | ("data", "cl", "ECALL", "ECALL", "a", ["Asd", "p", "A", "A", "A", "A", "A"]) => (
                 Op::Call(Call::compile(i, labels)),
                 "subroutine_call",

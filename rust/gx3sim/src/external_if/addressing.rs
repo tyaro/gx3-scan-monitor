@@ -68,6 +68,7 @@ pub(super) fn mil_word_bit(operand: &str) -> Option<Address<'_>> {
 pub(super) struct Indirect {
     pub kind: &'static str,
     pub base: String,
+    /// Empty for a pointer without an index register.
     pub index: String,
 }
 
@@ -76,6 +77,11 @@ pub(super) struct Indirect {
 pub(super) fn indirect(operand: &str) -> Option<Indirect> {
     if let Some((base, selector)) = modifier(operand) {
         if selector == "c{s=Ats:v=0}" {
+            if let Some((area, start)) = raw_device(base) {
+                let base = Address { area, start, word_bit: None };
+                return (!base.is_bit() && area != "Z")
+                    .then(|| Indirect { kind: "pointer", base: base.name(), index: String::new() });
+            }
             let (base, register) = indexed_mil(base)?;
             return (!base.is_bit() && base.area != "Z")
                 .then(|| describe_index("pointer", base, register));
