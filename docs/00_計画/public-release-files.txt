@@ -522,3 +522,5 @@ tools/check_call_forms.mjs
 samples/timer-restart.gx3
 samples/timer-restart/companion.gx3
 tools/check_timer_restart.mjs
+samples/st-control.gx3
+tools/check_st_control.mjs

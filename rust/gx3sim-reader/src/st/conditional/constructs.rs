@@ -81,6 +81,37 @@ impl Statements {
         Ok(node("while", start, end, "", vec![value, block]))
     }
 
+    pub(super) fn repeat_loop(
+        &mut self,
+        text: &mut Source<'_>,
+        entries: &mut Entries,
+        bindings: &mut Bindings<'_>,
+    ) -> Result<Value> {
+        let start = text.keyword("REPEAT")?;
+        marker(entries, "StRepeat")?;
+        self.on = false;
+        let (block, _) = self.block(text, entries, bindings)?;
+        text.keyword("UNTIL")?;
+        marker(entries, "StUntil")?;
+        let expr = Expr::parse(text, 0)?;
+        let (begin, finish) = expr.range();
+        let direct = matches!(entries.peek(),Some(MilEntry::Instruction{kind,..}) if kind=="lct");
+        let (value, writer, load, gate, kind) = if direct {
+            let (position, node, _) = self.contacts(&expr, entries, bindings)?;
+            (node, position, position, marker(entries, "StEndRepeat")?, "condition")
+        } else {
+            let value = self.arithmetic.bind(&expr, entries, bindings, "temporary")?;
+            let (load, gate) = self.condition_marker(entries, &value.operand, "StEndRepeat")?;
+            (value.node, value.position, load, gate, "temporary")
+        };
+        text.keyword("END_REPEAT")?;
+        let end = text.offset;
+        text.punctuation(";")?;
+        self.on = false;
+        self.conditions.push(json!({"statement_start":start,"statement_end":end,"role":"repeat","start":begin,"end":finish,"status":"bound","reason":"","marker":gate,"load":load,"source_kind":kind,"writer":writer,"operand_type":"Abl"}));
+        Ok(node("repeat", start, end, "", vec![block, value]))
+    }
+
     fn condition_marker(
         &self,
         entries: &mut Entries,

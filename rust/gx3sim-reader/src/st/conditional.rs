@@ -142,6 +142,7 @@ impl Statements {
                     "END_FOR",
                     "END_CASE",
                     "END_WHILE",
+                    "UNTIL",
                 ]
                 .iter()
                 .any(|k| text.word(k))
@@ -157,6 +158,10 @@ impl Statements {
             }
             if text.word("WHILE") {
                 statements.push(self.while_loop(text, entries, bindings)?);
+                continue;
+            }
+            if text.word("REPEAT") {
+                statements.push(self.repeat_loop(text, entries, bindings)?);
                 continue;
             }
             if text.word("IF") {

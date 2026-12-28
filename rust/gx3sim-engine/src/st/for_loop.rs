@@ -150,7 +150,10 @@ impl Compiler<'_> {
             "label" | "device" => {
                 (Step::Value { value: self.source(step, "A16s", step_kind, None)?, kept: false }, "BitOrOp")
             }
-            "temporary" => (Step::Value { value: self.source(step, "A16s", "label", None)?, kept: true }, "BitOrOp"),
+            "temporary" => {
+                let kind = self.address(step, "A16s", false, None)?.1;
+                (Step::Value { value: self.source(step, "A16s", kind, None)?, kept: true }, "BitOrOp")
+            }
             _ => return Err("unsupported ST FOR increment".into()),
         };
         if (compare.statement_start, compare.statement_end) != outer
