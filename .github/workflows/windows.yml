@@ -240,6 +240,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_timer_restart.mjs rust/target/release/gx3sim.exe
 
+      - name: Verify REPEAT, WHILE, CASE and FOR with a device after BY against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_st_control.mjs rust/target/release/gx3sim.exe
+
       - name: Verify projects converted with other optimization options
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_compile_options.mjs rust/target/release/gx3sim.exe
