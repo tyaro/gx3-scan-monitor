@@ -44,6 +44,8 @@ pub(super) struct World<'a> {
     /// Label tables of the functions and function blocks that are read.
     pub bodies: BTreeSet<String>,
     held: BTreeMap<Cell, Held>,
+    /// The widest place in each area. An assigned array is one place.
+    widest: BTreeMap<String, u32>,
     /// Written, but not in a way that is followed: devices from and to.
     blurred: BTreeMap<(String, u32), u32>,
     blurred_labels: BTreeSet<String>,
@@ -186,6 +188,7 @@ impl<'a> World<'a> {
             shared: BTreeSet::new(),
             bodies: BTreeSet::new(),
             held: BTreeMap::new(),
+            widest: BTreeMap::new(),
             blurred: BTreeMap::new(),
             blurred_labels: BTreeSet::new(),
             cells: RefCell::default(),
@@ -254,7 +257,8 @@ impl<'a> World<'a> {
     }
 
     fn placed(&self, operand: &str, code: &str) -> Cell {
-        if operand.contains("A{a=") {
+        // ST names an array without the index of the element.
+        if operand.contains("A{a=") || (code != "?" && self.items(operand).is_some()) {
             // All elements count as one, so which one it is does not matter.
             let whole = folded(operand);
             let items = self.items(operand).unwrap_or(1);
@@ -295,6 +299,10 @@ impl<'a> World<'a> {
             self.writes.insert(cell.clone());
             let spots = self.writers.entry(cell.clone()).or_default();
             spots.insert(self.spot.clone());
+            if let Cell::Device(area, _, units) = &cell {
+                let widest = self.widest.entry(area.clone()).or_default();
+                *widest = (*units).max(*widest);
+            }
         }
         let held = self.held.entry(cell.clone()).or_default();
         let Some(range) = range else {
@@ -414,7 +422,7 @@ impl<'a> World<'a> {
     fn extent(&self, operand: &str, code: &str, items: Option<u32>) -> Option<(String, u32, u32)> {
         let (code, mut items) = self.several(operand, code, items);
         let whole = folded(operand);
-        if whole != operand {
+        if whole != operand || self.items(operand).is_some() {
             items = self.items(operand);
         }
         let found = span(self.ir, &whole, code, items)?;
@@ -502,6 +510,16 @@ impl<'a> World<'a> {
         !self.learning && writers.is_some_and(|spots| *spots == here.collect())
     }
 
+    /// Whether another circuit than the one that runs writes the operand.
+    pub fn written_elsewhere(&self, operand: &str) -> bool {
+        let code = self.code(operand).unwrap_or_default();
+        let writers = self.writers.get(&self.cell(operand, code));
+        writers
+            .into_iter()
+            .flatten()
+            .any(|spot| (&spot.program, &spot.block) != (&self.spot.program, &self.spot.block))
+    }
+
     /// Whether every write of the operand is one that is followed.
     pub fn is_clear(&self, operand: &str) -> bool {
         !self.learning && !self.is_blurred(&self.cell(operand, ""))
@@ -544,7 +562,8 @@ impl<'a> World<'a> {
         start: u32,
         end: u32,
     ) -> impl Iterator<Item = (&'s Cell, &'s Held)> {
-        let low = Cell::Device(area.to_owned(), start.saturating_sub(63), 0);
+        let widest = self.widest.get(area).copied().unwrap_or_default();
+        let low = Cell::Device(area.to_owned(), start.saturating_sub(widest), 0);
         let high = Cell::Device(area.to_owned(), end, 0);
         self.held.range(low..high).filter(
             move |(cell, _)| matches!(cell, Cell::Device(_, from, units) if from + units > start),

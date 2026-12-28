@@ -394,24 +394,27 @@ impl<'b> Text<'_, '_, 'b> {
         node.kind != "block" && node.children.iter().any(|child| self.runs_a_body(child))
     }
 
-    /// Drops everything that the statements may write.
-    fn forget_written(&self, nodes: &[StNode], known: &mut Known) {
+    /// Drops everything that the statements may write, and with `called` also
+    /// what the bodies that they call may write.
+    fn forget_written(&self, nodes: &[StNode], called: bool, known: &mut Known) {
         for node in nodes {
             match (node.kind.as_str(), node.children.as_slice()) {
                 ("assign" | "for", [target, ..]) => {
                     self.forget(known, self.target(target, Some(1)));
                 }
-                ("call", [name, arguments @ ..]) => self.forget_call(node, name, arguments, known),
+                ("call", [name, arguments @ ..]) => {
+                    if called && self.runs_a_body(node) {
+                        self.forget_shared(known);
+                    }
+                    self.forget_call(node, name, arguments, known);
+                }
                 _ => {}
             }
-            self.forget_written(&node.children, known);
+            self.forget_written(&node.children, called, known);
         }
     }
 
     fn forget_call(&self, node: &StNode, name: &StNode, arguments: &[StNode], known: &mut Known) {
-        if self.runs_a_body(node) {
-            self.forget_shared(known);
-        }
         let callee = self.calls.get(&place(node));
         let callee = callee.map_or(name.value.as_str(), |call| call.callee.as_str());
         // The count of a block transfer is not looked at here.
@@ -430,7 +433,7 @@ impl<'b> Text<'_, '_, 'b> {
     /// What stays true however often the statements have run.
     fn before_loop(&self, nodes: &[StNode], known: &Known) -> Known {
         let mut found = known.clone();
-        self.forget_written(nodes, &mut found);
+        self.forget_written(nodes, true, &mut found);
         found
     }
 
@@ -584,6 +587,16 @@ impl<'b> Text<'_, '_, 'b> {
         found
     }
 
+    /// Whether the statements may write the counter of the loop they are in.
+    fn moves(&self, body: &[StNode], counter: &str) -> bool {
+        let kept = |called| {
+            let mut probe = Known::from([(counter.to_owned(), Range::point(0.0))]);
+            self.forget_written(body, called, &mut probe);
+            !probe.is_empty()
+        };
+        !kept(false) || (!kept(true) && self.world.written_elsewhere(counter))
+    }
+
     fn count(
         &mut self,
         variable: &StNode,
@@ -591,17 +604,17 @@ impl<'b> Text<'_, '_, 'b> {
         block: &StNode,
         known: &Known,
     ) -> Option<Known> {
-        let (first, last) = (self.value(start, known), self.value(end, known));
-        let step = match step.children.as_slice() {
-            [by] => self.value(by, known),
-            _ => Some(Range::point(1.0)),
-        };
         let body = std::slice::from_ref(block);
         let mut before = self.before_loop(body, known);
+        self.forget(&mut before, self.target(variable, Some(1)));
         let operand = self.named(variable).map(str::to_owned);
-        if let Some(operand) = &operand {
-            before.remove(operand);
-        }
+        let first = self.value(start, known);
+        // The end is read again in every turn, so the body can move it.
+        let last = self.value(end, &before);
+        let step = match step.children.as_slice() {
+            [by] => self.value(by, &before),
+            _ => Some(Range::point(1.0)),
+        };
         let (Some(first), Some(last), Some(step)) = (first, last, step) else {
             self.assign(variable, None, Some(1), known, &mut None);
             let left = self.looped(block, Some(before.clone()));
@@ -625,6 +638,23 @@ impl<'b> Text<'_, '_, 'b> {
         }
         // The count is one step past its end when the loop is done.
         let mut done = first.clone();
+        let moved = operand
+            .as_deref()
+            .filter(|counter| self.moves(body, counter));
+        if let Some(value) = moved.and_then(|counter| self.world.load(counter, "")) {
+            // The next turn goes on from where the body put the counter.
+            let next = value.plus(&step);
+            let turn = match (step.lo >= 0.0, step.hi <= 0.0) {
+                (true, false) => next.below(&last, true),
+                (false, true) => next.above(&last, true),
+                _ => Some(next.clone()),
+            };
+            counted = match (counted, turn) {
+                (Some(one), Some(two)) => Some(one.join(&two)),
+                (one, two) => one.or(two),
+            };
+            done = done.join(&next);
+        }
         let mut left = None;
         if let Some(counted) = &counted {
             done = done.join(&counted.plus(&step));

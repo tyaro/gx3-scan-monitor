@@ -5,7 +5,7 @@ use gx3sim_ir::Sheet;
 use gx3sim_reader::device_comments::DeviceComments;
 
 /// `BUF` is `ARRAY [0..9] OF INT`; the other names are `INT` labels.
-const LABELS: [&str; 6] = ["BUF", "I", "N", "X", "Y", "R"];
+const LABELS: [&str; 7] = ["BUF", "I", "N", "X", "Y", "R", "TABLE"];
 
 fn id(name: &str) -> Option<String> {
     let at = LABELS.iter().position(|label| *label == name)?;
@@ -531,6 +531,55 @@ fn index_range_knows_a_device_by_all_its_names() {
     let turns = "D0 := 3; WHILE X > 0 DO R := BUF[D0]; I := 20; END_WHILE;";
     assert_eq!(aliased(turns), 1);
     assert_eq!(aliased("D0 := 3; DATERD(I); R := BUF[D0];"), 1);
+    // The counter of a loop, in the loop and after it.
+    let turns = "D0 := 3; FOR I := 0 TO 20 DO R := BUF[D0]; END_FOR;";
+    assert_eq!(aliased(turns), 1);
+    let after = "D0 := 3; FOR I := 0 TO 20 DO R := 0; END_FOR; R := BUF[D0];";
+    assert_eq!(aliased(after), 1);
     // One bit of the word.
     assert_eq!(aliased("D0 := 3; D0.4 := 1; R := BUF[I];"), 1);
+}
+
+#[test]
+fn index_range_reads_the_end_of_a_for_in_every_turn() {
+    assert_eq!(
+        text("N := 9; FOR I := 0 TO N DO N := 20; R := BUF[I]; END_FOR;"),
+        ["computed_value 0..20 "]
+    );
+    assert_eq!(
+        text("N := 9; FOR I := 0 TO N DO Y := 20; R := BUF[I]; END_FOR;"),
+        NOTHING
+    );
+    // The body moves the counter.
+    let moved = "FOR I := 0 TO 9 DO R := BUF[I]; IF Y = 1 THEN I := -5; END_IF; END_FOR;";
+    assert_eq!(text(moved).len(), 1);
+    let last = "FOR I := 0 TO 5 DO I := 20; END_FOR; R := BUF[I];";
+    assert_eq!(text(last).len(), 1);
+}
+
+/// `TABLE` has `count` words from `D0`; one of them is written, and `D<at>`
+/// that another circuit sets to 3 is the index.
+fn beside_an_array(count: i64, at: u32) -> usize {
+    let text = format!("TABLE[Y] := 50; R := BUF[D{at}];");
+    let mut ir = project(&format!("LD M0, MOV K3 D{at}"), &text);
+    let table = id("TABLE").unwrap();
+    let declared = (Some(4), vec![(0, count)]);
+    ir.labels.declarations.insert(table.clone(), declared);
+    ir.label_device_aliases.insert(table, ("D".to_owned(), 0));
+    let report = check(&ir, &Labels::new(), &Comments(DeviceComments::default()));
+    let findings = report["findings"].as_array().unwrap().iter();
+    // `TABLE[Y]` itself is listed as well: nothing writes `Y`.
+    findings
+        .filter(|finding| finding["array"].as_str() == Some("_lid/1/1"))
+        .count()
+}
+
+#[test]
+fn index_range_finds_an_array_that_starts_far_before_a_device() {
+    for count in [64, 65, 100, 5000] {
+        let end = u32::try_from(count).unwrap();
+        assert_eq!(beside_an_array(count, end - 1), 1, "{count}");
+        assert_eq!(beside_an_array(count, end), 0, "{count}");
+    }
+    assert_eq!(beside_an_array(100, 90), 1);
 }
