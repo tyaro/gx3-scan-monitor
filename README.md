@@ -41,6 +41,8 @@ GX Works3 の変換の設定「ステップ数を最適化する」が「いい�
 
 [`samples/ld-search.gx3`](samples/ld-search.gx3)（R04）は、ラダーの `MAX`・`MIN`・`SQRT`・`BKCMP>=P_U` の見本です。[`tools/check_ld_search.mjs`](tools/check_ld_search.mjs) で、GX Works3 の CPU シミュレータの値と比べています。
 
+[`samples/st-exp-ln.gx3`](samples/st-exp-ln.gx3)（R08EN）は、ST の `EXP`・`LN`（REAL）の見本です。[`tools/check_st_exp_ln.mjs`](tools/check_st_exp_ln.mjs) で、GX Works3 の CPU シミュレータの値と比べています。底は e です（プログラミングマニュアルは 2.71828 と書いていますが、シミュレータの値は e と合います）。
+
 [`samples/st-for-range.gx3`](samples/st-for-range.gx3)（R08EN）は、`FOR` の範囲にラベルを書く見本です。始まりの値に書いた定数ラベル・変数・配列の要素（`List[Pos + 1]` のような添字も含む）・構造体のメンバー・デバイスと、`BY` に書いた定数ラベル・変数・配列の要素を、[`tools/check_st_for_range.mjs`](tools/check_st_for_range.mjs) で同じように確かめています。始まりの値は 1 回だけ読みます。`BY` の値は回るたびに読み、その符号で回る向きを決めます。`BY` に書いた計算式と、`BY` にラベルを書いた `FOR` の終わりの値に書いた関数の呼出しは読めず、読込みで止まります。
 
 [`samples/st-for-limit.gx3`](samples/st-for-limit.gx3)（同じく R08EN）は、`FOR` の終わりの値に配列の要素・構造体のメンバー・デバイスを書く見本です。`List[Pos + 1]` や `List[List[1] + 1]` のような添字も含め、[`tools/check_st_for_limit.mjs`](tools/check_st_for_limit.mjs) で同じように確かめています。終わりの値は回るたびに読むので、本文がその要素や添字を変えると、次の回から効きます。`BOOL_TO_INT(Bits.0) + 2 * BOOL_TO_INT(Bits.1)` のように、ビットを数に直した値をそのまま計算に使う形も、この見本で確かめています。`BY` にラベルを書いた `FOR` の終わりの値に、計算した添字の要素（`List[Pos + 1]` など）を書いた形は確かめていません。

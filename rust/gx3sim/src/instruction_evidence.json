@@ -10,7 +10,8 @@
     "iec-struct-addresses": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/iec-struct-addresses.gx3"], "check": "tools/check_iec_struct_addresses.mjs", "sha256": {"tools/check_iec_struct_addresses.mjs": "b9ebc29c2e73c2821d36e61da6a2116317ad1e3ef44e6be54eb6bc92b96c567e", "samples/iec-struct-addresses.gx3": "83666bc121c3f9cdb817d1d8f8e43654340b1ae812c68f4ecd76c93521de6cb4"}},
     "struct-array-addresses": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/struct-array-addresses.gx3", "samples/struct-array-addresses-word-bits.gx3"], "check": "tools/check_struct_array_addresses.mjs", "sha256": {"tools/check_struct_array_addresses.mjs": "463860e98807226e718e94363a1727079d8074a4c79bfd8e2c36748a9451f801", "samples/struct-array-addresses.gx3": "ff4bb57e015b1ac57d4bcd0443532efcbf04e47327e4a9342741f106bfdc87b7", "samples/struct-array-addresses-word-bits.gx3": "87855c949d57483d2cd4ed78ee300a46648cf5717e394f6d58e95816d1a6b3f4"}},
     "iec-tank-pump": {"method": "gxworks3-simulator", "cpu": "R04", "gx_works3": "1.130", "projects": ["samples/iec-tank-pump.gx3"], "check": "tools/check_iec_tank_pump.mjs", "tree_from": "samples/iec-tank-pump/companion.gx3", "sha256": {"tools/check_iec_tank_pump.mjs": "60bcba12bc96d68fd24a334a35a4be3224c7f618a3faaf0cbbeaadc20fe48797", "samples/iec-tank-pump.gx3": "92ab19f40f154accd1ac44e261fd912d63a64534756d85804ae5cf629f027ecd", "samples/iec-tank-pump/companion.gx3": "ac20f4da8525ece95262d3f8b002ccd575fd17eda008746707ee5766a8347b19"}},
-    "ld-search": {"method": "gxworks3-simulator", "cpu": "R04", "gx_works3": "1.130", "projects": ["samples/ld-search.gx3"], "check": "tools/check_ld_search.mjs", "sha256": {"tools/check_ld_search.mjs": "4da4413b84003b9a0fd06d296533c629a63454fcb60d0ace92a5ba828f63b01a", "samples/ld-search.gx3": "200041943e87587130fc1a3676b7cc6cac781df2a7e865835d6e1b7fd27cc109"}}
+    "ld-search": {"method": "gxworks3-simulator", "cpu": "R04", "gx_works3": "1.130", "projects": ["samples/ld-search.gx3"], "check": "tools/check_ld_search.mjs", "sha256": {"tools/check_ld_search.mjs": "4da4413b84003b9a0fd06d296533c629a63454fcb60d0ace92a5ba828f63b01a", "samples/ld-search.gx3": "200041943e87587130fc1a3676b7cc6cac781df2a7e865835d6e1b7fd27cc109"}},
+    "st-exp-ln": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/st-exp-ln.gx3"], "check": "tools/check_st_exp_ln.mjs", "sha256": {"tools/check_st_exp_ln.mjs": "9545c09ec3e7cf36617ee139deb7c14a5e509051552b4f2963b60874c6d31b2c", "samples/st-exp-ln.gx3": "0601641b4219c738771f63af18b7b8479e1b9d4afc31eded8c2847e4fa34b7b1"}}
   },
   "rows": [
     {"library": "standard", "name": "BOOL_TO_DINT", "language": "ST", "types": "Abl→A32", "records": {"st-for-limit": "D158", "iec-word": "D178"}},
@@ -22,10 +23,12 @@
     {"library": "standard", "name": "DINT_TO_WORD", "language": "ST", "types": "A32→A16", "records": {"iec-word": "D115"}},
     {"library": "standard", "name": "DWORD_TO_DINT", "language": "ST", "types": "A32→A32", "records": {"st-dword": "D202"}},
     {"library": "standard", "name": "DWORD_TO_WORD", "language": "ST", "types": "A32→A16", "records": {"st-dword": "D204"}},
+    {"library": "standard", "name": "EXP", "language": "ST", "types": "Ar32→Ar32", "records": {"st-exp-ln": "D20"}},
     {"library": "standard", "name": "INT_TO_BOOL", "language": "ST", "types": "A16→Abl", "records": {"iec-word": "M170"}},
     {"library": "standard", "name": "INT_TO_DINT", "language": "ST", "types": "A16→A32", "records": {"st-function-struct": "D12", "iec-word": "D176", "iec-struct-addresses": "D130"}},
     {"library": "standard", "name": "INT_TO_DWORD", "language": "ST", "types": "A16→A32", "records": {"st-dword": "D184"}},
     {"library": "standard", "name": "INT_TO_WORD", "language": "ST", "types": "A16→A16", "records": {"st-index": "D300", "st-data-access": "D0", "st-function-struct": "D0", "st-operation-order": "D22", "iec-word": "D133"}},
+    {"library": "standard", "name": "LN", "language": "ST", "types": "Ar32→Ar32", "records": {"st-exp-ln": "D60"}},
     {"library": "standard", "name": "SEL", "language": "ST", "types": "Abl,A16,A16→A16", "records": {"st-index": "D360"}},
     {"library": "standard", "name": "WORD_TO_BOOL", "language": "ST", "types": "A16→Abl", "records": {"iec-word": "M171"}},
     {"library": "standard", "name": "WORD_TO_DINT", "language": "ST", "types": "A16→A32", "records": {"iec-word": "D174"}},

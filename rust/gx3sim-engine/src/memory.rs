@@ -1466,6 +1466,11 @@ impl Arg {
                         })
                 })
         };
+        if code == Code::Real64 && !target {
+            if let Some(value) = crate::real::long_constant(raw) {
+                return Ok(Self { place: Place::Constant(Scalar::LongReal(value?)), code });
+            }
+        }
         if code == Code::Real64
             && label.is_none()
             && member_fields(raw).is_none()

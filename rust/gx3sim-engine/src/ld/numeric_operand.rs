@@ -14,20 +14,8 @@ impl NumericOperand {
         labels: &LabelShapes,
     ) -> Result<Self> {
         if code == "Ar64" && !target {
-            if let Some(hex) = raw
-                .strip_prefix("c{s=E_4n:v=")
-                .and_then(|s| s.strip_suffix('}'))
-            {
-                let hex = hex.split(':').next().unwrap();
-                if hex.len() > 16 {
-                    return Err("constant_type_mismatch".into());
-                }
-                let bits = if hex.is_empty() {
-                    0
-                } else {
-                    u64::from_str_radix(hex, 16).map_err(|_| "constant_unreadable")?
-                };
-                return Ok(Self::DoubleConstant(f64::from_bits(bits)));
+            if let Some(value) = crate::real::long_constant(raw) {
+                return Ok(Self::DoubleConstant(value?));
             }
         }
         match code {
