@@ -102,6 +102,13 @@ fn mnemonic(line: &str) -> Instruction {
             }
             item
         }
+        "FMOV" | "DATERD" => {
+            let mut item = step("data", "cl", name, name, "", "a", &args);
+            for operand in &mut item.operands {
+                operand.type_code = if name == "FMOV" { "A16" } else { "A16a" }.into();
+            }
+            item
+        }
         "PSCAN" => {
             let mut item = step("data", "cl", name, name, "", "a", &args);
             item.operands[0] = Operand {

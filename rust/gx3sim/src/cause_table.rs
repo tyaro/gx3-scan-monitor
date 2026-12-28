@@ -463,7 +463,7 @@ pub(crate) fn span(ir: &TrialIr, operand: &str, code: &str, items: Option<u32>) 
 
 /// How many items an instruction writes through one operand.
 #[derive(Clone, Copy)]
-enum Count {
+pub(crate) enum Count {
     /// One item of the operand's type.
     One,
     /// As many items as the constant in this operand says.
@@ -474,9 +474,8 @@ enum Count {
 
 /// The operands an instruction writes, for instructions whose operand roles
 /// are known. `None` for the others (the last operand is then taken).
-fn written_operands(step: &Instruction) -> Option<Vec<(usize, Count)>> {
-    let length = step.operands.len();
-    Some(match (step.operation.as_str(), length) {
+pub(crate) fn written_operands(operation: &str, codes: &[&str]) -> Option<Vec<(usize, Count)>> {
+    Some(match (operation, codes.len()) {
         // Module access: TO writes the module's buffer memory (not a CPU
         // device); FROM reads it into n3 items from D.
         ("TO" | "DTO", _) => vec![],
@@ -490,11 +489,8 @@ fn written_operands(step: &Instruction) -> Option<Vec<(usize, Count)>> {
         // A wide product, or a quotient with its remainder: two items of the
         // element type.
         ("MulOpe" | "DivOpe", 3) => {
-            let code = &step.operands[2].type_code;
-            match code.strip_suffix('a').and_then(type_units) {
-                Some(units) => vec![(2, Count::Words(units * 2))],
-                None => return None,
-            }
+            let units = codes[2].strip_suffix('a').and_then(type_units)?;
+            vec![(2, Count::Words(units * 2))]
         }
         ("BXCH", 3) => vec![(0, Count::Operand(2)), (1, Count::Operand(2))],
         _ => return None,
@@ -1246,7 +1242,9 @@ impl Index {
                     // Instructions with known operand roles write only those
                     // operands; for the others the last operand is taken as
                     // the one written.
-                    let roles = written_operands(step);
+                    let codes: Vec<&str> =
+                        step.operands.iter().map(|o| o.type_code.as_str()).collect();
+                    let roles = written_operands(&step.operation, &codes);
                     let known = roles.is_some();
                     let roles = roles.unwrap_or_else(|| {
                         operands
