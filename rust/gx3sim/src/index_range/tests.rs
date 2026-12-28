@@ -583,3 +583,33 @@ fn index_range_finds_an_array_that_starts_far_before_a_device() {
     }
     assert_eq!(beside_an_array(100, 90), 1);
 }
+
+#[test]
+fn index_range_turns_a_for_as_the_engine_does() {
+    // The counter starts again from the other end of its type.
+    for wrapped in [
+        "FOR I := 9 TO 9 BY 32767 DO R := BUF[I]; END_FOR;",
+        "FOR I := 0 TO 9 BY 32760 DO R := BUF[I]; END_FOR;",
+    ] {
+        assert_eq!(text(wrapped).len(), 1, "{wrapped}");
+    }
+    // Large steps that still fit.
+    for safe in [
+        "FOR I := 0 TO 9 BY 32758 DO R := BUF[I]; END_FOR;",
+        "FOR I := 0 TO 0 BY -32768 DO R := BUF[I]; END_FOR;",
+        "FOR I := 9 TO 0 BY -32768 DO R := BUF[I]; END_FOR;",
+    ] {
+        assert_eq!(text(safe), NOTHING, "{safe}");
+    }
+    // Without a step the body runs while the start is not below the end.
+    let outside = ["outside_value -32768..32767 outside D0"];
+    let still = "FOR I := 0 TO 0 BY 0 DO R := BUF[X]; EXIT; END_FOR;";
+    assert_eq!(text(still), outside);
+    let above = "FOR I := 5 TO 0 BY 0 DO R := BUF[X]; EXIT; END_FOR;";
+    assert_eq!(text(above), outside);
+    let never = "FOR I := 0 TO 5 BY 0 DO R := BUF[X]; EXIT; END_FOR;";
+    assert_eq!(text(never), NOTHING);
+    // A step that is zero or more can do both.
+    let either = "FOR I := 0 TO 0 BY LIMIT(0, X, 1) DO R := BUF[Y]; EXIT; END_FOR;";
+    assert_eq!(text(either).len(), 1);
+}

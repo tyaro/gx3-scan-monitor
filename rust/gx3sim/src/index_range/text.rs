@@ -626,38 +626,43 @@ impl<'b> Text<'_, '_, 'b> {
             (found.low, found.high) = (from.low.clone(), to.high.clone());
             (found.lo <= found.hi).then_some(found)
         };
-        let mut counted = None;
-        for way in [
-            (step.hi > 0.0).then(|| up(&first, &last)),
-            (step.lo < 0.0).then(|| up(&last, &first)),
-        ] {
-            counted = match (counted, way.flatten()) {
-                (Some(one), Some(two)) => Some(Range::join(&one, &two)),
-                (one, two) => one.or(two),
-            };
-        }
+        let either = |one: Option<Range>, two: Option<Range>| match (one, two) {
+            (Some(one), Some(two)) => Some(one.join(&two)),
+            (one, two) => one.or(two),
+        };
+        // Only a step above zero ends the loop above its end. Any other step,
+        // zero as well, goes on while the counter is not below the end.
+        let (rising, falling) = (step.hi > 0.0, step.lo <= 0.0);
+        let mut counted = either(
+            rising.then(|| up(&first, &last)).flatten(),
+            falling.then(|| up(&last, &first)).flatten(),
+        );
+        let code = operand.as_deref().map_or("", |counter| self.code(counter));
+        // Past the end of its type the counter starts from the other one.
+        let next = |from: &Range| {
+            from.plus(&step)
+                .stored(if code.is_empty() { "A16" } else { code })
+        };
+        let turn = |next: &Range| {
+            either(
+                rising.then(|| next.below(&last, true)).flatten(),
+                falling.then(|| next.above(&last, true)).flatten(),
+            )
+        };
         // The count is one step past its end when the loop is done.
         let mut done = first.clone();
         let moved = operand
             .as_deref()
             .filter(|counter| self.moves(body, counter));
-        if let Some(value) = moved.and_then(|counter| self.world.load(counter, "")) {
-            // The next turn goes on from where the body put the counter.
-            let next = value.plus(&step);
-            let turn = match (step.lo >= 0.0, step.hi <= 0.0) {
-                (true, false) => next.below(&last, true),
-                (false, true) => next.above(&last, true),
-                _ => Some(next.clone()),
-            };
-            counted = match (counted, turn) {
-                (Some(one), Some(two)) => Some(one.join(&two)),
-                (one, two) => one.or(two),
-            };
+        let moved = moved.and_then(|counter| self.world.load(counter, ""));
+        // The next turn goes on from where the body put the counter.
+        for from in [moved, counted.clone()].into_iter().flatten() {
+            let next = next(&from);
+            counted = either(counted, turn(&next));
             done = done.join(&next);
         }
         let mut left = None;
         if let Some(counted) = &counted {
-            done = done.join(&counted.plus(&step));
             let mut inside = before.clone();
             self.world
                 .store_as(operand.as_deref(), Some(counted.clone()));
