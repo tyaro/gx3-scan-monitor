@@ -284,6 +284,49 @@ mod tests {
     }
 
     #[test]
+    fn timer_coils_reach_the_setting_in_the_same_scan_after_a_restart() {
+        let doc = gx3sim_ir::read_ir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
+        )
+        .unwrap();
+        // The coil runs in every scan, only outside a jump of three scans, or with a gap that keeps the count. The
+        // setting goes up after it was reached.
+        let run = |cpu: &mut Engine| {
+            cpu.scan().unwrap();
+            let memory = &mut cpu.state.memory;
+            memory.timer_units_ms = Some((doc.trial.scan_ms * 0.7, 10.0));
+            let number = memory.scan_number;
+            let setting = if number < 14 { 12 } else { 40 };
+            for (name, kind, runs, on) in [
+                ("T0", TimedDevice::Timer, true, true),
+                ("T1", TimedDevice::Timer, !(4..7).contains(&number), true),
+                ("ST0", TimedDevice::Retentive, true, number % 5 >= 2),
+            ] {
+                if runs {
+                    memory.timer_coil(name, kind, on, setting, false).unwrap();
+                }
+            }
+            ["T0", "T1", "ST0"].map(|name| memory.timing_image(name))
+        };
+        let mut cpu = Engine::new(&doc).unwrap();
+        let states: Vec<_> = (0..18).map(|_| run(&mut cpu)).collect();
+        assert_eq!(states.iter().position(|state| state[0].1), Some(9), "12 pulses of 0.7 scans");
+        assert_eq!(states[3][1], states[6][1], "the jump");
+        assert!(states[6][1].0 < states[6][0].0);
+        assert_eq!(states[17][0], (12, true, true), "a setting raised after it was reached");
+        for saved in 1..17 {
+            let mut cpu = Engine::new(&doc).unwrap();
+            for _ in 0..saved {
+                run(&mut cpu);
+            }
+            let mut restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+            for (scan, expected) in states.iter().enumerate().skip(saved) {
+                assert_eq!(run(&mut restored), *expected, "scan {scan} after a restart at {saved}");
+            }
+        }
+    }
+
+    #[test]
     fn fractional_timer_and_clock_carries_continue_after_end() {
         let doc = gx3sim_ir::read_ir(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),

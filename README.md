@@ -83,13 +83,15 @@ PID 制御命令の見本 [`samples/ld-pid.gx3`](samples/ld-pid.gx3)（R08EN）�
 
 ST の汎用 FUN・汎用 FB の見本 [`samples/st-library-calls.gx3`](samples/st-library-calls.gx3)（R08EN）は、数値・時間・型変換・文字列の関数（`SIN_E` のような EN・ENO 付きの形を含む。EN は TRUE だけ）と、`SR`・`RS`・`R_TRIG`・`F_TRIG`・`CTU`・`CTD`・`CTUD`・`COUNTER_FB_M`・`TP`・`TON`・`TOF`・`TIMER_10_FB_M`・`TIMER_100_FB_M` を呼びます（時間を計るものは、完了した後だけを比べます）。結果は、デバイスを割り付けた配列（`LREAL`・`STRING` を含む）に入ります。[`tools/check_st_library_calls.mjs`](tools/check_st_library_calls.mjs) で、GX Works3 の CPU シミュレータの値と比べています。`WSTRING` の変数には対応していません。
 
-タイマの FB の途中の値は、見本 [`samples/st-timer-fb.gx3`](samples/st-timer-fb.gx3)（R08EN。取込み用の XML は [`samples/st-timer-fb/build.mjs`](samples/st-timer-fb/build.mjs)）を [`tools/check_st_timer_fb.mjs`](tools/check_st_timer_fb.mjs) で試走して、GX Works3 の CPU シミュレータの値と比べます。`TP`・`TON`・`TOF` と `TP_E`・`TON_E`・`TOF_E` は、計っている途中で入力が切れたとき、設定が変わったとき、`EN` が切れたときも、出力と経過時間（数 ms の幅の中）が合います。設定は計り始めたときの値を使い、`EN` が切れている間は出力を保ったまま時間だけが進みます。`TIMER_…_FB_M`（`TIMER_10`・`TIMER_100`・`TIMER_LOW`・`TIMER_HIGH`・`TIMER_CONT`・`TIMER_CONTH`）は、数も出力も同じです。数え方は、次の `OUT T` と同じです。前の版（v0.3.0 まで）で保存した状態を開くと、保存したときに計っていたタイマは、前の版の数え方のまま続くので、数が 1 つ少ないことがあります。コイルが一度切れて入り直すと、新しい数え方になります。積算のもの（`TIMER_CONT`・`TIMER_CONTH` と `ST`）は、少なかった分が、現在値をリセットするまで残ります。
+タイマの FB の途中の値は、見本 [`samples/st-timer-fb.gx3`](samples/st-timer-fb.gx3)（R08EN。取込み用の XML は [`samples/st-timer-fb/build.mjs`](samples/st-timer-fb/build.mjs)）を [`tools/check_st_timer_fb.mjs`](tools/check_st_timer_fb.mjs) で試走して、GX Works3 の CPU シミュレータの値と比べます。`TP`・`TON`・`TOF` と `TP_E`・`TON_E`・`TOF_E` は、計っている途中で入力が切れたとき、設定が変わったとき、`EN` が切れたときも、出力と経過時間（数 ms の幅の中）が合います。設定は計り始めたときの値を使い、`EN` が切れている間は出力を保ったまま時間だけが進みます。`TIMER_…_FB_M`（`TIMER_10`・`TIMER_100`・`TIMER_LOW`・`TIMER_HIGH`・`TIMER_CONT`・`TIMER_CONTH`）は、数も出力も同じです。数え方は、次の `OUT T` と同じです。前の版で保存した状態を開いたときの注意は、次の `OUT T` の説明にあります。
 
 ラダーの `OUT T`・`OUTH T`・`OUT ST` と、ST の `OUT_T`（`TIMER`・`RETENTIVETIMER`）は、CPU 全体で共通の 10ms・100ms などの刻みで数えます。
 
 - コイルが入っているスキャンごとに、前のスキャンから進んだ刻みを足します。入った最初のスキャンでも足すので、時間は設定より 1 刻みほど短くなることがあります。
 - `CJ` などで `OUT T` を飛ばしたスキャンの刻みは失われます。
 - 設定に達した後で設定値を上げても、コイルが切れるまで、現在値は進まず、接点も入ったままです。
+
+前の版（v0.3.0 まで）で保存した状態を開くと、保存したときに計っていたタイマ（ロングタイマを除く）は、前の版の数え方で数えた現在値から続きます。そのため、コイルが入ったスキャンの刻みの分（スキャンが長いと複数）だけ少ないことや、`CJ` で飛ばした間の刻みの分だけ多いことがあります。このずれは、コイルが切れるか現在値をリセットするまで残ります。積算のもの（`ST`・`TIMER_CONT`・`TIMER_CONTH` など）は、コイルが切れても、現在値をリセットするまで残ります。
 
 見本 [`samples/timer-ticks.gx3`](samples/timer-ticks.gx3)（R08EN。ラダーの CSV は [`samples/timer-ticks/program.csv`](samples/timer-ticks/program.csv)）を [`tools/check_timer_ticks.mjs`](tools/check_timer_ticks.mjs) で試走し、GX Works3 の CPU シミュレータの 238 スキャンの値と同じ規則で動くことを確かめます。ラダーの `OUT ST` は、GX Works3 の値と比べていません（積算は ST の `RETENTIVETIMER` で確かめました）。`TIMER_…_FB_M` で、設定に達した後に設定値を上げる形も比べていません。ロングタイマ（`LT`・`LST`）は、コイルが入ったスキャンから計ります。
 
