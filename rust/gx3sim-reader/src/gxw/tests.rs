@@ -2,9 +2,12 @@ use super::*;
 
 const STRUCT_FB: &[u8] = include_bytes!("../../../../samples/gxw-struct-fb.gxw");
 const LABEL_FORMS: &[u8] = include_bytes!("../../../../samples/gxw-labels.gxw");
-/// Ladders and their rows as GX Works2 writes them out in its own CSV. Only one
-/// constant differs: it has `H0F0F` there and `HF0F` here.
-const LADDERS: [(&[u8], &str); 5] = [
+/// GX Works2 writes no CSV of a ladder with labels: the rows up to the block are the
+/// ones on its screen, and the block is as it is saved.
+const LADDER_LABELS: &[u8] = include_bytes!("../../../../samples/gxw-ladder-labels.gxw");
+/// Ladders and their rows as GX Works2 writes them out in its own CSV. Only the zero
+/// before a letter differs: it has `H0F0F` and `X0A` there, and `HF0F` and `XA` here.
+const LADDERS: [(&[u8], &str); 6] = [
     (
         include_bytes!("../../../../samples/gxw-ladder-basic.gxw"),
         include_str!("expected/basic.txt"),
@@ -24,6 +27,10 @@ const LADDERS: [(&[u8], &str); 5] = [
     (
         include_bytes!("../../../../samples/gxw-ladder-extra.gxw"),
         include_str!("expected/extra.txt"),
+    ),
+    (
+        include_bytes!("../../../../samples/gxw-ladder-index.gxw"),
+        include_str!("expected/index.txt"),
     ),
 ];
 
@@ -365,23 +372,23 @@ fn labels_have_no_steps() {
 
 #[test]
 fn does_not_guess_what_it_does_not_know() {
-    // An instruction, a device, and an index that can be of the unit or of the device.
+    // An instruction, a device, and digits with a unit.
     let read = ladder(&[
         &[0],
         &[0x9c, 0],
         &[0x7e, 5, 1],
         &[0xa8, 1],
         &[0x20],
-        &[0x98, 1],
+        &[0x99, 1],
         &[0x4c, 2, 0],
-        &[0xf0, 1],
+        &[0xf1, 1],
         &[0xf8, 3],
         &[0xab, 4],
         &[0xa8, 0],
     ]);
     assert_eq!(
         lines(&read),
-        ["LD X0", "?7E0501 D1", "OUT ?9801", "MOV ?F001 F803 AB04 D0"]
+        ["LD X0", "?7E0501 D1", "OUT ?9901", "MOV ?F101 F803 AB04 D0"]
     );
     let steps = read.rows.iter().map(|row| row.step).collect::<Vec<_>>();
     assert_eq!(steps, [Some(0), None, None, None]);
@@ -404,6 +411,17 @@ fn does_not_guess_what_it_does_not_know() {
         &[&[0], &[0xf0, 1]],
         &[&[0], &[0xf2, 16], &[0xa8, 0]],
         &[&[0], &[0xf1, 1], &[0xe8, 1]],
+        &[&[0], &[0xf0, 1], &[0xf0, 2], &[0xa8, 0]],
+        &[
+            &[0],
+            &[0xf0, 1],
+            &[0xf8, 0],
+            &[0xf0, 2],
+            &[0xf0, 3],
+            &[0xab, 0],
+        ],
+        &[&[0], &[0xf0, 1], &[0xdf, b'n']],
+        &[&[0], &[0x9e, 10]],
         &[&[0], &[0xa8]],
         &[&[0], &[0xa8, 0, 0, 0, 0, 0]],
         &[&[0x80, 1, 0x83]],
@@ -412,6 +430,17 @@ fn does_not_guess_what_it_does_not_know() {
     ] {
         assert!(!ladder(parts).problems.is_empty(), "{parts:?}");
     }
+}
+
+#[test]
+fn reads_a_ladder_with_labels_and_a_block() {
+    let project = read(LADDER_LABELS).unwrap();
+    assert!(project.problems.is_empty(), "{:?}", project.problems);
+    let rows = part(&project, "MAIN1LAD").ladder.as_ref().unwrap();
+    assert!(rows.iter().all(|row| row.step.is_none()));
+    let read = rows.iter().map(|row| words(&row.content).join("\t"));
+    let expected = include_str!("expected/labels.txt").lines();
+    assert_eq!(read.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
 }
 
 #[test]

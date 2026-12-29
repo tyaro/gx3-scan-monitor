@@ -123,6 +123,15 @@ fn text(bytes: &[u8]) -> Option<String> {
     (!broken && !text.contains('\0')).then(|| text.into_owned())
 }
 
+/// `1.0E10` the way GX Works2 writes it.
+fn exponent(value: f32) -> Option<String> {
+    let text = format!("{value:e}");
+    let (number, power) = text.split_once('e')?;
+    let point = if number.contains('.') { "" } else { ".0" };
+    let power = power.parse::<i32>().ok()?;
+    Some(format!("E{number}{point}{power:+}"))
+}
+
 /// An operand without what goes before it, and whether it is a device.
 fn plain(part: &[u8]) -> Option<(String, bool)> {
     let (&kind, bytes) = part.split_first()?;
@@ -137,6 +146,11 @@ fn plain(part: &[u8]) -> Option<(String, bool)> {
         0xec => {
             let value = f32::from_le_bytes(bytes.try_into().ok()?);
             Some(value.is_finite().then(|| format!("E{value}"))?)
+        }
+        // The same number, but written as `E1.0+10`.
+        0xed => {
+            let value = f32::from_le_bytes(bytes.try_into().ok()?);
+            Some(value.is_finite().then(|| exponent(value))??)
         }
         0xe3 => {
             let value = f64::from_le_bytes(bytes.try_into().ok()?);
@@ -155,8 +169,12 @@ fn plain(part: &[u8]) -> Option<(String, bool)> {
         0x92 => ("L", false),
         0x93 => ("F", false),
         0x94 => ("V", false),
+        0x98 => ("S", false),
         0x9c => ("X", true),
         0x9d => ("Y", true),
+        // Only 0 has been seen, so nothing says how it writes the ones past 9.
+        0x9e if number(bytes)? < 10 => ("FX", false),
+        0x9f if number(bytes)? < 10 => ("FY", false),
         0xa0 => ("B", true),
         0xa1 => ("SB", true),
         0xa3 => ("DY", true),
@@ -188,7 +206,8 @@ fn plain(part: &[u8]) -> Option<(String, bool)> {
 }
 
 /// An operand with the parts before it. Only the ways of putting them together that
-/// have one meaning are read. `F0 F8 AB` is not: the index can be of the unit.
+/// GX Works2 has saved for a known text are read. An index is of what comes after it:
+/// `F0 F8 AB` is `U0Z1\G0` and `F8 F0 AB` is `U0\G0Z1`.
 fn operand(before: &[&[u8]], part: &[u8]) -> Option<String> {
     let (name, device) = plain(part)?;
     let kinds = before.iter().map(|part| part[0]).collect::<Vec<_>>();
@@ -207,9 +226,25 @@ fn operand(before: &[&[u8]], part: &[u8]) -> Option<String> {
         ([BIT], [bit @ 0..=15]) => format!("{name}.{bit:X}"),
         ([INDIRECT], [_]) => format!("@{name}"),
         ([INDIRECT, INDEX], [_, index]) => format!("@{name}Z{index}"),
-        ([UNIT], [unit]) => format!("U{unit:X}\\{name}"),
-        ([NETWORK], [network]) => format!("J{network}\\{name}"),
-        _ => return None,
+        _ => {
+            let (kind, unit, unit_index, device_index) = match (&kinds[..], &values[..]) {
+                (&[kind], &[unit]) => (kind, unit, None, None),
+                (&[kind, INDEX], &[unit, index]) => (kind, unit, None, Some(index)),
+                (&[INDEX, kind], &[index, unit]) => (kind, unit, Some(index), None),
+                (&[INDEX, kind, INDEX], &[first, unit, index]) => {
+                    (kind, unit, Some(first), Some(index))
+                }
+                _ => return None,
+            };
+            let unit = match kind {
+                UNIT => format!("U{unit:X}"),
+                NETWORK => format!("J{unit}"),
+                _ => return None,
+            };
+            let index = |index: Option<u32>| index.map_or(String::new(), |z| format!("Z{z}"));
+            let (unit_index, device_index) = (index(unit_index), index(device_index));
+            format!("{unit}{unit_index}\\{name}{device_index}")
+        }
     })
 }
 

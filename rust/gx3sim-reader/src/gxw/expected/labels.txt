@@ -1,0 +1,44 @@
+LD	bRun
+OUT	bOut
+LD	X0
+MOV	nA	gD
+LDP	gX
+SET	aB[3]
+LD	X1
+MOV	aW[2]	D1
+LDI	bRun
+AND	X2
+MOV	cK	nB
+LD	X3
+DMOV	gDa[3]	dA
+LD=	nA	K3
+OUT	tmA	K10
+LD	tmA
+OUT	cnA	K5
+LD	cnA
+RST	cnA
+LD	fbTon.Q
+$MOV	"ABC"	sA
+LD	X4
+MOV	日本語	D3
+LD	X5
+MOV	U0Z1\G0	D4
+文	;FB BLK START FbOne(FbOne_1)
+LD	X6
+OUT	_iRun
+LD	_TRUE
+MOV	nA	_iVal
+文	;FB START
+文	;FB_NAME FbOne
+文	;INSTANCE_NAME FbOne_1
+文	;FB IN_B:iRun
+文	;FB OUT_oDone:B
+文	;FB IN_W:iVal
+文	;FB OUT_oVal:W
+文	;FB END
+LD	_oDone
+OUT	bNew
+LD	_TRUE
+MOV	_oVal	D5
+文	;FB BLK END
+END
