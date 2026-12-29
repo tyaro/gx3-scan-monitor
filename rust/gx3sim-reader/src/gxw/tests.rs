@@ -112,10 +112,15 @@ fn compound(streams: &Streams) -> Vec<u8> {
     [head, file.data, little(&file.table)].concat()
 }
 
+fn managed(value: &str) -> String {
+    format!("<bUserManage>{value}</bUserManage>")
+}
+
 /// A project of items made here, by their names.
 struct Made {
     items: Vec<(String, Vec<u8>)>,
-    user_management: &'static str,
+    /// What is in the row of the project.
+    settings: String,
     scrapped: &'static str,
     security: Vec<u8>,
 }
@@ -131,7 +136,7 @@ impl Made {
                 .into_iter()
                 .map(|(name, id)| (name, inner.stream(&id).unwrap()))
                 .collect(),
-            user_management: "false",
+            settings: managed("false"),
             scrapped: "",
             security: Vec::new(),
         }
@@ -151,10 +156,7 @@ impl Made {
             )
         });
         let list = format!("<r>{}</r>", rows.collect::<String>());
-        let settings = format!(
-            "<r><D_Project><bUserManage>{}</bUserManage></D_Project></r>",
-            self.user_management
-        );
+        let settings = format!("<r><D_Project>{}</D_Project></r>", self.settings);
         let inner = self
             .items
             .iter()
@@ -324,7 +326,7 @@ fn shows_nothing_of_a_project_with_users() {
     let mut made = Made::from(STRUCT_FB);
     // A value that is not known is taken as one with users.
     for value in ["true", "", "0"] {
-        made.user_management = value;
+        made.settings = managed(value);
         let project = made.read();
         assert!(project.user_management);
         project
@@ -332,6 +334,28 @@ fn shows_nothing_of_a_project_with_users() {
             .iter()
             .for_each(|part| nothing_shown(part, Hidden::UserManagement));
         assert!(project.global_labels.is_empty() && project.structures.is_empty());
+    }
+}
+
+#[test]
+fn does_not_choose_between_two_records_of_the_users() {
+    let mut made = Made::from(STRUCT_FB);
+    // Two projects, and one that does not tell: shown as one with users.
+    for settings in [
+        format!("{0}</D_Project><D_Project>{0}", managed("false")),
+        "<iID>1</iID>".into(),
+    ] {
+        made.settings = settings;
+        assert!(made.read().user_management);
+    }
+    for settings in [
+        managed("true") + &managed("false"),
+        managed("false") + &managed("false"),
+        managed("false<x>true</x>"),
+        format!("{0}<D_Project>{0}</D_Project>", managed("false")),
+    ] {
+        made.settings = settings;
+        assert!(read(&made.bytes()).is_err(), "{}", made.settings);
     }
 }
 

@@ -1,6 +1,7 @@
 //! Shows the parts, the ST bodies and the labels of a GX Works2 project (`.gxw`).
 use gx3sim_reader::gxw::{self, Label, Language, Part, Project};
 use std::fmt::Write;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "gx3sim --read-gxw <GXW> [--part <部品>] [--json <出力.json>]";
@@ -34,27 +35,18 @@ pub(crate) fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         None => list(&project),
     };
     if let Some(output) = json_path {
-        save(&path, Path::new(&output), &project)?;
+        save(Path::new(&output), &project)?;
     }
     print!("{text}");
     Ok(())
 }
 
-/// The project itself must stay as it is, however its path is written.
-fn save(source: &Path, output: &Path, project: &Project) -> Result<(), String> {
-    let is_project = output
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("gxw"));
-    let same = match (source.canonicalize(), output.canonicalize()) {
-        (Ok(source), Ok(output)) => source == output,
-        _ => false,
-    };
-    if is_project || same {
-        return Err("JSON の出力先に、GX Works2 のプロジェクトは選べません。".into());
-    }
+/// Only a new file is written, so no other name of the project can be written over.
+fn save(output: &Path, project: &Project) -> Result<(), String> {
     let text = serde_json::to_string_pretty(project).map_err(|error| error.to_string())?;
-    std::fs::write(output, text)
-        .map_err(|error| format!("{} に書けません: {error}", output.display()))
+    let error = |error| format!("{} に書けません: {error}", output.display());
+    let mut file = std::fs::File::create_new(output).map_err(error)?;
+    file.write_all(text.as_bytes()).map_err(error)
 }
 
 fn language(part: &Part) -> &'static str {
@@ -215,11 +207,13 @@ mod tests {
             ]
             .into_iter()
         };
-        for output in [source.clone(), folder.path().join("other.GXW")] {
-            assert!(run(arguments(&output)).unwrap_err().contains("選べません"));
+        // Another name of the same file has a path of its own.
+        let linked = folder.path().join("linked.json");
+        std::fs::hard_link(&source, &linked).unwrap();
+        for output in [&source, &linked] {
+            assert!(run(arguments(output)).unwrap_err().contains("書けません"));
         }
         assert_eq!(std::fs::read(&source).unwrap(), before);
-        assert!(!folder.path().join("other.GXW").exists());
 
         let output = folder.path().join("out.json");
         run(arguments(&output)).unwrap();

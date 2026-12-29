@@ -153,25 +153,33 @@ fn catalog(xml: &[u8]) -> Result<Vec<(String, String)>> {
     Ok(items)
 }
 
-/// The elements in each `tag`, by their names.
+/// The elements in each `tag`, by their names. One that comes twice or has elements
+/// of its own is refused, because it would not be certain which value counts.
 fn rows(xml: &[u8], tag: &str) -> Result<Vec<BTreeMap<String, String>>> {
     let mut reader = Reader::new(xml, None, "プロジェクトの目録")?;
     let mut rows: Vec<BTreeMap<String, String>> = Vec::new();
     // The depth of the row and the element in it that is being read.
     let (mut row, mut field) = (None, None);
     while let Some((event, depth)) = reader.next(true)? {
+        if matches!(event, XmlEvent::Element(_)) {
+            if row.is_some_and(|row| depth <= row) {
+                row = None;
+            }
+            if row.is_some_and(|row| depth > row + 1) {
+                return Err(format!("プロジェクトの目録の {tag} の形が違います。"));
+            }
+        }
         match event {
-            XmlEvent::Element(name) if name == tag => {
+            XmlEvent::Element(name) if row.is_none() && name == tag => {
                 rows.push(BTreeMap::new());
                 (row, field) = (Some(depth), None);
             }
             XmlEvent::Element(name) => {
-                if row.is_some_and(|row| depth <= row) {
-                    row = None;
-                }
-                field = (row.is_some_and(|row| depth == row + 1)).then(|| name.to_owned());
+                field = row.map(|_| name.to_owned());
                 if let (Some(field), Some(values)) = (&field, rows.last_mut()) {
-                    values.insert(field.clone(), String::new());
+                    if values.insert(field.clone(), String::new()).is_some() {
+                        return Err(format!("プロジェクトの目録に {field} が重なっています。"));
+                    }
                 }
             }
             XmlEvent::Text(text) => {
@@ -189,9 +197,9 @@ fn rows(xml: &[u8], tag: &str) -> Result<Vec<BTreeMap<String, String>>> {
 fn read(bytes: &[u8]) -> Result<Project> {
     let outer = Compound::new(bytes)?;
     let items = catalog(&outer.stream("projectdatalist.xml")?)?;
-    // Anything but a plain "false" is taken as managed.
+    // Anything but one plain "false" is taken as managed.
     let settings = rows(&outer.stream("projectlist.xml")?, "D_Project")?;
-    let user_management = settings.is_empty()
+    let user_management = settings.len() != 1
         || settings
             .iter()
             .any(|row| row.get("bUserManage").map(String::as_str) != Some("false"));
