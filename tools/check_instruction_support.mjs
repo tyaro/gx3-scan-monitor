@@ -75,7 +75,7 @@ try {
     '命令 ANDD<=_U': '照合あり',
     '命令 ODD': '未登録',
     '命令 MAX': '照合あり',
-    '命令 DMAX': '仮登録',
+    '命令 DMAX': '照合あり',
     // Its template carries another number than the operands it declares.
     '命令 SP.FSTATUS': '仮登録',
     '命令 BRSET': '仮登録',
@@ -101,11 +101,11 @@ try {
   const [compared, ...others] = found['汎用FUN SEL'].compared;
   assert.deepEqual([compared.language, compared.types, others.length], ['ST', 'Abl,A16,A16→A16', 0]);
   assert.equal(records[Object.keys(compared.records)[0]].method, 'gxworks3-simulator');
-  assert.deepEqual(found['命令 DMAX'].compared, []);
+  assert.deepEqual(found['命令 D+_U'].compared, []);
 
   // Without a CPU, one line for each CPU and kind.
   const all = report(instructions, standard);
-  assert.match(all, /^1\t命令\t2\t5\t1\t8$/m);
+  assert.match(all, /^1\t命令\t3\t4\t1\t8$/m);
   assert.match(all, /^2\t命令\t0\t2\t0\t2$/m);
   assert.match(all, /^2\t汎用FB\t0\t0\t1\t1$/m);
   assert.match(all, /^3\t命令\t0\t1\t0\t1$/m);
