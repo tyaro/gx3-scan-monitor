@@ -142,7 +142,8 @@ impl LdFb {
         let mut index = 0;
         let mut state = RowState::function(trace);
         let mut loops = BodyLoop::default();
-        for _ in 0..100_000 {
+        let mut finished_rows = 0;
+        while finished_rows < 100_000 {
             let Some(row) = self.rows.get(index) else {
                 return loops.finish();
             };
@@ -155,6 +156,10 @@ impl LdFb {
                 return Err("unsupported control flow inside LD FB body".into());
             }
             state.advance();
+            // The loops have a limit of their own.
+            if !loops.is_open() {
+                finished_rows += 1;
+            }
         }
         if index == self.rows.len() {
             loops.finish()

@@ -45,6 +45,8 @@ GX Works3 の変換の設定「ステップ数を最適化する」が「いい�
 
 ラダーの基本的な命令の見本 [`samples/ld-basics.gx3`](samples/ld-basics.gx3)（R08EN）は、比較の接点（16・32ビットの符号あり・なしと、単精度）、接点の立上り・立下り、`FF`・`PLS`・`PLF`・`INV`、カウンタとタイマ、`MC`・`CJ`・`FOR`・`CALL`、`DVAL`・`STRINS`・`SCL` などを動かします。[`tools/check_ld_basics.mjs`](tools/check_ld_basics.mjs) で、24スキャンの記録と最後の値を、GX Works3 の CPU シミュレータの値と比べています。タイマは、時間が来て接点が入ることだけを比べ、時間の精度は比べていません。
 
+ラダーと FBD の `FOR`〜`NEXT` は、16 重まで入れ子にできます。`BREAK`（ラダーだけ）は、いちばん内側の `FOR` だけを終えます。16 重を超えると `for_depth` で止まります（16 重は、三菱電機の Q シリーズと FX5 の資料の値です。R シリーズの CPU では確かめていません）。いちばん外側の `FOR` が終わるまでに、ラダーで回路を 1,000 万回、FBD で 1 つの回路の中を 100 万回を超えてまわると、`loop_limit` で止まります。`FOR` の中の `CJ` などのジャンプは未対応です。
+
 別のプログラムの呼出しと、ユニットのバッファメモリの読み書きの見本 [`samples/ld-calls-units.gx3`](samples/ld-calls-units.gx3)・[`samples/ld-call-counts.gx3`](samples/ld-call-counts.gx3)（R08P）は、待機プログラムを呼ぶ `ECALL`・`ECALLP`、`TO`・`FROM` とその立上り・32ビットの形、引数が1・3・4個の `CALL`、`CALLP` を動かします。どちらも `--tree-from` に `samples/<見本名>/companion.gx3` を渡します。[`tools/check_ld_calls.mjs`](tools/check_ld_calls.mjs) で、GX Works3 の CPU シミュレータの値と比べています。バッファメモリは、書いた値を読み戻せることだけを比べ、ユニットが自分で書く値は比べていません。
 
 割込みの許可と禁止の見本 [`samples/ld-interrupts.gx3`](samples/ld-interrupts.gx3)（R08EN）は、[`samples/iec-periodic.gx3`](samples/iec-periodic.gx3) にラダーを 1 本足したものです。ラダーの `EI` と `DI` で、50ms ごとの定周期のプログラムが動き始め、止まり、また動くことを確かめます。ワードを 0 にする `RST` と、接点が ON のままでも `EMOVP`・`E+P`・`E-P`・`DATEWRP` が 1 回だけ動くことも確かめます。`--tree-from` に `samples/ld-interrupts/companion.gx3` を渡します。[`tools/check_ld_interrupts.mjs`](tools/check_ld_interrupts.mjs) で、GX Works3 の CPU シミュレータの値と比べています。数える速さは比べていません。

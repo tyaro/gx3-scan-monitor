@@ -875,7 +875,8 @@ impl FbdRow {
         let mut blocks = Vec::new();
         let mut saved = Vec::new();
         let mut index = 0;
-        let mut active_loop: Option<(usize, i16)> = None;
+        // The first operation in each open loop and its turns left, or none if the FOR was not enabled.
+        let mut loops: Vec<(usize, Option<i16>)> = Vec::new();
         let mut passes = 0;
         while let Some((position, op)) = self.ops.get(index) {
             index += 1;
@@ -979,28 +980,32 @@ impl FbdRow {
                         }
                     }
                     Op::For { count, gated } => {
-                        if !gated || known_condition(&loaded)? {
-                            if active_loop.is_some() {
-                                return Err("for_nested: FOR".into());
-                            }
+                        let turns = if !gated || known_condition(&loaded)? {
                             let count = mem.read(count)?.integer()? as i16;
-                            active_loop = Some((index, count.max(1) - 1));
-                        }
+                            Some(count.max(1) - 1)
+                        } else {
+                            None
+                        };
+                        loops.push((index, turns));
                     }
                     Op::Next { gated } => {
-                        if *gated && !known_condition(&loaded)? {
-                            return Ok(None);
-                        }
-                        let (start, remaining) = active_loop.as_mut().ok_or("next_without_for")?;
-                        if *remaining == 0 {
-                            active_loop = None;
-                        } else {
-                            passes += 1;
-                            if passes > 1_000_000 {
-                                return Err("loop_limit: NEXT".into());
+                        // Each box has an enable of its own, so one of a pair can run without the other.
+                        let enabled = !gated || known_condition(&loaded)?;
+                        let (start, turns) = loops.last_mut().ok_or("next_without_for")?;
+                        match (turns, enabled) {
+                            (None, true) => return Err("next_without_for: NEXT".into()),
+                            (Some(_), false) => return Err("for_unclosed: FOR".into()),
+                            (None, false) | (Some(0), true) => {
+                                loops.pop();
                             }
-                            *remaining -= 1;
-                            index = *start;
+                            (Some(remaining), true) => {
+                                passes += 1;
+                                if passes > 1_000_000 {
+                                    return Err("loop_limit: NEXT".into());
+                                }
+                                *remaining -= 1;
+                                index = *start;
+                            }
                         }
                     }
                     Op::End => return Ok(Some(false)),
@@ -1147,7 +1152,7 @@ impl FbdRow {
                 }
             }
         }
-        if active_loop.is_some() {
+        if !loops.is_empty() {
             return Err("for_unclosed: FOR".into());
         }
         Ok(None)
@@ -1231,7 +1236,7 @@ impl FbdRow {
         let mut in_fb_frame = None;
         let mut edge = *next_edge;
         let mut ops = Vec::new();
-        let mut in_loop = false;
+        let mut depth = 0;
         let mut users: HashMap<&str, Arc<UserFunction>> = HashMap::new();
         let mut entries = row.entries.iter();
         while let Some(entry) = entries.next() {
@@ -1501,12 +1506,14 @@ impl FbdRow {
                 ));
             }
             let loop_error = match &op {
-                Op::For { .. } if in_loop => Some("for_nested"),
-                Op::Next { .. } if !in_loop => Some("next_without_for"),
-                Op::Return if in_loop => Some("return_in_loop"),
-                Op::Contact(_, Test::Bit { edge: Some(_), .. }) if in_loop => Some("edge_in_loop"),
+                Op::For { .. } if depth == crate::ld::MAX_DEPTH => Some("for_depth"),
+                Op::Next { .. } if depth == 0 => Some("next_without_for"),
+                Op::Return if depth > 0 => Some("return_in_loop"),
+                Op::Contact(_, Test::Bit { edge: Some(_), .. }) if depth > 0 => {
+                    Some("edge_in_loop")
+                }
                 Op::Bound(BoundFunction::Pulse { .. } | BoundFunction::Rising { .. })
-                    if in_loop =>
+                    if depth > 0 =>
                 {
                     Some("edge_in_loop")
                 }
@@ -1516,13 +1523,13 @@ impl FbdRow {
                 return Err(format!("FBD {:?} MIL {position}: {error}", sheet.key));
             }
             match op {
-                Op::For { .. } => in_loop = true,
-                Op::Next { .. } => in_loop = false,
+                Op::For { .. } => depth += 1,
+                Op::Next { .. } => depth -= 1,
                 _ => {}
             }
             ops.push((position, op));
         }
-        if in_loop {
+        if depth > 0 {
             return Err(format!("FBD {:?}: for_unclosed", sheet.key));
         }
         if !ld_forms.is_empty() {
@@ -1638,9 +1645,10 @@ fn compile_instruction(
             {
                 Op::Move(arg(0, false)?, arg(1, true)?)
             }
-            ("cl", "MOV", "", "a", ["Ass", "Ass"]) => {
-                Op::MoveText(Arg::parse(&i.operands[0], "Ass", false)?, Arg::parse(&i.operands[1], "Ass", true)?)
-            }
+            ("cl", "MOV", "", "a", ["Ass", "Ass"]) => Op::MoveText(
+                Arg::parse(&i.operands[0], "Ass", false)?,
+                Arg::parse(&i.operands[1], "Ass", true)?,
+            ),
             ("cl", "MOV", "", "a", [code @ ("Aba" | "Awa" | "Ast"), b]) if code == b => {
                 let shapes = aggregates.ok_or("aggregate_shape_unresolved")?;
                 let [source, target] = i.operands.as_slice() else {
@@ -1966,6 +1974,106 @@ mod tests {
             row.run(&mut mem, &mut []).unwrap();
             assert_eq!(mem.read(&index).unwrap(), Scalar::Int(expected_index));
             assert_eq!(mem.interrupts_enabled, interrupts);
+        }
+    }
+
+    #[test]
+    fn an_inner_loop_box_runs_anew_in_each_turn_of_the_outer_one() {
+        let word = |device| Arg::parse(device, "A16", true).unwrap();
+        let [outer, inner, inner_turns, outer_turns] = ["D0", "D1", "D2", "D3"].map(word);
+        let start = |count: &Arg| Op::For {
+            count: count.clone(),
+            gated: false,
+        };
+        let add =
+            |target: &Arg| Op::Bound(BoundFunction::Increment(Operand::Memory(target.clone())));
+        let power = Op::Contact(
+            Logic::Load,
+            Test::Bit {
+                arg: Operand::Memory(Arg::parse("X0", "Abl", false).unwrap()),
+                negated: false,
+                edge: None,
+            },
+        );
+        let row = FbdRow {
+            ops: vec![
+                (1, power),
+                (2, start(&outer)),
+                (3, start(&inner)),
+                (4, add(&inner_turns)),
+                (5, Op::Next { gated: false }),
+                (6, add(&outer_turns)),
+                (7, Op::Next { gated: false }),
+            ],
+            slots: 0,
+            nested_calls: 0,
+            trace_ops: HashMap::new(),
+        };
+        let mut mem = Memory::default();
+        mem.write(&Arg::parse("X0", "Abl", true).unwrap(), Scalar::Bool(true))
+            .unwrap();
+        mem.write(&outer, Scalar::Int(3)).unwrap();
+        mem.write(&inner, Scalar::Int(4)).unwrap();
+        row.run(&mut mem, &mut []).unwrap();
+        assert_eq!(mem.read(&inner_turns).unwrap(), Scalar::Int(12));
+        assert_eq!(mem.read(&outer_turns).unwrap(), Scalar::Int(3));
+    }
+
+    #[test]
+    fn a_loop_box_that_is_not_enabled_does_not_turn_the_loop_around_it() {
+        let word = |device| Arg::parse(device, "A16", true).unwrap();
+        let contact = |device| {
+            Op::Contact(
+                Logic::Load,
+                Test::Bit {
+                    arg: Operand::Memory(Arg::parse(device, "Abl", false).unwrap()),
+                    negated: false,
+                    edge: None,
+                },
+            )
+        };
+        let start = |gated| Op::For {
+            count: word("D0"),
+            gated,
+        };
+        let row = FbdRow {
+            ops: vec![
+                (1, start(false)),
+                (2, contact("X0")),
+                (3, start(true)),
+                (4, contact("X2")),
+                (
+                    5,
+                    Op::Bound(BoundFunction::Increment(Operand::Memory(word("D1")))),
+                ),
+                (6, contact("X1")),
+                (7, Op::Next { gated: true }),
+                (8, Op::Next { gated: false }),
+            ],
+            slots: 0,
+            nested_calls: 0,
+            trace_ops: HashMap::new(),
+        };
+        for (first, last, expected) in [
+            (true, true, Ok(9)),
+            (false, false, Ok(3)),
+            (false, true, Err("next_without_for")),
+            (true, false, Err("for_unclosed")),
+        ] {
+            let mut mem = Memory::default();
+            mem.write(&word("D0"), Scalar::Int(3)).unwrap();
+            for (input, value) in [("X0", first), ("X1", last), ("X2", true)] {
+                let input = Arg::parse(input, "Abl", true).unwrap();
+                mem.write(&input, Scalar::Bool(value)).unwrap();
+            }
+            let result = row.run(&mut mem, &mut []);
+            match expected {
+                Ok(turns) => {
+                    result.unwrap();
+                    assert_eq!(mem.read(&word("D1")).unwrap(), Scalar::Int(turns));
+                }
+                Err(reason) => assert!(result.unwrap_err().contains(reason)),
+            }
         }
     }
 
