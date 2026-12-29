@@ -693,7 +693,7 @@ mod tests {
 
     /// An earlier version took the input as seen while EN was off, so a state saved then does not hold what the input was
     /// in the last scan with EN on. The scan in which EN comes on again may miss an edge or find one too many. The next
-    /// edges are found as they are.
+    /// edges are found as they are, but a counter keeps the difference in its value until a reset or a load.
     #[test]
     fn a_state_saved_with_en_off_by_an_earlier_version_may_be_wrong_for_one_edge() {
         let port = |row: i64, code| Arg::parse(&format!("I{{b=l{{id=_lid/10/1}}:m=l{{id=_lid/20/{row}}}}}"), code, true).unwrap();
