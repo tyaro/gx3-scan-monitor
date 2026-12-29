@@ -2110,6 +2110,7 @@ enum StorageKey {
 pub(crate) struct LibraryDelay {
     pub start: f64,
     pub setting: f64,
+    /// Earlier versions stopped the time while EN was off. The field only keeps the layout of saved states.
     pub paused_at: Option<f64>,
 }
 

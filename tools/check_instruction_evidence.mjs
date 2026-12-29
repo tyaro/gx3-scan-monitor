@@ -55,6 +55,8 @@ function forms(node, found = new Set()) {
         ? `standard ST ${node.callee} ${inputs}→${Array.isArray(result) ? result[0] : result}`
         : `instruction ST ${node.callee} ${inputs}`);
     }
+    // A function block of the library. The operands are declared, so its name is the form.
+    if (node.callee_origin === 'native_fb') found.add(`standard FB ${node.fb_type} `);
     if (node.ld_operation !== undefined && node.operands) {
       found.add(`instruction LD ${ladderName(node)} ${node.operands.map((operand) => operand.type).join(',')}`);
     }

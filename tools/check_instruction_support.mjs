@@ -86,7 +86,7 @@ try {
     '汎用FUN INT_TO_WSTRING': '未登録',
     '汎用FUN INT_TO_DINT': '照合あり',
     '汎用FUN SEL': '照合あり',
-    '汎用FB TON': '仮登録',
+    '汎用FB TON': '照合あり',
   });
   assert.deepEqual(found['命令 D+_U'].library_names, ['DPLUS_U']);
   assert.deepEqual(found['命令 D+_U'].forms.LD, ['A32u,A32u', 'A32u,A32u,A32u']);

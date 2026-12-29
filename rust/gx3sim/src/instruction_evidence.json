@@ -32,7 +32,8 @@
     "ld-transfer-math": {"method": "gxworks3-simulator", "cpu": "R08P", "gx_works3": "1.130", "projects": ["samples/ld-transfer-math.gx3"], "check": "tools/check_ld_circuits.mjs", "expected": "samples/ld-circuits/ld-transfer-math.json", "tree_from": "samples/ld-transfer-math/companion.gx3", "sha256": {"tools/check_ld_circuits.mjs": "dc254bfbe9f188dd154292727558c378e17b7dc141d4bcf733acc306a6e5cafc", "samples/ld-transfer-math.gx3": "d640de02c19ff391b1a65d9c25384c1131f6ac46237a4a1e3127eff3a45e8f95", "samples/ld-circuits/ld-transfer-math.json": "1ddf61e00e9d6e50f99af53b97d9e39b87fc73de93e139574628f9126c06f087", "samples/ld-transfer-math/companion.gx3": "923b060b709b6614a6ddc1bd954c128c19d67300adf47c24dc71c84f96e28a7f"}},
     "ld-call-arguments": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/ld-call-two.gx3", "samples/ld-call-five.gx3"], "check": "tools/check_ld_call_arguments.mjs", "sha256": {"tools/check_ld_call_arguments.mjs": "16404f9e667ff4a5ee4ba4ede1ef0b8d21811988c114d50c5deca58e893fc7f7", "samples/ld-call-two.gx3": "e100aae8ce7437a8f4d1cfd89802a1ed9d082346769feae660d759c36fcfd51b", "samples/ld-call-five.gx3": "10f300abe79e7ce9fe527b5f51a5b1652fa20112077e0800bdfdf13ee2da7356"}},
     "ld-interrupts": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/ld-interrupts.gx3"], "check": "tools/check_ld_interrupts.mjs", "tree_from": "samples/ld-interrupts/companion.gx3", "sha256": {"tools/check_ld_interrupts.mjs": "6778d0cb410e2f840e91da7bfc8a3ca38a5a23265b11e4944e1a05cfdec3b668", "samples/ld-interrupts.gx3": "f02d7f64f5a562a692b51fa0b5d9d87eb7af9c237b38374bb53c143ca403f45d", "samples/ld-interrupts/companion.gx3": "5b57e0461acbe088e2bfc69e16efd99b387b5cd1b1346fa3ee083ce161de6a7e"}},
-    "ld-pid": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/ld-pid.gx3"], "check": "tools/check_ld_pid.mjs", "sha256": {"tools/check_ld_pid.mjs": "c50b808cac76c1ff8b7b15ada622c02d6f86c1fdcfbf360ae8851b6cef9baa8d", "samples/ld-pid.gx3": "101cea5ae4a88a1676e2d8aa38af0f69dd5a2c573c758510384c19a142aba24c"}}
+    "ld-pid": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/ld-pid.gx3"], "check": "tools/check_ld_pid.mjs", "sha256": {"tools/check_ld_pid.mjs": "c50b808cac76c1ff8b7b15ada622c02d6f86c1fdcfbf360ae8851b6cef9baa8d", "samples/ld-pid.gx3": "101cea5ae4a88a1676e2d8aa38af0f69dd5a2c573c758510384c19a142aba24c"}},
+    "st-timer-fb": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/st-timer-fb.gx3"], "check": "tools/check_st_timer_fb.mjs", "expected": "samples/st-timer-fb/expected.json", "sha256": {"tools/check_st_timer_fb.mjs": "5f9a1d48d428d3b7db9720a365f9fa16f79410a52b1d8c58d2ac51067016288b", "samples/st-timer-fb.gx3": "427a176706dd9df2fa33e6de6a06141a17fef56e393eedb0c5155d577d257c54", "samples/st-timer-fb/expected.json": "e12087d0f0f0439e6cc8cc9b050bc991c65ec7c68ba4c68970b64f813325ae6f"}}
   },
   "rows": [
     {"library": "standard", "name": "BOOL_TO_DINT", "language": "ST", "types": "Abl→A32", "records": {"st-for-limit": "D158", "iec-word": "D178"}},
@@ -1009,6 +1010,12 @@
     {"library": "instruction", "name": "SP.PIDCONT", "language": "LD", "types": "A16", "records": {"ld-pid": "D3916"}},
     {"library": "instruction", "name": "SP.PIDSTOP", "language": "LD", "types": "A16", "records": {"ld-pid": "D3916"}},
     {"library": "instruction", "name": "SP.PIDRUN", "language": "LD", "types": "A16", "records": {"ld-pid": "D4066"}},
-    {"library": "instruction", "name": "SP.PIDPRMW", "language": "LD", "types": "A16,A16", "records": {"ld-pid": "D4377"}}
+    {"library": "instruction", "name": "SP.PIDPRMW", "language": "LD", "types": "A16,A16", "records": {"ld-pid": "D4377"}},
+    {"library": "standard", "name": "TP", "language": "FB", "types": "", "records": {"st-timer-fb": "M3005"}},
+    {"library": "standard", "name": "TON", "language": "FB", "types": "", "records": {"st-timer-fb": "M3047"}},
+    {"library": "standard", "name": "TOF", "language": "FB", "types": "", "records": {"st-timer-fb": "M3092"}},
+    {"library": "standard", "name": "TP_E", "language": "FB", "types": "", "records": {"st-timer-fb": "M5136"}},
+    {"library": "standard", "name": "TON_E", "language": "FB", "types": "", "records": {"st-timer-fb": "M5181"}},
+    {"library": "standard", "name": "TOF_E", "language": "FB", "types": "", "records": {"st-timer-fb": "M5226"}}
   ]
 }
