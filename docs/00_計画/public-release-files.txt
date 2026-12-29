@@ -584,3 +584,9 @@ samples/ld-circuits/ld-rotate.json
 samples/ld-wide-strings.gx3
 samples/ld-wide-strings/companion.gx3
 samples/ld-circuits/ld-wide-strings.json
+samples/ld-transfer-math.gx3
+samples/ld-transfer-math/companion.gx3
+samples/ld-circuits/ld-transfer-math.json
+samples/ld-real-math.gx3
+samples/ld-real-math/companion.gx3
+samples/ld-circuits/ld-real-math.json
