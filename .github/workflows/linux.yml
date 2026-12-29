@@ -188,6 +188,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_library_calls.mjs rust/target/release/gx3sim
 
+      - name: Verify the timer function blocks part-way to their setting against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_st_timer_fb.mjs rust/target/release/gx3sim
+
       - name: Verify the restart of timer and counter labels against GX Works3
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_timer_restart.mjs rust/target/release/gx3sim

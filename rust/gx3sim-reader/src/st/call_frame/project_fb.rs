@@ -1,4 +1,5 @@
 //! Match named ST FB ports to the moves surrounding the saved FBCALL.
+use super::super::conditional::load;
 use super::*;
 use crate::symbols::Declaration;
 use std::collections::BTreeMap;
@@ -42,6 +43,22 @@ fn transfers(entries: &mut Entries, member: &str, output: bool) -> Result<BTreeM
     }
     Ok(moves)
 }
+
+fn out(entries: &mut Entries) -> Result<(usize, String)> {
+    match entries.next() {
+        Some(MilEntry::Instruction { position, kind, operation, logic_type, condition, operands, operand_types })
+            if kind == "cl" && operation == "OUT" && logic_type.is_empty() && condition == "a" && operand_types == ["Abl"] =>
+        {
+            let [operand] = <[String; 1]>::try_from(operands).map_err(|_| "ST FB EN/ENO store differs")?;
+            Ok((position, operand))
+        }
+        other => Err(format!("expected ST FB EN/ENO store, found {other:?}")),
+    }
+}
+
+/// The declaration rows of EN and ENO, which have no class.
+const EN: i64 = -2;
+const ENO: i64 = -3;
 
 pub(super) fn bind(
     callee: Span<'_>,
@@ -120,7 +137,25 @@ pub(super) fn bind(
         other => return Err(format!("expected ST FB start, found {other:?}")),
     };
     let member = format!("I{{b=l{{id={instance_id}}}:m=l{{id=_lid/{table}/");
+    let port = |row: i64| format!("{member}{row}}}}}");
+    let bit = || vec!["Abl".to_owned(); 2];
+    // `Inst(EN := x)` loads x into EN and ENO, and the moves of the inputs stay under that contact.
+    let enable = match entries.peek() {
+        Some(MilEntry::Instruction { operation, .. }) if operation == "A" && pou.is_none() && fb_name.ends_with("_E") => {
+            let source = load(entries)?.1;
+            let (position, stored) = out(entries)?;
+            if stored != port(EN) || out(entries)?.1 != port(ENO) {
+                return Err("ST FB EN/ENO stores differ".into());
+            }
+            Some((position, vec![source, stored], bit()))
+        }
+        _ => None,
+    };
+    let enabled_call = enable.is_some();
     let mut inputs = transfers(entries, &member, false)?;
+    if let Some(moved) = enable {
+        inputs.insert(EN, moved);
+    }
     let position = match entries.next() {
         Some(MilEntry::Instruction {
             position,
@@ -145,10 +180,29 @@ pub(super) fn bind(
             ))
         }
     };
-    if !matches!(entries.peek(), Some(MilEntry::Annotation { key, .. }) if key == "@FE/FB_END") {
-        enabled(entries)?;
+    let ended = |entries: &mut Entries| matches!(entries.peek(), Some(MilEntry::Annotation { key, .. }) if key == "@FE/FB_END");
+    let mut eno = None;
+    if !ended(entries) {
+        if enabled_call {
+            let mut contact = load(entries)?.1;
+            if contact == port(ENO) {
+                let (position, target) = out(entries)?;
+                eno = Some((position, vec![contact, target], bit()));
+                contact = if ended(entries) { port(EN) } else { load(entries)?.1 };
+            }
+            if contact != port(EN) {
+                return Err("ST FB outputs are not under EN".into());
+            }
+        } else {
+            enabled(entries)?;
+        }
     }
     let mut outputs = transfers(entries, &member, true)?;
+    if let Some(moved) = eno {
+        if outputs.insert(ENO, moved).is_some() {
+            return Err("duplicate ST FB port move".into());
+        }
+    }
     let last = note(entries, "@FE/FB_END")?;
     let mut args = vec![];
     let mut rows = vec![];
@@ -157,7 +211,10 @@ pub(super) fn bind(
         let inout = formal.class == "VAR_IN_OUT";
         let direction = if output { "VAR_OUTPUT" } else { "VAR_INPUT" };
         let retained = output && formal.class == "VAR_OUTPUT_RETAIN";
-        if !(inout && !output || retained || formal.class == direction) {
+        let enabling = enabled_call
+            && formal.class.is_empty()
+            && matches!((formal.row, formal.name.as_str(), output), (EN, "EN", false) | (ENO, "ENO", true));
+        if !(inout && !output || retained || enabling || formal.class == direction) {
             return Err(format!("ST FB port direction mismatch: {}", formal.name));
         }
         let (at, ops, types) = if output { &mut outputs } else { &mut inputs }

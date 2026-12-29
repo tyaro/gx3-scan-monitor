@@ -320,7 +320,7 @@ mod tests {
             let entry = Entry {
                 name: evidence.name.clone(),
                 library_names: [(evidence.name.clone(), BTreeSet::from([1]))].into(),
-                fb: false,
+                fb: evidence.language == "FB",
             };
             let row = Row::new(entry, evidence.library == Library::Standard);
             let found = row.on(1).unwrap();

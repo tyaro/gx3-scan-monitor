@@ -193,17 +193,6 @@ impl Prepared {
                 body,
             } => {
                 let enabled = memory.read(input)?.bit()?;
-                if let Self::Delay { timer, .. } = body.as_ref() {
-                    if let Some(state) = memory.library_delays.get_mut(timer) {
-                        if enabled {
-                            if let Some(paused) = state.paused_at.take() {
-                                state.start += memory.now_ms - paused;
-                            }
-                        } else {
-                            state.paused_at.get_or_insert(memory.now_ms);
-                        }
-                    }
-                }
                 if enabled {
                     body.run(memory)?;
                 } else {
@@ -627,6 +616,35 @@ mod tests {
             }
             memory.write(input, Scalar::Bool(timing_input)).unwrap();
             assert_eq!(call.run(&mut memory).unwrap_err(), "timer_setting_range: 0");
+        }
+    }
+
+    /// The CPU simulator of GX Works3 went from 100 ms to 275 ms over 100 ms with EN off.
+    #[test]
+    fn the_time_goes_on_while_en_is_off() {
+        let definition = LibraryFb {
+            table: "20".into(),
+            rows: ["EN", "ENO", "IN", "PT", "Q", "ET", "PREV_IN", "T_INS"]
+                .into_iter()
+                .zip([-2, -3, 1, 2, 3, 4, 5, 6])
+                .map(|(name, row)| (name.to_owned(), row))
+                .collect(),
+        };
+        let port = |row: i64, code| Arg::parse(&format!("I{{b=l{{id=_lid/10/1}}:m=l{{id=_lid/20/{row}}}}}"), code, true).unwrap();
+        for (name, timing_input) in [("TP_E", true), ("TON_E", true), ("TOF_E", false)] {
+            let call = Prepared::compile(name, &definition, "_lid/10/1", &labels()).unwrap();
+            let mut memory = Memory::default();
+            memory.long_timer_unit_ms = Some(0.001);
+            memory.write(&port(5, "Abl"), Scalar::Bool(!timing_input)).unwrap();
+            memory.write(&port(1, "Abl"), Scalar::Bool(timing_input)).unwrap();
+            memory.write(&port(2, "A32"), Scalar::Int(320)).unwrap();
+            for (time, enabled, elapsed) in [(0.0, true, 0), (100.0, true, 100), (175.0, false, 100), (275.0, true, 275), (375.0, true, 320)] {
+                memory.now_ms = time;
+                memory.write(&port(-2, "Abl"), Scalar::Bool(enabled)).unwrap();
+                call.run(&mut memory).unwrap();
+                assert_eq!(memory.read(&port(4, "A32")).unwrap(), Scalar::Int(elapsed), "{name} at {time} ms");
+                assert_eq!(memory.read(&port(-3, "Abl")).unwrap(), Scalar::Bool(enabled));
+            }
         }
     }
 }

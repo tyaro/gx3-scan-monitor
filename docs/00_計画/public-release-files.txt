@@ -595,3 +595,7 @@ samples/ld-interrupts/companion.gx3
 tools/check_ld_interrupts.mjs
 samples/ld-pid.gx3
 tools/check_ld_pid.mjs
+samples/st-timer-fb.gx3
+samples/st-timer-fb/build.mjs
+samples/st-timer-fb/expected.json
+tools/check_st_timer_fb.mjs
