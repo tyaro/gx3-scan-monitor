@@ -690,4 +690,35 @@ mod tests {
             }
         }
     }
+
+    /// An earlier version took the input as seen while EN was off, so a state saved then does not hold what the input was
+    /// in the last scan with EN on. The scan in which EN comes on again may miss an edge or find one too many. The next
+    /// edges are found as they are.
+    #[test]
+    fn a_state_saved_with_en_off_by_an_earlier_version_may_be_wrong_for_one_edge() {
+        let port = |row: i64, code| Arg::parse(&format!("I{{b=l{{id=_lid/10/1}}:m=l{{id=_lid/20/{row}}}}}"), code, true).unwrap();
+        let rows = [("EN", -2), ("ENO", -3), ("CLK", 1), ("CU", 1), ("Q", 2), ("R", 3), ("PV", 4), ("PREV_CLK", 5), ("PREV_CU", 5), ("CV", 7)];
+        let definition = LibraryFb { table: "20".into(), rows: rows.map(|(name, row)| (name.to_owned(), row)).into() };
+        // EN comes on with the input at `level`. Only `seen`, the input kept in the state, decides whether that is an edge.
+        for (name, level) in [("R_TRIG_E", true), ("F_TRIG_E", false), ("CTU_E", true)] {
+            let call = Prepared::compile(name, &definition, "_lid/10/1", &labels()).unwrap();
+            for (seen, expected) in [(level, [0, 0, 1]), (!level, [1, 0, 1])] {
+                let mut memory = Memory::default();
+                memory.write(&port(4, "A16"), Scalar::Int(9)).unwrap();
+                memory.write(&port(5, "Abl"), Scalar::Bool(seen)).unwrap();
+                memory.write(&port(-2, "Abl"), Scalar::Bool(true)).unwrap();
+                let mut count = 0;
+                for (signal, edge) in [level, !level, level].into_iter().zip(expected) {
+                    memory.write(&port(1, "Abl"), Scalar::Bool(signal)).unwrap();
+                    call.run(&mut memory).unwrap();
+                    count += edge;
+                    if name == "CTU_E" {
+                        assert_eq!(memory.read(&port(7, "A16")).unwrap(), Scalar::Int(count), "{name} {seen}");
+                    } else {
+                        assert_eq!(memory.read(&port(2, "Abl")).unwrap(), Scalar::Bool(edge == 1), "{name} {seen}");
+                    }
+                }
+            }
+        }
+    }
 }
