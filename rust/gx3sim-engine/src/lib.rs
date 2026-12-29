@@ -628,6 +628,7 @@ impl ProgramImage {
         state.memory.operation_warnings = OperationWarnings::default();
         let now = state.number as f64 * self.scan_ms;
         state.memory.now_ms = now;
+        state.memory.previous_scan_ms = state.number.saturating_sub(1) as f64 * self.scan_ms;
         self.run_due(state)?;
         let elapsed = if state.number == 0 { 0.0 } else { self.scan_ms };
         if state.number != 0 {

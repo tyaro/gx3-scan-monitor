@@ -295,7 +295,7 @@ impl Prepared {
                     memory.read(coil)?.bit()?,
                     memory.read(preset)?.integer()?,
                     *high,
-                    (*fixed, initial),
+                    Some((*fixed, initial)),
                 )?;
                 memory.write(current, Scalar::Int(i64::from(ticks)))?;
                 memory.write(contact, Scalar::Bool(done))
@@ -495,7 +495,10 @@ mod tests {
             (2000.0, true, 2, true),
             (2200.0, false, 0, false),
             (2300.0, true, 0, false),
+            (2400.0, false, 0, false),
+            (3000.0, true, 1, false),
         ] {
+            memory.previous_scan_ms = memory.now_ms;
             memory.now_ms = at;
             memory.write(coil, Scalar::Bool(on)).unwrap();
             call.run(&mut memory).unwrap();
@@ -507,6 +510,37 @@ mod tests {
             call.run(&mut memory).unwrap_err(),
             "timer_initial_value_unobserved: 1"
         );
+    }
+
+    #[test]
+    fn timer_blocks_add_the_shared_pulses_of_every_scan_with_the_coil_on() {
+        // GX Works3 1.130, R08EN: TIMER_10 and TIMER_CONTH whose coils go on in different scans always move in the
+        // same scans, and a scan of 140 ms adds its 14 pulses to a coil that goes on in it.
+        let mut memory = Memory::default();
+        memory.timer_units_ms = Some((100.0, 10.0));
+        // The first coil is on from 3 ms, the second only from 145 ms, and the third with a gap between.
+        for (now, on, counts) in [
+            (0.0, [false, false, false], [0, 0, 0]),
+            (3.0, [true, false, true], [0, 0, 0]),
+            (12.0, [true, false, true], [1, 0, 1]),
+            (19.0, [true, false, false], [1, 0, 1]),
+            (145.0, [true, true, false], [14, 13, 1]),
+            (151.0, [true, true, true], [15, 14, 2]),
+            (159.0, [true, true, true], [15, 14, 2]),
+            (160.0, [true, true, true], [16, 15, 3]),
+        ] {
+            memory.previous_scan_ms = memory.now_ms;
+            memory.now_ms = now;
+            for (i, count) in counts.into_iter().enumerate() {
+                let kind = [TimedDevice::Timer, TimedDevice::Timer, TimedDevice::Retentive][i];
+                let unit = (i == 1).then_some(10.0);
+                let timer = ["first", "second", "third"][i];
+                let done = memory
+                    .timer_coil_initial(timer, kind, on[i], 1000, true, Some((unit, 0)))
+                    .unwrap();
+                assert_eq!(done, (count, false), "{timer} at {now} ms");
+            }
+        }
     }
 
     fn timer_definition() -> LibraryFb {
