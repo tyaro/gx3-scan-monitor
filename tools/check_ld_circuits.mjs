@@ -1,9 +1,12 @@
 // Ladders with one instruction in each circuit, behind its own contact. samples/ld-circuits has one file of inputs and
 // expected values for each project of the same name, so a new project needs no change here.
 // A run sets the words and bits the circuits read before the first scan. The contacts are off in that scan and on in the
-// second one, except those in `off`: comparisons whose result takes the place of the contact, which start from OFF.
+// second one, except those in `off`: comparisons whose result takes the place of the contact, which start from OFF, and
+// circuits that did not run in GX Works3 either.
 // The expected values were read from the CPU simulator of GX Works3 1.130 after one scan with the same contacts on and the
 // same inputs. Every word and bit in the range of the circuits is compared, so writing outside the result is noticed too.
+// Left out are the ranges of circuits whose result is no fixed value there: random numbers, the clock, timers and rotary
+// table control read at another moment, and the address that ADRSET gives.
 // Some circuits leave their initial values there. They are compared without showing that they ran.
 // Usage: node tools/check_ld_circuits.mjs <gx3sim>
 import assert from 'node:assert/strict';
