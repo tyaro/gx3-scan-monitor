@@ -1,4 +1,5 @@
 //! Reads the items of a GX Works2 project: bodies, labels and the block passwords.
+use super::ladder::{self, Ladder};
 use super::{Label, Member};
 use std::collections::BTreeMap;
 
@@ -77,8 +78,7 @@ impl<'a> Cursor<'a> {
 
 pub(super) enum Body {
     St(String),
-    /// Its instructions are not read yet.
-    Ladder,
+    Ladder(Ladder),
 }
 
 pub(super) fn body(bytes: &[u8]) -> Result<Body> {
@@ -101,9 +101,10 @@ pub(super) fn body(bytes: &[u8]) -> Result<Body> {
                 .checked_sub(BEFORE_LADDER)
                 .ok_or_else(|| cursor.error("ラダーの大きさが違います"))?;
             cursor.take(BEFORE_LADDER - 8)?;
-            cursor.take(size)?;
+            let start = cursor.at;
+            let bytes = cursor.take(size)?;
             cursor.end(AFTER_LADDER)?;
-            Ok(Body::Ladder)
+            Ok(Body::Ladder(ladder::read(bytes, start)))
         }
         other => Err(cursor.error(&format!("見たことのない本文の種類 {other:02X}"))),
     }

@@ -1,5 +1,5 @@
-//! Shows the parts, the ST bodies and the labels of a GX Works2 project (`.gxw`).
-use gx3sim_reader::gxw::{self, Label, Language, Part, Project};
+//! Shows the parts, the bodies and the labels of a GX Works2 project (`.gxw`).
+use gx3sim_reader::gxw::{self, Content, Label, Language, Part, Project};
 use std::fmt::Write;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -126,14 +126,33 @@ fn show(part: &Part) -> String {
         }
         None => out.push_str("ラベルは読めません。\n"),
     }
-    match (part.language, &part.st) {
+    match (&part.ladder, &part.st) {
         (_, Some(text)) => {
             let _ = writeln!(out, "本文:\n{}", text.trim_end());
         }
-        (Some(Language::Ladder), None) => out.push_str("本文: ラダーの中身はまだ読めません。\n"),
+        (Some(rows), None) => {
+            let _ = writeln!(out, "本文: {} 行", rows.len());
+            for row in rows {
+                let step = row.step.map(|step| step.to_string()).unwrap_or_default();
+                let _ = writeln!(out, "{step:>6}  {}", ladder_row(&row.content));
+            }
+        }
         _ => out.push_str("本文は読めません。\n"),
     }
     out
+}
+
+fn ladder_row(content: &Content) -> String {
+    let (name, operands) = match content {
+        Content::Statement { text } => return format!("（文）{text}"),
+        Content::Note { text } => return format!("（ノート）{text}"),
+        Content::Instruction { name, operands } => (name.clone(), operands),
+        Content::Unknown {
+            bytes, operands, ..
+        } => (format!("?{bytes}"), operands),
+    };
+    let words = std::iter::once(&name).chain(operands);
+    words.map(String::as_str).collect::<Vec<_>>().join(" ")
 }
 
 fn line(label: &Label) -> String {
@@ -178,8 +197,12 @@ mod tests {
             "{text}"
         );
 
-        let ladder = gxw::open(&sample("gxw-ladder.gxw")).unwrap();
-        assert!(show(&ladder.parts[0]).contains("ラダーの中身はまだ読めません"));
+        let ladder = gxw::open(&sample("gxw-ladder-forms.gxw")).unwrap();
+        let text = show(&ladder.parts[0]);
+        assert!(
+            text.contains("本文: 89 行\n     0  （文）ブロック1 STATEMENT\n    12  LD X0\n"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -196,7 +219,7 @@ mod tests {
     fn never_writes_over_a_project() {
         let folder = tempfile::tempdir().unwrap();
         let source = folder.path().join("copy.bin");
-        std::fs::copy(sample("gxw-ladder.gxw"), &source).unwrap();
+        std::fs::copy(sample("gxw-ladder-forms.gxw"), &source).unwrap();
         let before = std::fs::read(&source).unwrap();
         let arguments = |output: &Path| {
             let output = output.as_os_str().to_owned();

@@ -2,7 +2,30 @@ use super::*;
 
 const STRUCT_FB: &[u8] = include_bytes!("../../../../samples/gxw-struct-fb.gxw");
 const LABEL_FORMS: &[u8] = include_bytes!("../../../../samples/gxw-labels.gxw");
-const LADDER: &[u8] = include_bytes!("../../../../samples/gxw-ladder.gxw");
+/// Ladders and their rows as GX Works2 writes them out in its own CSV. Only one
+/// constant differs: it has `H0F0F` there and `HF0F` here.
+const LADDERS: [(&[u8], &str); 5] = [
+    (
+        include_bytes!("../../../../samples/gxw-ladder-basic.gxw"),
+        include_str!("expected/basic.txt"),
+    ),
+    (
+        include_bytes!("../../../../samples/gxw-ladder-forms.gxw"),
+        include_str!("expected/forms.txt"),
+    ),
+    (
+        include_bytes!("../../../../samples/gxw-ladder-ops.gxw"),
+        include_str!("expected/ops.txt"),
+    ),
+    (
+        include_bytes!("../../../../samples/gxw-ladder-process.gxw"),
+        include_str!("expected/process.txt"),
+    ),
+    (
+        include_bytes!("../../../../samples/gxw-ladder-extra.gxw"),
+        include_str!("expected/extra.txt"),
+    ),
+];
 
 type Streams = BTreeMap<String, Vec<u8>>;
 
@@ -196,7 +219,8 @@ fn part<'a>(project: &'a Project, name: &str) -> &'a Part {
 
 fn nothing_shown(part: &Part, hidden: Hidden) {
     assert_eq!(part.hidden, Some(hidden));
-    assert!(part.language.is_none() && part.st.is_none() && part.labels.is_none());
+    assert!(part.language.is_none() && part.st.is_none());
+    assert!(part.ladder.is_none() && part.labels.is_none());
 }
 
 #[test]
@@ -271,12 +295,136 @@ fn reads_devices_and_comments_of_labels() {
     assert_eq!(part(&project, "MAIN").labels.as_ref().unwrap().len(), 10);
 }
 
+fn words(content: &Content) -> Vec<String> {
+    match content {
+        Content::Instruction { name, operands } => [&[name.clone()], &operands[..]].concat(),
+        Content::Statement { text } => vec!["文".into(), text.clone()],
+        Content::Note { text } => vec!["ノート".into(), text.clone()],
+        Content::Unknown {
+            bytes, operands, ..
+        } => [&[format!("?{bytes}")], &operands[..]].concat(),
+    }
+}
+
 #[test]
-fn lists_a_ladder_without_its_contents() {
-    let project = read(LADDER).unwrap();
-    assert!(project.problems.is_empty(), "{:?}", project.problems);
-    let main = part(&project, "MAIN");
-    assert_eq!((main.language, &main.st), (Some(Language::Ladder), &None));
+fn reads_ladders_as_gx_works2_writes_them_out() {
+    for (sample, expected) in LADDERS {
+        let project = read(sample).unwrap();
+        assert!(project.problems.is_empty(), "{:?}", project.problems);
+        let main = part(&project, "MAIN");
+        assert_eq!((main.language, &main.st), (Some(Language::Ladder), &None));
+        let rows = main.ladder.as_ref().unwrap();
+        assert_eq!(rows.len(), expected.lines().count());
+        for (row, line) in rows.iter().zip(expected.lines()) {
+            let (step, line) = line.split_once('\t').unwrap();
+            assert_eq!(words(&row.content).join("\t"), line);
+            // The CSV has no step for a note.
+            if !matches!(row.content, Content::Note { .. }) {
+                assert_eq!(row.step.unwrap().to_string(), step, "{line}");
+            }
+        }
+    }
+}
+
+/// Reads parts of a ladder that are given without their lengths.
+fn ladder(parts: &[&[u8]]) -> ladder::Ladder {
+    let whole = parts.iter().flat_map(|part| {
+        let size = part.len() as u8 + 2;
+        [&[size], *part, &[size]].concat()
+    });
+    ladder::read(&whole.collect::<Vec<_>>(), 100)
+}
+
+fn lines(ladder: &ladder::Ladder) -> Vec<String> {
+    let rows = ladder.rows.iter();
+    rows.map(|row| words(&row.content).join(" ")).collect()
+}
+
+#[test]
+fn constants_leave_out_only_zeros() {
+    let read = |operand: &[u8]| {
+        let ladder = ladder(&[&[0x4c, 2, 0], operand, &[0xa8, 0]]);
+        assert!(ladder.problems.is_empty(), "{:?}", ladder.problems);
+        lines(&ladder).remove(0)
+    };
+    assert_eq!(read(&[0xe8, 200]), "MOV K200 D0");
+    assert_eq!(read(&[0xe8, 0xfa, 0xff]), "MOV K-6 D0");
+    assert_eq!(read(&[0xe9, 0, 0, 0x80]), "MOV K8388608 D0");
+    assert_eq!(read(&[0xe9, 0xff, 0xff, 0xff, 0xff]), "MOV K-1 D0");
+    assert_eq!(read(&[0xea, 0xff, 0xff]), "MOV HFFFF D0");
+    assert_eq!(read(&[0xee, 0x83, 0x5c]), "MOV \"ソ\" D0");
+}
+
+#[test]
+fn labels_have_no_steps() {
+    let ladder = ladder(&[&[0], &[0x91, 0x90, 1], &[0x20], &[0xdf, b'r', b'u', b'n']]);
+    assert!(ladder.problems.is_empty(), "{:?}", ladder.problems);
+    assert_eq!(lines(&ladder), ["LD SM400", "OUT run"]);
+    assert!(ladder.rows.iter().all(|row| row.step.is_none()));
+}
+
+#[test]
+fn does_not_guess_what_it_does_not_know() {
+    // An instruction, a device, and an index that can be of the unit or of the device.
+    let read = ladder(&[
+        &[0],
+        &[0x9c, 0],
+        &[0x7e, 5, 1],
+        &[0xa8, 1],
+        &[0x20],
+        &[0x98, 1],
+        &[0x4c, 2, 0],
+        &[0xf0, 1],
+        &[0xf8, 3],
+        &[0xab, 4],
+        &[0xa8, 0],
+    ]);
+    assert_eq!(
+        lines(&read),
+        ["LD X0", "?7E0501 D1", "OUT ?9801", "MOV ?F001 F803 AB04 D0"]
+    );
+    let steps = read.rows.iter().map(|row| row.step).collect::<Vec<_>>();
+    assert_eq!(steps, [Some(0), None, None, None]);
+    assert_eq!(read.problems.len(), 2, "{:?}", read.problems);
+    assert!(read
+        .problems
+        .iter()
+        .any(|problem| problem.contains("命令か文: 1 件（最初は 107 ")));
+    assert!(read
+        .problems
+        .iter()
+        .any(|problem| problem.contains("引数: 2 件")));
+
+    for parts in [
+        // Too few and too many operands, none before an instruction, a lone prefix,
+        // a bit past 15, a digit for a constant and a statement that is not text.
+        &[&[0x4c, 2, 0][..], &[0xa8, 0]][..],
+        &[&[0], &[0x9c, 0], &[0x9c, 1]],
+        &[&[0x9c, 0]],
+        &[&[0], &[0xf0, 1]],
+        &[&[0], &[0xf2, 16], &[0xa8, 0]],
+        &[&[0], &[0xf1, 1], &[0xe8, 1]],
+        &[&[0], &[0xa8]],
+        &[&[0], &[0xa8, 0, 0, 0, 0, 0]],
+        &[&[0x80, 1, 0x83]],
+        &[&[0x70, 8, 4, 3, b'A']],
+        &[&[0x3c]],
+    ] {
+        assert!(!ladder(parts).problems.is_empty(), "{parts:?}");
+    }
+}
+
+#[test]
+fn reads_a_ladder_up_to_where_it_breaks() {
+    let whole = [3, 0, 3, 4, 0x9c, 0, 4, 3, 0x20, 3, 4, 0x9d, 1, 4];
+    assert!(ladder::read(&whole, 0).problems.is_empty());
+    for (at, value) in [(7, 0), (7, 1), (7, 9), (9, 4)] {
+        let mut broken = whole;
+        broken[at] = value;
+        let ladder = ladder::read(&broken, 100);
+        assert_eq!(lines(&ladder), ["LD X0"]);
+        assert_eq!(ladder.problems, ["ラダーの 107 バイト目から先を読めません"]);
+    }
 }
 
 #[test]
@@ -292,6 +440,18 @@ fn hides_a_block_with_a_password() {
         !text.contains("oDone := oCnt >= 50") && !text.contains("bOld"),
         "{text}"
     );
+}
+
+#[test]
+fn hides_a_ladder_with_a_password() {
+    let mut made = Made::from(LADDERS[1].0);
+    assert!(part(&made.read(), "MAIN").ladder.is_some());
+    *made.item("BlockPassword.bpw") = locks(&[("MAIN", 17)]);
+    let project = made.read();
+    nothing_shown(part(&project, "MAIN"), Hidden::BlockPassword);
+    assert!(!serde_json::to_string(&project)
+        .unwrap()
+        .contains("operands"));
 }
 
 #[test]

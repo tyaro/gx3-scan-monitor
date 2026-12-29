@@ -1,16 +1,18 @@
 //! Reads a GX Works2 project in one file (`.gxw`) without GX Works2.
 //!
-//! The parts, their ST bodies and the labels are read. A ladder is only listed.
+//! The parts, their ST and ladder bodies and the labels are read.
 //! The file does not encrypt a part that has a password, but its author did not
 //! want it shown: such a part has its name and the reason here, and nothing else.
 mod compound;
 mod item;
+mod ladder;
 #[cfg(test)]
 mod tests;
 
 use crate::archive::read_snapshot;
 use crate::tree::{Reader, XmlEvent};
 use compound::Compound;
+pub use ladder::{Content, Row};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +49,8 @@ pub struct Part {
     pub language: Option<Language>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub st: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ladder: Option<Vec<Row>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<Label>>,
     /// A label that is shown has this part as its type.
@@ -240,6 +244,7 @@ fn read(bytes: &[u8]) -> Result<Project> {
                 hidden,
                 language: None,
                 st: None,
+                ladder: None,
                 labels: None,
                 used_as_fb: false,
             };
@@ -249,7 +254,13 @@ fn read(bytes: &[u8]) -> Result<Project> {
                         found.language = Some(Language::St);
                         found.st = Some(text);
                     }
-                    Ok(item::Body::Ladder) => found.language = Some(Language::Ladder),
+                    Ok(item::Body::Ladder(ladder)) => {
+                        found.language = Some(Language::Ladder);
+                        found.ladder = Some(ladder.rows);
+                        for problem in ladder.problems {
+                            note(name, id, problem);
+                        }
+                    }
                     Err(error) => note(name, id, error),
                 }
                 match find(&format!("{part}{LABELS}")) {
