@@ -8,6 +8,7 @@ pub mod device_comments;
 mod fbd;
 mod fbd_layout;
 pub use fbd_layout::FbdLayoutReader;
+pub mod gxw;
 mod initial;
 pub mod input_labels;
 mod ld;
