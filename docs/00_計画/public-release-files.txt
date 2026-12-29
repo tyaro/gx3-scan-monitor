@@ -590,3 +590,6 @@ samples/ld-circuits/ld-transfer-math.json
 samples/ld-real-math.gx3
 samples/ld-real-math/companion.gx3
 samples/ld-circuits/ld-real-math.json
+samples/ld-interrupts.gx3
+samples/ld-interrupts/companion.gx3
+tools/check_ld_interrupts.mjs

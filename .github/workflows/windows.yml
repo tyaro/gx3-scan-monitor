@@ -248,6 +248,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_ld_calls.mjs rust/target/release/gx3sim.exe
 
+      - name: Check DI, EI, RST and P instructions in a ladder
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_ld_interrupts.mjs rust/target/release/gx3sim.exe
+
       - name: Verify ladders with one instruction in each circuit against GX Works3 values
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_ld_circuits.mjs rust/target/release/gx3sim.exe
