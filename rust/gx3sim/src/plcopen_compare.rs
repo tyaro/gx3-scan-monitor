@@ -70,12 +70,13 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
         Some(output) => {
             let text = serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?;
             // The files are compared again after a failure, so an earlier result gives way.
-            let old = std::fs::read(output).ok();
-            let old = old.and_then(|old| serde_json::from_slice::<Value>(&old).ok());
-            if old.is_some_and(|old| old["format"] == report["format"]) {
-                std::fs::remove_file(output).map_err(|err| format!("前の結果 {output:?}: {err}"))?;
-            }
-            crate::save_plcopen(output, text.as_bytes(), &json!({"status": report["status"]}))?;
+            crate::save_over(output, text.as_bytes(), |old| {
+                serde_json::from_slice::<Value>(old).is_ok_and(|old| {
+                    old["format"] == report["format"] && old["version"] == report["version"]
+                })
+            })?;
+            let shown = json!({"status": report["status"]});
+            println!("{}", serde_json::to_string_pretty(&shown).map_err(|err| err.to_string())?);
         }
         None => println!("{}", serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?),
     }
@@ -106,8 +107,8 @@ pub(crate) fn set_hashes(args: impl Iterator<Item = OsString>) -> Result<(), Str
     let hashes = json!({"xml": hash(xml)?, "standard": hash(standard)?, "compressed": hash(compressed)?});
     let name = definition.display();
     let text = std::fs::read_to_string(definition).map_err(|err| format!("{name}: {err}"))?;
-    let text = with_hashes(&text, &hashes).map_err(|err| format!("{name}: {err}"))?;
-    std::fs::write(definition, text).map_err(|err| format!("{name}: {err}"))?;
+    let new = with_hashes(&text, &hashes).map_err(|err| format!("{name}: {err}"))?;
+    crate::save_over(definition, new.as_bytes(), |old| old == text.as_bytes())?;
     let shown = json!({"definition": definition, "sha256": hashes});
     println!("{}", serde_json::to_string_pretty(&shown).map_err(|err| err.to_string())?);
     Ok(())
@@ -450,8 +451,46 @@ mod tests {
         let first = compare();
         assert!(first.contains("（definition）: "), "{first}");
         assert_eq!(compare(), first);
-        std::fs::write(path("out.json"), "{\"mine\": 1}").unwrap();
-        assert_ne!(compare(), first);
-        assert_eq!(std::fs::read_to_string(path("out.json")).unwrap(), "{\"mine\": 1}");
+        for other in ["{\"mine\": 1}", "{\"format\": \"gx3sim.plcopen-compare\", \"version\": 2}"] {
+            std::fs::write(path("out.json"), other).unwrap();
+            assert_ne!(compare(), first);
+            assert_eq!(std::fs::read_to_string(path("out.json")).unwrap(), other);
+        }
+    }
+
+    /// A file that others may only read can not be replaced, which stands for a failed save.
+    #[cfg(windows)]
+    #[test]
+    fn what_was_there_stays_when_the_new_file_can_not_be_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        let held = |name: &str| std::fs::OpenOptions::new().read(true).share_mode(1).open(path(name)).unwrap();
+        let arguments = |names: &[&str]| names.iter().map(|name| path(name).into_os_string()).collect::<Vec<_>>();
+        for name in ["x.xml", "s.gx3", "c.gx3"] {
+            std::fs::write(path(name), name).unwrap();
+        }
+        let case = "{\"sha256\": {}, \"scans\": 3}";
+        std::fs::write(path("case.json"), case).unwrap();
+        let fill = || set_hashes(arguments(&["x.xml", "s.gx3", "c.gx3", "case.json"]).into_iter());
+        let hold = held("case.json");
+        assert!(fill().is_err());
+        assert_eq!(std::fs::read_to_string(path("case.json")).unwrap(), case);
+        drop(hold);
+        fill().unwrap();
+        assert_ne!(std::fs::read_to_string(path("case.json")).unwrap(), case);
+
+        let compare = || run(arguments(&["x.xml", "s.gx3", "c.gx3", "case.json", "out.json"]).into_iter());
+        compare().unwrap_err();
+        let report = std::fs::read(path("out.json")).unwrap();
+        std::fs::write(path("case.json"), "{}").unwrap();
+        let hold = held("out.json");
+        compare().unwrap_err();
+        assert_eq!(std::fs::read(path("out.json")).unwrap(), report);
+        drop(hold);
+        compare().unwrap_err();
+        assert_ne!(std::fs::read(path("out.json")).unwrap(), report);
+        // Nothing half written is left behind.
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 5);
     }
 }

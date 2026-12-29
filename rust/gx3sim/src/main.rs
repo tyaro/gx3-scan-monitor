@@ -124,10 +124,7 @@ fn run() -> Result<(), String> {
         if let Some(output) = output {
             // The same guide is made again after every step, so an earlier one gives way.
             let title = gx3sim_reader::plcopen::guide::TITLE.as_bytes();
-            if std::fs::read(output).is_ok_and(|old| old.starts_with(title)) {
-                std::fs::remove_file(output).map_err(|err| format!("前の手順 {output:?}: {err}"))?;
-            }
-            return save_plcopen(output, guide.markdown(output).as_bytes(), &guide);
+            save_over(output, guide.markdown(output).as_bytes(), |old| old.starts_with(title))?;
         }
         println!("{}", serde_json::to_string_pretty(&guide).map_err(|err| err.to_string())?);
         return Ok(());
@@ -653,6 +650,18 @@ fn save_plcopen(
     bytes: &[u8],
     report: &impl serde::Serialize,
 ) -> Result<(), String> {
+    save_over(output, bytes, |_| false)?;
+    println!("{}", serde_json::to_string_pretty(report).map_err(|err| err.to_string())?);
+    Ok(())
+}
+
+/// Saves a file whole or not at all. One that is already there stays, unless `gives_way` takes
+/// its content, and then it stays until the new one is complete.
+fn save_over(
+    output: &std::path::Path,
+    bytes: &[u8],
+    gives_way: impl Fn(&[u8]) -> bool,
+) -> Result<(), String> {
     use std::io::Write;
     let directory = output.parent().filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
@@ -660,9 +669,12 @@ fn save_plcopen(
         .map_err(|err| format!("一時ファイルを作成できません: {err}"))?;
     temporary.write_all(bytes).map_err(|err| format!("GX3を書き込めません: {err}"))?;
     temporary.as_file().sync_all().map_err(|err| format!("GX3を保存できません: {err}"))?;
-    temporary.persist_noclobber(output).map_err(|err| format!("GX3出力先 {output:?}: {err}"))?;
-    println!("{}", serde_json::to_string_pretty(report).map_err(|err| err.to_string())?);
-    Ok(())
+    let saved = if std::fs::read(output).is_ok_and(|old| gives_way(&old)) {
+        temporary.persist(output)
+    } else {
+        temporary.persist_noclobber(output)
+    };
+    saved.map(|_| ()).map_err(|err| format!("GX3出力先 {output:?}: {err}"))
 }
 
 fn main() -> ExitCode {
