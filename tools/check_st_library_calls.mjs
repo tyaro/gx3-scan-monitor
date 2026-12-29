@@ -2,6 +2,7 @@
 // most of them also as `_E` with EN TRUE, that write into arrays with devices (BOOL, INT, WORD, DINT, DWORD, REAL, LREAL
 // and STRING), and SR, RS, R_TRIG, F_TRIG, CTU, CTD, CTUD, COUNTER_FB_M, TP, TON, TOF, TIMER_10_FB_M and TIMER_100_FB_M.
 // The blocks are recorded for 24 scans, those with a time only after it has passed.
+// The input that CTU, CTD, CTUD and COUNTER_FB_M count goes on and off in turn, so one that stays on is not compared.
 // The expected words were read from the CPU simulator of GX Works3 1.130 running a project with the same statements and
 // one more, of WSTRING, which gx3sim does not read.
 // Of a STRING, the words up to its NUL are compared.

@@ -1555,6 +1555,56 @@ mod tests {
         assert_eq!(retried, direct);
         assert_eq!(seen, wanted);
 
+        // The same with calculated indexes. The two sources have the same offsets, so all that is recorded is the same.
+        // Only the nodes of the negation are not in the opened source.
+        let row = |row, name: &str, type_id, array| crate::symbols::Declaration {
+            table: "G".into(),
+            row,
+            name: name.into(),
+            class: "VAR_GLOBAL".into(),
+            type_id,
+            type_name: String::new(),
+            target_table: None,
+            array,
+            external: false,
+        };
+        let symbols = crate::symbols::Symbols::for_test(
+            vec![("_lid/G/3", row(3, "List", 4, true))],
+            vec![("_lid/G/3", vec![(0, 10)])],
+            &["G"],
+        );
+        let indexed = |source: &str| {
+            let element = |index: &str| format!("A{{a=l{{id=_lid/G/3}}:i=[{index}]}}");
+            let (n4, n5) = (temp(4), temp(5));
+            let mut entries: Vec<_> = (1..=5)
+                .map(|n| note("DEF_TEMP", if n > 3 { ":p{k=TYPE:v=INT}:p{k=ALLLOC:v=NO}" } else { ":p{k=TYPE:v=BOOL}:p{k=ALLLOC:v=NO}" }, n))
+                .collect();
+            entries.extend([
+                load("SM400"),
+                sum(1, &n4),
+                compared("StGeOp", &element(&n4), 2, &t1),
+                sum(2, &n5),
+                compared("StGeOp", &element(&n5), 3, &t2),
+                join("BitAndOp", &t1, &t2, "M3"),
+            ]);
+            entries.extend((1..=5).map(|n| note("FREE_TEMP", "", n)));
+            let mil = super::mil_entries(&format!("V1:0:ms{{el=[{}]}}", entries.join(":"))).unwrap();
+            let mut references = Vec::new();
+            let body = super::worksheet_entries("indexed", source, mil, "G", Some(&symbols), Some(&mut references)).unwrap();
+            let mut operators = body["operators"]["operators"].as_array().unwrap().clone();
+            operators.sort_by_key(|op| op["position"].as_u64());
+            let operators: Vec<_> = operators
+                .iter()
+                .map(|op| ["operator", "position", "operand_types", "operand_kinds"].map(|key| op[key].clone()))
+                .collect();
+            let recorded = ["labels", "devices", "members"].map(|key| body[key].clone());
+            (operators, recorded, serde_json::to_value(&references).unwrap())
+        };
+        let retried = indexed("M3 := NOT ((List[D0 + D1]< D2) OR (List[D0 + D2]< D3));");
+        let direct = indexed("M3 :=     ((List[D0 + D1]>=D2) AND(List[D0 + D2]>=D3));");
+        assert_eq!(retried.0.len(), 5);
+        assert_eq!(retried, direct);
+
         // `IF … AND NOT (Pending AND (Kind = 9)) AND …` as contacts.
         let contact = |op: &str, logic: &str, operands: &str, types: &str| {
             format!("mc{{op=lct{{op={op}:lt={logic}:ct=a:as=[{types}]}}:as=[{operands}]}}")
