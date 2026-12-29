@@ -69,18 +69,72 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
         // The state of the comparison is kept even when it failed.
         Some(output) => {
             let text = serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?;
-            crate::save_plcopen(output, text.as_bytes(), &json!({"status": report["status"]}))?;
+            // The files are compared again after a failure, so an earlier result gives way.
+            crate::save_over(output, text.as_bytes(), |old| {
+                serde_json::from_slice::<Value>(old).is_ok_and(|old| {
+                    old["format"] == report["format"] && old["version"] == report["version"]
+                })
+            })?;
+            let shown = json!({"status": report["status"]});
+            println!("{}", serde_json::to_string_pretty(&shown).map_err(|err| err.to_string())?);
         }
         None => println!("{}", serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?),
     }
     if report["status"] == "matched" {
         Ok(())
     } else {
+        let failure = &report["first_failure"];
+        let reason = failure["detail"]["reason"].as_str();
         Err(format!(
-            "PLCopen XML照合に失敗しました（{}）",
-            report["first_failure"]["stage"].as_str().unwrap_or("不明")
+            "PLCopen XML照合に失敗しました（{}）{}",
+            failure["stage"].as_str().unwrap_or("不明"),
+            reason.map_or_else(String::new, |reason| format!(": {reason}"))
         ))
     }
+}
+
+/// Puts the hashes of the files that are compared into a definition, and leaves the rest of its
+/// text as it was written.
+pub(crate) fn set_hashes(args: impl Iterator<Item = OsString>) -> Result<(), String> {
+    let paths = args.map(PathBuf::from).collect::<Vec<_>>();
+    let [xml, standard, compressed, definition] = paths.as_slice() else {
+        return Err(crate::USAGE.into());
+    };
+    let hash = |path: &PathBuf| -> Result<String, String> {
+        let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        Ok(digest(&bytes))
+    };
+    let hashes = json!({"xml": hash(xml)?, "standard": hash(standard)?, "compressed": hash(compressed)?});
+    let name = definition.display();
+    let text = std::fs::read_to_string(definition).map_err(|err| format!("{name}: {err}"))?;
+    let new = with_hashes(&text, &hashes).map_err(|err| format!("{name}: {err}"))?;
+    crate::save_over(definition, new.as_bytes(), |old| old == text.as_bytes())?;
+    let shown = json!({"definition": definition, "sha256": hashes});
+    println!("{}", serde_json::to_string_pretty(&shown).map_err(|err| err.to_string())?);
+    Ok(())
+}
+
+fn with_hashes(text: &str, hashes: &Value) -> Result<String, String> {
+    const KEY: &str = "\"sha256\"";
+    let mut wanted: Value = serde_json::from_str(text).map_err(|err| err.to_string())?;
+    if !wanted["sha256"].is_object() {
+        return Err("試験定義に `\"sha256\": {}` を書いてください".into());
+    }
+    wanted["sha256"] = hashes.clone();
+    // The key is followed by a colon, which tells it from a text that reads the same.
+    let new = text.match_indices(KEY).find_map(|(at, _)| {
+        let value = text[at + KEY.len()..].trim_start().strip_prefix(':')?.trim_start();
+        let start = text.len() - value.len();
+        let end = start + value.starts_with('{').then(|| value.find('}'))?? + 1;
+        let new = format!("{}{hashes}{}", &text[..start], &text[end..]);
+        (serde_json::from_str::<Value>(&new).ok()? == wanted).then_some(new)
+    });
+    new.ok_or_else(|| "`sha256` の場所が分かりません".into())
+}
+
+fn digest(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub(crate) fn trial_report(
@@ -116,13 +170,7 @@ fn read_definition(path: &Path) -> Result<(Definition, String), String> {
         return Err("試験定義は1 MiBまでです".into());
     }
     let definition = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    Ok((
-        definition,
-        Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    ))
+    Ok((definition, digest(&bytes)))
 }
 
 fn compare(
@@ -372,4 +420,77 @@ fn writers(source: &TrialIr, point: &Point) -> Vec<String> {
         .filter(|(sheet, _)| writes(&sheet.steps, point))
         .filter_map(|(_, plan)| plan.block_name.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hashes_go_into_a_definition_and_the_rest_stays() {
+        let hashes = json!({"xml": "a", "standard": "b", "compressed": "c"});
+        let text = "{\r\n  \"scans\": 2,\r\n  \"sha256\" : {\r\n \"xml\": \"\"\r\n},\r\n  \"set\": [\"sha256\"]\r\n}\r\n";
+        let filled = with_hashes(text, &hashes).unwrap();
+        assert_eq!(filled, text.replace("{\r\n \"xml\": \"\"\r\n}", &hashes.to_string()));
+        // Again after the files were made again.
+        assert_eq!(with_hashes(&filled, &hashes).unwrap(), filled);
+        for wrong in ["{}", "[]", "{\"sha256\": \"\"}", "not json"] {
+            assert!(with_hashes(wrong, &hashes).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_result_gives_way_to_the_next_one_but_another_file_does_not() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        std::fs::write(path("case.json"), "{}").unwrap();
+        let compare = || {
+            let names = ["x.xml", "s.gx3", "c.gx3", "case.json", "out.json"];
+            run(names.iter().map(|name| path(name).into_os_string())).unwrap_err()
+        };
+        let first = compare();
+        assert!(first.contains("（definition）: "), "{first}");
+        assert_eq!(compare(), first);
+        for other in ["{\"mine\": 1}", "{\"format\": \"gx3sim.plcopen-compare\", \"version\": 2}"] {
+            std::fs::write(path("out.json"), other).unwrap();
+            assert_ne!(compare(), first);
+            assert_eq!(std::fs::read_to_string(path("out.json")).unwrap(), other);
+        }
+    }
+
+    /// A file that others may only read can not be replaced, which stands for a failed save.
+    #[cfg(windows)]
+    #[test]
+    fn what_was_there_stays_when_the_new_file_can_not_be_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        let held = |name: &str| std::fs::OpenOptions::new().read(true).share_mode(1).open(path(name)).unwrap();
+        let arguments = |names: &[&str]| names.iter().map(|name| path(name).into_os_string()).collect::<Vec<_>>();
+        for name in ["x.xml", "s.gx3", "c.gx3"] {
+            std::fs::write(path(name), name).unwrap();
+        }
+        let case = "{\"sha256\": {}, \"scans\": 3}";
+        std::fs::write(path("case.json"), case).unwrap();
+        let fill = || set_hashes(arguments(&["x.xml", "s.gx3", "c.gx3", "case.json"]).into_iter());
+        let hold = held("case.json");
+        assert!(fill().is_err());
+        assert_eq!(std::fs::read_to_string(path("case.json")).unwrap(), case);
+        drop(hold);
+        fill().unwrap();
+        assert_ne!(std::fs::read_to_string(path("case.json")).unwrap(), case);
+
+        let compare = || run(arguments(&["x.xml", "s.gx3", "c.gx3", "case.json", "out.json"]).into_iter());
+        compare().unwrap_err();
+        let report = std::fs::read(path("out.json")).unwrap();
+        std::fs::write(path("case.json"), "{}").unwrap();
+        let hold = held("out.json");
+        compare().unwrap_err();
+        assert_eq!(std::fs::read(path("out.json")).unwrap(), report);
+        drop(hold);
+        compare().unwrap_err();
+        assert_ne!(std::fs::read(path("out.json")).unwrap(), report);
+        // Nothing half written is left behind.
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 5);
+    }
 }
