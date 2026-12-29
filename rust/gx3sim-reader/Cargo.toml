@@ -6,6 +6,7 @@ build = "../private_inputs.rs"
 
 [dependencies]
 crc32fast = "1"
+encoding_rs = "0.8"
 flate2.workspace = true
 gx3sim-ir.workspace = true
 hex.workspace = true

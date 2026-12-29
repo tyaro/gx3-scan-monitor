@@ -609,5 +609,16 @@ rust/gx3sim-reader/src/gxw/mod.rs
 rust/gx3sim-reader/src/gxw/tests.rs
 rust/gx3sim/src/gxw_view.rs
 samples/gxw-labels.gxw
-samples/gxw-ladder.gxw
 samples/gxw-struct-fb.gxw
+rust/gx3sim-reader/src/gxw/expected/basic.txt
+rust/gx3sim-reader/src/gxw/expected/extra.txt
+rust/gx3sim-reader/src/gxw/expected/forms.txt
+rust/gx3sim-reader/src/gxw/expected/ops.txt
+rust/gx3sim-reader/src/gxw/expected/process.txt
+rust/gx3sim-reader/src/gxw/instructions.csv
+rust/gx3sim-reader/src/gxw/ladder.rs
+samples/gxw-ladder-basic.gxw
+samples/gxw-ladder-extra.gxw
+samples/gxw-ladder-forms.gxw
+samples/gxw-ladder-ops.gxw
+samples/gxw-ladder-process.gxw

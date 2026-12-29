@@ -1,5 +1,5 @@
-//! Shows the parts, the ST bodies and the labels of a GX Works2 project (`.gxw`).
-use gx3sim_reader::gxw::{self, Label, Language, Part, Project};
+//! Shows the parts, the bodies and the labels of a GX Works2 project (`.gxw`).
+use gx3sim_reader::gxw::{self, Content, Label, Language, Part, Project};
 use std::fmt::Write;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -30,7 +30,10 @@ pub(crate) fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         Some(name) => {
             let name = name.to_str().ok_or(USAGE)?;
             let part = project.parts.iter().find(|part| part.name == name);
-            show(part.ok_or_else(|| format!("部品 {name} がありません。"))?)
+            show(
+                &project,
+                part.ok_or_else(|| format!("部品 {name} がありません。"))?,
+            )
         }
         None => list(&project),
     };
@@ -112,11 +115,18 @@ fn list(project: &Project) -> String {
     out
 }
 
-fn show(part: &Part) -> String {
+fn show(project: &Project, part: &Part) -> String {
     if let Some(hidden) = part.hidden {
         return format!("{}: {}\n", part.name, hidden.reason());
     }
     let mut out = format!("{}: {}\n", part.name, language(part));
+    let mut problems = project.problems_of(part).peekable();
+    if problems.peek().is_some() {
+        out.push_str("【注意】読めなかった所があります。下の内容は、この部品の全部ではないことがあります。\n");
+        for problem in problems {
+            let _ = writeln!(out, "  {}: {}", problem.item, problem.message);
+        }
+    }
     match &part.labels {
         Some(labels) => {
             let _ = writeln!(out, "ラベル: {} 件", labels.len());
@@ -126,14 +136,33 @@ fn show(part: &Part) -> String {
         }
         None => out.push_str("ラベルは読めません。\n"),
     }
-    match (part.language, &part.st) {
+    match (&part.ladder, &part.st) {
         (_, Some(text)) => {
             let _ = writeln!(out, "本文:\n{}", text.trim_end());
         }
-        (Some(Language::Ladder), None) => out.push_str("本文: ラダーの中身はまだ読めません。\n"),
+        (Some(rows), None) => {
+            let _ = writeln!(out, "本文: {} 行", rows.len());
+            for row in rows {
+                let step = row.step.map(|step| step.to_string()).unwrap_or_default();
+                let _ = writeln!(out, "{step:>6}  {}", ladder_row(&row.content));
+            }
+        }
         _ => out.push_str("本文は読めません。\n"),
     }
     out
+}
+
+fn ladder_row(content: &Content) -> String {
+    let (name, operands) = match content {
+        Content::Statement { text } => return format!("（文）{text}"),
+        Content::Note { text } => return format!("（ノート）{text}"),
+        Content::Instruction { name, operands } => (name.clone(), operands),
+        Content::Unknown {
+            bytes, operands, ..
+        } => (format!("?{bytes}"), operands),
+    };
+    let words = std::iter::once(&name).chain(operands);
+    words.map(String::as_str).collect::<Vec<_>>().join(" ")
 }
 
 fn line(label: &Label) -> String {
@@ -171,15 +200,51 @@ mod tests {
         );
         assert!(text.contains("構造体 stItem: メンバー 6 件\n"), "{text}");
         assert!(!text.contains("読めなかった項目"), "{text}");
-        let text = show(&project.parts[1]);
+        let text = show(&project, &project.parts[1]);
         assert!(text.contains("  VAR_INPUT iStep: INT := 0\n"), "{text}");
         assert!(
             text.contains("本文:\n") && text.contains("oDone := oCnt >= 50;"),
             "{text}"
         );
 
-        let ladder = gxw::open(&sample("gxw-ladder.gxw")).unwrap();
-        assert!(show(&ladder.parts[0]).contains("ラダーの中身はまだ読めません"));
+        let ladder = gxw::open(&sample("gxw-ladder-forms.gxw")).unwrap();
+        let text = show(&ladder, &ladder.parts[0]);
+        assert!(
+            text.contains("本文: 89 行\n     0  （文）ブロック1 STATEMENT\n    12  LD X0\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn tells_that_a_part_was_not_read_to_the_end() {
+        // The length after `LD X0` of the ladder is broken, 43 rows are after it.
+        let mut bytes = std::fs::read(sample("gxw-ladder-basic.gxw")).unwrap();
+        let row = [3, 0x20, 3, 4, 0x90, 100, 4];
+        let places = bytes.windows(row.len()).enumerate();
+        let places = places.filter(|(_, bytes)| *bytes == row);
+        let places = places.map(|(at, _)| at).collect::<Vec<_>>();
+        assert!(!places.is_empty());
+        bytes[places[0] + 2] = 9;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("broken.gxw");
+        std::fs::write(&path, bytes).unwrap();
+        let project = gxw::open(&path).unwrap();
+        let text = show(&project, &project.parts[0]);
+        assert!(text.contains("【注意】読めなかった所があります"), "{text}");
+        assert!(text.contains("バイト目から先を読めません"), "{text}");
+        assert!(text.contains("\n     0  LD "), "{text}");
+
+        // A part that was read whole has no such line, whatever is wrong with others.
+        let mut project = gxw::open(&sample("gxw-struct-fb.gxw")).unwrap();
+        project.problems.push(gxw::Problem {
+            item: "FbCount.Program.pou".into(),
+            id: "1".into(),
+            message: "読めません".into(),
+        });
+        assert!(!show(&project, &project.parts[0]).contains("【注意】"));
+        assert!(show(&project, &project.parts[1]).contains("FbCount.Program.pou: 読めません"));
+        project.parts[1].hidden = Some(gxw::Hidden::BlockPassword);
+        assert!(!show(&project, &project.parts[1]).contains("読めません"));
     }
 
     #[test]
@@ -188,7 +253,7 @@ mod tests {
         // The reader leaves the contents out. If they were here, they would not be shown.
         project.parts[1].hidden = Some(gxw::Hidden::BlockPassword);
         let reason = "FbCount: 保護されています（ブロックパスワード）\n";
-        assert_eq!(show(&project.parts[1]), reason);
+        assert_eq!(show(&project, &project.parts[1]), reason);
         assert!(list(&project).contains(&format!("  {reason}")));
     }
 
@@ -196,7 +261,7 @@ mod tests {
     fn never_writes_over_a_project() {
         let folder = tempfile::tempdir().unwrap();
         let source = folder.path().join("copy.bin");
-        std::fs::copy(sample("gxw-ladder.gxw"), &source).unwrap();
+        std::fs::copy(sample("gxw-ladder-forms.gxw"), &source).unwrap();
         let before = std::fs::read(&source).unwrap();
         let arguments = |output: &Path| {
             let output = output.as_os_str().to_owned();

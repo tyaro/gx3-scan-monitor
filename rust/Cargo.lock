@@ -274,6 +274,7 @@ name = "gx3sim-reader"
 version = "0.3.0"
 dependencies = [
  "crc32fast",
+ "encoding_rs",
  "flate2",
  "gx3sim-engine",
  "gx3sim-ir",
