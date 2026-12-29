@@ -2162,6 +2162,8 @@ pub(crate) struct Memory {
     pub(crate) standalone_pid: BTreeMap<usize, crate::ld::standalone_pid::History>,
     #[serde(skip)]
     pub(crate) redundancy: Option<crate::ld::redundancy::Endpoint>,
+    // Banks in use are at the end of a checkpoint.
+    #[serde(with = "crate::ld::cpu_pid::unused_banks")]
     pub(crate) cpu_pid: [crate::ld::cpu_pid::Bank; 2],
     pub now_ms: f64,
     pub(crate) hour_meter: BTreeMap<usize, (Option<f64>, f64)>,
@@ -2793,6 +2795,16 @@ impl Memory {
             return Err(format!("word_bit_out_of_range: {bit}"));
         }
         Ok((key, bit))
+    }
+
+    /// The word that `arg` refers to now, whatever its index register or pointer becomes later.
+    pub(crate) fn fixed_word(&self, arg: &Arg) -> Result<Arg> {
+        let place = match self.storage_key(arg)? {
+            Some(StorageKey::Word(key)) => Place::Word(key),
+            Some(StorageKey::Label(key)) => Place::Label(key),
+            None => return Ok(arg.clone()),
+        };
+        Ok(Arg { place, code: arg.code })
     }
 
     fn storage_key(&self, arg: &Arg) -> Result<Option<StorageKey>> {

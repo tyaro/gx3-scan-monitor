@@ -4,7 +4,6 @@ use super::{Arg, LabelShapes, Memory, Result, Scalar};
 use gx3sim_ir::Instruction;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
 pub(crate) struct Bank {
     params: Vec<Vec<i64>>,
     loops: Vec<Loop>,
@@ -15,13 +14,47 @@ pub(crate) struct Bank {
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
 struct Loop {
     stopped: bool,
     /// The part of the elapsed time below the 10 ms unit kept in the area.
     below_unit_ms: f64,
     /// Whether the last sample was manual; `None` before the first sample.
     manual: Option<bool>,
+}
+
+impl Bank {
+    pub(crate) fn in_use(&self) -> bool {
+        !self.params.is_empty()
+    }
+}
+
+/// The place of the banks inside `Memory` in a checkpoint. It keeps the layout of version 0.3.0
+/// with unused banks, so that checkpoints of trials without PID stay readable in both directions.
+/// The history of 0.3.0 was not in the devices, so a bank in use there cannot be resumed.
+pub(crate) mod unused_banks {
+    use super::Bank;
+    use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+
+    type Loop = (bool, Option<f64>, [f64; 5], bool);
+    type Old = (Vec<Vec<i64>>, Vec<Loop>, usize, bool);
+
+    pub(crate) fn serialize<S: Serializer>(
+        _: &[Bank; 2],
+        out: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        <[Old; 2]>::default().serialize(out)
+    }
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        input: D,
+    ) -> std::result::Result<[Bank; 2], D::Error> {
+        if <[Old; 2]>::deserialize(input)? != <[Old; 2]>::default() {
+            return Err(D::Error::custom(
+                "a trial with PID instructions saved by version 0.3.0 or earlier cannot be resumed: \
+                 start a new trial, or resume it with the version that saved it",
+            ));
+        }
+        Ok(Default::default())
+    }
 }
 
 // The words of one loop in the input/output area.
@@ -206,7 +239,10 @@ impl Pid {
                 bank.budget
             };
             bank.stop_marks = (0..bank.loops.len())
-                .map(|i| mem.block_word_arg(&self.first, (10 + stride * i + STOPPED) as u32))
+                .map(|i| {
+                    let mark = mem.block_word_arg(&self.first, (10 + stride * i + STOPPED) as u32)?;
+                    mem.fixed_word(&mark)
+                })
                 .collect::<Result<Vec<_>>>()?;
             // Each execution adds the time of the scan, not the time since the last execution.
             let special = |device: &str| -> Result<f64> {
@@ -366,5 +402,99 @@ impl Pid {
         }
         l.manual = Some(mode == 1);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+
+    fn engine() -> (gx3sim_ir::TrialIr, Engine) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json");
+        let doc = gx3sim_ir::read_ir(path).unwrap();
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.scan().unwrap();
+        (doc, cpu)
+    }
+    fn arg(text: &str) -> Arg {
+        Arg::parse(text, "A16", false).unwrap()
+    }
+    fn set(cpu: &mut Engine, device: &str, value: i64) {
+        cpu.state.memory.write(&arg(device), Scalar::Int(value)).unwrap()
+    }
+    fn get(cpu: &Engine, device: &str) -> i64 {
+        cpu.state.memory.read(&arg(device)).unwrap().integer().unwrap()
+    }
+    fn run(cpu: &mut Engine, op: Command, first: &str) {
+        let first = match op {
+            Command::Init | Command::Continue => Arg::word_block(first, "A16", false, &LabelShapes::default()),
+            _ => Arg::parse(first, "A16", false),
+        };
+        let pid = Pid { op, extended: false, first: first.unwrap(), table: None };
+        pid.run(&mut cpu.state.memory).unwrap()
+    }
+    /// One loop with a period of 10 ms and a scan of 10 ms: SV 500, PV 400, MV 100.
+    fn start(cpu: &mut Engine, area: &str, first: u32) {
+        for (i, v) in [1, 1, 1, 1, 100, 100, 10, 0, 0, 2000, 2000, 2000].into_iter().enumerate() {
+            set(cpu, &format!("D{i}"), v)
+        }
+        for (i, v) in [500, 400, 100].into_iter().enumerate() {
+            set(cpu, &format!("D{}", first as usize + 10 + i), v)
+        }
+        set(cpu, "SD520", 10);
+        run(cpu, Command::Init, "D0");
+        run(cpu, Command::Continue, area)
+    }
+
+    #[test]
+    fn stop_and_run_mark_the_area_of_the_last_pidcont() {
+        let (_, mut cpu) = engine();
+        set(&mut cpu, "Z0", 20);
+        start(&mut cpu, "M{b=d{s=D:a=100:vt=nn}:m=d{s=Zs:a=0:vt=nn}}", 120);
+        set(&mut cpu, "Z0", 40);
+        set(&mut cpu, "D164", 77);
+        run(&mut cpu, Command::Stop, "D0");
+        assert_eq!((get(&cpu, "D144"), get(&cpu, "D164")), (0xff00, 77));
+        run(&mut cpu, Command::Run, "D0");
+        assert_eq!((get(&cpu, "D144"), get(&cpu, "D164")), (0, 77));
+    }
+
+    #[test]
+    fn a_checkpoint_resumes_pid_and_refuses_the_history_of_an_earlier_version() {
+        let (doc, mut cpu) = engine();
+        let unused = cpu.export_end().unwrap();
+        start(&mut cpu, "D100", 100);
+        let saved = cpu.export_end().unwrap();
+        let mut restored = Engine::import_end(&doc, &saved).unwrap();
+        let before = get(&cpu, "D112");
+        for pv in [410, 450, 480] {
+            for cpu in [&mut cpu, &mut restored] {
+                set(cpu, "D111", pv);
+                run(cpu, Command::Continue, "D100");
+            }
+        }
+        assert_ne!(get(&cpu, "D112"), before);
+        assert_eq!(cpu.end_digest(), restored.end_digest());
+        assert!(cpu.export_end().unwrap() == restored.export_end().unwrap());
+
+        // Version 0.3.0 wrote its banks here. Unused ones are the same bytes, used ones are refused.
+        type Loop = (bool, Option<f64>, f64, f64, f64, f64, f64, bool);
+        type Old = (Vec<Vec<i64>>, Vec<Loop>, usize, bool);
+        let old = |bank: Old| bincode::serialize(&[bank, Old::default()]).unwrap();
+        let read = |bytes: &[u8]| {
+            let mut input = bincode::Deserializer::from_slice(bytes, bincode::DefaultOptions::new().with_fixint_encoding());
+            unused_banks::deserialize(&mut input)
+        };
+        use bincode::Options;
+        let mut new = Vec::new();
+        let banks = <[Bank; 2]>::default();
+        unused_banks::serialize(&banks, &mut bincode::Serializer::new(&mut new, bincode::DefaultOptions::new().with_fixint_encoding())).unwrap();
+        assert_eq!(new, old(Old::default()));
+        assert!(read(&new).is_ok());
+        let used = (vec![vec![1; 10]], vec![(false, Some(20.), 1., 2., 3., 4., 5., true)], 1, true);
+        let error = read(&old(used)).err().unwrap().to_string();
+        assert!(error.contains("start a new trial"), "{error}");
+        assert!(Engine::import_end(&doc, &unused).is_ok());
     }
 }

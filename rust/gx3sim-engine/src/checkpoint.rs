@@ -1,6 +1,6 @@
 //! Versioned, local single-CPU state at a committed END. Compiled instructions,
 //! label layouts and scheduled writes are reconstructed from the same trial IR.
-use crate::{address_cells::Address, memory::Memory, Engine, Result};
+use crate::{address_cells::Address, ld::cpu_pid::Bank, memory::Memory, Engine, Result};
 use bincode::Options;
 use gx3sim_ir::TrialIr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -37,8 +37,14 @@ impl Engine {
             }
             // Only with SFC blocks held by RST, for the same reason.
             let held = self.state.memory.sfc.held();
-            if !held.is_empty() {
+            let pid = &self.state.memory.cpu_pid;
+            let with_pid = pid.iter().any(|bank| bank.in_use());
+            if !held.is_empty() || with_pid {
                 codec().serialize_into(&mut bytes, &held)?;
+            }
+            // Only with PID control in use. The list of held blocks before it may be empty.
+            if with_pid {
+                codec().serialize_into(&mut bytes, pid)?;
             }
             Ok(())
         })?;
@@ -53,7 +59,7 @@ impl Engine {
             return Err("engine checkpoint exceeds size limit".into());
         }
         let mut engine = Self::new(doc)?;
-        let (number, edges, mut memory, triggers, held) = with_origins(|| {
+        let (number, edges, mut memory, triggers, held, pid) = with_origins(|| {
             let mut data = data;
             let (number, edges, memory): (usize, Vec<bool>, Memory) = codec().deserialize_from(&mut data)?;
             let triggers = if engine.state.triggers.is_empty() {
@@ -61,18 +67,21 @@ impl Engine {
             } else {
                 codec().deserialize_from(&mut data)?
             };
-            let held: Option<Vec<u32>> = if data.is_empty() { None } else { Some(codec().deserialize(data)?) };
-            Ok((number, edges, memory, triggers, held))
+            let held: Option<Vec<u32>> = if data.is_empty() { None } else { Some(codec().deserialize_from(&mut data)?) };
+            let pid: Option<[Bank; 2]> = if data.is_empty() { None } else { Some(codec().deserialize(data)?) };
+            Ok((number, edges, memory, triggers, held, pid))
         })?;
         if number == 0
             || number == usize::MAX
             || memory.scan_number != number - 1
             || edges.len() != engine.state.edges.len()
             || triggers.len() != engine.state.triggers.len()
-            || held.is_some_and(|held| held.is_empty() || !memory.sfc.hold(&held))
+            || held.is_some_and(|held| held.is_empty() && pid.is_none() || !memory.sfc.hold(&held))
+            || pid.as_ref().is_some_and(|pid| !pid.iter().any(Bank::in_use))
         {
             return Err("inconsistent engine checkpoint".into());
         }
+        memory.cpu_pid = pid.unwrap_or_default();
         memory.r08en_address_layout = engine.state.memory.r08en_address_layout;
         memory.restore_counter_aliases()?;
         memory.check_assigned_strings(&engine.state.memory)?;
