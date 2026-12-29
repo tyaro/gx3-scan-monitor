@@ -8,6 +8,7 @@ $sample = Get-Item -LiteralPath (Join-Path $AppDirectory 'samples/contact-coil.g
 $statePath = Join-Path (Split-Path $AppDirectory) "portable-test-$([Guid]::NewGuid().ToString('N')).gx3state"
 $netstat = Join-Path $env:SystemRoot 'System32/netstat.exe'
 $process = $null
+$hostProcess = $null
 
 function Start-Desktop {
     $start = [Diagnostics.ProcessStartInfo]::new($appExe)
@@ -35,12 +36,32 @@ function Start-Desktop {
                     }
                 }
                 $port = $listener.Matches[0].Groups[1].Value
+                $script:hostProcess = $hostProcess
+                Wait-Page $port
                 return "http://127.0.0.1:$port"
             }
         }
         Start-Sleep -Milliseconds 350
     }
     throw 'The desktop window and its loopback host did not start'
+}
+
+# The window handle exists before WebView2 is ready, and the app handles nothing else, not even its own exit, until
+# then. The first start on a machine can take longer than the limit in Stop-Desktop, so wait for the page to connect.
+function Wait-Page([string]$Port) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($timer.Elapsed.TotalSeconds -lt 60) {
+        if ($process.HasExited) { throw "Desktop exited with status $($process.ExitCode) before its page connected" }
+        $clients = & $netstat -ano -p TCP |
+            Select-String -Pattern "\s127\.0\.0\.1:\d+\s+127\.0\.0\.1:$Port\s+ESTABLISHED\s+(\d+)\s*$" |
+            ForEach-Object { [int]$_.Matches[0].Groups[1].Value }
+        if ($clients | Where-Object { (Get-Process -Id $_ -ErrorAction SilentlyContinue).Name -eq 'msedgewebview2' }) {
+            Write-Host "Page connected $($timer.ElapsedMilliseconds) ms after the window appeared"
+            return
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    throw 'The desktop window appeared, but its page did not connect to the host within 60 seconds'
 }
 
 function Read-Run([string]$Origin) {
@@ -78,7 +99,13 @@ function Snapshot($Run) {
 
 function Stop-Desktop([string]$Origin) {
     Invoke-WebRequest -Method Post -Uri "$Origin/api/v1/shutdown" -Headers @{Origin=$Origin} -ContentType 'application/json' -Body '{}' -TimeoutSec 5 | Out-Null
-    if (-not $process.WaitForExit(10000) -or $process.ExitCode -ne 0) { throw 'Desktop did not exit cleanly' }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    if (-not $process.WaitForExit(10000)) {
+        $state = if ($hostProcess.HasExited) { 'its host has exited' } else { 'its host is still running' }
+        throw "Desktop did not exit within 10 seconds of the shutdown request: $state"
+    }
+    if ($process.ExitCode -ne 0) { throw "Desktop exited with status $($process.ExitCode) after the shutdown request" }
+    Write-Host "Desktop exited $($timer.ElapsedMilliseconds) ms after the shutdown request"
 }
 
 try {
