@@ -300,7 +300,9 @@ fn skeleton_steps(xml: &Path, work: &Folder, cpu: &str, unit: &str) -> Result<Ve
         _ => (State::NotDone, None),
     };
     let pair = [work.path(CONVERTED), work.path(SKELETON[1])];
-    let converted = after(written.0 == State::Written && work.has(&[CONVERTED]), &|| {
+    // The bodies are easily saved over in GX Works3 after the conversion. The converted project is
+    // read back against the XML itself, so it does not need the file it came from any more.
+    let converted = after(saved && work.has(&[CONVERTED]), &|| {
         let read = Archive::open(&pair[0])
             .and_then(|archive| archive.require_converted())
             .and_then(|()| readback_files(xml, &pair[0], &pair[1]).map_err(|error| match error.pou {
@@ -312,7 +314,12 @@ fn skeleton_steps(xml: &Path, work: &Folder, cpu: &str, unit: &str) -> Result<Ve
             Ok(_) => (State::Verified, None),
         }
     });
-    let written = if converted.0 == State::Verified { (State::Verified, None) } else { written };
+    let (written, converted) = match (written.0, converted.0) {
+        (_, State::Verified) => ((State::Verified, None), converted),
+        (State::Written, _) => (written, converted),
+        // What the conversion got wrong is only of use once the bodies are right.
+        _ => (written, (State::NotDone, None)),
+    };
     add("本文を書き込む", false, vec![command("--write-plcopen-bodies", &[
         xml.to_owned(), work.path(SKELETON[0]), work.path(SKELETON[1]), work.path(BODIES),
     ])], &[BODIES], written)?;
@@ -321,7 +328,7 @@ fn skeleton_steps(xml: &Path, work: &Folder, cpu: &str, unit: &str) -> Result<Ve
     add("全変換して保存する", true, vec![
         format!("GX Works3で {} を開きます。", quoted(&work.path(BODIES))),
         CONVERT.into(),
-        save_as(work, CONVERTED),
+        format!("{}上書き保存ではなく、この名前で保存します。", save_as(work, CONVERTED)),
     ], &[CONVERTED], converted)?;
     add("全変換の結果を見る", true, vec![
         ERRORS.into(),
@@ -340,18 +347,16 @@ fn skeleton_steps(xml: &Path, work: &Folder, cpu: &str, unit: &str) -> Result<Ve
         Some(hashes) if work.has(&[COMPARISON]) => comparison(work, hashes),
         _ => (State::NotDone, None),
     };
+    let case = quoted(&work.path(CASE));
     add("XMLの試走と比べる", false, vec![
-        format!(
-            "入力・スキャン数・見る番地・期待値を書いた試験定義を {} に置き、`sha256` を次の値にします。\n\n   ```json\n   {}\n   ```\n",
-            quoted(&work.path(CASE)),
-            match &hashes {
-                Some(own) => format!(
-                    "\"sha256\": {{\"xml\": \"{}\", \"standard\": \"{}\", \"compressed\": \"{}\"}}",
-                    own.xml, own.standard, own.compressed
-                ),
-                None => "（全変換したGX3が照合済みになると、ここに出ます）".into(),
-            }
-        ),
+        if work.has(&[CASE]) {
+            format!("試験定義 {case} はもうあります。入力・スキャン数・見る番地・期待値が、試したい内容になっていることを見ます。")
+        } else {
+            format!("入力・スキャン数・見る番地・期待値を書いた試験定義を {case} に置きます。`\"sha256\": {{}}` も書いておきます（値は次のコマンドが入れます）。")
+        },
+        format!("今のファイルのSHA-256を、試験定義の `sha256` に入れます。GX3を作り直したときも、もう一度行います。{}", command("--set-compare-hashes", &[
+            xml.to_owned(), work.path(CONVERTED), work.path(SKELETON[1]), work.path(CASE),
+        ])),
         command("--compare-plcopen", &[
             xml.to_owned(), work.path(CONVERTED), work.path(SKELETON[1]), work.path(CASE), work.path(COMPARISON),
         ]),
@@ -383,7 +388,7 @@ fn comparison(work: &Folder, hashes: &ReadbackHashes) -> Found {
     let current = serde_json::json!(hashes);
     let case = work.sha256(CASE).ok().flatten();
     if report["readback"]["sha256"] != current || case.is_none() || report["definition_sha256"].as_str() != case.as_deref() {
-        return different("今のファイルを比べた結果ではありません。comparison.json を消してから比べ直してください");
+        return different("今のファイルを比べた結果ではありません。手順の2から、もう一度行ってください");
     }
     if report["status"] != "matched" {
         return different(format!("一致していません: {}", report["first_failure"]));

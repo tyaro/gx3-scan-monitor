@@ -47,6 +47,7 @@ CPU設定の書込み: gx3sim --write-cpu-settings <設定JSON> <標準GX3> <出
 CPU設定を画面で行う手順: gx3sim --cpu-settings-guide <設定JSON> <標準GX3> [出力Markdown] [--before <設定前の標準GX3>]
 PLCopen XML骨組み生成: gx3sim --build-plcopen-skeleton <PLCopen XML> <標準テンプレート> <圧縮テンプレート> <標準書式見本> <圧縮書式見本> <出力GX3>
 PLCopen XML照合: gx3sim --compare-plcopen <PLCopen XML> <全変換済み標準GX3> <対応する圧縮GX3> <試験定義.json> [結果.json]
+試験定義にSHA-256を入れる: gx3sim --set-compare-hashes <PLCopen XML> <全変換済み標準GX3> <対応する圧縮GX3> <試験定義.json>
 PLCopen XMLからGX3を作る手順: gx3sim --plcopen-guide <PLCopen XML> <作業フォルダー> <R04CPU|R08ENCPU> [出力Markdown]
 標準GX3: --export-ir <出力.json[.gz]> / --list-members / --mil-member <メンバー> / --dm-member <保存メモリ> / --gx3-order / --tree-from <対応する圧縮GX3> / --scans N / --scan-ms MS / --set D0=値 / --set-file <入力.txt> / --set-at 秒:X0=1 / --operation-error skip-zero|stop|skip / --initial zero|dm|dm+labels|latch|latch+labels
 PLCopen XMLの定周期・イベント: --cpu-settings <設定JSON>（programs に周期・起動の条件）";
@@ -106,6 +107,10 @@ fn run() -> Result<(), String> {
     if args.peek().is_some_and(|arg| arg == "--compare-plcopen") {
         args.next();
         return plcopen_compare::run(args);
+    }
+    if args.peek().is_some_and(|arg| arg == "--set-compare-hashes") {
+        args.next();
+        return plcopen_compare::set_hashes(args);
     }
     if args.peek().is_some_and(|arg| arg == "--plcopen-guide") {
         args.next();
