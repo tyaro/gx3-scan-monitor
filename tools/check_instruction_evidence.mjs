@@ -66,19 +66,21 @@ function forms(node, found = new Set()) {
   return found;
 }
 
-/** Whether a file of expected values covers a device. Words are `{start, words}`, bits a string from 0, `{start, bits}` or by name. */
-const covers = ({ D = [], M = '', bits = {} }, device) => {
+/**
+ * Whether expected values cover a device. Words are `{start, words}`, bits a string from 0, `{start, bits}` or by name.
+ * Several runs of a project are in `runs`, and one that covers the device is enough.
+ */
+const covers = ({ D = [], M = [], bits = {}, runs = [] }, device) => {
   const [, kind, digits] = device.match(/^([A-Z]+)(\d+)$/);
-  const at = Number(digits);
-  const { start: first, bits: flags } = typeof M === 'string' ? { start: 0, bits: M } : M;
-  return device in bits || (kind === 'M' && at >= first && at < first + flags.length)
-    || (kind === 'D' && D.some(({ start, words }) => at >= start && at < start + words.length));
+  const inside = ({ start, words, bits: flags }) => start <= digits && digits < start + (words ?? flags).length;
+  const blocks = { D, M: typeof M === 'string' ? [{ start: 0, bits: M }] : M }[kind] ?? [];
+  return device in bits || blocks.some(inside) || runs.some((run) => covers(run, device));
 };
 
 /** The expected values of the projects of a record: one set, or one for each project by its name. */
 const expectedOf = (record) => {
   const values = JSON.parse(readFileSync(join(root, record.expected), 'utf8'));
-  return (project) => (values.D ? values : values[basename(project, '.gx3')]);
+  return (project) => (values.D || values.runs ? values : values[basename(project, '.gx3')]);
 };
 
 try {
