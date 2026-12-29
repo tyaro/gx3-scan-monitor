@@ -85,6 +85,8 @@ ST の汎用 FUN・汎用 FB の見本 [`samples/st-library-calls.gx3`](samples/
 
 タイマの FB の途中の値は、見本 [`samples/st-timer-fb.gx3`](samples/st-timer-fb.gx3)（R08EN。取込み用の XML は [`samples/st-timer-fb/build.mjs`](samples/st-timer-fb/build.mjs)）を [`tools/check_st_timer_fb.mjs`](tools/check_st_timer_fb.mjs) で試走して、GX Works3 の CPU シミュレータの値と比べます。`TP`・`TON`・`TOF` と `TP_E`・`TON_E`・`TOF_E` は、計っている途中で入力が切れたとき、設定が変わったとき、`EN` が切れたときも、出力と経過時間（数 ms の幅の中）が合います。設定は計り始めたときの値を使い、`EN` が切れている間は出力を保ったまま時間だけが進みます。`TIMER_…_FB_M`（`TIMER_10`・`TIMER_100`・`TIMER_LOW`・`TIMER_HIGH`・`TIMER_CONT`・`TIMER_CONTH`）は、数が 1 つ少ないことがあります。GX Works3 は CPU 全体で共通の 10ms・100ms の刻みで数え、この試走はコイルが入ったスキャンから数えるためです。積算の `TIMER_CONT`・`TIMER_CONTH` では、入り直すたびにこの差がたまります。
 
+`SR`・`RS`・`R_TRIG`・`F_TRIG`・`CTU`・`CTD`・`CTUD` と、その `_E` の形、`COUNTER_FB_M` の毎スキャンの値は、見本 [`samples/st-fb-enable.gx3`](samples/st-fb-enable.gx3)（R08EN。取込み用の XML は [`samples/st-fb-enable/build.mjs`](samples/st-fb-enable/build.mjs)）を [`tools/check_st_fb_enable.mjs`](tools/check_st_fb_enable.mjs) で試走して、GX Works3 の CPU シミュレータの値と比べます。`_E` の形は、`EN` が切れている間は FB を呼ばず、入力も渡しません（GX Works3 の変換後のコードも同じ形です）。そのため、`EN` が切れている間に入力が ON になり、ON のまま `EN` が入ると、そのスキャンで立上りとして扱います（`F_TRIG_E` の立下りと、カウンタの計数も同じ）。プログラミングマニュアル（SH-081226）の `R_TRIG_E`・`F_TRIG_E` のタイミング図では、この場合にパルスが出ません。実機でどちらになるかは確かめていません。
+
 [`samples/st-exp-ln.gx3`](samples/st-exp-ln.gx3)（R08EN）は、ST の `EXP`・`LN`（REAL）の見本です。[`tools/check_st_exp_ln.mjs`](tools/check_st_exp_ln.mjs) で、GX Works3 の CPU シミュレータの値と比べています。底は e です（プログラミングマニュアルは 2.71828 と書いていますが、シミュレータの値は e と合います）。
 
 [`samples/st-for-range.gx3`](samples/st-for-range.gx3)（R08EN）は、`FOR` の範囲にラベルを書く見本です。始まりの値に書いた定数ラベル・変数・配列の要素（`List[Pos + 1]` のような添字も含む）・構造体のメンバー・デバイスと、`BY` に書いた定数ラベル・変数・配列の要素を、[`tools/check_st_for_range.mjs`](tools/check_st_for_range.mjs) で同じように確かめています。始まりの値は 1 回だけ読みます。`BY` の値は回るたびに読み、その符号で回る向きを決めます。`BY` に書いた計算式と、`BY` にラベルを書いた `FOR` の終わりの値に書いた関数の呼出しは読めず、読込みで止まります。
@@ -379,7 +381,7 @@ GX Works3に付属する命令ライブラリ（`MlibDB.db`）と汎用FB・汎�
 - `--cpu` を付けないと、ライブラリのCPU番号ごとに、種類（命令・専用命令・汎用FUN・汎用FB）別の件数を出します。付けると、そのCPUで使える名前を1行ずつ、言語と型の一覧と一緒に出します。`--json`（`--cpu` と一緒に使います）には、同じ内容を機械で読める形で新しいファイルに書きます。既にあるファイルには書きません。`SlibDB.db` は省けます。
 - CPU番号はライブラリの中の番号です。CPUの型式との対応は確かめていません。番号は、そのCPUで使える名前を選ぶだけです。動く言語と型の登録は、CPUによらず同じです。
 - **「仮登録」は、試走で動かせる形が1つ以上あることだけを表します。** すべての型と言語で動くことも、GX Works3や実機と同じ動きになることも表しません。どの言語のどの型が動くかは、行の右の一覧（`A16` は16ビット、`A32` は32ビット、`Ar32` は単精度実数、末尾の `s`・`u` は符号の有無など、変換後のプログラムの型の記号）で見てください。
-- **「照合あり」は、`*` か `**` を付けた形だけを、見本の値で比べたことを表します。** `*` はGX Works3のCPUシミュレータ、`**` は実機です。印の無い形、別の入力の値、根拠と違うCPU、演算エラーのときの動きは確かめていません。STから呼ぶ `BMOV`・`FMOV` は、`[ ]` の中の型だけを比べました。根拠（見本のGX3、確認スクリプト、CPU、分かるときはGX Works3の版、その形を壊すと変わる比較値の番地）は、`--json` の `compared` と `records` に出ます。いまは957個の名前だけで、実機と比べた形はまだありません。
+- **「照合あり」は、`*` か `**` を付けた形だけを、見本の値で比べたことを表します。** `*` はGX Works3のCPUシミュレータ、`**` は実機です。印の無い形、別の入力の値、根拠と違うCPU、演算エラーのときの動きは確かめていません。STから呼ぶ `BMOV`・`FMOV` は、`[ ]` の中の型だけを比べました。根拠（見本のGX3、確認スクリプト、CPU、分かるときはGX Works3の版、その形を壊すと変わる比較値の番地）は、`--json` の `compared` と `records` に出ます。いまは964個の名前だけで、実機と比べた形はまだありません。
 - 「未登録」の名前を使うGX3は、その場所を示して試走を止めます。
 - `G.`・`GP.`・`J.`・`Z.`・`D.`・`M.` などで始まる命令を「専用命令」に数えます（`S.`・`SP.` は「命令」）。LDの名前は、`MAX` と `DMAX`、`MOV` と `MOVP` のように1つずつ区別します。
 - 数えるのはGX3の試走です。PLCopen XMLをそのまま試走するときに使える書き方は、上の章を見てください。STの演算子（`+`・`AND` など）と、LDから呼ぶ汎用FUNは、この表に出ません。

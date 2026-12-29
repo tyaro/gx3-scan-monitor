@@ -193,28 +193,9 @@ impl Prepared {
                 body,
             } => {
                 let enabled = memory.read(input)?.bit()?;
+                // The compiled code calls the block under the contact of EN: with EN off nothing in it moves.
                 if enabled {
                     body.run(memory)?;
-                } else {
-                    match body.as_ref() {
-                        Self::EdgeTrigger {
-                            clock,
-                            previous,
-                            rising,
-                            ..
-                        } => {
-                            let signal = memory.read(clock)?.bit()?;
-                            let sampled = signal && (*rising || memory.read(previous)?.bit()?);
-                            memory.write(previous, Scalar::Bool(sampled))?;
-                        }
-                        Self::Counter { up, down, .. } => {
-                            for port in up.iter().chain(down) {
-                                let signal = memory.read(&port.signal)?.bit()?;
-                                memory.write(&port.previous, Scalar::Bool(signal))?;
-                            }
-                        }
-                        _ => {}
-                    }
                 }
                 memory.write(output, Scalar::Bool(enabled))
             }
@@ -675,6 +656,37 @@ mod tests {
                 call.run(&mut memory).unwrap();
                 assert_eq!(memory.read(&port(4, "A32")).unwrap(), Scalar::Int(elapsed), "{name} at {time} ms");
                 assert_eq!(memory.read(&port(-3, "Abl")).unwrap(), Scalar::Bool(enabled));
+            }
+        }
+    }
+
+    /// The CPU simulator of GX Works3 leaves the block as it is while EN is off: an edge that came and went leaves no
+    /// trace, and one that lasts until EN is on again counts then.
+    #[test]
+    fn an_edge_is_found_between_two_scans_with_en_on() {
+        let port = |row: i64, code| Arg::parse(&format!("I{{b=l{{id=_lid/10/1}}:m=l{{id=_lid/20/{row}}}}}"), code, true).unwrap();
+        let compile = |name, rows: &[(&str, i64)]| {
+            let definition = LibraryFb { table: "20".into(), rows: rows.iter().map(|(name, row)| (name.to_string(), *row)).collect() };
+            Prepared::compile(name, &definition, "_lid/10/1", &labels()).unwrap()
+        };
+        let edge = [("EN", -2), ("ENO", -3), ("CLK", 1), ("Q", 2), ("PREV_CLK", 5)];
+        let count = [("EN", -2), ("ENO", -3), ("CU", 1), ("R", 3), ("PV", 4), ("Q", 2), ("CV", 7), ("PREV_CU", 5)];
+        let scans = [(true, false), (false, true), (true, true), (true, true), (false, false), (true, true), (false, false), (true, false)];
+        for (name, rows, expected) in [
+            ("R_TRIG_E", &edge[..], [0, 0, 1, 0, 0, 0, 0, 0]),
+            ("F_TRIG_E", &edge[..], [0, 0, 0, 0, 0, 0, 0, 1]),
+            ("CTU_E", &count[..], [0, 0, 1, 1, 1, 1, 1, 1]),
+        ] {
+            let call = compile(name, rows);
+            let mut memory = Memory::default();
+            memory.write(&port(4, "A16"), Scalar::Int(9)).unwrap();
+            for (scan, ((enabled, signal), value)) in scans.into_iter().zip(expected).enumerate() {
+                memory.write(&port(-2, "Abl"), Scalar::Bool(enabled)).unwrap();
+                memory.write(&port(1, "Abl"), Scalar::Bool(signal)).unwrap();
+                call.run(&mut memory).unwrap();
+                let actual = if name == "CTU_E" { memory.read(&port(7, "A16")).unwrap() } else { memory.read(&port(2, "Abl")).unwrap() };
+                let expected = if name == "CTU_E" { Scalar::Int(value) } else { Scalar::Bool(value == 1) };
+                assert_eq!(actual, expected, "{name} in scan {scan}");
             }
         }
     }
