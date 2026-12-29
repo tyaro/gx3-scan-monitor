@@ -247,6 +247,43 @@ mod tests {
     }
 
     #[test]
+    fn timer_blocks_count_the_shared_pulses_as_before_after_a_restart() {
+        let doc = gx3sim_ir::read_ir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
+        )
+        .unwrap();
+        // One coil is on all the time, one goes on, off and on again, and one keeps its count between.
+        let run = |cpu: &mut Engine| {
+            cpu.scan().unwrap();
+            let number = cpu.state.memory.scan_number;
+            let unit = doc.trial.scan_ms * 0.7;
+            let again = number % 5 >= 2;
+            [
+                ("on", TimedDevice::Timer, true),
+                ("again", TimedDevice::Timer, again),
+                ("kept", TimedDevice::Retentive, again),
+            ]
+            .map(|(name, kind, on)| {
+                let block = Some((Some(unit), 0));
+                cpu.state.memory.timer_coil_initial(name, kind, on, 1000, false, block).unwrap().0
+            })
+        };
+        let mut cpu = Engine::new(&doc).unwrap();
+        let counts: Vec<_> = (0..15).map(|_| run(&mut cpu)).collect();
+        assert_eq!(counts[14][0], 20, "14 scans of 1/0.7 pulses");
+        for saved in 1..14 {
+            let mut cpu = Engine::new(&doc).unwrap();
+            for _ in 0..saved {
+                run(&mut cpu);
+            }
+            let mut restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+            for (scan, expected) in counts.iter().enumerate().skip(saved) {
+                assert_eq!(run(&mut restored), *expected, "scan {scan} after a restart at {saved}");
+            }
+        }
+    }
+
+    #[test]
     fn fractional_timer_and_clock_carries_continue_after_end() {
         let doc = gx3sim_ir::read_ir(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
