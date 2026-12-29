@@ -3039,9 +3039,11 @@ impl Memory {
     }
 
     /// `block` is the fixed unit and the initial value of a `TIMER_…_FB_M` or
-    /// `COUNTER_FB_M`. Such a timer counts the pulses that run through the whole CPU:
-    /// each scan with the coil on, the first one too, adds the pulses since the scan
-    /// before it.
+    /// `COUNTER_FB_M`.
+    ///
+    /// All but the long timers count the pulses that run through the whole CPU: each scan
+    /// that runs the coil while it is on, the first one too, adds the pulses since the scan
+    /// before it. Those of a scan that jumps over the coil are lost.
     pub fn timer_coil_initial(
         &mut self,
         raw: &str,
@@ -3096,33 +3098,38 @@ impl Memory {
         }
         .filter(|v| v.is_finite() && *v > 0.0)
         .ok_or_else(|| format!("timer_unit_unknown: {raw}"))?;
-        if let Some(previous) = state.last_ms.filter(|_| state.counter_on) {
-            state.elapsed_ms += self.now_ms - previous;
-        } else if state.preset {
-            state.elapsed_ms = f64::from(state.current) * unit_ms;
-        } else if !kind.retained() || state.last_ms.is_none() {
-            state.elapsed_ms = initial.max(0) as f64 * unit_ms;
-        } else if block.is_some() {
-            state.elapsed_ms = f64::from(state.current) * unit_ms;
-        }
         let whole = |ms: f64| {
             ((ms * 1000.0).round_ties_even() / (unit_ms * 1000.0).round_ties_even()).floor()
         };
-        if block.is_some() && !(state.counter_on && state.last_ms.is_some()) {
-            state.elapsed_ms += self.now_ms - whole(self.previous_scan_ms) * unit_ms;
-        }
+        // Once the setting is reached, a higher one neither opens the contact nor goes on counting.
+        let (ticks, reached) = if kind.long() {
+            if let Some(previous) = state.last_ms.filter(|_| state.counter_on) {
+                state.elapsed_ms += self.now_ms - previous;
+            } else if state.preset {
+                state.elapsed_ms = f64::from(state.current) * unit_ms;
+            } else if !kind.retained() || state.last_ms.is_none() {
+                state.elapsed_ms = 0.0;
+            }
+            (whole(state.elapsed_ms), false)
+        } else {
+            if state.last_ms.is_none() && !state.preset {
+                state.current = initial.max(0) as u32;
+                state.contact = false;
+            }
+            let reached = state.contact && !state.preset;
+            // A second run in the same scan finds no more pulses.
+            let pulses = if on && !reached && state.last_ms != Some(self.now_ms) {
+                (whole(self.now_ms) - whole(self.previous_scan_ms)).max(0.0)
+            } else {
+                0.0
+            };
+            (f64::from(state.current) + pulses, reached)
+        };
         state.counter_on = on;
         state.last_ms = Some(self.now_ms);
         state.preset = false;
-        // Recover the integral quotient from the floating-point remainder. This
-        // preserves Python's elapsed_ms // unit_ms at fractional unit boundaries.
-        let ticks = if high || kind.long() || block.is_some() {
-            whole(state.elapsed_ms)
-        } else {
-            ((state.elapsed_ms - state.elapsed_ms % unit_ms) / unit_ms).round()
-        };
         state.current = ticks.min(setting as f64) as u32;
-        state.contact = state.current as i64 >= setting;
+        state.contact = reached || state.current as i64 >= setting;
         Ok((state.current, state.contact))
     }
 
@@ -4873,12 +4880,14 @@ mod tests {
         ];
         for (time, power, counts) in [
             (0.0, false, [0, 0, 0, 0, 0]),
-            (10.0, true, [0, 0, 0, 0, 1]),
-            (20.0, true, [1, 2, 2, 2, 1]),
+            (10.0, true, [1, 2, 0, 0, 1]),
+            (20.0, true, [2, 4, 2, 2, 1]),
             (30.0, false, [2, 4, 0, 4, 1]),
-            (100.0, true, [2, 4, 0, 4, 2]),
-            (120.0, true, [4, 5, 4, 5, 2]),
+            (95.0, false, [2, 4, 0, 4, 1]),
+            (100.0, true, [3, 5, 0, 4, 2]),
+            (120.0, true, [5, 5, 4, 5, 2]),
         ] {
+            memory.previous_scan_ms = memory.now_ms;
             memory.now_ms = time;
             for ((device, kind), expected) in targets.into_iter().zip(counts) {
                 let (value, done) = memory
@@ -4919,12 +4928,13 @@ mod tests {
             (5.0, true, 2, false, 0, false),
             (15.0, true, 2, false, 1, false),
             (25.0, true, 2, false, 2, true),
-            (25.0, true, 3, false, 2, false),
-            (35.0, false, 2, false, 0, false),
-            (40.0, true, 20, true, 0, false),
-            (41.0, true, 20, true, 10, false), // 1 ms / 100 us
+            (35.0, true, 9, false, 2, true), // a setting raised after it was reached
+            (39.9, false, 2, false, 0, false),
+            (40.0, true, 20, true, 1, false),
+            (41.0, true, 20, true, 11, false), // 1 ms / 100 us
             (42.0, true, 0, true, 0, true),
         ] {
+            memory.previous_scan_ms = memory.now_ms;
             memory.now_ms = now;
             memory
                 .timer_coil("T0", TimedDevice::Timer, on, setting, high)
@@ -4938,6 +4948,22 @@ mod tests {
         assert!(memory
             .timer_coil("T0", TimedDevice::Timer, false, 32768, false)
             .is_err());
+    }
+
+    #[test]
+    fn a_timer_loses_the_pulses_of_the_scans_that_jump_over_it() {
+        let mut memory = Memory {
+            timer_units_ms: Some((100.0, 10.0)),
+            ..Memory::default()
+        };
+        for (now, runs, count) in [(20.0, 1, 2), (50.0, 0, 2), (90.0, 0, 2), (110.0, 1, 4), (130.0, 2, 6)] {
+            memory.previous_scan_ms = memory.now_ms;
+            memory.now_ms = now;
+            for _ in 0..runs {
+                memory.timer_coil("T0", TimedDevice::Timer, true, 1000, true).unwrap();
+            }
+            assert_eq!(memory.timing_image("T0").0, count, "at {now} ms");
+        }
     }
 
     #[test]

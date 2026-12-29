@@ -293,6 +293,7 @@ mod tests {
         cpu.scan().unwrap();
         cpu.state.memory.timer_units_ms = Some((10.0, 0.1));
         for time in [0.0, 9.75] {
+            cpu.state.memory.previous_scan_ms = cpu.state.memory.now_ms;
             cpu.state.memory.now_ms = time;
             cpu.state
                 .memory
@@ -303,6 +304,7 @@ mod tests {
         let mut restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
         for (time, expected) in [(10.0, 1), (20.0, 2)] {
             for state in [&mut cpu, &mut restored] {
+                state.state.memory.previous_scan_ms = state.state.memory.now_ms;
                 state.state.memory.now_ms = time;
                 state
                     .state
