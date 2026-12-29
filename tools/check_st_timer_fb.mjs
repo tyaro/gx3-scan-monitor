@@ -4,9 +4,7 @@
 // or on again before the time is up, a setting that changes on the way, and EN that goes off on the way.
 // The expected values were read from the CPU simulator of GX Works3 1.130 running this project. The outputs of TP, TON
 // and TOF have to be the same, and their elapsed time may differ by the few ms by which the scans of the two lie apart.
-// The TIMER blocks count the pulses of 10 or 100 ms that run through the whole CPU, while gx3sim counts from the scan in
-// which the coil goes on. Their count may be one short, or two in the CONT blocks, which keep it when the coil goes off
-// and on. Only then may Status differ too.
+// The TIMER blocks count the pulses of 10 or 100 ms that run through the whole CPU.
 // Usage: node tools/check_st_timer_fb.mjs <gx3sim>
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -33,14 +31,13 @@ await withMonitor(executable, 'samples/st-timer-fb.gx3', ['--scan-ms', '2'], asy
     const counts = fb.startsWith('TIMER_');
     const elapsed = D.find(({ start }) => start === 5000 + at).words;
     const values = (await column('D', 5000 + at, 'word')).map(Number);
-    const short = fb.startsWith('TIMER_CONT') ? 2 : 1;
-    const near = (value, i) => (counts ? value <= elapsed[i] && value >= elapsed[i] - short : Math.abs(elapsed[i] - value) <= 4);
+    const near = (value, i) => (counts ? value === elapsed[i] : Math.abs(elapsed[i] - value) <= 4);
     if (!values.every(near)) wrong.push(`${name} elapsed: ${values}, expected ${elapsed}`);
     for (const [what, start] of [['output', 3000], ['reached', 4000], ['eno', 5000]]) {
       const expected = M.find((block) => block.start === start + at)?.bits;
       if (what === 'eno' && !fb.endsWith('_E')) continue;
       const states = (await column('M', start + at, 'auto')).map((state) => String(Number(state)));
-      if (states.some((state, i) => state !== expected[i] && !(counts && values[i] !== elapsed[i]))) {
+      if (states.some((state, i) => state !== expected[i])) {
         wrong.push(`${name} ${what}: ${states.join('')}, expected ${expected}`);
       }
     }

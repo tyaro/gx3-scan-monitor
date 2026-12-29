@@ -2167,6 +2167,9 @@ pub(crate) struct Memory {
     #[serde(with = "crate::ld::cpu_pid::unused_banks")]
     pub(crate) cpu_pid: [crate::ld::cpu_pid::Bank; 2],
     pub now_ms: f64,
+    /// When the scan before this one started.
+    #[serde(skip)]
+    pub(crate) previous_scan_ms: f64,
     pub(crate) hour_meter: BTreeMap<usize, (Option<f64>, f64)>,
     pub(crate) pulse_io: crate::ld::pulse_io::Runtime,
     pub(crate) sequence_clock: crate::ld::sequence_clock::Runtime,
@@ -3032,9 +3035,13 @@ impl Memory {
         setting: i64,
         high: bool,
     ) -> Result<(u32, bool)> {
-        self.timer_coil_initial(raw, kind, on, setting, high, (None, 0))
+        self.timer_coil_initial(raw, kind, on, setting, high, None)
     }
 
+    /// `block` is the fixed unit and the initial value of a `TIMER_…_FB_M` or
+    /// `COUNTER_FB_M`. Such a timer counts the pulses that run through the whole CPU:
+    /// each scan with the coil on, the first one too, adds the pulses since the scan
+    /// before it.
     pub fn timer_coil_initial(
         &mut self,
         raw: &str,
@@ -3042,9 +3049,9 @@ impl Memory {
         on: bool,
         setting: i64,
         high: bool,
-        initialization: (Option<f64>, i64),
+        block: Option<(Option<f64>, i64)>,
     ) -> Result<(u32, bool)> {
-        let (fixed_unit, initial) = initialization;
+        let (fixed_unit, initial) = block.unwrap_or_default();
         if kind.counter() && initial > 0 && !self.timers.contains_key(raw) {
             self.timers.entry(raw.to_owned()).or_default().current = initial as u32;
         }
@@ -3095,15 +3102,22 @@ impl Memory {
             state.elapsed_ms = f64::from(state.current) * unit_ms;
         } else if !kind.retained() || state.last_ms.is_none() {
             state.elapsed_ms = initial.max(0) as f64 * unit_ms;
+        } else if block.is_some() {
+            state.elapsed_ms = f64::from(state.current) * unit_ms;
+        }
+        let whole = |ms: f64| {
+            ((ms * 1000.0).round_ties_even() / (unit_ms * 1000.0).round_ties_even()).floor()
+        };
+        if block.is_some() && !(state.counter_on && state.last_ms.is_some()) {
+            state.elapsed_ms += self.now_ms - whole(self.previous_scan_ms) * unit_ms;
         }
         state.counter_on = on;
         state.last_ms = Some(self.now_ms);
         state.preset = false;
         // Recover the integral quotient from the floating-point remainder. This
         // preserves Python's elapsed_ms // unit_ms at fractional unit boundaries.
-        let ticks = if high || kind.long() {
-            ((state.elapsed_ms * 1000.0).round_ties_even() / (unit_ms * 1000.0).round_ties_even())
-                .floor()
+        let ticks = if high || kind.long() || block.is_some() {
+            whole(state.elapsed_ms)
         } else {
             ((state.elapsed_ms - state.elapsed_ms % unit_ms) / unit_ms).round()
         };
