@@ -41,7 +41,7 @@ GX Works3 の変換の設定「ステップ数を最適化する」が「いい�
 
 [`samples/ld-search.gx3`](samples/ld-search.gx3)（R04）は、ラダーの `MAX`・`MIN`・`SQRT`・`BKCMP>=P_U` の見本です。[`tools/check_ld_search.mjs`](tools/check_ld_search.mjs) で、GX Works3 の CPU シミュレータの値と比べています。
 
-ラダーの `CALL` は、引数 0〜5 個に対応しています。`@D210` のような、インデックスレジスタの無い間接指定も読み書きできます。引数 2 個の [`samples/ld-call-two.gx3`](samples/ld-call-two.gx3) と 5 個の [`samples/ld-call-five.gx3`](samples/ld-call-five.gx3)（R08EN）を、[`tools/check_ld_call_arguments.mjs`](tools/check_ld_call_arguments.mjs) で、GX Works3 の CPU シミュレータの値と比べています（引数 1・3・4 個は比べていません）。`ADRSET` が書く番地の数値は再現しません。
+ラダーの `CALL` は、引数 0〜5 個に対応しています。`@D210` のような、インデックスレジスタの無い間接指定も読み書きできます。引数 2 個の [`samples/ld-call-two.gx3`](samples/ld-call-two.gx3) と 5 個の [`samples/ld-call-five.gx3`](samples/ld-call-five.gx3)（R08EN）を、[`tools/check_ld_call_arguments.mjs`](tools/check_ld_call_arguments.mjs) で、GX Works3 の CPU シミュレータの値と比べています。引数 1・3・4 個は、R08P の [`samples/ld-call-counts.gx3`](samples/ld-call-counts.gx3)（下で説明）で比べています。`ADRSET` が書く番地の数値は再現しません。
 
 ラダーの基本的な命令の見本 [`samples/ld-basics.gx3`](samples/ld-basics.gx3)（R08EN）は、比較の接点（16・32ビットの符号あり・なしと、単精度）、接点の立上り・立下り、`FF`・`PLS`・`PLF`・`INV`、カウンタとタイマ、`MC`・`CJ`・`FOR`・`CALL`、`DVAL`・`STRINS`・`SCL` などを動かします。[`tools/check_ld_basics.mjs`](tools/check_ld_basics.mjs) で、24スキャンの記録と最後の値を、GX Works3 の CPU シミュレータの値と比べています。タイマは、時間が来て接点が入ることだけを比べ、時間の精度は比べていません。
 
