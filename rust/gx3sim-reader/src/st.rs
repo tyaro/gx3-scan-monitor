@@ -196,19 +196,59 @@ struct Bindings<'a> {
     devices: BTreeSet<(usize, usize, String)>,
     /// Calculated indexes by the offset after their bracket: the temporary and its source.
     calculated: HashMap<usize, (String, Value)>,
+    negations: Negations,
+}
+
+/// How to read `NOT (a OR b)`, which GX Works3 may save as `NOT a AND NOT b`.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Negations {
+    /// Try the ways below, one after the other.
+    #[default]
+    Try,
+    Written,
+    /// Each one as written or opened, whatever fits.
+    Each,
+}
+
+/// What binding an expression records.
+#[derive(Clone)]
+struct Recorded {
+    monitor: usize,
+    members: BTreeSet<(usize, usize, String)>,
+    folded: usize,
+    shapes: std::collections::BTreeMap<String, Value>,
+    string_limits: std::collections::BTreeMap<String, usize>,
+    labels: BTreeSet<(usize, usize, String)>,
+    devices: BTreeSet<(usize, usize, String)>,
+    calculated: HashMap<usize, (String, Value)>,
 }
 
 impl Bindings<'_> {
-    /// What binding an expression appends, to take it back if the expression does not fit.
-    fn recorded(&self) -> (usize, usize) {
-        (self.folded.len(), self.monitor.as_ref().map_or(0, |monitor| monitor.len()))
+    fn recorded(&self) -> Recorded {
+        Recorded {
+            monitor: self.monitor.as_ref().map_or(0, |monitor| monitor.len()),
+            members: self.members.clone(),
+            folded: self.folded.len(),
+            shapes: self.shapes.clone(),
+            string_limits: self.string_limits.clone(),
+            labels: self.labels.clone(),
+            devices: self.devices.clone(),
+            calculated: self.calculated.clone(),
+        }
     }
 
-    fn take_back(&mut self, (folded, monitor): (usize, usize)) {
-        self.folded.truncate(folded);
+    /// Forget what an expression that did not fit has recorded.
+    fn take_back(&mut self, before: Recorded) {
         if let Some(references) = &mut self.monitor {
-            references.truncate(monitor);
+            references.truncate(before.monitor);
         }
+        self.folded.truncate(before.folded);
+        self.members = before.members;
+        self.shapes = before.shapes;
+        self.string_limits = before.string_limits;
+        self.labels = before.labels;
+        self.devices = before.devices;
+        self.calculated = before.calculated;
     }
 }
 
@@ -1452,6 +1492,68 @@ mod tests {
             join("BitAndOp", "M0", &t2, "M3"),
         ];
         assert_eq!(shape(bind(around, &steps).unwrap()).iter().filter(|op| *op == "AND").count(), 3);
+
+        // The opened left side has the comparison the right side starts with. As it is written, it still binds.
+        let both = "M3 := NOT ((D0 < D1) OR M0) AND ((D0 >= D1) XOR M1);";
+        let right_first = [
+            compare("StGeOp", 1, &t1),
+            join("BitXorOp", &t1, "M1", &t2),
+            compare("StLtOp", 1, &t1),
+            join("BitOrOp", &t1, "M0", &t3),
+            not(&t3, &t1),
+            join("BitAndOp", &t1, &t2, "M3"),
+        ];
+        assert_eq!(shape(bind(both, &right_first).unwrap()), ["<", ">=", "AND", "NOT", "OR", "XOR"]);
+
+        // One negation opened and the other as it is written.
+        let mixed = "M3 := NOT ((D0 < D1) OR M0) XOR NOT ((D0 < D2) OR M1);";
+        let steps = [
+            compare("StGeOp", 1, &t1),
+            not("M0", &t2),
+            join("BitAndOp", &t1, &t2, &t3),
+            compare("StLtOp", 2, &t1),
+            join("BitOrOp", &t1, "M1", &t2),
+            not(&t2, &t1),
+            join("BitXorOp", &t3, &t1, "M3"),
+        ];
+        assert_eq!(shape(bind(mixed, &steps).unwrap()), ["<", ">=", "AND", "NOT", "NOT", "OR", "XOR"]);
+
+        // What a form that fails half-way has recorded is gone: calculated values, operators and references. The first
+        // two steps fit both forms, and what is left is the same as for the source written opened.
+        let sum = |with: u32, to: &str| {
+            format!("mc{{op=m{{op=StAddOp:as=[as{{vt=A16s}}:as{{vt=A16s}}:as{{vt=A16s}}]}}:as=[{}:{}:{to}]}}", number(0), number(with))
+        };
+        let compared = |op: &str, left: &str, with: u32, to: &str| {
+            format!("mc{{op=m{{op={op}:as=[as{{vt=A16s}}:as{{vt=A16s}}:as{{vt=Abl}}]}}:as=[{left}:{}:{to}]}}", number(with))
+        };
+        let calculated = |source: &str| {
+            let (n4, n5) = (temp(4), temp(5));
+            let mut entries: Vec<_> = (1..=5)
+                .map(|n| note("DEF_TEMP", if n > 3 { ":p{k=TYPE:v=INT}:p{k=ALLLOC:v=NO}" } else { ":p{k=TYPE:v=BOOL}:p{k=ALLLOC:v=NO}" }, n))
+                .collect();
+            entries.extend([
+                load("SM400"),
+                sum(1, &n4),
+                compared("StGeOp", &n4, 2, &t1),
+                sum(2, &n5),
+                compared("StGeOp", &n5, 3, &t2),
+                join("BitAndOp", &t1, &t2, "M3"),
+            ]);
+            entries.extend((1..=5).map(|n| note("FREE_TEMP", "", n)));
+            let mut references = Vec::new();
+            let mil = format!("V1:0:ms{{el=[{}]}}", entries.join(":"));
+            let body = super::worksheet_entries("negated", source, super::mil_entries(&mil).unwrap(), "", None, Some(&mut references)).unwrap();
+            let operators = body["operators"]["operators"].as_array().unwrap().iter();
+            let operators: Vec<_> = operators.map(|op| (op["operator"].clone(), op["position"].clone(), op["operand_types"].clone())).collect();
+            (operators, references.len())
+        };
+        let (mut retried, seen) = calculated("M3 := NOT ((D0 + D1 < D2) OR (D0 + D2 < D3));");
+        let (mut direct, wanted) = calculated("M3 := (D0 + D1 >= D2) AND (D0 + D2 >= D3);");
+        for found in [&mut retried, &mut direct] {
+            found.sort_by_key(|(_, position, _)| position.as_u64());
+        }
+        assert_eq!(retried, direct);
+        assert_eq!(seen, wanted);
 
         // `IF … AND NOT (Pending AND (Kind = 9)) AND …` as contacts.
         let contact = |op: &str, logic: &str, operands: &str, types: &str| {

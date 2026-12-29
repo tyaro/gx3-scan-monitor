@@ -268,7 +268,7 @@ pub(super) fn mnemonic(op: &str) -> Option<&'static str> {
 
 /// Whether the next MIL entry can be the first one calculated for this expression.
 pub(super) fn starts_with(expr: &Expr<'_>, entry: &MilEntry, bindings: &mut Bindings<'_>) -> bool {
-    if expr.opened().is_some_and(|opened| starts_with(&opened, entry, bindings)) {
+    if bindings.negations == Negations::Each && expr.opened().is_some_and(|opened| starts_with(&opened, entry, bindings)) {
         return true;
     }
     match expr {
@@ -732,7 +732,8 @@ impl Arithmetic {
             Err("ST calculated index was overwritten before use".into())
         }
     }
-    /// Bind an expression as it is written or, if the MIL differs from that, with its negations opened.
+    /// Bind an expression as it is written or, if the MIL differs from that, with its negations opened: all of them,
+    /// and then each one or not. A form that fits as it is written is never read in another way.
     pub fn bind(
         &mut self,
         expr: &Expr<'_>,
@@ -743,14 +744,27 @@ impl Arithmetic {
         let Some(opened) = expr.opened() else {
             return self.bind_as_is(expr, entries, bindings, result_kind);
         };
+        let outer = bindings.negations;
+        let ways: &[_] = match outer {
+            Negations::Try => &[(expr, Negations::Written), (&opened, Negations::Written), (expr, Negations::Each)],
+            Negations::Written => return self.bind_as_is(expr, entries, bindings, result_kind),
+            Negations::Each => &[(expr, Negations::Each), (&opened, Negations::Each)],
+        };
         let before = (self.clone(), entries.clone(), bindings.recorded());
-        self.bind_as_is(expr, entries, bindings, result_kind).or_else(|error| {
-            let recorded = before.2;
-            (*self, *entries) = (before.0, before.1);
-            bindings.take_back(recorded);
-            // The message names what is written.
-            self.bind_as_is(&opened, entries, bindings, result_kind).map_err(|_| error)
-        })
+        // The message names what is written.
+        let mut first = None;
+        for (way, negations) in ways {
+            bindings.negations = *negations;
+            let result = self.bind_as_is(way, entries, bindings, result_kind);
+            bindings.negations = outer;
+            match result {
+                Ok(output) => return Ok(output),
+                Err(error) => first.get_or_insert(error),
+            };
+            (*self, *entries) = (before.0.clone(), before.1.clone());
+            bindings.take_back(before.2.clone());
+        }
+        Err(first.unwrap_or_default())
     }
 
     fn bind_as_is(
