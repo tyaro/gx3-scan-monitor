@@ -30,6 +30,9 @@ struct Record {
     #[serde(skip_serializing_if = "Option::is_none")]
     tree_from: Option<String>,
     check: String,
+    /// The compared values, where the check reads them from a file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected: Option<String>,
     /// The files as they were when the forms were broken. A change means that
     /// the comparison has to be made again (`check_instruction_evidence.mjs`).
     sha256: BTreeMap<String, String>,

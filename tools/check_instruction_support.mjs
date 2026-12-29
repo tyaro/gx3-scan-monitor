@@ -72,7 +72,7 @@ try {
   assert.deepEqual(states, {
     '命令 D+_U': '仮登録',
     '命令 UDCNT1': '仮登録',
-    '命令 ANDD<=_U': '仮登録',
+    '命令 ANDD<=_U': '照合あり',
     '命令 ODD': '未登録',
     '命令 MAX': '照合あり',
     '命令 DMAX': '仮登録',
@@ -105,7 +105,7 @@ try {
 
   // Without a CPU, one line for each CPU and kind.
   const all = report(instructions, standard);
-  assert.match(all, /^1\t命令\t1\t6\t1\t8$/m);
+  assert.match(all, /^1\t命令\t2\t5\t1\t8$/m);
   assert.match(all, /^2\t命令\t0\t2\t0\t2$/m);
   assert.match(all, /^2\t汎用FB\t0\t0\t1\t1$/m);
   assert.match(all, /^3\t命令\t0\t1\t0\t1$/m);

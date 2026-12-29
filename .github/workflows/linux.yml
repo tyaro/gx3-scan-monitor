@@ -160,6 +160,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_ld_call_arguments.mjs rust/target/release/gx3sim
 
+      - name: Verify basic instructions in ladders against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_ld_basics.mjs rust/target/release/gx3sim
+
       - name: Verify process control instructions in ladders against GX Works3 values
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_ld_process.mjs rust/target/release/gx3sim

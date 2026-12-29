@@ -540,3 +540,6 @@ rust/gx3sim/src/index_range/tests.rs
 rust/gx3sim/src/index_range/text.rs
 rust/gx3sim/src/index_range/value.rs
 rust/gx3sim/src/index_range/world.rs
+samples/ld-basics.gx3
+samples/ld-basics/expected.json
+tools/check_ld_basics.mjs

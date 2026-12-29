@@ -22,16 +22,26 @@ const folder = mkdtempSync(join(tmpdir(), 'gx3-evidence-'));
 
 /** The files of a record that are not the ones its forms were broken with. Line ends do not count, except in a GX3. */
 const stale = (record, read = (file) => readFileSync(join(root, file))) =>
-  [record.check, ...record.projects, ...(record.tree_from ? [record.tree_from] : [])].filter((file) => {
+  [record.check, ...record.projects, record.expected, record.tree_from].filter((file) => {
+    if (file === undefined) return false;
     const data = read(file);
     const bytes = file.endsWith('.gx3') ? data : data.toString('utf8').replaceAll('\r\n', '\n');
     return createHash('sha256').update(bytes).digest('hex') !== record.sha256[file];
   });
 
-/** The ladder name of a contact or coil, which a project saves as `a`, `b` or `c`. */
-const ladderName = ({ ld_operation: written, logic_type: logic, condition }) => {
-  const names = { a: { l: 'LD', a: 'AND', o: 'OR' }, b: { l: 'LDI', a: 'ANI', o: 'ORI' }, c: { '': 'OUT' } };
-  return names[written] && condition === 'a' ? names[written][logic] : written;
+/** The ladder name of an instruction. A project saves contacts and coils as `a`, `b` and `c`, and adds a width to some names. */
+const ladderName = ({ ld_operation: written, logic_type: logic, condition, operands }) => {
+  const place = { l: 'LD', a: 'AND', o: 'OR' }[logic];
+  const edge = { a: '', p: 'P', f: 'F' }[condition];
+  if (written === 'a') return `${place}${edge}`;
+  if (written === 'b') return logic === 'a' && !edge ? 'ANI' : `${place}${edge}I`;
+  if (written === 'c') return 'OUT';
+  if (['ME', 'EG'].includes(written)) return `${written}${edge}`;
+  if (/^[<=>]+$/.test(written)) {
+    const width = { A16s: '', A16u: '', A32s: 'D', A32u: 'D', Ar32: 'E', Ar64: 'ED', Ass: '$', Adt: 'DT', Atm: 'TM' }[operands[0].type];
+    return `${place}${width}${written}${operands[0].type.endsWith('u') ? '_U' : ''}`;
+  }
+  return written.split('__')[0];
 };
 
 /** The forms in the trial data of a project, as `library language name types`. */
