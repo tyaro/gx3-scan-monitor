@@ -43,23 +43,7 @@ const UNCONVERTED: &[u8] = b"gx3sim:awaiting_gx_works3_conversion";
 
 impl Archive {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let error = |err: std::io::Error| format!("プロジェクトを開けません: {err}");
-        let mut file = File::open(path).map_err(error)?;
-        let before = file.metadata().map_err(error)?;
-        if !before.is_file() {
-            return Err("通常のファイルを選んでください。".into());
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(error)?;
-        let after = file.metadata().map_err(error)?;
-        let current = fs::metadata(path).map_err(error)?;
-        if bytes.len() as u64 != after.len()
-            || !same_snapshot(&before, &after)
-            || !same_snapshot(&after, &current)
-        {
-            return Err("コピー中に原本が変更されました。再度開いてください。".into());
-        }
-        Self::from_bytes(bytes)
+        Self::from_bytes(read_snapshot(path)?)
     }
 
     pub(crate) fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
@@ -373,6 +357,27 @@ impl Archive {
         }
         Ok(data)
     }
+}
+
+/// The bytes of a project file, or an error when it changes while it is read.
+pub(crate) fn read_snapshot(path: &Path) -> Result<Vec<u8>, String> {
+    let error = |err: std::io::Error| format!("プロジェクトを開けません: {err}");
+    let mut file = File::open(path).map_err(error)?;
+    let before = file.metadata().map_err(error)?;
+    if !before.is_file() {
+        return Err("通常のファイルを選んでください。".into());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(error)?;
+    let after = file.metadata().map_err(error)?;
+    let current = fs::metadata(path).map_err(error)?;
+    if bytes.len() as u64 != after.len()
+        || !same_snapshot(&before, &after)
+        || !same_snapshot(&after, &current)
+    {
+        return Err("コピー中に原本が変更されました。再度開いてください。".into());
+    }
+    Ok(bytes)
 }
 
 fn same_snapshot(first: &Metadata, second: &Metadata) -> bool {

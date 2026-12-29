@@ -603,3 +603,11 @@ samples/st-fb-enable.gx3
 samples/st-fb-enable/build.mjs
 samples/st-fb-enable/expected.json
 tools/check_st_fb_enable.mjs
+rust/gx3sim-reader/src/gxw/compound.rs
+rust/gx3sim-reader/src/gxw/item.rs
+rust/gx3sim-reader/src/gxw/mod.rs
+rust/gx3sim-reader/src/gxw/tests.rs
+rust/gx3sim/src/gxw_view.rs
+samples/gxw-labels.gxw
+samples/gxw-ladder.gxw
+samples/gxw-struct-fb.gxw
