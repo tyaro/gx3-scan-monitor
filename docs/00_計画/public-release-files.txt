@@ -622,3 +622,7 @@ samples/gxw-ladder-extra.gxw
 samples/gxw-ladder-forms.gxw
 samples/gxw-ladder-ops.gxw
 samples/gxw-ladder-process.gxw
+rust/gx3sim-reader/src/gxw/expected/index.txt
+rust/gx3sim-reader/src/gxw/expected/labels.txt
+samples/gxw-ladder-index.gxw
+samples/gxw-ladder-labels.gxw
