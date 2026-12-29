@@ -543,3 +543,9 @@ rust/gx3sim/src/index_range/world.rs
 samples/ld-basics.gx3
 samples/ld-basics/expected.json
 tools/check_ld_basics.mjs
+samples/ld-calls-units.gx3
+samples/ld-calls-units/companion.gx3
+samples/ld-call-counts.gx3
+samples/ld-call-counts/companion.gx3
+samples/ld-calls/expected.json
+tools/check_ld_calls.mjs
