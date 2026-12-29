@@ -176,6 +176,7 @@ impl<'a> Source<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Span<'a> {
     start: usize,
     raw: &'a str,
@@ -195,6 +196,20 @@ struct Bindings<'a> {
     devices: BTreeSet<(usize, usize, String)>,
     /// Calculated indexes by the offset after their bracket: the temporary and its source.
     calculated: HashMap<usize, (String, Value)>,
+}
+
+impl Bindings<'_> {
+    /// What binding an expression appends, to take it back if the expression does not fit.
+    fn recorded(&self) -> (usize, usize) {
+        (self.folded.len(), self.monitor.as_ref().map_or(0, |monitor| monitor.len()))
+    }
+
+    fn take_back(&mut self, (folded, monitor): (usize, usize)) {
+        self.folded.truncate(folded);
+        if let Some(references) = &mut self.monitor {
+            references.truncate(monitor);
+        }
+    }
 }
 
 impl Span<'_> {
@@ -1359,6 +1374,109 @@ mod tests {
         }
         // Not seen in a saved project.
         assert!(bind("M3 := NOT (D0 < D1);", &single("StGeOp")).is_err());
+    }
+
+    #[test]
+    fn a_negated_and_or_binds_as_written_or_opened_but_not_with_another_meaning() {
+        let temp = |n: u32| format!("tl{{id=_iid/{n}}}");
+        let note = |key: &str, rest: &str, n: u32| format!("ma{{k=@BE/{key}:ps=[p{{k=ID:v={n}}}{rest}]}}");
+        let number = |n: u32| format!("d{{s=D:a={n}:vt=nn}}");
+        let compare = |op: &str, with: u32, to: &str| {
+            format!("mc{{op=m{{op={op}:as=[as{{vt=A16s}}:as{{vt=A16s}}:as{{vt=Abl}}]}}:as=[{}:{}:{to}]}}", number(0), number(with))
+        };
+        let not = |from: &str, to: &str| {
+            format!("mc{{op=m{{op=StNotOp:as=[as{{vt=Abl}}:as{{vt=Abl}}]}}:as=[{from}:{to}]}}")
+        };
+        let join = |op: &str, left: &str, right: &str, to: &str| {
+            format!("mc{{op=cl{{op={op}:ct=a:as=[as{{vt=Abl}}:as{{vt=Abl}}:as{{vt=Abl}}]}}:as=[{left}:{right}:{to}]}}")
+        };
+        let load = |device: &str| format!("mc{{op=lct{{op=A:lt=l:ct=a:as=[as{{vt=Abl}}]}}:as=[{device}]}}");
+        let bind = |source: &str, steps: &[String]| {
+            let mut entries: Vec<_> = (1..=3).map(|n| note("DEF_TEMP", ":p{k=TYPE:v=BOOL}:p{k=ALLLOC:v=NO}", n)).collect();
+            entries.extend_from_slice(steps);
+            let first = entries.iter().skip(3).position(|step| step.contains("op=StIf")).map_or(3, |at| at + 4);
+            entries.insert(first, load("SM400"));
+            entries.extend((1..=3).map(|n| note("FREE_TEMP", "", n)));
+            worksheet("negated", source, &format!("V1:0:ms{{el=[{}]}}", entries.join(":")), "", None)
+        };
+        let shape = |body: serde_json::Value| -> Vec<String> {
+            let operators = body["operators"]["operators"].as_array().unwrap().iter();
+            let mut found: Vec<_> = operators.map(|op| op["operator"].as_str().unwrap().to_owned()).collect();
+            found.sort();
+            found
+        };
+        let (t1, t2, t3) = (temp(1), temp(2), temp(3));
+
+        // The start of `vbEn := NOT (((n >= 6) AND (n < 8)) OR (n = 32));` as GX Works3 saved it, and as it saved the
+        // same shape in an IF.
+        let source = "M3 := NOT (((D0 >= D1) AND (D0 < D2)) OR (D0 = D3));";
+        let opened = [
+            compare("StLtOp", 1, &t1),
+            compare("StGeOp", 2, &t2),
+            join("BitOrOp", &t1, &t2, &t3),
+            compare("StNeOp", 3, &t1),
+            join("BitAndOp", &t3, &t1, "M3"),
+        ];
+        assert_eq!(shape(bind(source, &opened).unwrap()), ["<", "<>", ">=", "AND", "OR"]);
+        let written = [
+            compare("StGeOp", 1, &t1),
+            compare("StLtOp", 2, &t2),
+            join("BitAndOp", &t1, &t2, &t3),
+            compare("StEqOp", 3, &t1),
+            join("BitOrOp", &t3, &t1, &t2),
+            not(&t2, "M3"),
+        ];
+        assert_eq!(shape(bind(source, &written).unwrap()), ["<", "=", ">=", "AND", "NOT", "OR"]);
+        // One comparison or one join that was not turned round has another meaning.
+        for (at, step) in [
+            (0, compare("StGeOp", 1, &t1)),
+            (1, compare("StGtOp", 2, &t2)),
+            (2, join("BitAndOp", &t1, &t2, &t3)),
+            (3, compare("StEqOp", 3, &t1)),
+            (4, join("BitOrOp", &t3, &t1, "M3")),
+        ] {
+            let mut steps = opened.clone();
+            steps[at] = step;
+            assert!(bind(source, &steps).is_err(), "step {at}");
+        }
+        assert!(bind(source, &[&opened[..], &[not("M3", "M3")]].concat()).is_err());
+
+        // The terms of an opened negation join those around it, in any order. Both forms start with the same step here.
+        let around = "M3 := M0 AND NOT (M1 OR (D0 = D1) OR (D0 <> D1));";
+        let steps = [
+            compare("StNeOp", 1, &t1),
+            compare("StEqOp", 1, &t2),
+            join("BitAndOp", &t1, &t2, &t3),
+            not("M1", &t1),
+            join("BitAndOp", &t3, &t1, &t2),
+            join("BitAndOp", "M0", &t2, "M3"),
+        ];
+        assert_eq!(shape(bind(around, &steps).unwrap()).iter().filter(|op| *op == "AND").count(), 3);
+
+        // `IF … AND NOT (Pending AND (Kind = 9)) AND …` as contacts.
+        let contact = |op: &str, logic: &str, operands: &str, types: &str| {
+            format!("mc{{op=lct{{op={op}:lt={logic}:ct=a:as=[{types}]}}:as=[{operands}]}}")
+        };
+        let (one, two) = ("as{vt=Abl}", "as{vt=A16s}:as{vt=A16s}");
+        let marker = |name: &str| format!("mc{{op=m{{op={name}}}}}");
+        let branch = |first: &str, second: &str, logic: &str| {
+            bind(
+                "IF M0 AND NOT (M1 AND (D0 = D1)) THEN D2 := D3; END_IF;",
+                &[
+                    marker("StIf"),
+                    contact(first, "l", "M1", one),
+                    contact(second, logic, &format!("{}:{}", number(0), number(1)), two),
+                    contact("A", "a", "M0", one),
+                    marker("StThen"),
+                    format!("mc{{op=cl{{op=MOV:ct=a:as=[as{{vt=A16}}:as{{vt=A16}}]}}:as=[{}:{}]}}", number(3), number(2)),
+                    marker("StEndIf"),
+                ],
+            )
+        };
+        assert_eq!(shape(branch("B", "NE", "o").unwrap()), ["<>", "AND", "NOT", "OR"]);
+        assert!(branch("A", "NE", "o").is_err());
+        assert!(branch("B", "EQ", "o").is_err());
+        assert!(branch("B", "NE", "a").is_err());
     }
 
     #[test]
