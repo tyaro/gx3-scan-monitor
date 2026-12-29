@@ -39,6 +39,15 @@ pub struct Project {
     pub problems: Vec<Problem>,
 }
 
+impl Project {
+    /// What could not be read of the body and the labels of a part.
+    pub fn problems_of<'a>(&'a self, part: &Part) -> impl Iterator<Item = &'a Problem> {
+        let items = [BODY, LABELS].map(|kind| format!("{}{kind}", part.name));
+        let problems = self.problems.iter();
+        problems.filter(move |problem| items.contains(&problem.item))
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Part {
     pub name: String,
