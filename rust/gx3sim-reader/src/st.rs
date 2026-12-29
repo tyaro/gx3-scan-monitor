@@ -176,6 +176,7 @@ impl<'a> Source<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Span<'a> {
     start: usize,
     raw: &'a str,
@@ -195,6 +196,60 @@ struct Bindings<'a> {
     devices: BTreeSet<(usize, usize, String)>,
     /// Calculated indexes by the offset after their bracket: the temporary and its source.
     calculated: HashMap<usize, (String, Value)>,
+    negations: Negations,
+}
+
+/// How to read `NOT (a OR b)`, which GX Works3 may save as `NOT a AND NOT b`.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Negations {
+    /// Try the ways below, one after the other.
+    #[default]
+    Try,
+    Written,
+    /// Each one as written or opened, whatever fits.
+    Each,
+}
+
+/// What binding an expression records.
+#[derive(Clone)]
+struct Recorded {
+    monitor: usize,
+    members: BTreeSet<(usize, usize, String)>,
+    folded: usize,
+    shapes: std::collections::BTreeMap<String, Value>,
+    string_limits: std::collections::BTreeMap<String, usize>,
+    labels: BTreeSet<(usize, usize, String)>,
+    devices: BTreeSet<(usize, usize, String)>,
+    calculated: HashMap<usize, (String, Value)>,
+}
+
+impl Bindings<'_> {
+    fn recorded(&self) -> Recorded {
+        Recorded {
+            monitor: self.monitor.as_ref().map_or(0, |monitor| monitor.len()),
+            members: self.members.clone(),
+            folded: self.folded.len(),
+            shapes: self.shapes.clone(),
+            string_limits: self.string_limits.clone(),
+            labels: self.labels.clone(),
+            devices: self.devices.clone(),
+            calculated: self.calculated.clone(),
+        }
+    }
+
+    /// Forget what an expression that did not fit has recorded.
+    fn take_back(&mut self, before: Recorded) {
+        if let Some(references) = &mut self.monitor {
+            references.truncate(before.monitor);
+        }
+        self.folded.truncate(before.folded);
+        self.members = before.members;
+        self.shapes = before.shapes;
+        self.string_limits = before.string_limits;
+        self.labels = before.labels;
+        self.devices = before.devices;
+        self.calculated = before.calculated;
+    }
 }
 
 impl Span<'_> {
@@ -1359,6 +1414,171 @@ mod tests {
         }
         // Not seen in a saved project.
         assert!(bind("M3 := NOT (D0 < D1);", &single("StGeOp")).is_err());
+    }
+
+    #[test]
+    fn a_negated_and_or_binds_as_written_or_opened_but_not_with_another_meaning() {
+        let temp = |n: u32| format!("tl{{id=_iid/{n}}}");
+        let note = |key: &str, rest: &str, n: u32| format!("ma{{k=@BE/{key}:ps=[p{{k=ID:v={n}}}{rest}]}}");
+        let number = |n: u32| format!("d{{s=D:a={n}:vt=nn}}");
+        let compare = |op: &str, with: u32, to: &str| {
+            format!("mc{{op=m{{op={op}:as=[as{{vt=A16s}}:as{{vt=A16s}}:as{{vt=Abl}}]}}:as=[{}:{}:{to}]}}", number(0), number(with))
+        };
+        let not = |from: &str, to: &str| {
+            format!("mc{{op=m{{op=StNotOp:as=[as{{vt=Abl}}:as{{vt=Abl}}]}}:as=[{from}:{to}]}}")
+        };
+        let join = |op: &str, left: &str, right: &str, to: &str| {
+            format!("mc{{op=cl{{op={op}:ct=a:as=[as{{vt=Abl}}:as{{vt=Abl}}:as{{vt=Abl}}]}}:as=[{left}:{right}:{to}]}}")
+        };
+        let load = |device: &str| format!("mc{{op=lct{{op=A:lt=l:ct=a:as=[as{{vt=Abl}}]}}:as=[{device}]}}");
+        let bind = |source: &str, steps: &[String]| {
+            let mut entries: Vec<_> = (1..=3).map(|n| note("DEF_TEMP", ":p{k=TYPE:v=BOOL}:p{k=ALLLOC:v=NO}", n)).collect();
+            entries.extend_from_slice(steps);
+            let first = entries.iter().skip(3).position(|step| step.contains("op=StIf")).map_or(3, |at| at + 4);
+            entries.insert(first, load("SM400"));
+            entries.extend((1..=3).map(|n| note("FREE_TEMP", "", n)));
+            worksheet("negated", source, &format!("V1:0:ms{{el=[{}]}}", entries.join(":")), "", None)
+        };
+        let shape = |body: serde_json::Value| -> Vec<String> {
+            let operators = body["operators"]["operators"].as_array().unwrap().iter();
+            let mut found: Vec<_> = operators.map(|op| op["operator"].as_str().unwrap().to_owned()).collect();
+            found.sort();
+            found
+        };
+        let (t1, t2, t3) = (temp(1), temp(2), temp(3));
+
+        // The start of `vbEn := NOT (((n >= 6) AND (n < 8)) OR (n = 32));` as GX Works3 saved it, and as it saved the
+        // same shape in an IF.
+        let source = "M3 := NOT (((D0 >= D1) AND (D0 < D2)) OR (D0 = D3));";
+        let opened = [
+            compare("StLtOp", 1, &t1),
+            compare("StGeOp", 2, &t2),
+            join("BitOrOp", &t1, &t2, &t3),
+            compare("StNeOp", 3, &t1),
+            join("BitAndOp", &t3, &t1, "M3"),
+        ];
+        assert_eq!(shape(bind(source, &opened).unwrap()), ["<", "<>", ">=", "AND", "OR"]);
+        let written = [
+            compare("StGeOp", 1, &t1),
+            compare("StLtOp", 2, &t2),
+            join("BitAndOp", &t1, &t2, &t3),
+            compare("StEqOp", 3, &t1),
+            join("BitOrOp", &t3, &t1, &t2),
+            not(&t2, "M3"),
+        ];
+        assert_eq!(shape(bind(source, &written).unwrap()), ["<", "=", ">=", "AND", "NOT", "OR"]);
+        // One comparison or one join that was not turned round has another meaning.
+        for (at, step) in [
+            (0, compare("StGeOp", 1, &t1)),
+            (1, compare("StGtOp", 2, &t2)),
+            (2, join("BitAndOp", &t1, &t2, &t3)),
+            (3, compare("StEqOp", 3, &t1)),
+            (4, join("BitOrOp", &t3, &t1, "M3")),
+        ] {
+            let mut steps = opened.clone();
+            steps[at] = step;
+            assert!(bind(source, &steps).is_err(), "step {at}");
+        }
+        assert!(bind(source, &[&opened[..], &[not("M3", "M3")]].concat()).is_err());
+
+        // The terms of an opened negation join those around it, in any order. Both forms start with the same step here.
+        let around = "M3 := M0 AND NOT (M1 OR (D0 = D1) OR (D0 <> D1));";
+        let steps = [
+            compare("StNeOp", 1, &t1),
+            compare("StEqOp", 1, &t2),
+            join("BitAndOp", &t1, &t2, &t3),
+            not("M1", &t1),
+            join("BitAndOp", &t3, &t1, &t2),
+            join("BitAndOp", "M0", &t2, "M3"),
+        ];
+        assert_eq!(shape(bind(around, &steps).unwrap()).iter().filter(|op| *op == "AND").count(), 3);
+
+        // The opened left side has the comparison the right side starts with. As it is written, it still binds.
+        let both = "M3 := NOT ((D0 < D1) OR M0) AND ((D0 >= D1) XOR M1);";
+        let right_first = [
+            compare("StGeOp", 1, &t1),
+            join("BitXorOp", &t1, "M1", &t2),
+            compare("StLtOp", 1, &t1),
+            join("BitOrOp", &t1, "M0", &t3),
+            not(&t3, &t1),
+            join("BitAndOp", &t1, &t2, "M3"),
+        ];
+        assert_eq!(shape(bind(both, &right_first).unwrap()), ["<", ">=", "AND", "NOT", "OR", "XOR"]);
+
+        // One negation opened and the other as it is written.
+        let mixed = "M3 := NOT ((D0 < D1) OR M0) XOR NOT ((D0 < D2) OR M1);";
+        let steps = [
+            compare("StGeOp", 1, &t1),
+            not("M0", &t2),
+            join("BitAndOp", &t1, &t2, &t3),
+            compare("StLtOp", 2, &t1),
+            join("BitOrOp", &t1, "M1", &t2),
+            not(&t2, &t1),
+            join("BitXorOp", &t3, &t1, "M3"),
+        ];
+        assert_eq!(shape(bind(mixed, &steps).unwrap()), ["<", ">=", "AND", "NOT", "NOT", "OR", "XOR"]);
+
+        // What a form that fails half-way has recorded is gone: calculated values, operators and references. The first
+        // two steps fit both forms, and what is left is the same as for the source written opened.
+        let sum = |with: u32, to: &str| {
+            format!("mc{{op=m{{op=StAddOp:as=[as{{vt=A16s}}:as{{vt=A16s}}:as{{vt=A16s}}]}}:as=[{}:{}:{to}]}}", number(0), number(with))
+        };
+        let compared = |op: &str, left: &str, with: u32, to: &str| {
+            format!("mc{{op=m{{op={op}:as=[as{{vt=A16s}}:as{{vt=A16s}}:as{{vt=Abl}}]}}:as=[{left}:{}:{to}]}}", number(with))
+        };
+        let calculated = |source: &str| {
+            let (n4, n5) = (temp(4), temp(5));
+            let mut entries: Vec<_> = (1..=5)
+                .map(|n| note("DEF_TEMP", if n > 3 { ":p{k=TYPE:v=INT}:p{k=ALLLOC:v=NO}" } else { ":p{k=TYPE:v=BOOL}:p{k=ALLLOC:v=NO}" }, n))
+                .collect();
+            entries.extend([
+                load("SM400"),
+                sum(1, &n4),
+                compared("StGeOp", &n4, 2, &t1),
+                sum(2, &n5),
+                compared("StGeOp", &n5, 3, &t2),
+                join("BitAndOp", &t1, &t2, "M3"),
+            ]);
+            entries.extend((1..=5).map(|n| note("FREE_TEMP", "", n)));
+            let mut references = Vec::new();
+            let mil = format!("V1:0:ms{{el=[{}]}}", entries.join(":"));
+            let body = super::worksheet_entries("negated", source, super::mil_entries(&mil).unwrap(), "", None, Some(&mut references)).unwrap();
+            let operators = body["operators"]["operators"].as_array().unwrap().iter();
+            let operators: Vec<_> = operators.map(|op| (op["operator"].clone(), op["position"].clone(), op["operand_types"].clone())).collect();
+            (operators, references.len())
+        };
+        let (mut retried, seen) = calculated("M3 := NOT ((D0 + D1 < D2) OR (D0 + D2 < D3));");
+        let (mut direct, wanted) = calculated("M3 := (D0 + D1 >= D2) AND (D0 + D2 >= D3);");
+        for found in [&mut retried, &mut direct] {
+            found.sort_by_key(|(_, position, _)| position.as_u64());
+        }
+        assert_eq!(retried, direct);
+        assert_eq!(seen, wanted);
+
+        // `IF … AND NOT (Pending AND (Kind = 9)) AND …` as contacts.
+        let contact = |op: &str, logic: &str, operands: &str, types: &str| {
+            format!("mc{{op=lct{{op={op}:lt={logic}:ct=a:as=[{types}]}}:as=[{operands}]}}")
+        };
+        let (one, two) = ("as{vt=Abl}", "as{vt=A16s}:as{vt=A16s}");
+        let marker = |name: &str| format!("mc{{op=m{{op={name}}}}}");
+        let branch = |first: &str, second: &str, logic: &str| {
+            bind(
+                "IF M0 AND NOT (M1 AND (D0 = D1)) THEN D2 := D3; END_IF;",
+                &[
+                    marker("StIf"),
+                    contact(first, "l", "M1", one),
+                    contact(second, logic, &format!("{}:{}", number(0), number(1)), two),
+                    contact("A", "a", "M0", one),
+                    marker("StThen"),
+                    format!("mc{{op=cl{{op=MOV:ct=a:as=[as{{vt=A16}}:as{{vt=A16}}]}}:as=[{}:{}]}}", number(3), number(2)),
+                    marker("StEndIf"),
+                ],
+            )
+        };
+        assert_eq!(shape(branch("B", "NE", "o").unwrap()), ["<>", "AND", "NOT", "OR"]);
+        assert!(branch("A", "NE", "o").is_err());
+        assert!(branch("B", "EQ", "o").is_err());
+        assert!(branch("B", "NE", "a").is_err());
     }
 
     #[test]

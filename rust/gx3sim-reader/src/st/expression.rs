@@ -13,6 +13,7 @@ pub(super) fn declared_type(code: &str) -> &str {
     }
 }
 
+#[derive(Clone)]
 pub(super) enum Expr<'a> {
     Leaf(Span<'a>),
     Call(Span<'a>, usize, Vec<Expr<'a>>),
@@ -50,6 +51,69 @@ impl<'a> Expr<'a> {
             Self::Op { start, end, .. } | Self::Paren(start, end, _) => (*start, *end),
         }
     }
+    /// The expression with every `NOT (a AND b)` and `NOT (a OR b)` opened, if it has one that can be.
+    ///
+    /// GX Works3 may save `NOT (a >= 6 AND a < 8 OR b)` as `(a < 6 OR a >= 8) AND NOT b`, and may as well save it as
+    /// it is written: both are in converted projects, so only the saved MIL can tell which one it is.
+    pub(super) fn opened(&self) -> Option<Self> {
+        match self {
+            Self::Paren(start, end, inner) => Some(Self::Paren(*start, *end, Box::new(inner.opened()?))),
+            Self::Op { op: "NOT", start, end, children } => {
+                let [negated] = children.as_slice() else { return None };
+                let opened = if negated.joins() { negated.negated() } else { None };
+                match opened {
+                    // The operator stands for the whole negation.
+                    Some(inner) => Some(inner.over(*start, *end)),
+                    None => Some(Self::Op { op: "NOT", start: *start, end: *end, children: vec![negated.opened()?] }),
+                }
+            }
+            Self::Op { op, start, end, children } => {
+                let opened: Vec<_> = children.iter().map(Self::opened).collect();
+                if opened.iter().all(Option::is_none) {
+                    return None;
+                }
+                let children = opened.into_iter().zip(children).map(|(new, old)| new.unwrap_or_else(|| old.clone())).collect();
+                Some(Self::Op { op, start: *start, end: *end, children })
+            }
+            Self::Leaf(_) | Self::Call(..) => None,
+        }
+    }
+
+    /// Whether this is an AND or OR, in parentheses or not.
+    fn joins(&self) -> bool {
+        match self {
+            Self::Paren(_, _, inner) => inner.joins(),
+            Self::Op { op, .. } => matches!(*op, "AND" | "&" | "OR"),
+            _ => false,
+        }
+    }
+
+    fn over(self, start: usize, end: usize) -> Self {
+        match self {
+            Self::Paren(_, _, inner) => inner.over(start, end),
+            Self::Op { op, children, .. } => Self::Op { start, end, op, children },
+            other => other,
+        }
+    }
+
+    /// The opposite, without a NOT around an AND, an OR or a comparison.
+    fn negated(&self) -> Option<Self> {
+        let (start, end) = self.range();
+        let (op, children) = match self {
+            Self::Paren(_, _, inner) => return Some(Self::Paren(start, end, Box::new(inner.negated()?))),
+            Self::Leaf(_) => ("NOT", vec![self.clone()]),
+            Self::Op { op: "NOT", children, .. } => return children.first().cloned(),
+            Self::Op { op, children, .. } => match *op {
+                "AND" | "&" => ("OR", children.iter().map(Self::negated).collect::<Option<_>>()?),
+                "OR" => ("AND", children.iter().map(Self::negated).collect::<Option<_>>()?),
+                op => (opposite(op)?, children.clone()),
+            },
+            // Not seen in a saved project.
+            Self::Call(..) => return None,
+        };
+        Some(Self::Op { start, end, op, children })
+    }
+
     pub(super) fn parse(text: &mut Source<'a>, minimum: u8) -> Result<Self> {
         text.spaces()?;
         let start = text.offset;
@@ -149,6 +213,18 @@ impl<'a> Expr<'a> {
     }
 }
 
+fn opposite(comparison: &str) -> Option<&'static str> {
+    Some(match comparison {
+        "=" => "<>",
+        "<>" => "=",
+        "<" => ">=",
+        ">=" => "<",
+        ">" => "<=",
+        "<=" => ">",
+        _ => return None,
+    })
+}
+
 /// `NOT (a <> b)` as the `a = b` GX Works3 saves for it (COMPARE of samples/iec-word.gx3), and the other way
 /// round. Any other comparison, and one with an operation of its own inside, stays as it is written.
 fn inverted<'e, 'a>(
@@ -162,11 +238,7 @@ fn inverted<'e, 'a>(
     let Expr::Op { op, children, .. } = inner.as_ref() else {
         return None;
     };
-    let other = match *op {
-        "<>" => "=",
-        "=" => "<>",
-        _ => return None,
-    };
+    let other = opposite(op).filter(|_| matches!(*op, "=" | "<>"))?;
     let saved = matches!(entry, MilEntry::Instruction { operation, .. } if mnemonic(other) == Some(operation.as_str()));
     (saved && children.iter().all(|child| child.leaf().is_some())).then_some((other, children))
 }
@@ -196,6 +268,9 @@ pub(super) fn mnemonic(op: &str) -> Option<&'static str> {
 
 /// Whether the next MIL entry can be the first one calculated for this expression.
 pub(super) fn starts_with(expr: &Expr<'_>, entry: &MilEntry, bindings: &mut Bindings<'_>) -> bool {
+    if bindings.negations == Negations::Each && expr.opened().is_some_and(|opened| starts_with(&opened, entry, bindings)) {
+        return true;
+    }
     match expr {
         Expr::Paren(_, _, inner) => starts_with(inner, entry, bindings),
         Expr::Leaf(span) => super::path::indexes(span.raw).into_iter().any(|(start, index)| {
@@ -233,7 +308,7 @@ pub(super) fn starts_with(expr: &Expr<'_>, entry: &MilEntry, bindings: &mut Bind
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Arithmetic {
     types: BTreeMap<String, String>,
     writers: BTreeMap<String, usize>,
@@ -657,7 +732,42 @@ impl Arithmetic {
             Err("ST calculated index was overwritten before use".into())
         }
     }
+    /// Bind an expression as it is written or, if the MIL differs from that, with its negations opened: all of them,
+    /// and then each one or not. A form that fits as it is written is never read in another way.
     pub fn bind(
+        &mut self,
+        expr: &Expr<'_>,
+        entries: &mut Entries,
+        bindings: &mut Bindings<'_>,
+        result_kind: &str,
+    ) -> Result<Output> {
+        let Some(opened) = expr.opened() else {
+            return self.bind_as_is(expr, entries, bindings, result_kind);
+        };
+        let outer = bindings.negations;
+        let ways: &[_] = match outer {
+            Negations::Try => &[(expr, Negations::Written), (&opened, Negations::Written), (expr, Negations::Each)],
+            Negations::Written => return self.bind_as_is(expr, entries, bindings, result_kind),
+            Negations::Each => &[(expr, Negations::Each), (&opened, Negations::Each)],
+        };
+        let before = (self.clone(), entries.clone(), bindings.recorded());
+        // The message names what is written.
+        let mut first = None;
+        for (way, negations) in ways {
+            bindings.negations = *negations;
+            let result = self.bind_as_is(way, entries, bindings, result_kind);
+            bindings.negations = outer;
+            match result {
+                Ok(output) => return Ok(output),
+                Err(error) => first.get_or_insert(error),
+            };
+            (*self, *entries) = (before.0.clone(), before.1.clone());
+            bindings.take_back(before.2.clone());
+        }
+        Err(first.unwrap_or_default())
+    }
+
+    fn bind_as_is(
         &mut self,
         expr: &Expr<'_>,
         entries: &mut Entries,

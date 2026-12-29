@@ -206,10 +206,18 @@ impl Statements {
     ) -> Result<(usize, Value, &'static str)> {
         let tree = Tree::read(entries)?;
         let mut found = Vec::new();
+        let opened = expr.opened();
+        let mut expr = expr;
         // Trying a term must not record its folded literals or its place on the monitor.
         let folded = bindings.folded.len();
         let monitor = bindings.monitor.take();
-        let arranged = arrange(expr, &tree, bindings, &mut found);
+        let mut arranged = arrange(expr, &tree, bindings, &mut found);
+        if let Some(opened) = opened.as_ref().filter(|_| !arranged) {
+            // `NOT (a AND b = 9)` is saved as `B a`, `NE b 9` in parallel.
+            found.clear();
+            arranged = arrange(opened, &tree, bindings, &mut found);
+            expr = opened;
+        }
         bindings.monitor = monitor;
         bindings.folded.truncate(folded);
         if !arranged {
