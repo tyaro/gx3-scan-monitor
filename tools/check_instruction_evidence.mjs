@@ -66,6 +66,20 @@ function forms(node, found = new Set()) {
   return found;
 }
 
+/** Whether a file of expected values covers a device. Words are `{start, words}`, bits a string from 0 or by name. */
+const covers = ({ D = [], M = '', bits = {} }, device) => {
+  const [, kind, digits] = device.match(/^([A-Z]+)(\d+)$/);
+  const at = Number(digits);
+  return device in bits || (kind === 'M' && at < M.length)
+    || (kind === 'D' && D.some(({ start, words }) => at >= start && at < start + words.length));
+};
+
+/** The expected values of the projects of a record: one set, or one for each project by its name. */
+const expectedOf = (record) => {
+  const values = JSON.parse(readFileSync(join(root, record.expected), 'utf8'));
+  return (project) => (values.D ? values : values[basename(project, '.gx3')]);
+};
+
 try {
   const contents = {};
   await Promise.all(Object.entries(records).map(async ([id, record]) => {
@@ -93,6 +107,10 @@ try {
       const holders = contents[id].filter(([, found]) => found.has(form));
       assert.ok(holders.length > 0, `${id} has no ${form}`);
       holders.forEach(([project]) => used.add(project));
+      if (records[id].expected) {
+        const expected = expectedOf(records[id]);
+        assert.ok(holders.some(([project]) => covers(expected(project), device)), `${id} ${form}: ${device} is not compared`);
+      }
     }
   }
   const listed = Object.values(records).flatMap((record) => record.projects);

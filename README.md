@@ -45,6 +45,8 @@ GX Works3 の変換の設定「ステップ数を最適化する」が「いい�
 
 ラダーの基本的な命令の見本 [`samples/ld-basics.gx3`](samples/ld-basics.gx3)（R08EN）は、比較の接点（16・32ビットの符号あり・なしと、単精度）、接点の立上り・立下り、`FF`・`PLS`・`PLF`・`INV`、カウンタとタイマ、`MC`・`CJ`・`FOR`・`CALL`、`DVAL`・`STRINS`・`SCL` などを動かします。[`tools/check_ld_basics.mjs`](tools/check_ld_basics.mjs) で、24スキャンの記録と最後の値を、GX Works3 の CPU シミュレータの値と比べています。タイマは、時間が来て接点が入ることだけを比べ、時間の精度は比べていません。
 
+別のプログラムの呼出しと、ユニットのバッファメモリの読み書きの見本 [`samples/ld-calls-units.gx3`](samples/ld-calls-units.gx3)・[`samples/ld-call-counts.gx3`](samples/ld-call-counts.gx3)（R08P）は、待機プログラムを呼ぶ `ECALL`・`ECALLP`、`TO`・`FROM` とその立上り・32ビットの形、引数が1・3・4個の `CALL`、`CALLP` を動かします。どちらも `--tree-from` に `samples/<見本名>/companion.gx3` を渡します。[`tools/check_ld_calls.mjs`](tools/check_ld_calls.mjs) で、GX Works3 の CPU シミュレータの値と比べています。バッファメモリは、書いた値を読み戻せることだけを比べ、ユニットが自分で書く値は比べていません。
+
 プロセス制御命令の見本 [`samples/ld-process.gx3`](samples/ld-process.gx3)・[`samples/ld-process2.gx3`](samples/ld-process2.gx3)（R08P）は、`S.IN`・`S.PHPL`・`S.2PID`・`S.AT1`・`S.LLAG` など 15 種を動かします。[`tools/check_ld_process.mjs`](tools/check_ld_process.mjs) で、出力と作業域を、GX Works3 の CPU シミュレータの値と単精度の末尾の桁まで比べています。比べたのは、この見本の設定の範囲です。`S.PID` の周期、`S.PHPL2`、`S.AT1` の時間切れ以外の警報は比べていません。
 
 ST の汎用 FUN・汎用 FB の見本 [`samples/st-library-calls.gx3`](samples/st-library-calls.gx3)（R08EN）は、数値・時間・型変換・文字列の関数（`SIN_E` のような EN・ENO 付きの形を含む。EN は TRUE だけ）と、`SR`・`RS`・`R_TRIG`・`F_TRIG`・`CTU`・`CTD`・`CTUD`・`COUNTER_FB_M`・`TP`・`TON`・`TOF`・`TIMER_10_FB_M`・`TIMER_100_FB_M` を呼びます（時間を計るものは、完了した後だけを比べます）。結果は、デバイスを割り付けた配列（`LREAL`・`STRING` を含む）に入ります。[`tools/check_st_library_calls.mjs`](tools/check_st_library_calls.mjs) で、GX Works3 の CPU シミュレータの値と比べています。`WSTRING` の変数には対応していません。
@@ -343,7 +345,7 @@ GX Works3に付属する命令ライブラリ（`MlibDB.db`）と汎用FB・汎�
 - `--cpu` を付けないと、ライブラリのCPU番号ごとに、種類（命令・専用命令・汎用FUN・汎用FB）別の件数を出します。付けると、そのCPUで使える名前を1行ずつ、言語と型の一覧と一緒に出します。`--json`（`--cpu` と一緒に使います）には、同じ内容を機械で読める形で新しいファイルに書きます。既にあるファイルには書きません。`SlibDB.db` は省けます。
 - CPU番号はライブラリの中の番号です。CPUの型式との対応は確かめていません。番号は、そのCPUで使える名前を選ぶだけです。動く言語と型の登録は、CPUによらず同じです。
 - **「仮登録」は、試走で動かせる形が1つ以上あることだけを表します。** すべての型と言語で動くことも、GX Works3や実機と同じ動きになることも表しません。どの言語のどの型が動くかは、行の右の一覧（`A16` は16ビット、`A32` は32ビット、`Ar32` は単精度実数、末尾の `s`・`u` は符号の有無など、変換後のプログラムの型の記号）で見てください。
-- **「照合あり」は、`*` か `**` を付けた形だけを、見本の値で比べたことを表します。** `*` はGX Works3のCPUシミュレータ、`**` は実機です。印の無い形、別の入力の値、根拠と違うCPU、演算エラーのときの動きは確かめていません。STから呼ぶ `BMOV`・`FMOV` は、`[ ]` の中の型だけを比べました。根拠（見本のGX3、確認スクリプト、CPU、分かるときはGX Works3の版、その形を壊すと変わる比較値の番地）は、`--json` の `compared` と `records` に出ます。いまは178個の名前だけで、実機と比べた形はまだありません。
+- **「照合あり」は、`*` か `**` を付けた形だけを、見本の値で比べたことを表します。** `*` はGX Works3のCPUシミュレータ、`**` は実機です。印の無い形、別の入力の値、根拠と違うCPU、演算エラーのときの動きは確かめていません。STから呼ぶ `BMOV`・`FMOV` は、`[ ]` の中の型だけを比べました。根拠（見本のGX3、確認スクリプト、CPU、分かるときはGX Works3の版、その形を壊すと変わる比較値の番地）は、`--json` の `compared` と `records` に出ます。いまは189個の名前だけで、実機と比べた形はまだありません。
 - 「未登録」の名前を使うGX3は、その場所を示して試走を止めます。
 - `G.`・`GP.`・`J.`・`Z.`・`D.`・`M.` などで始まる命令を「専用命令」に数えます（`S.`・`SP.` は「命令」）。LDの名前は、`MAX` と `DMAX`、`MOV` と `MOVP` のように1つずつ区別します。
 - 数えるのはGX3の試走です。PLCopen XMLをそのまま試走するときに使える書き方は、上の章を見てください。STの演算子（`+`・`AND` など）と、LDから呼ぶ汎用FUNは、この表に出ません。
