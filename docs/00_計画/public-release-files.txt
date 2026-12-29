@@ -593,3 +593,5 @@ samples/ld-circuits/ld-real-math.json
 samples/ld-interrupts.gx3
 samples/ld-interrupts/companion.gx3
 tools/check_ld_interrupts.mjs
+samples/ld-pid.gx3
+tools/check_ld_pid.mjs
