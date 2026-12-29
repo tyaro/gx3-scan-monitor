@@ -172,6 +172,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_ld_interrupts.mjs rust/target/release/gx3sim
 
+      - name: Verify PID control instructions in a ladder against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_ld_pid.mjs rust/target/release/gx3sim
+
       - name: Verify ladders with one instruction in each circuit against GX Works3 values
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_ld_circuits.mjs rust/target/release/gx3sim
