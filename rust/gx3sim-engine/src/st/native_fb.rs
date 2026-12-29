@@ -182,9 +182,10 @@ impl Call {
                     .address(actual, source, output, Some(&binding.actual_operand))?
                     .0
             };
-            let gate = match (special, output, binding.formal_name.as_str()) {
-                (true, false, _) => TransferGate::Enable,
-                (true, true, _) | (false, false, "CLK" | "CU" | "CD") => TransferGate::Always,
+            // The compiled code copies every input, the clocks included, under the contact of EN.
+            let gate = match (special, output) {
+                (true, false) => TransferGate::Enable,
+                (true, true) => TransferGate::Always,
                 _ => TransferGate::EnabledOnly,
             };
             let (list, from, to) = if output {

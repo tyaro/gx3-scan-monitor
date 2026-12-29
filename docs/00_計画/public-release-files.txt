@@ -599,3 +599,7 @@ samples/st-timer-fb.gx3
 samples/st-timer-fb/build.mjs
 samples/st-timer-fb/expected.json
 tools/check_st_timer_fb.mjs
+samples/st-fb-enable.gx3
+samples/st-fb-enable/build.mjs
+samples/st-fb-enable/expected.json
+tools/check_st_fb_enable.mjs
