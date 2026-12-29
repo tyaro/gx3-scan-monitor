@@ -150,11 +150,12 @@ fn ld_fb_call_runs_port_segments_with_separate_instance_timers() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ld-call.json.gz");
     let ir = gx3sim_ir::read_ir(fixture).unwrap();
     // Each call has an input grid, an input value, an output grid and an
-    // output value. The two instances start and reset their timers separately.
+    // output value. The two instances start and reset their timers separately. The second
+    // coil goes on in scan 1 and counts the pulse of that scan, so its contact closes in scan 2.
     let expected = [
         "0a19aebc8d5b323b9a504f6579c6abcbccdef9ab9c389eeba533b59ffec2d646",
         "f11dbfd4df86a93fa34e7d35ca88332dc12a3894c76c51dc8784165b883abca6",
-        "9fb29a6618592e4448ecbe401b38ed399c09b6218e721b6043dbfbcac1e2eb32",
+        "5694f7e2559742f17d5e3bf602d5dd30db34c9c65d8966661abba54ba1274f36",
         "856bdee3c28820cd8373b5b7ab1f3e606d365509f63ee4808317b71ab102ec64",
         "109c65ea1b1adf5a791743914496d7d22cfd15f29225447e76db4aa140fd1dcb",
         "109c65ea1b1adf5a791743914496d7d22cfd15f29225447e76db4aa140fd1dcb",

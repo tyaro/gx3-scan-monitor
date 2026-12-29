@@ -993,14 +993,15 @@ mod tests {
         let mut memory = Memory::default();
         memory.timer_units_ms = Some((100.0, 1.0));
         let arg = |raw, code| Arg::parse(raw, code, true).unwrap();
-        for (body, now, enabled, word, contact) in [
-            (&first, 0.0, true, 13, false),
-            (&second, 100.0, true, 29, false),
-            (&first, 200.0, true, 42, true),
-            (&second, 200.0, true, 37, false),
-            (&first, 300.0, false, 7, false),
-            (&second, 300.0, true, 0, true),
+        for (body, previous, now, enabled, word, contact) in [
+            (&first, 0.0, 0.0, true, 13, false),
+            (&second, 0.0, 100.0, true, 29, false),
+            (&first, 0.0, 200.0, true, 42, true),
+            (&second, 100.0, 200.0, true, 37, true),
+            (&first, 200.0, 300.0, false, 7, false),
+            (&second, 200.0, 300.0, true, 0, true),
         ] {
+            memory.previous_scan_ms = previous;
             memory.now_ms = now;
             memory
                 .write(&arg("X0", "Abl"), Scalar::Bool(enabled))

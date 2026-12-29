@@ -626,3 +626,7 @@ rust/gx3sim-reader/src/gxw/expected/index.txt
 rust/gx3sim-reader/src/gxw/expected/labels.txt
 samples/gxw-ladder-index.gxw
 samples/gxw-ladder-labels.gxw
+samples/timer-ticks.gx3
+samples/timer-ticks/expected.json
+samples/timer-ticks/program.csv
+tools/check_timer_ticks.mjs
