@@ -41,7 +41,7 @@ GX Works3 の変換の設定「ステップ数を最適化する」が「いい�
 
 [`samples/ld-search.gx3`](samples/ld-search.gx3)（R04）は、ラダーの `MAX`・`MIN`・`SQRT`・`BKCMP>=P_U` の見本です。[`tools/check_ld_search.mjs`](tools/check_ld_search.mjs) で、GX Works3 の CPU シミュレータの値と比べています。
 
-ラダーの `CALL` は、引数 0〜5 個に対応しています。`@D210` のような、インデックスレジスタの無い間接指定も読み書きできます。引数 2 個の [`samples/ld-call-two.gx3`](samples/ld-call-two.gx3) と 5 個の [`samples/ld-call-five.gx3`](samples/ld-call-five.gx3)（R08EN）を、[`tools/check_ld_call_arguments.mjs`](tools/check_ld_call_arguments.mjs) で、GX Works3 の CPU シミュレータの値と比べています。引数 1・3・4 個は、R08P の [`samples/ld-call-counts.gx3`](samples/ld-call-counts.gx3)（下で説明）で比べています。`ADRSET` が書く番地の数値は再現しません。
+ラダーの `CALL` は、引数 0〜5 個に対応しています。`@D210` のような、インデックスレジスタの無い間接指定も読み書きできます。引数 2 個の [`samples/ld-call-two.gx3`](samples/ld-call-two.gx3) と 5 個の [`samples/ld-call-five.gx3`](samples/ld-call-five.gx3)（R08EN）を、[`tools/check_ld_call_arguments.mjs`](tools/check_ld_call_arguments.mjs) で、GX Works3 の CPU シミュレータの値と比べています。引数 1・3・4 個は、R08P の [`samples/ld-call-counts.gx3`](samples/ld-call-counts.gx3)（下で説明）で比べています。この 2 本では、`DATEWR`・`DATEWRP` で書いた時刻を同じスキャンの `DATERD` で読むことと、`ADRSET` の番地を `@` で読むことも比べています。`ADRSET` が書く番地の数値は再現しません。
 
 ラダーの基本的な命令の見本 [`samples/ld-basics.gx3`](samples/ld-basics.gx3)（R08EN）は、比較の接点（16・32ビットの符号あり・なしと、単精度）、接点の立上り・立下り、`FF`・`PLS`・`PLF`・`INV`、カウンタとタイマ、`MC`・`CJ`・`FOR`・`CALL`、`DVAL`・`STRINS`・`SCL` などを動かします。[`tools/check_ld_basics.mjs`](tools/check_ld_basics.mjs) で、24スキャンの記録と最後の値を、GX Works3 の CPU シミュレータの値と比べています。タイマは、時間が来て接点が入ることだけを比べ、時間の精度は比べていません。
 
@@ -67,6 +67,8 @@ GX Works3 の変換の設定「ステップ数を最適化する」が「いい�
 | [`ld-real-math.gx3`](samples/ld-real-math.gx3) | R08P | 単精度の四則演算と転送、整数から実数への変換、`LIMIT`・`MEAN`・`WSUM`・`DSUM` |
 
 乱数・時計・タイマなど、実行のたびや読む時点で値が変わる回路は、比べる範囲から除いています。
+
+`ld-transfer-math.gx3` の値は、GX Works3 で、接点をスキャンの終わりに OFF にする回路を足した写しを、1 スキャンだけ動かして取りました。`ld-real-math.gx3` の値は、接点を ON にしたまま読んだもので、`D` だけを比べています。スキャンの回数で値が変わる命令は入っていません。`EMOVP`・`E+P`・`E-P` は、何度動いても同じ値になる使い方なので、1 回だけ動くことは確かめていません。
 
 `ld-shift.gx3` と `ld-compare.gx3` は、GX Works3 で保存した後に、変換の記録（`ConvertData/Progress.txt`）にあった保存先のパスだけを書き換えています。
 
@@ -368,7 +370,7 @@ GX Works3に付属する命令ライブラリ（`MlibDB.db`）と汎用FB・汎�
 - `--cpu` を付けないと、ライブラリのCPU番号ごとに、種類（命令・専用命令・汎用FUN・汎用FB）別の件数を出します。付けると、そのCPUで使える名前を1行ずつ、言語と型の一覧と一緒に出します。`--json`（`--cpu` と一緒に使います）には、同じ内容を機械で読める形で新しいファイルに書きます。既にあるファイルには書きません。`SlibDB.db` は省けます。
 - CPU番号はライブラリの中の番号です。CPUの型式との対応は確かめていません。番号は、そのCPUで使える名前を選ぶだけです。動く言語と型の登録は、CPUによらず同じです。
 - **「仮登録」は、試走で動かせる形が1つ以上あることだけを表します。** すべての型と言語で動くことも、GX Works3や実機と同じ動きになることも表しません。どの言語のどの型が動くかは、行の右の一覧（`A16` は16ビット、`A32` は32ビット、`Ar32` は単精度実数、末尾の `s`・`u` は符号の有無など、変換後のプログラムの型の記号）で見てください。
-- **「照合あり」は、`*` か `**` を付けた形だけを、見本の値で比べたことを表します。** `*` はGX Works3のCPUシミュレータ、`**` は実機です。印の無い形、別の入力の値、根拠と違うCPU、演算エラーのときの動きは確かめていません。STから呼ぶ `BMOV`・`FMOV` は、`[ ]` の中の型だけを比べました。根拠（見本のGX3、確認スクリプト、CPU、分かるときはGX Works3の版、その形を壊すと変わる比較値の番地）は、`--json` の `compared` と `records` に出ます。いまは917個の名前だけで、実機と比べた形はまだありません。
+- **「照合あり」は、`*` か `**` を付けた形だけを、見本の値で比べたことを表します。** `*` はGX Works3のCPUシミュレータ、`**` は実機です。印の無い形、別の入力の値、根拠と違うCPU、演算エラーのときの動きは確かめていません。STから呼ぶ `BMOV`・`FMOV` は、`[ ]` の中の型だけを比べました。根拠（見本のGX3、確認スクリプト、CPU、分かるときはGX Works3の版、その形を壊すと変わる比較値の番地）は、`--json` の `compared` と `records` に出ます。いまは921個の名前だけで、実機と比べた形はまだありません。
 - 「未登録」の名前を使うGX3は、その場所を示して試走を止めます。
 - `G.`・`GP.`・`J.`・`Z.`・`D.`・`M.` などで始まる命令を「専用命令」に数えます（`S.`・`SP.` は「命令」）。LDの名前は、`MAX` と `DMAX`、`MOV` と `MOVP` のように1つずつ区別します。
 - 数えるのはGX3の試走です。PLCopen XMLをそのまま試走するときに使える書き方は、上の章を見てください。STの演算子（`+`・`AND` など）と、LDから呼ぶ汎用FUNは、この表に出ません。
