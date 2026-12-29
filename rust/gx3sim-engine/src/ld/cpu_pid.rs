@@ -1,26 +1,46 @@
-//! CPU-wide velocity PID banks and their sampled loop histories.
+//! CPU-wide velocity PID banks. As in the CPU, the history of a loop lives in its own
+//! input/output area, so a cleared or different area starts from a zero history.
 use super::{Arg, LabelShapes, Memory, Result, Scalar};
 use gx3sim_ir::Instruction;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(crate) struct Bank {
     params: Vec<Vec<i64>>,
     loops: Vec<Loop>,
     budget: usize,
     started: bool,
+    /// The stop mark of each loop in the area of the last PIDCONT.
+    stop_marks: Vec<Arg>,
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct Loop {
     stopped: bool,
-    last: Option<f64>,
-    pv: f64,
-    older: f64,
-    error: f64,
-    derivative: f64,
-    mv: f64,
-    manual: bool,
+    /// The part of the elapsed time below the 10 ms unit kept in the area.
+    below_unit_ms: f64,
+    /// Whether the last sample was manual; `None` before the first sample.
+    manual: Option<bool>,
 }
+
+// The words of one loop in the input/output area.
+const SV: usize = 0;
+const PV: usize = 1;
+const MV: usize = 2;
+const FILTERED: usize = 3;
+const MANUAL_MV: usize = 4;
+const MODE: usize = 5;
+const ALARM: usize = 6;
+const LAST_PV: usize = 7;
+const OLDER_PV: usize = 8;
+const LAST_ERROR: usize = 9;
+const ELAPSED: usize = 10;
+const RAW_MV: usize = 11;
+const TAKEN_PV: usize = 13;
+const STOPPED: usize = 14;
+const REMAINDER: usize = 16;
+const DERIVATIVE: usize = 18;
 
 enum Command {
     Init,
@@ -185,27 +205,38 @@ impl Pid {
             } else {
                 bank.budget
             };
-            let mut due: Vec<_> = bank
-                .loops
-                .iter()
-                .enumerate()
-                .filter(|(i, l)| {
-                    !l.stopped
-                        && l.last.is_none_or(|last| {
-                            mem.now_ms - last >= (bank.params[*i][1] * 10) as f64
-                        })
-                })
-                .map(|(i, l)| (l.last.unwrap_or(f64::NEG_INFINITY), i))
-                .collect();
-            due.sort_by(|(x, i), (y, j)| x.total_cmp(y).then(i.cmp(j)));
-            for (_, i) in due.into_iter().take(budget) {
-                self.sample(
-                    mem,
-                    10 + stride * i,
-                    &bank.params[i],
-                    &mut bank.loops[i],
-                    unlimited(mem, self.extended, i)?,
-                )?;
+            bank.stop_marks = (0..bank.loops.len())
+                .map(|i| mem.block_word_arg(&self.first, (10 + stride * i + STOPPED) as u32))
+                .collect::<Result<Vec<_>>>()?;
+            // Each execution adds the time of the scan, not the time since the last execution.
+            let special = |device: &str| -> Result<f64> {
+                Ok(mem.read(&Arg::parse(device, "A16", false)?)?.integer()? as f64)
+            };
+            let scan_ms = special("SD520")? + special("SD521")? / 1000.;
+            let mut due = Vec::new();
+            for (i, l) in bank.loops.iter_mut().enumerate() {
+                if l.stopped {
+                    continue;
+                }
+                let base = 10 + stride * i;
+                let period_ms = (bank.params[i][1] * 10) as f64;
+                let elapsed = if bank.started {
+                    word(mem, &self.first, base + ELAPSED)? as f64 * 10. + l.below_unit_ms + scan_ms
+                } else {
+                    period_ms
+                };
+                if elapsed >= period_ms {
+                    due.push((elapsed, i));
+                }
+                self.keep_elapsed(mem, base, l, elapsed)?;
+            }
+            due.sort_by(|(x, i), (y, j)| y.total_cmp(x).then(i.cmp(j)));
+            for (elapsed, i) in due.into_iter().take(budget) {
+                let base = 10 + stride * i;
+                let unlimited = unlimited(mem, self.extended, i)?;
+                let l = &mut bank.loops[i];
+                self.sample(mem, base, &bank.params[i], l, unlimited)?;
+                self.keep_elapsed(mem, base, l, elapsed % (bank.params[i][1] * 10) as f64)?;
             }
             bank.started = true;
             return Ok(());
@@ -219,15 +250,25 @@ impl Pid {
             bank.params[index] =
                 params(mem, table, 0, width, unlimited(mem, self.extended, index)?)?;
         } else {
-            let l = &mut bank.loops[index];
             let stop = matches!(self.op, Command::Stop);
-            if !stop && l.stopped && l.last.is_some() {
-                l.last = Some(mem.now_ms)
+            bank.loops[index].stopped = stop;
+            if let Some(mark) = bank.stop_marks.get(index) {
+                mem.write(mark, Scalar::Int(if stop { 0xff00 } else { 0 }))?;
             }
-            l.stopped = stop;
         }
         Ok(())
     }
+    fn keep_elapsed(&self, mem: &mut Memory, base: usize, l: &mut Loop, ms: f64) -> Result<()> {
+        let units = (ms / 10.).floor();
+        l.below_unit_ms = ms - units * 10.;
+        self.put(mem, base + ELAPSED, units as i64)
+    }
+    fn put(&self, mem: &mut Memory, offset: usize, value: i64) -> Result<()> {
+        let target = mem.block_word_arg(&self.first, offset as u32)?;
+        mem.write(&target, Scalar::Int(value & 0xffff))
+    }
+    /// One sample. The rules are those of the CPU simulator of GX Works3 (`samples/ld-pid.gx3`):
+    /// every value is an integer, the integral carries its remainder, and the period is the setting.
     fn sample(
         &self,
         mem: &mut Memory,
@@ -236,86 +277,94 @@ impl Pid {
         l: &mut Loop,
         unlimited: bool,
     ) -> Result<()> {
-        let read = |i| Ok::<_, String>(word(mem, &self.first, base + i)? as i16 as f64);
-        let (mut sv, mut pv, mv, mut manual_mv, mode, mut alarm) = (
-            read(0)?,
-            read(1)?,
-            read(2)?,
-            read(4)?,
-            read(5)? as i64,
-            read(6)? as i64,
-        );
+        let read = |i| Ok::<_, String>(word(mem, &self.first, base + i)? as i16 as i64);
+        let long = |i| {
+            let (low, high) = (
+                word(mem, &self.first, base + i)? & 0xffff,
+                word(mem, &self.first, base + i + 1)? & 0xffff,
+            );
+            Ok::<_, String>((low | high << 16) as i32 as i64)
+        };
+        let (mut sv, mut pv, mut mv, mut manual_mv) =
+            (read(SV)?, read(PV)?, read(MV)?, read(MANUAL_MV)?);
+        let taken = pv;
+        let (mode, mut alarm) = (read(MODE)?, read(ALARM)?);
+        let (last_pv, older_pv, last_error) = (read(LAST_PV)?, read(OLDER_PV)?, read(LAST_ERROR)?);
+        let (last_raw, remainder) = (long(RAW_MV)?, long(REMAINDER)?);
+        let last_derivative = if self.extended { long(DERIVATIVE)? } else { 0 };
         if mode != 0 && mode != 1 {
             return Err(format!("pid_data_out_of_range: 3405H: MAN/AUTO={mode}"));
         }
         if !unlimited {
-            sv = sv.clamp(0., 2000.);
-            pv = pv.clamp(-50., 2050.);
-            manual_mv = manual_mv.clamp(-50., 2050.)
+            sv = sv.clamp(0, 2000);
+            pv = pv.clamp(-50, 2050);
+            manual_mv = manual_mv.clamp(-50, 2050)
         }
-        let (prev, older, previous_mv) = if l.last.is_some() {
-            (l.pv, l.older, l.mv)
-        } else {
-            (pv, pv, mv)
-        };
-        let filtered = pv + p[5] as f64 / 100. * (prev - pv);
-        let sign = if p[0] != 0 { -1. } else { 1. };
-        let mut error = sign * (filtered - sv);
-        let period = l.last.map_or(p[1] as f64, |last| {
-            ((mem.now_ms - last) / 10.).floor().max(1.)
-        });
-        let acceleration = sign * (filtered - 2. * prev + older);
-        let derivative = if self.extended {
-            let gain = p[11] as f64 / 100.;
-            let denominator = period * gain + p[4] as f64;
-            if denominator == 0. {
-                0.
-            } else {
-                p[4] as f64 * (gain * acceleration + l.derivative) / denominator
-            }
-        } else {
-            p[4] as f64 / period * acceleration
-        };
-        let mut writes = vec![(3, filtered as i64)];
-        let output = if mode == 1 {
-            if l.last.is_some() && !l.manual {
-                writes.push((4, mv as i64))
-            }
+        let (period, gain, integral_time, derivative_time) = (p[1], p[2], p[3], p[4]);
+        let sign = if p[0] != 0 { -1 } else { 1 };
+        let filtered = (pv * 100 + p[5] * (last_pv - pv)) / 100;
+        let mut error = (sign * (filtered - sv)).clamp(-32768, 32767);
+        let was_manual = l.manual == Some(true);
+        if was_manual {
             let relay = if self.extended { "SM794" } else { "SM792" };
             if !mem.read(&Arg::parse(relay, "Abl", false)?)?.bit()? {
-                writes.push((0, pv as i64));
-                error = 0.
+                self.put(mem, base + SV, pv)?;
+                error = 0;
             }
-            previous_mv
+        }
+        let acceleration = sign * (filtered - 2 * last_pv + older_pv);
+        let mut derivative = 0;
+        let proportional = if self.extended {
+            // Kept in units of 0.01.
+            let divisor = p[11] * period + 100 * derivative_time;
+            if divisor != 0 {
+                derivative =
+                    derivative_time * (p[11] * acceleration + last_derivative) * 100 / divisor;
+            }
+            gain * ((error - last_error) * 100 + derivative) / 10_000
         } else {
-            let output = if l.manual {
-                manual_mv
-            } else {
-                let delta = p[2] as f64 / 100.
-                    * (error - l.error + period / (10 * p[3]) as f64 * error + derivative);
-                (previous_mv + delta).clamp(p[6] as f64, p[7] as f64)
-            };
-            writes.push((2, output as i64));
-            if (output - previous_mv).abs() > p[8] as f64 {
-                alarm |= 2
-            }
-            output
+            gain * ((error - last_error) * period + derivative_time * acceleration) / (100 * period)
         };
-        if (filtered - prev).abs() > p[9] as f64 {
+        let accumulated = error * gain * period + remainder;
+        let divisor = integral_time * 1000;
+        let raw = mv + proportional + accumulated / divisor;
+        if (raw - last_raw).abs() > p[8] {
+            alarm |= 2
+        }
+        if (filtered - last_pv).abs() > p[9] {
             alarm |= 1
         }
-        writes.push((6, alarm));
-        for (i, v) in writes {
-            let target = mem.block_word_arg(&self.first, (base + i) as u32)?;
-            mem.write(&target, Scalar::Int(v & 65535))?;
+        let output = raw.clamp(p[6], p[7]);
+        mv = if mode == 1 && l.manual == Some(false) {
+            // The first manual sample after an automatic one hands its output to the manual MV.
+            self.put(mem, base + MANUAL_MV, output)?;
+            output
+        } else if mode == 1 || was_manual {
+            manual_mv
+        } else {
+            output
+        };
+        for (i, value) in [
+            (PV, pv),
+            (MV, mv),
+            (FILTERED, filtered),
+            (ALARM, alarm),
+            (LAST_PV, filtered),
+            (OLDER_PV, last_pv),
+            (LAST_ERROR, error),
+            (RAW_MV, raw),
+            (RAW_MV + 1, raw >> 16),
+            (TAKEN_PV, taken),
+            (REMAINDER, accumulated % divisor),
+            (REMAINDER + 1, (accumulated % divisor) >> 16),
+        ] {
+            self.put(mem, base + i, value)?;
         }
-        l.last = Some(mem.now_ms);
-        l.older = prev;
-        l.pv = filtered;
-        l.error = error;
-        l.derivative = derivative;
-        l.mv = output;
-        l.manual = mode != 0;
+        if self.extended {
+            self.put(mem, base + DERIVATIVE, derivative)?;
+            self.put(mem, base + DERIVATIVE + 1, derivative >> 16)?;
+        }
+        l.manual = Some(mode == 1);
         Ok(())
     }
 }
