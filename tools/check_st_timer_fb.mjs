@@ -24,6 +24,7 @@ await withMonitor(executable, 'samples/st-timer-fb.gx3', ['--scan-ms', '2'], asy
     if (scan % 50 === 0 && await recorded()) break;
   }
   assert.ok(await recorded(), 'the program records to its end');
+  assert.deepEqual((await read(['D3050'], 'word')).map(Number), [0], 'SD0: the program ends without an error');
   const column = (area, start, kind) => read(Array.from({ length: records }, (_, i) => `${area}${start + i}`), kind);
   const wrong = [];
   for (const [index, { fb, valueIn }] of blocks.entries()) {

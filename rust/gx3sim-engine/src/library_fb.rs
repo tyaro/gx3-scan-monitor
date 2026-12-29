@@ -619,6 +619,37 @@ mod tests {
         }
     }
 
+    /// A state that an earlier version saved with EN off goes on as the time does. What that version took off for an
+    /// earlier pause is in `start` and stays.
+    #[test]
+    fn a_state_saved_while_an_earlier_version_paused_goes_on() {
+        let definition = LibraryFb {
+            table: "20".into(),
+            rows: ["EN", "ENO", "IN", "PT", "Q", "ET", "PREV_IN", "T_INS"]
+                .into_iter()
+                .zip([-2, -3, 1, 2, 3, 4, 5, 6])
+                .map(|(name, row)| (name.to_owned(), row))
+                .collect(),
+        };
+        let port = |row: i64, code| Arg::parse(&format!("I{{b=l{{id=_lid/10/1}}:m=l{{id=_lid/20/{row}}}}}"), code, true).unwrap();
+        let call = Prepared::compile("TON_E", &definition, "_lid/10/1", &labels()).unwrap();
+        let mut memory = Memory::default();
+        memory.long_timer_unit_ms = Some(0.001);
+        for (row, on) in [(1, true), (5, true)] {
+            memory.write(&port(row, "Abl"), Scalar::Bool(on)).unwrap();
+        }
+        memory.write(&port(2, "A32"), Scalar::Int(320)).unwrap();
+        let saved = serde_json::from_str(r#"{"start":50.0,"setting":320.0,"paused_at":175.0}"#).unwrap();
+        memory.library_delays.insert("I{b=l{id=_lid/10/1}:m=l{id=_lid/20/6}}".into(), saved);
+        for (time, elapsed, done) in [(275.0, 225, false), (369.0, 319, false), (370.0, 320, true)] {
+            memory.now_ms = time;
+            memory.write(&port(-2, "Abl"), Scalar::Bool(true)).unwrap();
+            call.run(&mut memory).unwrap();
+            assert_eq!(memory.read(&port(4, "A32")).unwrap(), Scalar::Int(elapsed));
+            assert_eq!(memory.read(&port(3, "Abl")).unwrap(), Scalar::Bool(done));
+        }
+    }
+
     /// The CPU simulator of GX Works3 went from 100 ms to 275 ms over 100 ms with EN off.
     #[test]
     fn the_time_goes_on_while_en_is_off() {
