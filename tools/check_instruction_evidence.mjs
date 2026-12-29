@@ -66,11 +66,12 @@ function forms(node, found = new Set()) {
   return found;
 }
 
-/** Whether a file of expected values covers a device. Words are `{start, words}`, bits a string from 0 or by name. */
+/** Whether a file of expected values covers a device. Words are `{start, words}`, bits a string from 0, `{start, bits}` or by name. */
 const covers = ({ D = [], M = '', bits = {} }, device) => {
   const [, kind, digits] = device.match(/^([A-Z]+)(\d+)$/);
   const at = Number(digits);
-  return device in bits || (kind === 'M' && at < M.length)
+  const { start: first, bits: flags } = typeof M === 'string' ? { start: 0, bits: M } : M;
+  return device in bits || (kind === 'M' && at >= first && at < first + flags.length)
     || (kind === 'D' && D.some(({ start, words }) => at >= start && at < start + words.length));
 };
 

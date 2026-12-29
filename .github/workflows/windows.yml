@@ -248,6 +248,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_ld_calls.mjs rust/target/release/gx3sim.exe
 
+      - name: Verify shifts and comparisons in ladders against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_ld_shift_compare.mjs rust/target/release/gx3sim.exe
+
       - name: Verify process control instructions in ladders against GX Works3 values
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_ld_process.mjs rust/target/release/gx3sim.exe

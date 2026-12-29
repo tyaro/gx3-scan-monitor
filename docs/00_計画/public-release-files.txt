@@ -549,3 +549,7 @@ samples/ld-call-counts.gx3
 samples/ld-call-counts/companion.gx3
 samples/ld-calls/expected.json
 tools/check_ld_calls.mjs
+samples/ld-shift.gx3
+samples/ld-compare.gx3
+samples/ld-shift-compare/expected.json
+tools/check_ld_shift_compare.mjs
