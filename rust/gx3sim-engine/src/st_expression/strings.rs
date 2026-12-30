@@ -325,6 +325,10 @@ impl Expression {
         mem: &mut impl StMemory,
         capacity: usize,
     ) -> Result<()> {
+        if let Self::Ordered(steps, value) = self {
+            crate::st::order::run(steps, mem)?;
+            return value.store_text(target, mem, capacity);
+        }
         if let Self::Address(source) = self {
             return mem.copy_text(source, target, capacity);
         }
@@ -358,6 +362,11 @@ impl Expression {
     pub(crate) fn text(&self, mem: &mut impl StMemory) -> Result<Vec<u8>> {
         match self {
             Self::StringLiteral(bytes) => Ok(bytes.clone()),
+            Self::Ordered(steps, value) => {
+                crate::st::order::run(steps, mem)?;
+                value.text(mem)
+            }
+            Self::Slot(slot) => slot.text(),
             Self::Address(address) => mem.load_text(address),
             Self::Project(call) => call.text(mem),
             Self::Enabled {

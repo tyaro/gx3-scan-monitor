@@ -252,6 +252,28 @@ impl Symbols {
         self.named(name, PouKind::Fb)
     }
 
+    /// A project with one function, whose declarations are the given (row, name, class).
+    #[cfg(test)]
+    pub fn of_function(name: &str, declarations: &[(i64, &str, &str)]) -> Self {
+        let table = "10".to_owned();
+        let pou = Pou { name: name.into(), kind: PouKind::Function, table: Some(table.clone()) };
+        let declarations = declarations.iter().map(|&(row, name, class)| {
+            let declaration = Declaration {
+                table: table.clone(),
+                row,
+                name: name.into(),
+                class: class.into(),
+                type_id: 3,
+                type_name: "INT".into(),
+                target_table: None,
+                array: false,
+                external: false,
+            };
+            (format!("_lid/{table}/{row}"), declaration)
+        });
+        Self { pous: [("1".into(), pou)].into(), declarations: declarations.collect(), ..Default::default() }
+    }
+
     pub fn function(&self, name: &str) -> Option<(&str, &Pou)> {
         self.named(name, PouKind::Function)
     }

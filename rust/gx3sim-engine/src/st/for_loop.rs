@@ -115,6 +115,7 @@ impl Compiler<'_> {
             ("transfer", "MOV")
                 if init.operand_types == ["A16", "A16"]
                     && (initial.kind == "number" && init.source_kind == "constant"
+                        || initial.kind == "call" && init.source_kind == "temporary"
                         || matches!(init.source_kind.as_str(), "label" | "device")) =>
             {
                 ("A16", self.source(initial, "A16", &init.source_kind, None)?)

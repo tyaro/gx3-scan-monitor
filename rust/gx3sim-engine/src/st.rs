@@ -8,6 +8,7 @@ pub(crate) mod chained;
 mod for_loop;
 pub(crate) mod frame;
 mod native_fb;
+pub(crate) mod order;
 mod project_fb;
 mod timer_coil;
 pub(crate) mod whole;
@@ -54,6 +55,8 @@ enum Flow {
 }
 
 enum Statement {
+    /// Calls that may change what the rest of the statement reads, in the saved order, and then the statement.
+    Ordered(Vec<order::Step>, Box<Statement>),
     ProjectFb(Box<project_fb::Call>),
     Aggregate(Box<crate::fbd_aggregate::AggregateMove>),
     TextArray(Box<project_fb::TextArrayMove>),
@@ -310,7 +313,15 @@ impl StProgram {
     fn run_block(&self, mem: &mut impl StMemory, edges: &mut [bool]) -> Result<Flow> {
         for (index, statement) in self.statements.iter().enumerate() {
             let mut execute = || -> Result<Flow> {
+                let statement = match statement {
+                    Statement::Ordered(steps, statement) => {
+                        order::run(steps, mem)?;
+                        statement.as_ref()
+                    }
+                    statement => statement,
+                };
                 Ok(match statement {
+                    Statement::Ordered(..) => return Err("nested ST order".into()),
                     Statement::ProjectFb(call) => {
                         call.run(mem, edges)?;
                         Flow::Next
@@ -586,6 +597,7 @@ pub(crate) struct Compiler<'a> {
     next_edge: Option<usize>,
     /// Where the innermost statement that could not be compiled begins.
     failed: Option<i64>,
+    order: order::Slots,
     labels: &'a LabelShapes,
     arrays: &'a BTreeMap<String, LabelShape>,
     string32_labels: &'a [String],
@@ -630,6 +642,7 @@ impl<'a> Compiler<'a> {
             arguments: BTreeMap::new(),
             next_edge: None,
             failed: None,
+            order: Default::default(),
             labels,
             arrays: &body.shapes,
             string32_labels: &body.string32_labels,
@@ -744,6 +757,22 @@ impl<'a> Compiler<'a> {
     }
 
     fn statement(&mut self, node: &StNode) -> Result<Statement> {
+        let (source, own_call) = match (node.kind.as_str(), node.children.as_slice()) {
+            ("assign", [_, source]) => (Some(crate::st_expression::strip_parens(source)?), None),
+            ("call_statement", [call]) => (None, Some(call)),
+            _ => return self.unordered_statement(node),
+        };
+        if !self.changes_operands(node, own_call)? {
+            return self.unordered_statement(node);
+        }
+        self.begin_order(source);
+        let statement = self.unordered_statement(node);
+        let steps = self.end_order();
+        let (statement, steps) = (statement?, steps?);
+        Ok(if steps.is_empty() { statement } else { Statement::Ordered(steps, Box::new(statement)) })
+    }
+
+    fn unordered_statement(&mut self, node: &StNode) -> Result<Statement> {
         Ok(match node.kind.as_str() {
             "assign" => self.assignment(node)?,
             "if" => self.if_statement(node)?,
@@ -1226,6 +1255,12 @@ impl<'a> Compiler<'a> {
         kind: &str,
         writer: Option<i64>,
     ) -> Result<Expression> {
+        if !self.ordering() && self.changes_operands(node, None)? {
+            self.begin_order(None);
+            let value = self.source(node, code, kind, writer);
+            let steps = self.end_order();
+            return Ok(Expression::Ordered(steps?, Box::new(value?)));
+        }
         let mut operators = std::mem::take(&mut self.operators);
         let mut calls = std::mem::take(&mut self.calls);
         let result =
@@ -1263,7 +1298,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn name_binding(&self, node: &StNode) -> Result<(&'a str, &'static str)> {
+    pub(crate) fn name_binding(&self, node: &StNode) -> Result<(&'a str, &'static str)> {
         self.names
             .get(&(node.start, node.end))
             .copied()
@@ -1434,12 +1469,12 @@ impl<'a> Compiler<'a> {
         if expected.is_some_and(|actual| actual != raw) {
             return Err("ST call operand differs".into());
         }
-        if !self.call_stack.is_empty() {
+        if kind == "label" && !self.call_stack.is_empty() {
             let row = raw
                 .rsplit_once('/')
                 .and_then(|(_, row)| row.parse::<i64>().ok())
                 .ok_or("invalid ST function row")?;
-            if code == "Asd" && kind == "label" && !target {
+            if code == "Asd" && !target {
                 return Ok((Address::WideRow(row), kind));
             }
             return Ok((Address::Row(row, crate::memory::Code::parse(code)?), kind));
@@ -1463,7 +1498,7 @@ impl<'a> Compiler<'a> {
         ))
     }
 
-    fn string_capacity(&self, raw: &str) -> Option<usize> {
+    pub(crate) fn string_capacity(&self, raw: &str) -> Option<usize> {
         self.string_limits
             .get(raw)
             .copied()
@@ -1794,6 +1829,7 @@ mod tests {
             arguments: BTreeMap::new(),
             next_edge: None,
             failed: None,
+            order: Default::default(),
             labels: &shapes,
             arrays: &shapes.declarations,
             string32_labels: &[],
@@ -1920,6 +1956,7 @@ mod tests {
             arguments: BTreeMap::new(),
             next_edge: None,
             failed: None,
+            order: Default::default(),
             labels: &shapes,
             arrays: &shapes.declarations,
             string32_labels: &[],

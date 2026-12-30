@@ -37,7 +37,14 @@ enum Term {
     Waiting,
     Leaf(Calculated),
     Value(Output),
-    Used(Value, &'static str, Option<usize>),
+    Used(Value, &'static str, Option<usize>, Option<LeafRead>),
+}
+
+/// Where a leaf is read, and how many calls were bound up to there.
+#[derive(Clone, Copy)]
+struct LeafRead {
+    position: usize,
+    calls: usize,
 }
 
 /// What the source tree is built from once every term is bound.
@@ -130,9 +137,10 @@ impl Arithmetic {
                         self.still_hold(&calculated)?;
                         let leaf = sources[i].leaf().ok_or("expected ST operand")?;
                         let (value, kind) = leaf.source(operand, ty, bindings)?;
-                        Term::Used(sources[i].wrap_leaf(value), kind, None)
+                        let read = LeafRead { position, calls: self.calls.len() };
+                        Term::Used(sources[i].wrap_leaf(value), kind, None, Some(read))
                     }
-                    Term::Value(value) => Term::Used(value.node, "temporary", value.call),
+                    Term::Value(value) => Term::Used(value.node, "temporary", value.call, None),
                     _ => return Err("ST operand is used twice".into()),
                 };
             }
@@ -155,7 +163,7 @@ impl Arithmetic {
                 types: &operand_types,
                 range: expr.range(),
             };
-            let (node, _) = self.written(expr, &mut chain, result_kind)?;
+            let (node, ..) = self.written(expr, &mut chain, result_kind)?;
             let code = ty.clone();
             return Ok(Output {
                 node,
@@ -220,32 +228,39 @@ impl Arithmetic {
     }
 
     /// The tree as it is written. Every operator in it is done when the last saved one is.
-    fn written(&mut self, expr: &Expr<'_>, chain: &mut Chain<'_>, result: &str) -> Result<(Value, &'static str)> {
+    fn written(&mut self, expr: &Expr<'_>, chain: &mut Chain<'_>, result: &str) -> Result<(Value, &'static str, usize)> {
         if joined(expr, chain.operation).is_none() {
-            let Some(Term::Used(node, kind, call)) = chain.terms.next() else {
+            let Some(Term::Used(node, kind, call, read)) = chain.terms.next() else {
                 return Err("ST operand is not used".into());
             };
             if let Some(call) = call {
                 let (start, end) = chain.range;
                 self.calls[call]["result_uses"] = json!([[chain.position, chain.operation, start, end]]);
             }
-            return Ok((node, kind));
+            // A call bound after the leaf was read may change it.
+            let read = read.filter(|read| read.calls < self.calls.len()).map_or(0, |read| read.position);
+            return Ok((node, kind, read));
         }
         match expr {
             Expr::Paren(start, end, inner) => {
-                let (node, kind) = self.written(inner, chain, result)?;
-                Ok((super::node("paren", *start, *end, "", vec![node]), kind))
+                let (node, kind, read) = self.written(inner, chain, result)?;
+                Ok((super::node("paren", *start, *end, "", vec![node]), kind, read))
             }
             Expr::Op { start, end, op, children } => {
-                let (mut nodes, mut kinds) = (Vec::new(), Vec::new());
+                let (mut nodes, mut kinds, mut reads) = (Vec::new(), Vec::new(), Vec::new());
                 for child in children {
                     chain.range = (*start, *end);
-                    let (node, kind) = self.written(child, chain, "temporary")?;
+                    let (node, kind, read) = self.written(child, chain, "temporary")?;
                     nodes.push(node);
                     kinds.push(kind);
+                    reads.push(read);
                 }
-                self.operators.push(json!({"start":start,"end":end,"operator":op,"arity":2,"status":"bound","position":chain.position,"operation":chain.operation,"operand_kinds":kinds,"result":result,"operand_types":chain.types,"reason":""}));
-                Ok((super::node("binary", *start, *end, op, nodes), "temporary"))
+                let mut operator = json!({"start":start,"end":end,"operator":op,"arity":2,"status":"bound","position":chain.position,"operation":chain.operation,"operand_kinds":kinds,"result":result,"operand_types":chain.types,"reason":""});
+                if reads.iter().any(|read| *read > 0) {
+                    operator["read_positions"] = json!(reads);
+                }
+                self.operators.push(operator);
+                Ok((super::node("binary", *start, *end, op, nodes), "temporary", 0))
             }
             _ => Err("expected ST operator".into()),
         }

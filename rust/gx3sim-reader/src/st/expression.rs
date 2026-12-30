@@ -1,6 +1,7 @@
 //! Bind a source expression to its typed MIL operations in postorder.
 use super::conditional::Entries;
 use super::*;
+use crate::symbols::Declaration;
 use std::collections::BTreeMap;
 
 /// The declared type of a temporary with the result of an operation: WORD and DWORD ones do not
@@ -24,6 +25,8 @@ pub(super) enum Expr<'a> {
         children: Vec<Expr<'a>>,
     },
     Paren(usize, usize, Box<Expr<'a>>),
+    /// An argument that names its formal, `In := 1` or, for an output, `Out => D0`. Only a call has these.
+    Named { formal: Span<'a>, output: bool, value: Box<Expr<'a>> },
 }
 
 impl<'a> Expr<'a> {
@@ -49,6 +52,7 @@ impl<'a> Expr<'a> {
             Self::Leaf(s) => (s.start, s.end()),
             Self::Call(name, end, _) => (name.start, *end),
             Self::Op { start, end, .. } | Self::Paren(start, end, _) => (*start, *end),
+            Self::Named { value, .. } => value.range(),
         }
     }
     /// The expression with every `NOT (a AND b)` and `NOT (a OR b)` opened, if it has one that can be.
@@ -75,8 +79,21 @@ impl<'a> Expr<'a> {
                 let children = opened.into_iter().zip(children).map(|(new, old)| new.unwrap_or_else(|| old.clone())).collect();
                 Some(Self::Op { op, start: *start, end: *end, children })
             }
-            Self::Leaf(_) | Self::Call(..) => None,
+            Self::Leaf(_) | Self::Call(..) | Self::Named { .. } => None,
         }
+    }
+
+    /// `NOT (a = CALL(b))` as the `a <> CALL(b)` that GX Works3 saves for it (samples/st-function-forms.gx3). The MIL
+    /// starts with the call, so it does not tell at once which one it is.
+    fn inverted_with_call(&self) -> Option<Self> {
+        let Self::Op { op: "NOT", start, end, children } = self else { return None };
+        let [Self::Paren(_, _, inner)] = children.as_slice() else { return None };
+        let Self::Op { op, children, .. } = inner.as_ref() else { return None };
+        let other = opposite(op).filter(|_| matches!(*op, "=" | "<>"))?;
+        children
+            .iter()
+            .any(|child| matches!(child, Self::Call(..)))
+            .then(|| Self::Op { op: other, start: *start, end: *end, children: children.clone() })
     }
 
     /// Whether this is an AND or OR, in parentheses or not.
@@ -109,9 +126,24 @@ impl<'a> Expr<'a> {
                 op => (opposite(op)?, children.clone()),
             },
             // Not seen in a saved project.
-            Self::Call(..) => return None,
+            Self::Call(..) | Self::Named { .. } => return None,
         };
         Some(Self::Op { start, end, op, children })
+    }
+
+    fn argument(text: &mut Source<'a>) -> Result<Self> {
+        text.spaces()?;
+        let mut ahead = Source { rest: text.rest, offset: text.offset };
+        if let Ok(formal) = ahead.operand() {
+            ahead.spaces()?;
+            let output = ahead.rest.starts_with("=>");
+            if output || ahead.rest.starts_with(":=") {
+                ahead.skip(2);
+                *text = ahead;
+                return Ok(Self::Named { formal, output, value: Box::new(Self::parse(text, 0)?) });
+            }
+        }
+        Self::parse(text, 0)
     }
 
     pub(super) fn parse(text: &mut Source<'a>, minimum: u8) -> Result<Self> {
@@ -149,7 +181,7 @@ impl<'a> Expr<'a> {
                 text.skip(1);
                 let mut args = Vec::new();
                 loop {
-                    args.push(Self::parse(text, 0)?);
+                    args.push(Self::argument(text)?);
                     text.spaces()?;
                     if !text.rest.starts_with(',') {
                         break;
@@ -225,6 +257,45 @@ fn opposite(comparison: &str) -> Option<&'static str> {
     })
 }
 
+/// The formal of each argument of a project function that has outputs or is called with the names of its formals.
+/// For the others, the saved moves tell the formals.
+fn ports<'s>(callee: &str, args: &[Expr<'_>], symbols: &'s Symbols) -> Result<Option<Vec<&'s Declaration>>> {
+    let named = args.iter().filter(|arg| matches!(arg, Expr::Named { .. })).count();
+    let table = symbols.function(callee).and_then(|(_, pou)| pou.table.as_deref());
+    let Some(table) = table else {
+        return if named == 0 { Ok(None) } else { Err(format!("ST function {callee} is not in the project and has named arguments")) };
+    };
+    let mut formals: Vec<_> = symbols
+        .declarations()
+        .map(|(_, formal)| formal)
+        .filter(|formal| formal.table == table && matches!(formal.class.as_str(), "VAR_INPUT" | "VAR_OUTPUT"))
+        .collect();
+    if named == 0 && formals.iter().all(|formal| formal.class == "VAR_INPUT") {
+        return Ok(None);
+    }
+    formals.sort_by_key(|formal| formal.row);
+    if named == 0 && formals.len() == args.len() {
+        return Ok(Some(formals));
+    }
+    if named != args.len() {
+        return Err(format!("ST function {callee} has {} arguments, {} written", formals.len(), args.len()));
+    }
+    let mut ports: Vec<&Declaration> = Vec::with_capacity(args.len());
+    for arg in args {
+        let Expr::Named { formal: written, output, .. } = arg else { unreachable!() };
+        let port = formals
+            .iter()
+            .find(|formal| formal.name.eq_ignore_ascii_case(written.raw))
+            .filter(|formal| (formal.class == "VAR_OUTPUT") == *output)
+            .ok_or_else(|| format!("unknown ST function formal {callee}.{}", written.raw))?;
+        if ports.iter().any(|other| other.row == port.row) {
+            return Err(format!("ST function formal {callee}.{} is written twice", written.raw));
+        }
+        ports.push(port);
+    }
+    Ok(Some(ports))
+}
+
 /// `NOT (a <> b)` as the `a = b` GX Works3 saves for it (COMPARE of samples/iec-word.gx3), and the other way
 /// round. Any other comparison, and one with an operation of its own inside, stays as it is written.
 fn inverted<'e, 'a>(
@@ -241,6 +312,28 @@ fn inverted<'e, 'a>(
     let other = opposite(op).filter(|_| matches!(*op, "=" | "<>"))?;
     let saved = matches!(entry, MilEntry::Instruction { operation, .. } if mnemonic(other) == Some(operation.as_str()));
     (saved && children.iter().all(|child| child.leaf().is_some())).then_some((other, children))
+}
+
+/// The call GX Works3 puts around an INT among DINT operands, `nA` of `dB + nA` as `INT_TO_DINT(nA)`, if the MIL goes
+/// on with it. The conversion gives a warning.
+fn converted<'a>(span: &Span<'a>, entries: &mut Entries, bindings: &mut Bindings<'_>) -> Option<Expr<'a>> {
+    const NAME: &str = "INT_TO_DINT";
+    if !matches!(entries.peek(), Some(MilEntry::Annotation { key, .. }) if key == "@FE/FUN_START") {
+        return None;
+    }
+    let mut ahead = entries.clone();
+    super::call_frame::note(&mut ahead, "@FE/FUN_START").ok()?;
+    let (_, operands, types) = super::call_frame::move_entry(&mut ahead).ok()?;
+    let table = operands[1].strip_prefix("_lid/")?.split_once('/')?.0;
+    let function = bindings.symbols?.declaration(&format!("_lid/{table}/-1"))?;
+    if function.name != NAME || types[0] != "A16" {
+        return None;
+    }
+    let recorded = bindings.recorded();
+    let found = span.source(&operands[0], "A16", bindings).is_ok();
+    bindings.take_back(recorded);
+    let callee = Span { raw: NAME, start: span.start };
+    found.then(|| Expr::Call(callee, span.end(), vec![Expr::Leaf(span.clone())]))
 }
 
 /// The MIL operation an ST operator is compiled to.
@@ -272,7 +365,7 @@ pub(super) fn starts_with(expr: &Expr<'_>, entry: &MilEntry, bindings: &mut Bind
         return true;
     }
     match expr {
-        Expr::Paren(_, _, inner) => starts_with(inner, entry, bindings),
+        Expr::Paren(_, _, inner) | Expr::Named { value: inner, .. } => starts_with(inner, entry, bindings),
         Expr::Leaf(span) => super::path::indexes(span.raw).into_iter().any(|(start, index)| {
             let mut source = Source { rest: index, offset: span.start + start };
             Expr::parse(&mut source, 0).is_ok_and(|index| starts_with(&index, entry, bindings))
@@ -426,8 +519,22 @@ impl Arithmetic {
     ) -> Result<Output> {
         use super::call_frame::{move_entry, note};
         let symbols = bindings.symbols.ok_or("missing ST function declarations")?;
+        let ports = ports(callee.raw, args, symbols)?;
+        let names: Vec<_> = args
+            .iter()
+            .map(|arg| if let Expr::Named { formal, .. } = arg { formal.raw } else { "" })
+            .collect();
+        let written_as = |i: usize, output: bool| match (names[i], output) {
+            ("", _) => "argument",
+            (_, false) => "input_argument",
+            (_, true) => "output_argument",
+        };
+        let args: Vec<_> = args
+            .iter()
+            .map(|arg| if let Expr::Named { value, .. } = arg { value.as_ref() } else { arg })
+            .collect();
         let mut inputs = Vec::new();
-        for arg in args {
+        for &arg in &args {
             inputs.push(if let Expr::Leaf(span) = arg {
                 (None, self.calculated_indexes(span, entries, bindings)?)
             } else {
@@ -446,7 +553,7 @@ impl Arithmetic {
         if callee.raw.to_ascii_uppercase().ends_with("_E")
             && matches!(entries.peek(), Some(MilEntry::Instruction { kind, .. }) if kind == "lct")
         {
-            let [Expr::Leaf(en), Expr::Leaf(eno), ..] = args else {
+            let [Expr::Leaf(en), Expr::Leaf(eno), ..] = args.as_slice() else {
                 return Err("unsupported ST EN/ENO argument".into());
             };
             let (at, saved) = super::conditional::load(entries)?;
@@ -469,7 +576,14 @@ impl Arithmetic {
         }
         let offset = if enabled_value.is_some() { 2 } else { 0 };
         let mut outputs = Vec::new();
-        for (i, (arg, (input, index))) in args.iter().zip(inputs).enumerate().skip(offset) {
+        for (i, (&arg, (input, index))) in args.iter().zip(inputs).enumerate().skip(offset) {
+            if let Some(port) = ports.as_ref().map(|ports| ports[i]).filter(|port| port.class == "VAR_OUTPUT") {
+                let Expr::Leaf(actual) = arg else {
+                    return Err("ST output must be writable".into());
+                };
+                outputs.push((i, port, actual, index));
+                continue;
+            }
             if let Some(table) = table.filter(|_| enabled_procedure) {
                 let decl = symbols
                     .declaration(&format!("_lid/{table}/{i}"))
@@ -478,7 +592,7 @@ impl Arithmetic {
                     let Expr::Leaf(actual) = arg else {
                         return Err("ST output must be writable".into());
                     };
-                    outputs.push((i, decl, actual));
+                    outputs.push((i, decl, actual, index));
                     continue;
                 }
             }
@@ -506,7 +620,7 @@ impl Arithmetic {
                                 || callee.raw.eq_ignore_ascii_case("BMOV") && formal.row == 1 && types[0] == "Asd"))
                 }
                 (false, _) => {
-                    formal.row == (i - offset) as i64 + 1
+                    formal.row == ports.as_ref().map_or((i - offset) as i64 + 1, |ports| ports[i].row)
                         && formal.class == "VAR_INPUT"
                         && enabled_value.as_ref().is_none_or(|(frame, _)| *frame == formal.table)
                 }
@@ -544,9 +658,9 @@ impl Arithmetic {
                 }
                 _ => return Err("ST function argument differs from producing temporary".into()),
             };
-            nodes[i + 1] = node("argument", start, end, "", vec![value]);
+            nodes[i + 1] = node(written_as(i, false), start, end, names[i], vec![value]);
             rows[i] = formal.row;
-            arguments[i] = json!({"index":i,"kind":"argument","formal_name_written":"","start":start,"end":end,"direction":"input","formal_row":formal.row,"formal_name":formal.name,"formal_class":formal.class,"move_position":at,"actual_operand":ops[0],"actual_source":source,"move_types":types});
+            arguments[i] = json!({"index":i,"kind":written_as(i, false),"formal_name_written":names[i],"start":start,"end":end,"direction":"input","formal_row":formal.row,"formal_name":formal.name,"formal_class":formal.class,"move_position":at,"actual_operand":ops[0],"actual_source":source,"move_types":types});
             let label = ops[0].strip_prefix("A{a=l{id=").and_then(|rest| rest.split_once('}')).map_or(ops[0].as_str(), |(id, _)| id);
             if symbols.declaration(label).is_some_and(|label| label.type_id == 4) {
                 arguments[i]["signed"] = json!(true);
@@ -612,7 +726,8 @@ impl Arithmetic {
         } else {
             super::conditional::enabled(entries)?;
         }
-        for (i, formal, span) in outputs {
+        for (i, formal, span, index) in outputs {
+            self.still_hold(&index)?;
             let (at, ops, types) = move_entry(entries)?;
             let socket_done = formal.type_id == 246 && types.as_slice() == ["Aba", "Aba"]
                 && matches!(header.name.as_str(), "GP_CONOPEN" | "GP_CONCLOSE" | "GP_SOCSND" | "GP_SOCRCV");
@@ -624,9 +739,9 @@ impl Arithmetic {
             }
             let (start, end) = (span.start, span.end());
             let (value, _) = span.address(&ops[1], if socket_done { "Abl" } else { &types[1] }, bindings)?;
-            nodes[i + 1] = node("argument", start, end, "", vec![value]);
+            nodes[i + 1] = node(written_as(i, true), start, end, names[i], vec![value]);
             rows[i] = formal.row;
-            arguments[i] = json!({"index":i,"kind":"argument","formal_name_written":"","start":start,"end":end,"direction":"output","formal_row":formal.row,"formal_name":formal.name,"formal_class":formal.class,"move_position":at,"actual_operand":ops[1],"actual_source":[],"move_types":types});
+            arguments[i] = json!({"index":i,"kind":written_as(i, true),"formal_name_written":names[i],"start":start,"end":end,"direction":"output","formal_row":formal.row,"formal_name":formal.name,"formal_class":formal.class,"move_position":at,"actual_operand":ops[1],"actual_source":[],"move_types":types});
         }
         let (position, ops, types) = move_entry(entries)?;
         let result_row = if enabled_procedure {
@@ -749,7 +864,15 @@ impl Arithmetic {
         result_kind: &str,
     ) -> Result<Output> {
         let Some(opened) = expr.opened() else {
-            return self.bind_as_is(expr, entries, bindings, result_kind);
+            let Some(other) = expr.inverted_with_call() else {
+                return self.bind_as_is(expr, entries, bindings, result_kind);
+            };
+            let before = (self.clone(), entries.clone(), bindings.recorded());
+            return self.bind_as_is(expr, entries, bindings, result_kind).or_else(|error| {
+                (*self, *entries) = (before.0, before.1);
+                bindings.take_back(before.2);
+                self.bind_as_is(&other, entries, bindings, result_kind).map_err(|_| error)
+            });
         };
         let outer = bindings.negations;
         let ways: &[_] = match outer {
@@ -831,6 +954,13 @@ impl Arithmetic {
         if right_first {
             inputs.reverse();
         }
+        for (child, input) in children.iter().zip(&mut inputs) {
+            if let (None, Expr::Leaf(span)) = (&input, child) {
+                if let Some(call) = converted(span, entries, bindings) {
+                    *input = Some(self.bind(&call, entries, bindings, "temporary")?);
+                }
+            }
+        }
         let Some(MilEntry::Instruction {
             position,
             kind,
@@ -851,6 +981,7 @@ impl Arithmetic {
         let out = match (*op, ty) {
             ("+" | "-" | "*" | "/", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s" | "A32u")
             | ("**" | "negate", "Ar32")
+            | ("negate", "A16s")
             | ("AND" | "&" | "OR" | "XOR" | "NOT", "Abl" | "A16u" | "A32u")
             | ("MOD", "A16s" | "A16u" | "A32s" | "A32u") => ty,
             ("=", "Ar32" | "A16s" | "A16u" | "A32s" | "A32u" | "Abl" | "Ass")
@@ -935,5 +1066,45 @@ impl Arithmetic {
             operation,
             types: operand_types,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ports, Expr, Source};
+    use crate::symbols::Symbols;
+
+    /// The formals the arguments of a call are for, or why the call is refused.
+    fn formals(call: &str) -> Result<String, String> {
+        let symbols = Symbols::of_function(
+            "FN_OUT",
+            &[(-1, "FN_OUT", "VAR_OUTPUT_RETURN"), (3, "nSum", "VAR_OUTPUT"), (1, "nA", "VAR_INPUT"), (2, "nB", "VAR_INPUT")],
+        );
+        let Expr::Call(callee, _, args) = Expr::parse(&mut Source { offset: 0, rest: call }, 0)? else {
+            panic!("{call} is not a call")
+        };
+        Ok(ports(callee.raw, &args, &symbols)?.map_or("saved".into(), |ports| {
+            ports.iter().map(|port| port.name.as_str()).collect::<Vec<_>>().join(" ")
+        }))
+    }
+
+    #[test]
+    fn arguments_find_the_formals_of_a_function_with_outputs() {
+        assert_eq!(formals("FN_OUT(7, 2, x)").unwrap(), "nA nB nSum");
+        assert_eq!(formals("FN_OUT(NB := 2, nSum => x, nA := 7)").unwrap(), "nB nSum nA");
+        // An output may be left out if the names are written.
+        assert_eq!(formals("FN_OUT(nA := 7, nB := 2)").unwrap(), "nA nB");
+        assert_eq!(formals("MAX(1, 2)").unwrap(), "saved");
+        for (call, reason) in [
+            ("FN_OUT(7, 2)", "has 3 arguments, 2 written"),
+            ("FN_OUT(7, nB := 2, nSum => x)", "has 3 arguments, 3 written"),
+            ("FN_OUT(nA := 7, nA := 2)", "nA is written twice"),
+            ("FN_OUT(nA := 7, nC := 2)", "unknown ST function formal FN_OUT.nC"),
+            ("FN_OUT(nA := 7, nSum := x)", "unknown ST function formal FN_OUT.nSum"),
+            ("MAX(IN1 := 1, IN2 := 2)", "is not in the project"),
+        ] {
+            let error = formals(call).unwrap_err();
+            assert!(error.contains(reason), "{call}: {error}");
+        }
     }
 }

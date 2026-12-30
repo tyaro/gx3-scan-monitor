@@ -33,12 +33,12 @@ function functionBlock({ name, type, text, ...own }) {
     + `${inner('locals')}${inner('retained', true)}${inner('publics', false, 'public')}${inner('retainedPublics', true, 'public')}${inner('constants', false, 'private', true)}${mainBody(text)}</FunctionBlock>`;
 }
 
-// ファンクション。{ name, result, inputs, locals, text }
-function functionPou({ name, result, inputs = [], locals: own = [], text }) {
+// ファンクション。{ name, result, inputs, outputs, locals, text }
+function functionPou({ name, result, inputs = [], outputs = [], locals: own = [], text }) {
   return `<Function name="${name}"><AddData>${data('FunPouProperties', '<FunPouProperties isEnEno="false"/>')}${data('FunPouFile', '<FunPouFile name="FUNFILE"/>')}</AddData>`
     + `<ResultType><TypeName>${result}</TypeName></ResultType>`
-    + `<Parameters><InputVars>${inputs.map((v, i) => variable(v, i + 1, 'Variable', true)).join('\n')}</InputVars></Parameters>`
-    + `${own.length ? `<TempVars constant="false" retain="false">${own.map((v, i) => variable(v, inputs.length + 1 + i, 'Variable')).join('\n')}</TempVars>` : ''}${mainBody(text)}</Function>`;
+    + `<Parameters><InputVars>${inputs.map((v, i) => variable(v, i + 1, 'Variable', true)).join('\n')}</InputVars>${outputs.length ? `<OutputVars>${outputs.map((v, i) => variable(v, inputs.length + 1 + i, 'Variable', true)).join('\n')}</OutputVars>` : ''}</Parameters>`
+    + `${own.length ? `<TempVars constant="false" retain="false">${own.map((v, i) => variable(v, inputs.length + outputs.length + 1 + i, 'Variable')).join('\n')}</TempVars>` : ''}${mainBody(text)}</Function>`;
 }
 
 /** struct は 1 つか、使う順の配列。programs は { 名前: 本文 } か { 名前: { locals, retained, constants, text } }。

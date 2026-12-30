@@ -4,7 +4,8 @@ use crate::ethernet_socket::{Call as SocketCall, Instruction as SocketInstructio
 use crate::memory::{Arg, Code, Memory, Scalar, TransferValue, UnwrittenValue};
 use crate::real::Real32;
 use crate::st::{
-    frame::{readable, Address, FunctionCall, StMemory},
+    frame::{readable, Address, FunctionCall, Output, StMemory},
+    order::{self, Slot, Step},
     Compiler,
 };
 use gx3sim_ir::st::{ActualSource, StArgumentBinding, StCallBinding, StNode, StOperatorBinding};
@@ -15,6 +16,10 @@ type Bindings<'a> = HashMap<(i64, i64), &'a StOperatorBinding>;
 type Calls<'a> = HashMap<(i64, i64), &'a StCallBinding>;
 
 pub(crate) enum Expression {
+    /// Calls that may change what the value reads, in the saved order, and then the value.
+    Ordered(Vec<Step>, Box<Expression>),
+    /// The value a step of the order gave.
+    Slot(Slot),
     WordString(Arg),
     StringLiteral(Vec<u8>),
     WideLiteral(Vec<u16>),
@@ -25,6 +30,7 @@ pub(crate) enum Expression {
         inputs: Vec<(Arg, Expression)>,
         body: std::sync::Arc<crate::fb::FunctionBody>,
         result: Arg,
+        outputs: Vec<(Arg, Address)>,
         consumer: Code,
     },
     Literal(Scalar),
@@ -468,6 +474,7 @@ impl BinaryOp {
 
 pub(crate) enum UnaryCall {
     NegateReal,
+    NegateWord,
     NotBool,
     BoolToInteger,
     IntegerToBool,
@@ -562,6 +569,12 @@ impl UnaryCall {
     pub(crate) fn evaluate(&self, source: Scalar) -> Result<Scalar> {
         Ok(match self {
             Self::NegateReal => Scalar::Float(Real32::new(-source.real()?.as_f64())?),
+            Self::NegateWord => {
+                let value = source.integer()? as i16;
+                // What the CPU gives for -(-32768) has not been compared.
+                let value = value.checked_neg().ok_or_else(|| format!("negate_overflow: -({value})"))?;
+                Scalar::Int(i64::from(value))
+            }
             Self::NotBool => Scalar::Bool(!source.bit()?),
             Self::BoolToInteger => Scalar::Int(i64::from(source.bit()?)),
             Self::IntegerToBool => Scalar::Bool(source.integer()? != 0),
@@ -758,6 +771,33 @@ impl Expression {
         scope: &Compiler<'_>,
     ) -> Result<Self> {
         let node = strip_parens(node)?;
+        let place = if scope.ordering() {
+            let span = (node.start, node.end);
+            match (bindings.get(&span), calls.get(&span)) {
+                (Some(operator), _) => Some((operator.position, operator.position)),
+                (_, Some(call)) => Some((call.frame_start, call.funcall_position)),
+                _ => None,
+            }
+            .filter(|(start, _)| *start > 0)
+        } else {
+            None
+        };
+        let value = Self::compile_unordered(node, code, source_kind, writer, bindings, calls, scope)?;
+        match place {
+            Some(place) => scope.in_order(node, place, code, value),
+            None => Ok(value),
+        }
+    }
+
+    fn compile_unordered(
+        node: &StNode,
+        code: &str,
+        source_kind: &str,
+        writer: Option<i64>,
+        bindings: &mut Bindings<'_>,
+        calls: &mut Calls<'_>,
+        scope: &Compiler<'_>,
+    ) -> Result<Self> {
         if source_kind == "label" && writer.is_none() {
             if let Some(address) = Self::indexed(node, code, bindings, calls, scope)? {
                 return Ok(Self::Address(address));
@@ -805,6 +845,7 @@ impl Expression {
         };
         let unary = match (node.kind.as_str(), node.value.as_str(), code, source_kind) {
             ("unary", "-", "Ar32", "temporary") => Some(UnaryCall::NegateReal),
+            ("unary", "-", "A16s", "temporary") => Some(UnaryCall::NegateWord),
             ("unary", "NOT", "Abl", "temporary" | "assignment_target" | "condition") => {
                 Some(UnaryCall::NotBool)
             }
@@ -846,7 +887,7 @@ impl Expression {
                 return Err("invalid ST negation operand".into());
             };
             if operand_kind != "label"
-                && !(matches!(unary, UnaryCall::NotBool | UnaryCall::NotWord | UnaryCall::NotDouble)
+                && !(matches!(unary, UnaryCall::NotBool | UnaryCall::NotWord | UnaryCall::NotDouble | UnaryCall::NegateWord)
                     && (matches!(operand_kind.as_str(), "device" | "temporary")
                         || source_kind == "condition"))
                 && !(matches!(unary, UnaryCall::NotWord | UnaryCall::NotDouble) && operand_kind == "constant")
@@ -882,7 +923,7 @@ impl Expression {
                 ));
             }
             let op = BinaryOp::bound(binding)?;
-            let mut input = |child: &StNode, ty: &str, kind: &str| {
+            let mut input = |side: usize, child: &StNode, ty: &str, kind: &str| {
                 let child = strip_parens(child)?;
                 if bindings.get(&(child.start, child.end)).is_some_and(|b| {
                     b.position > binding.position
@@ -902,12 +943,16 @@ impl Expression {
                         return Err("ST call result use differs from its consumer".into());
                     }
                 }
-                Self::compile(child, ty, kind, None, bindings, calls, scope)
+                let value = Self::compile(child, ty, kind, None, bindings, calls, scope)?;
+                match binding.read_positions.get(side) {
+                    Some(&read) if read > 0 && scope.ordering() => scope.in_order(child, (read, read), ty, value),
+                    _ => Ok(value),
+                }
             };
             return Ok(Self::Binary(
                 op,
-                Box::new(input(left, &binding.operand_types[0], left_kind)?),
-                Box::new(input(right, &binding.operand_types[1], right_kind)?),
+                Box::new(input(0, left, &binding.operand_types[0], left_kind)?),
+                Box::new(input(1, right, &binding.operand_types[1], right_kind)?),
             ));
         }
         if node.kind == "call" {
@@ -1093,6 +1138,7 @@ impl Expression {
             let mut compiled_inputs = Vec::new();
             let mut inputs = Vec::with_capacity(ordered.len());
             let mut wholes = Vec::new();
+            let (mut outputs, mut compiled_outputs) = (Vec::new(), Vec::new());
             for (index, arg) in ordered {
                 let syntax = &arguments[index];
                 let ([input], [src, dest]) =
@@ -1102,30 +1148,62 @@ impl Expression {
                 };
                 let whole = crate::st::whole::is_whole(src);
                 let ty = if src == "Asd" || whole { None } else { Some(Code::parse(src)?) };
+                let output = arg.direction == "output";
                 if arg.index != index as i64
                     || call.formal_rows[index] != arg.formal_row
                     || arg.formal_row <= 0
                     || !seen.insert(arg.formal_row)
-                    || arg.formal_class != "VAR_INPUT"
-                    || arg.direction != "input"
+                    || arg.formal_class != if output { "VAR_OUTPUT" } else { "VAR_INPUT" }
+                    || !matches!(arg.direction.as_str(), "input" | "output")
                     || arg.kind != syntax.kind
                     || (arg.start, arg.end) != (syntax.start, syntax.end)
-                    || !(previous_move < arg.move_position
-                        && arg.move_position < call.funcall_position)
+                    || previous_move >= arg.move_position
+                    || !(if output {
+                        call.funcall_position < arg.move_position
+                            && arg.move_position < *read
+                            && matches!(arg.actual_source, ActualSource::Empty(_))
+                    } else {
+                        arg.move_position < call.funcall_position
+                    })
                     || ty == Some(Code::Unsigned16)
                     || src != dest
                     || !match arg.kind.as_str() {
                         "argument" => arg.formal_name_written.is_empty(),
-                        "input_argument" => {
-                            syntax.value == arg.formal_name_written
+                        "input_argument" | "output_argument" => {
+                            output == (arg.kind == "output_argument")
+                                && syntax.value == arg.formal_name_written
                                 && syntax.value.eq_ignore_ascii_case(&arg.formal_name)
                         }
                         _ => false,
                     }
                 {
-                    return Err("invalid ST project function input binding".into());
+                    return Err("invalid ST project function argument binding".into());
                 }
                 previous_move = arg.move_position;
+                if output {
+                    let input = strip_parens(input)?;
+                    let code = ty.ok_or("unsupported ST project function output")?;
+                    let target = match Self::indexed(input, src, bindings, calls, scope)? {
+                        Some(address) => address,
+                        None => scope.address(input, src, true, Some(&arg.actual_operand))?.0,
+                    };
+                    if compiled.is_some() {
+                        if code == Code::Text {
+                            return Err("unsupported ST STRING output of a function also called from FBD/LD".into());
+                        }
+                        let from = format!("_lid/{}/{}", call.callee_table, arg.formal_row);
+                        compiled_outputs.push((Arg::parse(&from, src, false)?, target));
+                    } else {
+                        let capacity = if code == Code::Text {
+                            let label = if input.kind == "index" { &input.children[0] } else { input };
+                            scope.string_capacity(scope.name_binding(label)?.0).ok_or("unknown STRING capacity")?
+                        } else {
+                            0
+                        };
+                        outputs.push(Output { row: arg.formal_row, code, target, capacity });
+                    }
+                    continue;
+                }
                 if whole {
                     if compiled.is_some() {
                         return Err("unsupported ST array argument of a function also called from FBD/LD".into());
@@ -1159,6 +1237,7 @@ impl Expression {
                     inputs: compiled_inputs,
                     body: body.clone(),
                     result: Arg::parse(&format!("_lid/{table}/-1"), result, false)?,
+                    outputs: compiled_outputs,
                     consumer,
                 });
             }
@@ -1166,6 +1245,7 @@ impl Expression {
                 function: scope.project_function(call)?,
                 inputs,
                 wholes,
+                outputs,
                 result: saved,
                 consumer,
                 site: format!("ST · 文字位置 {}", call.start + 1),
@@ -1781,6 +1861,10 @@ impl Expression {
     }
 
     pub fn assign(&self, mem: &mut impl StMemory, destination: &Address) -> Result<()> {
+        if let Self::Ordered(steps, value) = self {
+            order::run(steps, mem)?;
+            return value.assign(mem, destination);
+        }
         if let Self::Enabled {
             enable, eno, call, gated, ..
         } = self
@@ -1825,6 +1909,11 @@ impl Expression {
                 mem.store(eno, Scalar::Bool(normal))?;
                 Ok(value)
             }
+            Self::Ordered(steps, value) => {
+                order::run(steps, mem)?;
+                value.assignment_value(mem, destination)
+            }
+            Self::Slot(slot) => slot.value(),
             Self::Address(addr) => mem.load_transfer(addr),
             Self::MoveValue(input) => input.read_transfer(mem),
             Self::Mux(_) | Self::Select(_) | Self::SetBit(_) | Self::CopyBit(_) => {
@@ -1909,6 +1998,8 @@ impl Expression {
             }
             Self::StringCall(op, args) => op.number(args, mem),
             Self::Enabled { .. }
+            | Self::Ordered(..)
+            | Self::Slot(_)
             | Self::Mux(_)
             | Self::Select(_)
             | Self::MoveValue(_)
@@ -1988,17 +2079,23 @@ impl Expression {
                 inputs,
                 body,
                 result,
+                outputs,
                 consumer,
             } => {
                 let memory = mem.shared_memory()?;
-                memory.with_function_scope(|memory| {
+                let (result, values) = memory.with_function_scope(|memory| {
                     for (target, source) in inputs {
                         let value = source.read(memory)?;
                         memory.write(target, value)?;
                     }
                     body.run(memory, &mut [])?;
-                    consumer.normalize(memory.read(result)?)
-                })
+                    let values = outputs.iter().map(|(from, _)| memory.read_transfer(from)).collect::<Result<Vec<_>>>()?;
+                    Ok::<_, String>((consumer.normalize(memory.read(result)?)?, values))
+                })?;
+                for ((_, target), value) in outputs.iter().zip(values) {
+                    memory.store_transfer(target, value)?;
+                }
+                Ok(result)
             }
             Self::Literal(value) => Ok(*value),
             Self::SignedLimit(inputs) => {
@@ -2068,7 +2165,7 @@ fn accepts(name: &str, code: &str, dest: &str) -> bool {
         || dest == "A32" && code == "A32s"
         || matches!(
             (name, code),
-            ("DINT_TO_INT" | "WORD_TO_INT" | "BOOL_TO_INT", "A16s") | ("INT_TO_WORD" | "BOOL_TO_WORD", "A16u")
+            ("DINT_TO_INT" | "WORD_TO_INT" | "BOOL_TO_INT" | "REAL_TO_INT", "A16s") | ("INT_TO_WORD" | "BOOL_TO_WORD", "A16u")
         )
 }
 
@@ -2587,6 +2684,14 @@ mod tests {
                 .unwrap_err(),
             "real_overflow: Ar64"
         );
+    }
+
+    #[test]
+    fn an_int_is_negated_as_a_signed_word() {
+        for (value, expected) in [(5, -5), (0xffff, 1), (0, 0)] {
+            assert_eq!(UnaryCall::NegateWord.evaluate(Scalar::Int(value)).unwrap(), Scalar::Int(expected));
+        }
+        assert!(UnaryCall::NegateWord.evaluate(Scalar::Int(0x8000)).unwrap_err().contains("negate_overflow"));
     }
 
     #[test]
