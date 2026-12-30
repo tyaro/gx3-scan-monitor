@@ -240,6 +240,8 @@ enum Op {
     CopyPort(Arg, Arg),
     CopyTextPort(Arg, Arg, usize),
     CopyAggregatePort(AggregateMove),
+    /// The variables that the body of a macro type FB writes itself, which the outputs copied after it must not reach.
+    WiredOutputs(Vec<Arg>, Vec<Arg>),
     Invoke(Body),
     Function(Box<FunctionBody>, Box<Row>),
     Jump(JumpTarget),
@@ -417,6 +419,19 @@ impl Step {
             edge: 0,
             clear_edge: false,
             cell: "FB".into(),
+        }
+    }
+
+    pub fn wired_outputs(own: Vec<Arg>, copied: Vec<Arg>) -> Self {
+        Self { op: Op::WiredOutputs(own, copied), edge: 0, clear_edge: false, cell: "FB".into() }
+    }
+
+    /// The cells that this step of an output port writes.
+    pub fn port_targets(&self) -> Vec<Arg> {
+        match &self.op {
+            Op::CopyPort(_, to) | Op::CopyTextPort(_, to, _) => vec![to.clone()],
+            Op::CopyAggregatePort(transfer) => transfer.targets().to_vec(),
+            _ => Vec::new(),
         }
     }
 
@@ -1988,6 +2003,7 @@ impl Row {
                 | Op::CopyPort(..)
                 | Op::CopyTextPort(..)
                 | Op::CopyAggregatePort(_)
+                | Op::WiredOutputs(..)
                 | Op::Invoke(_)
                 | Op::Function(..) => {
                     return Err(format!("nonexecution_fb_unresolved: {}", self.key.1))
@@ -2065,6 +2081,7 @@ impl Row {
                             | Op::CopyPort(..)
                             | Op::CopyTextPort(..)
                             | Op::CopyAggregatePort(_)
+                            | Op::WiredOutputs(..)
                             | Op::Invoke(_)
                             | Op::Function(..)
                     )
@@ -2336,6 +2353,13 @@ impl Row {
                     Op::CopyPort(source, dest) => mem.transfer(source, dest)?,
                     Op::CopyTextPort(source, dest, capacity) => mem.copy_text_with_limit(source, dest, *capacity)?,
                     Op::CopyAggregatePort(transfer) => transfer.run(mem)?,
+                    Op::WiredOutputs(own, copied) => {
+                        if let Some(name) = mem.shared_cell(own, copied) {
+                            return Err(format!(
+                                "fb_wired_output_overlap: a macro FB writes {name}, and so does another output copied after it"
+                            ));
+                        }
+                    }
                     Op::Invoke(body) => body.run(mem, edges)?,
                     Op::Function(body, outputs) => mem.with_function_scope(|mem| {
                         let site = crate::fc_trace::requested()

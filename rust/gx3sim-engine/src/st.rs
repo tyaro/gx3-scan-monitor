@@ -257,11 +257,13 @@ impl StProgram {
         instance: &str,
         next_edge: &mut usize,
         section: &gx3sim_ir::fbd::FbdSection,
+        arguments: BTreeMap<i64, String>,
     ) -> Result<Self> {
         let mut functions = Functions::new(Some(&section.st));
         functions.section = Some(section);
         let mut compiler = Compiler::new(body, labels, &functions, &[])?;
         compiler.instance = Some((instance, &body.table));
+        compiler.arguments = arguments;
         compiler.next_edge = Some(*next_edge);
         let result = compiler.compile_body(body)?;
         *next_edge = compiler.next_edge.unwrap();
