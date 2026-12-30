@@ -340,6 +340,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_diagram_ports.mjs rust/target/release/gx3sim
 
+      - name: Check reads of the outputs of an FB instance in LD and FBD
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_iec_diagram_reads.mjs rust/target/release/gx3sim
+
       - name: Check the instruction support table with small libraries
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_instruction_support.mjs rust/target/release/gx3sim

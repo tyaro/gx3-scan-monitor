@@ -152,6 +152,85 @@ fn the_gx3_side_refuses_structures() {
 }
 
 #[test]
+fn a_diagram_reads_the_outputs_of_an_instance_and_does_not_write_them() {
+    let compile = |language: &str, parts: &str| {
+        let group = if language == "LD" { "Rung" } else { "Network" };
+        let list = |own: &str| variables("Variable", own);
+        let fb = format!(
+            r#"<FunctionBlock name="Gives"><Parameters><InputVars>{}</InputVars><OutputVars>{}</OutputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>On := Given = 1;</ST></BodyContent></MainBody></FunctionBlock><FunctionBlock name="Takes"><Parameters><InputVars>{}</InputVars><InoutVars>{}</InoutVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>;</ST></BodyContent></MainBody></FunctionBlock><Program name="Boxes"><Vars>{}</Vars><MainBody><BodyContent xsi:type="{language}"><{group} evaluationOrder="1">{parts}</{group}></BodyContent></MainBody></Program></GlobalNamespace>"#,
+            list("Given INT"),
+            list("On BOOL, Num INT, Dest Spot, Nums ARRAY[0..2] OF INT").replace("ParamSet=\"", "ParamSet=\"1"),
+            list("See INT, SeeSpot Spot, SeeRow ARRAY[0..2] OF INT"),
+            list("Num INT, Dest Spot, Row ARRAY[0..2] OF INT").replace("ParamSet=\"", "ParamSet=\"1"),
+            list("Unit Gives, Taker Takes, Into Spot, Row ARRAY[0..2] OF INT, Total INT, No INT, Flag BOOL"),
+        );
+        let text = project(TYPES, VARS, "").replacen("</GlobalNamespace>", &fb, 1);
+        let (pous, globals) = parse_project(&xml(text.as_bytes()).unwrap(), true)?;
+        Lower::new(&pous, &globals)?.program(&pous["BOXES"])
+    };
+    let link = |id: u32| format!(r#"<ConnectionPointIn><Connection refConnectionPointOutId="{id}"/></ConnectionPointIn>"#);
+    let source = |name: &str| format!(r#"<FbdObject xsi:type="DataSource" identifier="{name}"><ConnectionPointOut connectionPointOutId="1"/></FbdObject>"#);
+    let sink = |name: &str| format!(r#"<FbdObject xsi:type="DataSink" identifier="{name}">{}</FbdObject>"#, link(1));
+    let rail = r#"<LdObject xsi:type="LeftPowerRail"><ConnectionPointOut connectionPointOutId="1"/></LdObject>"#;
+    let ladder = |contact: &str, coil: &str| {
+        format!(
+            r#"{rail}<LdObject xsi:type="Contact" operand="{contact}">{}<ConnectionPointOut connectionPointOutId="2"/></LdObject><LdObject xsi:type="Coil" operand="{coil}">{}</LdObject>"#,
+            link(1),
+            link(2)
+        )
+    };
+    for name in ["Unit.On", "Unit.Num.3", "Unit.Nums[1].F"] {
+        assert!(compile("LD", &ladder(name, "Flag")).is_ok(), "{name}");
+    }
+    for name in ["Unit.Num", "Unit.Dest.PY", "Unit.Nums[2]"] {
+        assert_eq!(compile("FBD", &(source(name) + &sink("Total"))).unwrap().len(), 2, "{name}");
+    }
+    // Every pin of the other FB is given, so one name at a time is what is refused.
+    let taker = |see: [&str; 3], change: [&str; 3]| {
+        let (mut sources, mut pins) = (String::new(), [String::new(), String::new()]);
+        let named = ["See", "SeeSpot", "SeeRow", "Num", "Dest", "Row"];
+        for (at, (pin, name)) in named.into_iter().zip(see.into_iter().chain(change)).enumerate() {
+            let id = at as u32 + 11;
+            sources += &format!(r#"<FbdObject xsi:type="DataSource" identifier="{name}"><ConnectionPointOut connectionPointOutId="{id}"/></FbdObject>"#);
+            let tag = if at < 3 { "InputVariable" } else { "InOutVariable" };
+            pins[at / 3] += &format!(r#"<{tag} parameterName="{pin}">{}</{tag}>"#, link(id));
+        }
+        let [inputs, inouts] = pins;
+        format!(r#"{sources}<FbdObject xsi:type="Block" typeName="Takes" instanceName="Taker"><InOutVariables>{inouts}</InOutVariables><InputVariables>{inputs}</InputVariables></FbdObject>"#)
+    };
+    let read = ["Unit.Num", "Unit.Dest", "Unit.Nums"];
+    for language in ["LD", "FBD"] {
+        compile(language, &taker(read, ["Total", "Into", "Row"])).unwrap();
+        for change in [
+            ["Unit.Num", "Into", "Row"],
+            ["Unit.Dest.PX", "Into", "Row"],
+            ["Unit.Nums[1]", "Into", "Row"],
+            ["Total", "Unit.Dest", "Row"],
+            ["Total", "Into", "Unit.Nums"],
+        ] {
+            let error = compile(language, &taker(read, change)).err().unwrap_or_else(|| panic!("accepted {change:?}"));
+            assert!(error.contains("外から書く"), "{change:?}: {error}");
+        }
+    }
+    for (language, parts, reason) in [
+        ("LD", ladder("Unit.Given", "Flag"), "出力だけ"),
+        ("FBD", source("Unit.Nums[No]") + &sink("Total"), "添字は整数定数だけ"),
+        ("LD", ladder("Flag", "Unit.On"), "外から書く"),
+        ("FBD", source("Unit.Given") + &sink("Total"), "出力だけ"),
+        ("FBD", source("Unit.On") + &sink("Total"), "型が一致しません"),
+        ("FBD", source("Unit.Dest") + &sink("Into"), "直に結ぶ形は未対応"),
+        ("FBD", source("Total") + &sink("Unit.Num"), "外から書く"),
+        ("FBD", source("Flag") + &sink("Unit.Num.3"), "外から書く"),
+        ("FBD", source("Total") + &sink("Unit.Dest.PX"), "外から書く"),
+        ("FBD", source("Total") + &sink("Unit.Nums[1]"), "外から書く"),
+        ("FBD", source("Total") + &sink("Unit.Given"), "外から書く"),
+    ] {
+        let error = compile(language, &parts).err().unwrap_or_else(|| panic!("accepted, expected {reason}: {parts}"));
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+}
+
+#[test]
 fn a_block_of_a_diagram_takes_and_gives_whole_arrays_and_structures() {
     let link = |id: u32| format!(r#"<ConnectionPointIn><Connection refConnectionPointOutId="{id}"/></ConnectionPointIn>"#);
     let out = |id: u32| format!(r#"<ConnectionPointOut connectionPointOutId="{id}"/>"#);
