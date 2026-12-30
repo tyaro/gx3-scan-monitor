@@ -648,6 +648,24 @@ fn is_member_element(raw: &str) -> bool {
     })
 }
 
+/// Whether the operand is `Inst.List[1]`, a declared element of a one-dimensional array in an FB instance seen from
+/// outside, and `code` is the type of its numbers.
+fn is_instance_element(raw: &str, code: &str, labels: &gx3sim_ir::LabelShapes) -> bool {
+    let shape = array_fields(raw).and_then(|(path, index)| {
+        let (_, leaf) = member_fields(path).filter(|_| path.starts_with("I{"))?;
+        Some((labels.declarations.get(leaf)?, i64::from(constant_array_index(index)?)))
+    });
+    let Some(((kind, dims), index)) = shape else { return false };
+    let [(first, count)] = dims.as_slice() else { return false };
+    index.checked_sub(*first).is_some_and(|offset| (0..*count).contains(&offset))
+        && match kind {
+            Some(2 | 4) => matches!(code, "A16" | "A16s" | "A16u"),
+            Some(3 | 5) => matches!(code, "A32" | "A32s" | "A32u"),
+            Some(6) => code == "Ar32",
+            _ => false,
+        }
+}
+
 /// A constant or index-register array index, read as INT.
 fn array_index_arg(index: &str) -> Option<Arg> {
     let place = match constant_array_index(index) {
@@ -1355,6 +1373,12 @@ impl Arg {
         Ok(Some(Self { place: Place::Timer(owner.into(), kind), code }))
     }
 
+    /// An argument of CALL/ECALL. The subroutine may write what it is given, so an element that a ladder only
+    /// reads is refused here.
+    pub(crate) fn for_call(raw: &str, code: &str, target: bool, labels: &gx3sim_ir::LabelShapes) -> Result<Self> {
+        Self::for_ld(raw, code, target || is_instance_element(raw, code, labels), labels)
+    }
+
     pub fn for_ld(
         raw: &str,
         code: &str,
@@ -1392,7 +1416,12 @@ impl Arg {
                 });
             }
         }
-        // `ITEM.ARR[2]`, `STORE[1].TRACK[2].ID` or `Inst.List[1]` in LD and FBD has not been compared with GX Works3.
+        // A ladder reads `Inst.List[1]` from the cell that the body of the FB writes, as ST does.
+        if !target && is_instance_element(raw, code, labels) {
+            return Self::parse(raw, code, false);
+        }
+        // `ITEM.ARR[2]`, `STORE[1].TRACK[2].ID` or a write to `Inst.List[1]` in LD and FBD has not been compared with
+        // GX Works3.
         if is_member_element(raw) || has_inner_element(raw) || raw.starts_with("A{a=I{") {
             return Err(format!("unsupported LD label shape: {raw}"));
         }
@@ -4367,6 +4396,58 @@ mod tests {
         // The member of a structure that is no FB stays as it is.
         let plain = member(&member("l{id=_lid/10/1}"));
         assert_eq!(member_name(&plain), plain);
+    }
+
+    /// GX Works3 saves `MOV Inst.Nums[2] D503` of a ladder with the member itself as the base. Its CPU simulator showed
+    /// the value that the body of the FB gave to the element of that instance.
+    #[test]
+    fn a_ladder_reads_a_constant_element_of_an_array_in_an_fb_instance() {
+        let labels: gx3sim_ir::LabelShapes = serde_json::from_value(serde_json::json!({
+            "declarations": {
+                "_lid/20/1": [4, [[0, 3]]], "_lid/20/2": [5, [[-1, 3]]], "_lid/20/3": [6, [[0, 3]]],
+                "_lid/20/4": [4, [[0, 2], [0, 2]]], "_lid/20/5": [99, [[0, 3]]], "_lid/20/6": [1, [[0, 3]]]
+            },
+            "fb_tables": [], "member_locations": [], "member_at": []
+        }))
+        .unwrap();
+        let at = |i: i32| format!("c{{s=K_1:v={i}:t={i}:si=s}}");
+        let own = |unit: i32, row: i32| format!("I{{b=l{{id=_lid/10/{unit}}}:m=l{{id=_lid/20/{row}}}}}");
+        let outside = |unit, row, index: &str| format!("A{{a={}:i=[{index}]}}", own(unit, row));
+        let body = |unit, row, i| format!("A{{a=l{{id={}}}:i=[{}]}}", own(unit, row), at(i));
+        let mut memory = Memory::default();
+        for (unit, value) in [(1, 41), (2, 42)] {
+            memory.write(&Arg::parse(&body(unit, 1, 2), "A16s", true).unwrap(), Scalar::Int(value)).unwrap();
+            memory.write(&Arg::parse(&body(unit, 2, -1), "A32s", true).unwrap(), Scalar::Int(value + 70_000)).unwrap();
+        }
+        for (unit, value) in [(1, 41), (2, 42)] {
+            for code in ["A16", "A16s", "A16u"] {
+                let nums = Arg::for_ld(&outside(unit, 1, &at(2)), code, false, &labels).unwrap();
+                assert_eq!(memory.read(&nums), Ok(Scalar::Int(value)), "{code}");
+            }
+            let longs = Arg::for_ld(&outside(unit, 2, &at(-1)), "A32s", false, &labels).unwrap();
+            assert_eq!(memory.read(&longs), Ok(Scalar::Int(value + 70_000)));
+        }
+        assert!(Arg::for_ld(&outside(1, 3, &at(1)), "Ar32", false, &labels).is_ok());
+        let two = format!("{}:{}", at(0), at(1));
+        for (row, index, code, target) in [
+            (1, at(2), "A16s", true),
+            (1, at(3), "A16s", false),
+            (1, at(-1), "A16s", false),
+            (1, at(1), "A32s", false),
+            (1, at(1), "Ar32", false),
+            (2, at(0), "A16s", false),
+            (3, at(1), "A32", false),
+            (1, "l{id=_lid/10/9}".to_owned(), "A16s", false),
+            (1, "d{s=Z:a=1:vt=nn}".to_owned(), "A16s", false),
+            (4, two, "A16s", false),
+            (5, at(1), "A16s", false),
+        ] {
+            let raw = outside(1, row, &index);
+            let error = Arg::for_ld(&raw, code, target, &labels).err().unwrap_or_else(|| panic!("accepted {raw} {code}"));
+            assert!(error.starts_with("unsupported LD label shape"), "{error}");
+        }
+        // A block that starts at the element is another form.
+        assert!(Arg::word_block(&outside(1, 1, &at(1)), "A16", false, &labels).is_err());
     }
 
     #[test]
