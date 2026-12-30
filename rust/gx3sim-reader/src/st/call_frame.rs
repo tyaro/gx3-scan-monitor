@@ -66,6 +66,28 @@ fn expression_argument<'a>(
     Ok((Span::new(start, &source[..length]), computed))
 }
 
+/// The argument whose calculated value the MOV at `at` passes, and the instruction that wrote the value.
+/// A port that takes any word also takes a signed or an unsigned one.
+fn computed_input(
+    span: &Span<'_>,
+    result: super::expression::Output,
+    actual: &str,
+    code: &str,
+    at: usize,
+    arithmetic: &mut Arithmetic,
+) -> Result<(Value, Value)> {
+    let typed = result.code == code
+        || matches!(result.code.as_str(), "A16s" | "A16u") && code == "A16"
+        || matches!(result.code.as_str(), "A32s" | "A32u") && code == "A32";
+    if !typed || result.operand != actual {
+        return Err("ST procedure input expression differs from its saved MOV".into());
+    }
+    arithmetic.used(&result, at, "MOV", span.start, span.end());
+    let written = super::expression::written(&result.node);
+    let source = json!([result.position, result.operation, written["start"], written["end"]]);
+    Ok((result.node, source))
+}
+
 /// `OUT_T(EN, timer, setting);` and `OUT_C(EN, counter, setting);`: the timer or counter label is
 /// an input, and there is no output.
 fn timer_coil(
@@ -126,12 +148,7 @@ fn timer_coil(
             return Err(format!("ST procedure port MOV mismatch: {}", span.raw));
         }
         let (value, source) = if let Some(result) = computed {
-            if result.code != code || &result.operand != actual {
-                return Err("ST procedure input expression differs from its saved MOV".into());
-            }
-            arithmetic.used(&result, at, "MOV", span.start, span.end());
-            let source = json!([result.position, result.operation, span.start, span.end()]);
-            (result.node, source)
+            computed_input(&span, result, actual, code, at, arithmetic)?
         } else if row == 1 {
             // Only a plain timer or counter label, not a device or an element.
             if !symbols.declaration(actual).is_some_and(|label| {
@@ -184,12 +201,7 @@ fn interrupts(
         return Err(format!("ST procedure port MOV mismatch: {}", enable.raw));
     }
     let (value, source) = if let Some(result) = computed {
-        if result.code != "Abl" || &result.operand != actual {
-            return Err("ST procedure input expression differs from its saved MOV".into());
-        }
-        arithmetic.used(&result, at, "MOV", enable.start, enable.end());
-        let source = json!([result.position, result.operation, enable.start, enable.end()]);
-        (result.node, source)
+        computed_input(&enable, result, actual, "Abl", at, arithmetic)?
     } else {
         (enable.source(actual, "Abl", bindings)?.0, json!([]))
     };
@@ -261,7 +273,10 @@ pub(super) fn statement(
     let signature = match callee.raw.to_ascii_uppercase().as_str() {
         "OUT_T" | "OUT_C" => return timer_coil(callee, text, entries, bindings, arithmetic),
         "EI" | "DI" => return interrupts(callee, text, entries, bindings, arithmetic),
-        "PIDINIT" | "PIDCONT" | "S_PIDINIT" | "S_PIDCONT" => (&["A16"][..], None),
+        "PIDINIT" | "PIDCONT" | "PIDSTOP" | "PIDRUN" | "S_PIDINIT" | "S_PIDCONT" | "S_PIDSTOP" | "S_PIDRUN" => {
+            (&["A16"][..], None)
+        }
+        "PIDPRMW" | "S_PIDPRMW" => (&["A16", "A16"][..], None),
         "PID" => (&["A16", "A16", "A16"][..], Some("A16")),
         "UDINT2DBL" => (&["A32"][..], Some("Ar64")),
         "DBL2FLT" => (&["Ar64"][..], Some("Ar32")),
@@ -358,12 +373,7 @@ pub(super) fn statement(
             return Err("ST procedure port MOV mismatch".into());
         }
         let (value, source) = if let Some(result) = computed {
-            if result.code != code || &result.operand != actual {
-                return Err("ST procedure input expression differs from its saved MOV".into());
-            }
-            arithmetic.used(&result, at, "MOV", span.start, span.end());
-            let source = json!([result.position, result.operation, span.start, span.end()]);
-            (result.node, source)
+            computed_input(&span, result, actual, code, at, arithmetic)?
         } else if code == "Awa" {
             // DATERD writes seven words: only a whole one-dimensional
             // INT/WORD array label of at least seven elements is taken.

@@ -648,3 +648,6 @@ samples/st-pid.gx3
 samples/st-pid/expected.json
 tools/check_st_pid.mjs
 rust/gx3sim-engine/src/st/control.rs
+samples/st-pid-loops.gx3
+samples/st-pid-loops/expected.json
+tools/check_st_pid_loops.mjs

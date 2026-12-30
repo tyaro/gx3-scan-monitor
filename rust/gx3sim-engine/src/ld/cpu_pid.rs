@@ -103,6 +103,12 @@ pub(crate) struct Pid {
     table: Option<Arg>,
 }
 
+/// What `PIDSTOP`, `PIDRUN` and `PIDPRMW` change in one loop.
+enum Change<'a> {
+    Stopped(bool),
+    Parameters(&'a Arg),
+}
+
 fn word(mem: &Memory, base: &Arg, offset: usize) -> Result<i64> {
     mem.read(&mem.block_word_arg(base, offset as u32)?)?
         .integer()
@@ -250,12 +256,10 @@ impl Pid {
             bank.loops.resize_with(count, Loop::default);
             return Ok(());
         }
-        if bank.params.is_empty()
-            || matches!(self.op, Command::Run | Command::Stop) && !bank.started
-        {
-            return Err("pid_not_initialized: 3422H".into());
-        }
         if matches!(self.op, Command::Continue) {
+            if bank.params.is_empty() {
+                return Err("pid_not_initialized: 3422H".into());
+            }
             let stride = if self.extended { 23 } else { 18 };
             mem.validate_word_block(&self.first, (10 + stride * bank.loops.len()) as u32)?;
             let budget = if !bank.started && word(mem, &self.first, 0)? == 0 {
@@ -302,22 +306,12 @@ impl Pid {
             bank.started = true;
             return Ok(());
         }
-        let number = mem.read(&self.first)?.integer()? as usize;
-        if !(1..=bank.loops.len()).contains(&number) {
-            return Err(format!("pid_data_out_of_range: 3405H: loop={number}"));
-        }
-        let index = number - 1;
-        if let Some(table) = &self.table {
-            bank.params[index] =
-                params(mem, table, 0, width, unlimited(mem, self.extended, index)?)?;
-        } else {
-            let stop = matches!(self.op, Command::Stop);
-            bank.loops[index].stopped = stop;
-            if let Some(mark) = bank.stop_marks.get(index) {
-                mem.write(mark, Scalar::Int(if stop { 0xff00 } else { 0 }))?;
-            }
-        }
-        Ok(())
+        let number = mem.read(&self.first)?.integer()?;
+        let change = match &self.table {
+            Some(table) => Change::Parameters(table),
+            None => Change::Stopped(matches!(self.op, Command::Stop)),
+        };
+        change.apply(mem, bank, self.extended, number)
     }
     fn keep_elapsed(&self, mem: &mut Memory, base: usize, l: &mut Loop, ms: f64) -> Result<()> {
         let units = (ms / 10.).floor();
@@ -453,6 +447,59 @@ impl Pid {
     }
 }
 
+impl Change<'_> {
+    fn apply(&self, mem: &mut Memory, bank: &mut Bank, extended: bool, number: i64) -> Result<()> {
+        if bank.params.is_empty() || matches!(self, Self::Stopped(_)) && !bank.started {
+            return Err("pid_not_initialized: 3422H".into());
+        }
+        let index = (1..=bank.loops.len())
+            .position(|known| known as i64 == number)
+            .ok_or_else(|| format!("pid_data_out_of_range: 3405H: loop={number}"))?;
+        match self {
+            Self::Parameters(table) => {
+                let width = if extended { 14 } else { 10 };
+                bank.params[index] = params(mem, table, 0, width, unlimited(mem, extended, index)?)?;
+            }
+            Self::Stopped(stop) => {
+                bank.loops[index].stopped = *stop;
+                if let Some(mark) = bank.stop_marks.get(index) {
+                    mem.write(mark, Scalar::Int(if *stop { 0xff00 } else { 0 }))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `PIDSTOP`, `PIDRUN` or `PIDPRMW` called in ST, which calculates the number of the loop itself.
+pub(crate) struct OneLoop {
+    extended: bool,
+    stop: bool,
+    table: Option<Arg>,
+}
+
+impl OneLoop {
+    /// `table` is the parameters of `PIDPRMW`.
+    pub(crate) fn statement(name: &str, table: Option<Arg>) -> Result<Self> {
+        let name = name.to_ascii_uppercase();
+        let operation = name.strip_prefix("S_").unwrap_or(&name);
+        let stop = match (operation, &table) {
+            ("PIDSTOP", None) => true,
+            ("PIDRUN", None) | ("PIDPRMW", Some(_)) => false,
+            _ => return Err("PID operation".into()),
+        };
+        Ok(Self { extended: operation != name, stop, table })
+    }
+    pub(crate) fn run(&self, mem: &mut Memory, number: i64) -> Result<()> {
+        let change = self.table.as_ref().map_or(Change::Stopped(self.stop), Change::Parameters);
+        let index = usize::from(self.extended);
+        let mut bank = std::mem::take(&mut mem.cpu_pid[index]);
+        let result = change.apply(mem, &mut bank, self.extended, number);
+        mem.cpu_pid[index] = bank;
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,6 +540,33 @@ mod tests {
         set(cpu, "SD520", 10);
         run(cpu, Command::Init, "D0");
         run(cpu, Command::Continue, area)
+    }
+
+    #[test]
+    fn statements_that_name_one_loop_do_what_the_instructions_do() {
+        let (_, mut cpu) = engine();
+        let one = |name: &str, table: Option<&str>| {
+            let table = table.map(|at| Arg::word_block(at, "A16", false, &LabelShapes::default()).unwrap());
+            OneLoop::statement(name, table).unwrap()
+        };
+        let refused = |change: &OneLoop, cpu: &mut Engine, number| {
+            change.run(&mut cpu.state.memory, number).unwrap_err()
+        };
+        assert!(refused(&one("PIDSTOP", None), &mut cpu, 1).contains("3422H"));
+        start(&mut cpu, "D100", 100);
+        one("PIDSTOP", None).run(&mut cpu.state.memory, 1).unwrap();
+        assert!(cpu.state.memory.cpu_pid[0].loops[0].stopped);
+        one("pidrun", None).run(&mut cpu.state.memory, 1).unwrap();
+        assert!(!cpu.state.memory.cpu_pid[0].loops[0].stopped);
+        set(&mut cpu, "D4", 250);
+        one("PIDPRMW", Some("D2")).run(&mut cpu.state.memory, 1).unwrap();
+        assert_eq!(cpu.state.memory.cpu_pid[0].params[0][2], 250);
+        for number in [-1, 0, 2] {
+            assert!(refused(&one("PIDSTOP", None), &mut cpu, number).contains("3405H"));
+        }
+        // The loops of the S_ forms are others, which have not been initialized.
+        assert!(refused(&one("S_PIDSTOP", None), &mut cpu, 1).contains("3422H"));
+        assert!(OneLoop::statement("PIDPRMW", None).is_err() && OneLoop::statement("PIDCONT", None).is_err());
     }
 
     #[test]

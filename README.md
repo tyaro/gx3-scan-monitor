@@ -62,6 +62,8 @@ ST から呼ぶ `PID`・`PIDINIT`・`PIDCONT`・`S_PIDINIT`・`S_PIDCONT` の見
 - 手動から自動に戻した後、偏差が大きい間は、微分の項が入りません。境目は偏差 16 と 21 の間にあることだけが分かっているので、試走は 20 を超える間としています。
 - 単独の `PID` は、続きの計算に要る値を作業域（設定の先頭から 7〜19 ワード目）に持ちます。実行を止めてから再び始めたときの動き、上下限と警報（動作の設定のビット 1・2・5）、周期の境目で測定値が変わるときの値は比べていません。
 - 単独の `PID` か `PIDCONT` を使った試走の保存した状態は、v0.3.0 までの版との間では、どちらの向きにも開けません。
+
+ST から呼ぶ `PIDSTOP`・`PIDRUN`・`PIDPRMW` と、その `S_` の形の見本は [`samples/st-pid-loops.gx3`](samples/st-pid-loops.gx3)（R08EN）です。4 ループずつを約 14 秒動かし、ループの番号を定数・計算・ファンクションの呼出しで書いて、停止・再開・設定値の変更を行います。`BMOV`・`FMOV` の値と点数に書いたファンクションの呼出しも確かめます。[`tools/check_st_pid_loops.mjs`](tools/check_st_pid_loops.mjs) で、GX Works3 の CPU シミュレータの値と比べています。これらの命令の引数に書いた計算は、`EN` が OFF の間も行います。
 - ST の `PIDSTOP`・`PIDRUN`・`PIDPRMW` は未対応です。ST の設定と作業域に、添字が変数の要素は渡せません。
 
 1 回路に 1 命令ずつ置いた見本が 14 本あります。入力を入れて接点を ON にし、1 スキャン後の値を [`tools/check_ld_circuits.mjs`](tools/check_ld_circuits.mjs) で、GX Works3 の CPU シミュレータの値と比べています。R08P の 12 本は、`--tree-from` に `samples/<見本名>/companion.gx3` を渡します。

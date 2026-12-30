@@ -927,7 +927,8 @@ impl<'a> Compiler<'a> {
                 self.block_transfer(call, binding)?,
             ))),
             "OUT_T" | "OUT_C" => Ok(Statement::TimerCoil(Box::new(self.timer_coil(call, binding)?))),
-            "PID" | "PIDINIT" | "PIDCONT" | "S_PIDINIT" | "S_PIDCONT" => {
+            "PID" | "PIDINIT" | "PIDCONT" | "PIDSTOP" | "PIDRUN" | "PIDPRMW" | "S_PIDINIT" | "S_PIDCONT"
+            | "S_PIDSTOP" | "S_PIDRUN" | "S_PIDPRMW" => {
                 Ok(Statement::Control(Box::new(self.control(call, binding)?)))
             }
             "DATERD" => Ok(Statement::ClockRead(Box::new(self.clock_read(call, binding)?))),

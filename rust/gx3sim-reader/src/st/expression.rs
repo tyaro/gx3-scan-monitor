@@ -343,6 +343,15 @@ pub(super) struct Output {
     pub types: Vec<String>,
 }
 
+/// The part of a calculated argument at which its value is written: without the parentheses around it, and for
+/// a function call the name of the function.
+pub(super) fn written(mut node: &Value) -> &Value {
+    while node["kind"] == "paren" {
+        node = &node["children"][0];
+    }
+    if node["kind"] == "call" { &node["children"][0] } else { node }
+}
+
 impl Arithmetic {
     pub fn is_bool_temp(&self, t: &str) -> bool {
         self.types.get(t).is_some_and(|v| v == "Abl")
@@ -526,10 +535,8 @@ impl Arithmetic {
                     let (writer_start, writer_end) = if let Expr::Call(name, _, _) = arg {
                         (name.start, name.end())
                     } else {
-                        (
-                            v.node["start"].as_u64().unwrap() as usize,
-                            v.node["end"].as_u64().unwrap() as usize,
-                        )
+                        let node = written(&v.node);
+                        (node["start"].as_u64().unwrap() as usize, node["end"].as_u64().unwrap() as usize)
                     };
                     self.used(&v, at, "MOV", start, end);
                     let source = json!([v.position, v.operation, writer_start, writer_end]);
