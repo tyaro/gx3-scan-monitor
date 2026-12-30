@@ -629,6 +629,8 @@ pub(super) fn expression(source: &str, constants: &Constants) -> Result<Expr> {
 #[derive(Default)]
 pub(super) struct Named<'s> {
     pub(super) labels: BTreeSet<&'s str>,
+    /// The same with their members, indexes and bits.
+    pub(super) paths: BTreeSet<&'s str>,
     pub(super) calls: BTreeSet<&'s str>,
     /// Whether one of them has a member or a bit.
     pub(super) members: bool,
@@ -637,6 +639,7 @@ pub(super) struct Named<'s> {
 pub(super) fn named<'s>(body: &'s [Statement], found: &mut Named<'s>) {
     fn name<'s>(path: &'s str, found: &mut Named<'s>) {
         found.members |= path.contains('.');
+        found.paths.insert(path);
         found.labels.insert(path.split(['[', '.']).next().unwrap_or(path));
     }
     fn element<'s>(element: &'s Element, found: &mut Named<'s>) {

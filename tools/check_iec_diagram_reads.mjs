@@ -1,5 +1,6 @@
 // The outputs of an FB instance read by the LD and FBD of a PLCopen XML (samples/iec-diagram-reads).
-// Every value was worked out by hand; GX Works3 has not been compared.
+// A ladder with the macro type FB (D110 to D115) shows what the CPU simulator of GX Works3 showed for the same FB: the
+// output wired to a device does not reach the instance, the others do. The rest was worked out by hand.
 // Usage: node tools/check_iec_diagram_reads.mjs <gx3sim>
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -22,10 +23,10 @@ try {
       const values = (at, expected) => checkDevices(read, 'signed_word', 'D', at, expected);
       const outputs = [scan + 1, scan + 20, scan + 40, scan + 30];
       await values(100, [scan]);
-      // Before the call of this scan, then the wired output of the macro type FB.
-      await values(110, [scan === 1 ? 0 : scan, scan + 1, ...outputs, ...outputs]);
+      // Before the call of this scan, then the wired output of the macro type FB, then the instances of both types.
+      await values(110, [0, scan + 1, 0, ...outputs.slice(1), ...outputs]);
       // EN was ON in the first scan only.
-      await values(120, [2, 2, 11, scan + 1]);
+      await values(120, [2, 0, 11, scan + 1]);
       await values(130, outputs);
       // The array was read before the other FB wrote 99 to it.
       await values(140, [scan, scan + 1]);

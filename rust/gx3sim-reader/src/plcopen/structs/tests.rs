@@ -153,21 +153,27 @@ fn the_gx3_side_refuses_structures() {
 
 #[test]
 fn a_diagram_reads_the_outputs_of_an_instance_and_does_not_write_them() {
-    let compile = |language: &str, parts: &str| {
+    let compile_as = |macro_type: bool, language: &str, parts: &str| {
         let group = if language == "LD" { "Rung" } else { "Network" };
         let list = |own: &str| variables("Variable", own);
         let fb = format!(
-            r#"<FunctionBlock name="Gives"><Parameters><InputVars>{}</InputVars><OutputVars>{}</OutputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>On := Given = 1;</ST></BodyContent></MainBody></FunctionBlock><FunctionBlock name="Takes"><Parameters><InputVars>{}</InputVars><InoutVars>{}</InoutVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>;</ST></BodyContent></MainBody></FunctionBlock><Program name="Boxes"><Vars>{}</Vars><MainBody><BodyContent xsi:type="{language}"><{group} evaluationOrder="1">{parts}</{group}></BodyContent></MainBody></Program></GlobalNamespace>"#,
+            r#"<FunctionBlock name="Gives"><Parameters><InputVars>{}</InputVars><OutputVars>{}</OutputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>On := Given = 1;</ST></BodyContent></MainBody></FunctionBlock><FunctionBlock name="Takes"><Parameters><InputVars>{}</InputVars><InoutVars>{}</InoutVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>;</ST></BodyContent></MainBody></FunctionBlock><FunctionBlock name="Mixes"><Parameters><OutputVars>{}</OutputVars><InoutVars>{}</InoutVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>;</ST></BodyContent></MainBody></FunctionBlock><Program name="Boxes"><Vars>{}</Vars><MainBody><BodyContent xsi:type="{language}"><{group} evaluationOrder="1">{parts}</{group}></BodyContent></MainBody></Program></GlobalNamespace>"#,
             list("Given INT"),
             list("On BOOL, Num INT, Dest Spot, Nums ARRAY[0..2] OF INT").replace("ParamSet=\"", "ParamSet=\"1"),
             list("See INT, SeeSpot Spot, SeeRow ARRAY[0..2] OF INT"),
             list("Num INT, Dest Spot, Row ARRAY[0..2] OF INT").replace("ParamSet=\"", "ParamSet=\"1"),
-            list("Unit Gives, Taker Takes, Into Spot, Row ARRAY[0..2] OF INT, Total INT, No INT, Flag BOOL"),
+            list("Num INT, Big DINT, Nums ARRAY[0..2] OF INT, Level REAL"),
+            list("Keep INT, Wide DINT, Row ARRAY[0..2] OF INT").replace("ParamSet=\"", "ParamSet=\"1"),
+            list("Unit Gives, Taker Takes, Mixer Mixes, Near ARRAY[0..2] OF INT, Into Spot, Row ARRAY[0..2] OF INT, Total INT, No INT, Flag BOOL"),
         );
         let text = project(TYPES, VARS, "").replacen("</GlobalNamespace>", &fb, 1);
-        let (pous, globals) = parse_project(&xml(text.as_bytes()).unwrap(), true)?;
+        let (mut pous, globals) = parse_project(&xml(text.as_bytes()).unwrap(), true)?;
+        for name in ["GIVES", "MIXES"] {
+            pous.get_mut(name).unwrap().macro_type = macro_type;
+        }
         Lower::new(&pous, &globals)?.program(&pous["BOXES"])
     };
+    let compile = |language: &str, parts: &str| compile_as(false, language, parts);
     let link = |id: u32| format!(r#"<ConnectionPointIn><Connection refConnectionPointOutId="{id}"/></ConnectionPointIn>"#);
     let source = |name: &str| format!(r#"<FbdObject xsi:type="DataSource" identifier="{name}"><ConnectionPointOut connectionPointOutId="1"/></FbdObject>"#);
     let sink = |name: &str| format!(r#"<FbdObject xsi:type="DataSink" identifier="{name}">{}</FbdObject>"#, link(1));
@@ -184,6 +190,76 @@ fn a_diagram_reads_the_outputs_of_an_instance_and_does_not_write_them() {
     }
     for name in ["Unit.Num", "Unit.Dest.PY", "Unit.Nums[2]"] {
         assert_eq!(compile("FBD", &(source(name) + &sink("Total"))).unwrap().len(), 2, "{name}");
+    }
+    // The instance of a macro type FB keeps what it had when a ladder wires a number to one variable.
+    let wired = |pin: &str, after: &str| {
+        format!(
+            r#"{}<FbdObject xsi:type="Block" typeName="Gives" instanceName="Unit"><InputVariables><InputVariable parameterName="Given">{}</InputVariable></InputVariables><OutputVariables><OutputVariable parameterName="{pin}"><ConnectionPointOut connectionPointOutId="5"/></OutputVariable></OutputVariables></FbdObject>{after}"#,
+            source("No"), link(1)
+        )
+    };
+    let to = |id: u32, name: &str| format!(r#"<FbdObject xsi:type="DataSink" identifier="{name}">{}</FbdObject>"#, link(id));
+    let from = |id: u32, name: &str| format!(r#"<FbdObject xsi:type="DataSource" identifier="{name}"><ConnectionPointOut connectionPointOutId="{id}"/></FbdObject>"#);
+    let read_after = |name: &str| from(7, name) + &to(7, "Total");
+    for own in [false, true] {
+        let steps = compile_as(own, "LD", &wired("Num", &(to(5, "D9") + &read_after("Unit.Num")))).unwrap();
+        // The subroutine type goes through the wire. The macro type writes D9 in the body, which here does not write it.
+        let reads_itself = steps.iter().any(|step| matches!(step, Step::Assign { target, value: Value::Read(from) } if target.name == "D9" && from.name == "D9"));
+        assert_eq!(reads_itself, own, "{steps:?}");
+    }
+    for (language, pin, after) in [
+        ("FBD", "Num", to(5, "D9") + &read_after("Unit.Num")),
+        ("LD", "Num", to(5, "D9") + &to(5, "D8") + &read_after("Unit.Num")),
+        ("LD", "On", to(5, "M9") + &from(7, "Unit.On") + &to(7, "Flag")),
+        ("LD", "Dest", to(5, "Into") + &read_after("Unit.Dest.PX")),
+        ("LD", "Nums", to(5, "Row") + &read_after("Unit.Nums[1]")),
+    ] {
+        compile_as(false, language, &wired(pin, &after)).unwrap();
+        let error = compile_as(true, language, &wired(pin, &after)).err().unwrap_or_else(|| panic!("accepted {language} {pin} {after}"));
+        assert!(error.contains("端子にも結んだ"), "{pin}: {error}");
+    }
+    // Another output of the same call can be read, and so can one whose wire leads nowhere.
+    compile_as(true, "LD", &wired("Num", &read_after("Unit.Num"))).unwrap();
+    compile_as(true, "FBD", &wired("Num", &(to(5, "D9") + &read_after("Unit.Dest.PX")))).unwrap();
+    // What is copied after the body must not reach the variable that the body writes at the end of a wire.
+    let mixed = |outputs: [&str; 3], inouts: [&str; 3]| {
+        let (mut text, mut pins, mut wires, mut sinks) = (String::new(), String::new(), String::new(), String::new());
+        for (at, (pin, name)) in ["Keep", "Wide", "Row"].into_iter().zip(inouts).enumerate() {
+            text += &from(at as u32 + 11, name);
+            pins += &format!(r#"<InOutVariable parameterName="{pin}">{}</InOutVariable>"#, link(at as u32 + 11));
+        }
+        for (at, (pin, name)) in ["Num", "Big", "Nums"].into_iter().zip(outputs).enumerate() {
+            let id = at as u32 + 21;
+            wires += &format!(r#"<OutputVariable parameterName="{pin}"><ConnectionPointOut connectionPointOutId="{id}"/></OutputVariable>"#);
+            sinks += &to(id, name);
+        }
+        format!(r#"{text}<FbdObject xsi:type="Block" typeName="Mixes" instanceName="Mixer"><InOutVariables>{pins}</InOutVariables><OutputVariables>{wires}</OutputVariables></FbdObject>{sinks}"#)
+    };
+    for (outputs, inouts, apart) in [
+        (["D9", "D30", "Row"], ["D8", "D10", "Near"], true),
+        (["D9", "D30", "Row"], ["D9", "D10", "Near"], false),
+        (["D11", "D30", "Row"], ["D8", "D10", "Near"], false),
+        (["D9", "D30", "Row"], ["D31", "D10", "Near"], false),
+        (["Near[1]", "D30", "Row"], ["D8", "D10", "Near"], false),
+        (["Near[2]", "D30", "Near"], ["D8", "D10", "Row"], false),
+        (["Into.PX", "D30", "Near"], ["D8", "D10", "Row"], true),
+        // The body writes both of these.
+        (["D30", "D30", "Row"], ["D8", "D10", "Near"], true),
+    ] {
+        let parts = mixed(outputs, inouts);
+        compile_as(false, "LD", &parts).unwrap();
+        compile_as(true, "FBD", &parts).unwrap();
+        let own = compile_as(true, "LD", &parts);
+        assert!(own.as_ref().err().map_or(apart, |error| !apart && error.contains("出力を結んだ変数が")), "{outputs:?} {inouts:?}: {own:?}");
+    }
+    // A number that is wired twice is copied, a DINT and a REAL to both words of the device.
+    for pin in ["Big", "Level"] {
+        for (num, apart) in [("D29", true), ("D30", false), ("D31", false), ("D32", true), ("D41", false), ("D42", true)] {
+            let parts = mixed([num, "D30", "Row"], ["D8", "D10", "Near"]).replace("\"Big\"", &format!("\"{pin}\"")) + &to(22, "D40");
+            compile_as(false, "LD", &parts).unwrap();
+            let own = compile_as(true, "LD", &parts);
+            assert!(own.as_ref().err().map_or(apart, |error| !apart && error.contains("出力を結んだ変数が")), "{pin} {num}: {own:?}");
+        }
     }
     // Every pin of the other FB is given, so one name at a time is what is refused.
     let taker = |see: [&str; 3], change: [&str; 3]| {
