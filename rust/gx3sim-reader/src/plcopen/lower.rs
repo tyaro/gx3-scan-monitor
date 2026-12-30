@@ -1124,6 +1124,10 @@ impl<'a> Lower<'a> {
                 Argument::Input(None, value) => inputs.get(next).map(|decl| (&decl.name, value)),
                 Argument::InOut(..) => None,
             };
+            // The IN_OUT pin of a block in a diagram.
+            if let Argument::InOut(_, Expr::Name(name) | Expr::Element(syntax::Element { path: name, .. })) = arg {
+                Self::writable(caller, name)?;
+            }
             if let Some((pin, value)) = port {
                 let output = matches!(arg, Argument::Output(..));
                 let own = pou.declarations.iter().find(|decl| decl.name == *pin);

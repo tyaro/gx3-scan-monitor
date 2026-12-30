@@ -157,10 +157,12 @@ fn a_diagram_reads_the_outputs_of_an_instance_and_does_not_write_them() {
         let group = if language == "LD" { "Rung" } else { "Network" };
         let list = |own: &str| variables("Variable", own);
         let fb = format!(
-            r#"<FunctionBlock name="Gives"><Parameters><InputVars>{}</InputVars><OutputVars>{}</OutputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>On := Given = 1;</ST></BodyContent></MainBody></FunctionBlock><Program name="Boxes"><Vars>{}</Vars><MainBody><BodyContent xsi:type="{language}"><{group} evaluationOrder="1">{parts}</{group}></BodyContent></MainBody></Program></GlobalNamespace>"#,
+            r#"<FunctionBlock name="Gives"><Parameters><InputVars>{}</InputVars><OutputVars>{}</OutputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>On := Given = 1;</ST></BodyContent></MainBody></FunctionBlock><FunctionBlock name="Takes"><Parameters><InputVars>{}</InputVars><InoutVars>{}</InoutVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>;</ST></BodyContent></MainBody></FunctionBlock><Program name="Boxes"><Vars>{}</Vars><MainBody><BodyContent xsi:type="{language}"><{group} evaluationOrder="1">{parts}</{group}></BodyContent></MainBody></Program></GlobalNamespace>"#,
             list("Given INT"),
             list("On BOOL, Num INT, Dest Spot, Nums ARRAY[0..2] OF INT").replace("ParamSet=\"", "ParamSet=\"1"),
-            list("Unit Gives, Into Spot, Row ARRAY[0..2] OF INT, Total INT, No INT, Flag BOOL"),
+            list("See INT, SeeSpot Spot, SeeRow ARRAY[0..2] OF INT"),
+            list("Num INT, Dest Spot, Row ARRAY[0..2] OF INT").replace("ParamSet=\"", "ParamSet=\"1"),
+            list("Unit Gives, Taker Takes, Into Spot, Row ARRAY[0..2] OF INT, Total INT, No INT, Flag BOOL"),
         );
         let text = project(TYPES, VARS, "").replacen("</GlobalNamespace>", &fb, 1);
         let (pous, globals) = parse_project(&xml(text.as_bytes()).unwrap(), true)?;
@@ -182,6 +184,33 @@ fn a_diagram_reads_the_outputs_of_an_instance_and_does_not_write_them() {
     }
     for name in ["Unit.Num", "Unit.Dest.PY", "Unit.Nums[2]"] {
         assert_eq!(compile("FBD", &(source(name) + &sink("Total"))).unwrap().len(), 2, "{name}");
+    }
+    // Every pin of the other FB is given, so one name at a time is what is refused.
+    let taker = |see: [&str; 3], change: [&str; 3]| {
+        let (mut sources, mut pins) = (String::new(), [String::new(), String::new()]);
+        let named = ["See", "SeeSpot", "SeeRow", "Num", "Dest", "Row"];
+        for (at, (pin, name)) in named.into_iter().zip(see.into_iter().chain(change)).enumerate() {
+            let id = at as u32 + 11;
+            sources += &format!(r#"<FbdObject xsi:type="DataSource" identifier="{name}"><ConnectionPointOut connectionPointOutId="{id}"/></FbdObject>"#);
+            let tag = if at < 3 { "InputVariable" } else { "InOutVariable" };
+            pins[at / 3] += &format!(r#"<{tag} parameterName="{pin}">{}</{tag}>"#, link(id));
+        }
+        let [inputs, inouts] = pins;
+        format!(r#"{sources}<FbdObject xsi:type="Block" typeName="Takes" instanceName="Taker"><InOutVariables>{inouts}</InOutVariables><InputVariables>{inputs}</InputVariables></FbdObject>"#)
+    };
+    let read = ["Unit.Num", "Unit.Dest", "Unit.Nums"];
+    for language in ["LD", "FBD"] {
+        compile(language, &taker(read, ["Total", "Into", "Row"])).unwrap();
+        for change in [
+            ["Unit.Num", "Into", "Row"],
+            ["Unit.Dest.PX", "Into", "Row"],
+            ["Unit.Nums[1]", "Into", "Row"],
+            ["Total", "Unit.Dest", "Row"],
+            ["Total", "Into", "Unit.Nums"],
+        ] {
+            let error = compile(language, &taker(read, change)).err().unwrap_or_else(|| panic!("accepted {change:?}"));
+            assert!(error.contains("外から書く"), "{change:?}: {error}");
+        }
     }
     for (language, parts, reason) in [
         ("LD", ladder("Unit.Given", "Flag"), "出力だけ"),
