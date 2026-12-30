@@ -703,20 +703,24 @@ fn a_structure_is_given_to_an_input_and_an_output() {
 
 #[test]
 fn a_whole_array_is_given_to_an_input_and_an_output() {
-    let compile = |macro_type: bool, language: &'static str, body: &str, st: &str| {
+    let compile_as = |macro_type: bool, language: &'static str, retained: &str, body: &str, st: &str| {
         let block = format!(
             r#"<FunctionBlock name="Rows"><Parameters><InputVars>{}</InputVars><OutputVars>{}</OutputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>{body}</ST></BodyContent></MainBody></FunctionBlock><Program "#,
             variables("Src ARRAY[0..3] OF INT, Two ARRAY[0..1] OF Spot, Add INT, More ARRAY[0..3] OF INT, One Spot, Bit BOOL"),
             variables("Dest ARRAY[0..3] OF INT, Sum INT").replace("ParamSet=\"", "ParamSet=\"1"),
         );
-        let labels = "From ARRAY[0..3] OF INT @D10, Into ARRAY[0..3] OF INT @D20, Late ARRAY[0..3] OF INT @D22, Short ARRAY[0..2] OF INT @D30, Moved ARRAY[1..4] OF INT @D40, Word INT @D11, Spots ARRAY[0..1] OF Spot, Total INT, Rest ARRAY[0..3] OF INT @D50, Near ARRAY[0..3] OF INT @D13, After ARRAY[0..3] OF INT @D14, Lone Spot";
+        let labels = "From ARRAY[0..3] OF INT @D10, Into ARRAY[0..3] OF INT @D20, Late ARRAY[0..3] OF INT @D22, Short ARRAY[0..2] OF INT @D30, Moved ARRAY[1..4] OF INT @D40, Word INT @D11, Spots ARRAY[0..1] OF Spot, Total INT, Rest ARRAY[0..3] OF INT @D50, Near ARRAY[0..3] OF INT @D13, After ARRAY[0..3] OF INT @D14, Lone Spot, Idx INT";
         let source = with_addresses(labels, st)
             .replacen("<Program ", &block, 1)
             .replace("<TypeName>Swap</TypeName>", "<TypeName>Rows</TypeName>");
         let (mut pous, globals) = parse_project(&xml(source.as_bytes()).unwrap(), true)?;
-        pous.values_mut().filter(|pou| pou.name.eq_ignore_ascii_case("Rows")).for_each(|pou| (pou.macro_type, pou.language) = (macro_type, language));
+        pous.values_mut().filter(|pou| pou.name.eq_ignore_ascii_case("Rows")).for_each(|pou| {
+            (pou.macro_type, pou.language) = (macro_type, language);
+            pou.declarations.iter_mut().filter(|decl| decl.name == retained).for_each(|decl| decl.retain = true);
+        });
         Lower::new(&pous, &globals)?.program(&pous["TRIAL"])
     };
+    let compile = |macro_type: bool, language: &'static str, body: &str, st: &str| compile_as(macro_type, language, "", body, st);
     let body = "Dest[1] := Src[2] + Add; Sum := Two[1].PX;";
     let call = |src: &str, dest: &str, sum: &str| format!("Unit(Src := {src}, Two := Spots, Add := 5, More := Rest, One := Lone, Bit := FALSE, Dest => {dest}, Sum => {sum});");
     for macro_type in [false, true] {
@@ -780,6 +784,27 @@ fn a_whole_array_is_given_to_an_input_and_an_output() {
         (given("From", "From[0] + 1", "Rest", "Lone", "FALSE"), true),
     ] {
         shown(body, &own, ladder);
+    }
+    // An output with a variable index and a retained one are written back after the body in ST, too.
+    for (retained, dest, sum, apart) in [
+        ("", "Into", "From[Idx]", false),
+        ("", "Into", "Rest[Idx]", false),
+        ("", "Into", "Spots[Idx].PX", false),
+        ("", "Into", "Short[Idx]", true),
+        ("SUM", "Into", "Word", false),
+        ("SUM", "Into", "From[1]", false),
+        ("SUM", "Into", "Lone.PY", false),
+        ("SUM", "Into", "Total", true),
+        ("DEST", "From", "Total", false),
+        ("DEST", "Near", "Total", false),
+        ("DEST", "Into", "Total", true),
+        // The body has these itself.
+        ("", "Into", "From[1]", true),
+        ("", "Into", "Lone.PY", true),
+    ] {
+        compile_as(false, "ST", retained, body, &call("From", dest, sum)).unwrap();
+        let own = compile_as(true, "ST", retained, body, &call("From", dest, sum));
+        assert!(own.as_ref().err().map_or(apart, |error| !apart && error.contains("写して渡すほかの引数と重なる")), "{retained} {dest} {sum}: {own:?}");
     }
     shown("Dest[1] := Src[2]; Word := 7; Sum := Add;", &call("From", "Into", "Total"), true);
     shown("Dest[1] := Src[2]; Sum := D21;", &call("From", "Into", "Total"), true);

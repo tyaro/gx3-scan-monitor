@@ -1143,8 +1143,8 @@ impl<'a> Lower<'a> {
         let mut aggregate_ports = Vec::new();
         let (mut structure_inputs, mut structure_outputs) = (Vec::new(), Vec::new());
         let (mut fed_outputs, mut structure_rows) = (BTreeSet::new(), Vec::new());
-        // What the body of a macro type FB has itself at its inputs, where a copy at another pin could show.
-        let mut own_inputs = Vec::new();
+        // What the body of a macro type FB has itself at its inputs, and the arrays and structures written back after it.
+        let (mut own_inputs, mut written_back) = (Vec::new(), Vec::new());
         let mut inout_rows = Vec::new();
         // The body of a macro type FB works on an argument that is one variable, not on a copy.
         let expanded = pou.macro_type && pou.language == "ST" && from_st;
@@ -1202,7 +1202,7 @@ impl<'a> Lower<'a> {
                         }
                         structure_rows.extend(rows);
                     }
-                    if whole_itself && !output && (!expanded || matches!(formal.shape, Shape::Array { .. })) {
+                    if whole_itself && !output {
                         own_inputs.extend(actual.rows());
                     }
                     // A retained output stays in the instance, as below.
@@ -1212,6 +1212,9 @@ impl<'a> Lower<'a> {
                         }
                         structures.push((pin.clone(), actual));
                     } else {
+                        if output {
+                            written_back.extend(actual.rows());
+                        }
                         let ports = if output { &mut structure_outputs } else { &mut structure_inputs };
                         ports.push((Self::fixed(pin, actual), Self::fixed(pin, formal)));
                     }
@@ -1286,6 +1289,7 @@ impl<'a> Lower<'a> {
                                 structures.push((decl.name.clone(), part));
                                 continue;
                             }
+                            written_back.extend(part.rows());
                             aggregate_ports.push((
                                 Self::fixed(actual, part),
                                 Self::fixed(&decl.name, formal.clone()),
@@ -1398,21 +1402,24 @@ impl<'a> Lower<'a> {
             return Err(format!("{target}: 接続されていない入力ピンがあります"));
         }
         let mut written = Vec::new();
-        for (destination, _) in outputs.values() {
-            match destination {
-                Destination::Name(name) if name.starts_with('$') => {}
-                Destination::Name(name) => written.push(place_rows(&Self::place(caller, name)?)),
-                Destination::Element(element) => written.push(element_rows(element)),
+        for (pin, (destination, _)) in &outputs {
+            let rows = match destination {
+                Destination::Name(name) if name.starts_with('$') => continue,
+                Destination::Name(name) => place_rows(&Self::place(caller, name)?),
+                Destination::Element(element) => element_rows(element),
+            };
+            if !direct.iter().any(|(own, _)| own == pin) {
+                written_back.push(rows.clone());
             }
+            written.push(rows);
         }
         if any_overlap(&written, &structure_rows) || any_overlap(&inout_rows, &structure_rows) {
             return Err(format!("{target}: 出力の配列か構造体は、ほかの出力かVAR_IN_OUTと重なっています"));
         }
         // GX Works3 has not been compared for these copies.
-        let shared = any_overlap(&own_inputs, &inout_rows)
+        let shared = any_overlap(&own_inputs, &written_back)
             || any_overlap(&copied, &own_inputs)
-            || any_overlap(&copied, &structure_rows)
-            || !expanded && any_overlap(&own_inputs, &written);
+            || any_overlap(&copied, &structure_rows);
         written.extend(structure_rows);
         if shared {
             return Err(shared_whole(target));
