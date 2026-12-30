@@ -1109,11 +1109,15 @@ impl<'a> Lower<'a> {
         let mut aggregate_ports = Vec::new();
         let (mut structure_inputs, mut structure_outputs) = (Vec::new(), Vec::new());
         let (mut fed_outputs, mut structure_rows) = (BTreeSet::new(), Vec::new());
-        // The arrays given to the inputs and outputs of a macro type FB.
-        let (mut array_inputs, mut array_outputs) = (Vec::new(), Vec::new());
+        // What the body of a macro type FB has itself at its inputs, where a copy at another pin could show.
+        let mut own_inputs = Vec::new();
         let mut inout_rows = Vec::new();
         // The body of a macro type FB works on an argument that is one variable, not on a copy.
         let expanded = pou.macro_type && pou.language == "ST" && from_st;
+        // So does a body in LD, compared with GX Works3 for whole arrays and structures only.
+        let whole_itself = expanded || pou.macro_type && pou.language == "LD" && from_st;
+        // The single variables given to a body that has the arrays and structures themselves, but these as copies.
+        let mut copied = Vec::new();
         let mut direct = Vec::new();
         let mut structures = Vec::new();
         let mut bits = BTreeMap::new();
@@ -1143,8 +1147,8 @@ impl<'a> Lower<'a> {
                 });
                 if let Some(decl) = decl {
                     // From ST, a macro type FB works on the argument itself. With such a body it is not compared.
-                    if from_st && pou.macro_type && !expanded {
-                        return Err(format!("{target}: 本文がLD・FBDのマクロ型のFBに、STから配列・構造体を渡す形は未対応です（端子 {pin}）"));
+                    if from_st && pou.macro_type && !whole_itself {
+                        return Err(format!("{target}: 本文がFBDのマクロ型のFBに、STから配列・構造体を渡す形は未対応です（端子 {pin}）"));
                     }
                     next += usize::from(matches!(arg, Argument::Input(None, _)));
                     let formal = callee.aggregates[pin].clone();
@@ -1153,7 +1157,7 @@ impl<'a> Lower<'a> {
                             self.whole_wire(caller, wire, formal.shape.clone());
                         }
                     }
-                    let (name, actual) = Self::whole_argument(caller, target, pin, value, &formal)?;
+                    let (_, actual) = Self::whole_argument(caller, target, pin, value, &formal)?;
                     if !(if output { &mut fed_outputs } else { &mut fed }).insert(pin.as_str()) {
                         return Err(format!("{target}: 端子 {pin} が重複しています"));
                     }
@@ -1164,21 +1168,11 @@ impl<'a> Lower<'a> {
                         }
                         structure_rows.extend(rows);
                     }
-                    // GX Works3 has not been compared for an array of the macro type. It is copied, as in the trial of
-                    // a GX3, and a call that would show whether the body has the array itself is refused.
-                    let array = matches!(formal.shape, Shape::Array { .. });
-                    if expanded && array {
-                        let whole = Self::root(caller, name)?.rows();
-                        let kind = if output { "出力" } else { "入力" };
-                        self.check_direct_use(pou, target, &format!("{kind} {pin}"), name, &whole)?;
-                        let rows = actual.rows();
-                        if !output && any_overlap(&array_inputs, &rows) {
-                            return Err(shared_array(target));
-                        }
-                        if output { &mut array_outputs } else { &mut array_inputs }.extend(rows);
+                    if whole_itself && !output && (!expanded || matches!(formal.shape, Shape::Array { .. })) {
+                        own_inputs.extend(actual.rows());
                     }
                     // A retained output stays in the instance, as below.
-                    if expanded && !array && !decl.retain {
+                    if whole_itself && !decl.retain {
                         if matches!(value, Expr::Name(name) if Self::writable(caller, name).is_err()) {
                             read_only.insert(pin.clone());
                         }
@@ -1309,6 +1303,17 @@ impl<'a> Lower<'a> {
                             continue;
                         }
                     }
+                    if whole_itself {
+                        match (arg, &value) {
+                            (Argument::Input(_, Expr::Name(_)), Value::Read(place)) => copied.push(place_rows(place)),
+                            (Argument::Input(_, Expr::Name(_)), Value::Bit(word, _)) => {
+                                if let Value::Read(word) = &**word {
+                                    copied.push(place_rows(word));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     let value = self.capture(value, steps)?;
                     input_values.push((&decl.name, value));
                 }
@@ -1361,18 +1366,14 @@ impl<'a> Lower<'a> {
         if any_overlap(&written, &structure_rows) || any_overlap(&inout_rows, &structure_rows) {
             return Err(format!("{target}: 出力の配列か構造体は、ほかの出力かVAR_IN_OUTと重なっています"));
         }
+        // GX Works3 has not been compared for these copies.
+        let shared = any_overlap(&own_inputs, &inout_rows)
+            || any_overlap(&copied, &own_inputs)
+            || any_overlap(&copied, &structure_rows)
+            || !expanded && any_overlap(&own_inputs, &written);
         written.extend(structure_rows);
-        let mut given: Vec<_> = direct.iter().map(|(_, place)| place_rows(place)).collect();
-        given.extend(bits.values().map(|(word, _)| place_rows(word)));
-        given.extend(structures.iter().flat_map(|(_, own)| own.rows()));
-        // The body can write an input, too, and the others are not copied.
-        let shared = any_overlap(&array_inputs, &given)
-            || any_overlap(&array_inputs, &written)
-            || any_overlap(&array_inputs, &inout_rows)
-            || any_overlap(&array_outputs, &given)
-            || any_overlap(&array_outputs, &array_inputs);
         if shared {
-            return Err(shared_array(target));
+            return Err(shared_whole(target));
         }
         for (destination, _) in outputs.values() {
             let Destination::Element(element) = destination else { continue };
@@ -1627,8 +1628,8 @@ fn fed_wires<'s>(source: &'s [Statement], fed: &mut BTreeSet<&'s str>) {
     }
 }
 
-fn shared_array(target: &str) -> String {
-    format!("{target}: マクロ型のFBの入力・出力に渡す配列が、ほかの引数と重なる呼出しは未対応です")
+fn shared_whole(target: &str) -> String {
+    format!("{target}: マクロ型のFBの入力・出力に渡す配列か構造体が、写して渡すほかの引数と重なる呼出しは未対応です")
 }
 
 /// The arguments of an FB call without names, with those of its ports. GX Works3 takes them in the declared

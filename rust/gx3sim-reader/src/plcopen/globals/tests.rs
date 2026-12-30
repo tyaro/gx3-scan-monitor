@@ -676,9 +676,10 @@ fn a_structure_is_given_to_an_input_and_an_output() {
     let itself = format!("{:?}", lowered(true, call).unwrap());
     assert!(itself.contains("target: Place { name: \"D60\""), "{itself}");
     for macro_type in [false, true] {
-        // From ST, a macro type FB with a body in LD is not compared.
-        let ladder = compile(macro_type, "LD", call);
-        assert!(if macro_type { ladder.err().unwrap().contains("本文がLD・FBD") } else { ladder.unwrap().len() == 5 });
+        // From ST, a macro type FB with a body in LD has the structures itself, too. One in FBD is not compared.
+        assert_eq!(compile(macro_type, "LD", call).unwrap().len(), if macro_type { 1 } else { 5 });
+        let network = compile(macro_type, "FBD", call);
+        assert!(if macro_type { network.err().unwrap().contains("本文がFBD") } else { network.unwrap().len() == 5 });
         for (st, reason) in [
             ("Unit(Dest => Nested.In);", "接続されていない"),
             ("Unit(Src := Pair[1], Src := Pair[0], Dest => Nested.In);", "重複"),
@@ -727,17 +728,20 @@ fn a_whole_array_is_given_to_an_input_and_an_output() {
                 _ => None,
             })
             .collect();
-        // Both types copy every element in, and out after the body.
-        for at in 0..4 {
+        // The subroutine type copies every element in, and out after the body. The macro type has the arrays themselves.
+        for at in (0..4).filter(|_| !macro_type) {
             let (own, given) = (format!("D{}", 10 + at), format!("D{}", 20 + at));
             let input = pairs.iter().position(|(_, from)| *from == own).unwrap();
             let output = pairs.iter().position(|(to, _)| *to == given).unwrap();
             assert!(input < output, "{pairs:?}");
         }
-        assert_eq!(pairs.iter().filter(|(to, _)| to.starts_with("D2")).count(), 4, "{pairs:?}");
+        assert_eq!(pairs.iter().filter(|(to, _)| to.starts_with("D2")).count(), if macro_type { 0 } else { 4 }, "{pairs:?}");
+        let written = steps.iter().filter(|step| matches!(step, Step::Assign { target, .. } if target.name.starts_with("D2"))).count();
+        assert_eq!(written, if macro_type { 1 } else { 4 }, "{steps:?}");
         compile(macro_type, "ST", body, "Unit(From, Spots, 5, Rest, Lone, FALSE, Into, Total);").unwrap();
-        let ladder = compile(macro_type, "LD", body, &call("From", "Into", "Total"));
-        assert!(if macro_type { ladder.err().unwrap().contains("本文がLD・FBD") } else { ladder.is_ok() });
+        compile(macro_type, "LD", body, &call("From", "Into", "Total")).unwrap();
+        let network = compile(macro_type, "FBD", body, &call("From", "Into", "Total"));
+        assert!(if macro_type { network.err().unwrap().contains("本文がFBD") } else { network.is_ok() });
         for (src, dest, sum, reason) in [
             ("Short", "Into", "Total", "型が一致しません"),
             ("Moved", "Into", "Total", "型が一致しません"),
@@ -750,36 +754,35 @@ fn a_whole_array_is_given_to_an_input_and_an_output() {
             assert!(error.contains(reason), "{src} {dest} {sum}: {error}");
         }
     }
-    // Whether the body of the macro type has the arrays themselves would show in these. The other type always copies.
-    let shown = |body: &str, call: &str, reason: &str| {
+    // The body in ST has every single variable itself, so they can lie on each other and on what it names.
+    // A body in LD is compared for whole arrays and structures only, and gets a copy of the others.
+    let shown = |body: &str, call: &str, ladder: bool| {
         compile(false, "ST", body, call).unwrap();
-        let error = compile(true, "ST", body, call).err().unwrap_or_else(|| panic!("accepted {body} {call}"));
-        assert!(error.contains(reason), "{body} {call}: {error}");
+        compile(true, "ST", body, call).unwrap_or_else(|error| panic!("{body} {call}: {error}"));
+        let own = compile(true, "LD", body, call);
+        assert!(own.as_ref().err().map_or(ladder, |error| !ladder && error.contains("写して渡すほかの引数と重なる")), "{body} {call}: {own:?}");
     };
-    shown(body, &call("From", "From", "Total"), "ほかの引数と重なる");
-    shown(body, &call("Late", "Into", "Total"), "ほかの引数と重なる");
-    shown(body, &call("From", "Into", "Word"), "ほかの引数と重なる");
-    // The inputs: a value, a bit, a structure and another array, which the body of the macro type could write.
+    shown(body, &call("From", "From", "Total"), true);
+    shown(body, &call("Late", "Into", "Total"), true);
+    shown(body, &call("From", "Into", "Word"), false);
     let given = |src: &str, add: &str, more: &str, one: &str, bit: &str| {
         format!("Unit(Src := {src}, Two := Spots, Add := {add}, More := {more}, One := {one}, Bit := {bit}, Dest => Into, Sum => Total);")
     };
-    for own in [
-        given("From", "Into[1]", "Rest", "Lone", "FALSE"),
-        given("From", "From[0]", "Rest", "Lone", "FALSE"),
-        given("From", "5", "Rest", "Lone", "From[2].3"),
-        given("From", "5", "Rest", "Spots[1]", "FALSE"),
-        given("From", "5", "From", "Lone", "FALSE"),
-        given("From", "5", "Near", "Lone", "FALSE"),
-        given("Near", "5", "From", "Lone", "FALSE"),
+    for (own, ladder) in [
+        (given("From", "Into[1]", "Rest", "Lone", "FALSE"), false),
+        (given("From", "From[0]", "Rest", "Lone", "FALSE"), false),
+        (given("From", "5", "Rest", "Lone", "From[2].3"), false),
+        (given("From", "5", "Rest", "Spots[1]", "FALSE"), true),
+        (given("From", "5", "From", "Lone", "FALSE"), true),
+        (given("From", "5", "Near", "Lone", "FALSE"), true),
+        // Next to each other, and a calculated value, which is a copy for both.
+        (given("From", "Rest[0] + 1", "After", "Lone", "FALSE"), true),
+        (given("From", "From[0] + 1", "Rest", "Lone", "FALSE"), true),
     ] {
-        shown(body, &own, "ほかの引数と重なる");
+        shown(body, &own, ladder);
     }
-    // Next to each other, and a calculated value, which is a copy.
-    for own in [given("From", "Rest[0] + 1", "After", "Lone", "Rest[0].3"), given("From", "From[0] + 1", "Rest", "Lone", "FALSE")] {
-        compile(true, "ST", body, &own).unwrap();
-    }
-    shown("Dest[1] := Src[2]; Word := 7; Sum := Add;", &call("From", "Into", "Total"), "入力 SRC に渡す FROM");
-    shown("Dest[1] := Src[2]; Sum := D21;", &call("From", "Into", "Total"), "出力 DEST に渡す INTO");
+    shown("Dest[1] := Src[2]; Word := 7; Sum := Add;", &call("From", "Into", "Total"), true);
+    shown("Dest[1] := Src[2]; Sum := D21;", &call("From", "Into", "Total"), true);
 }
 
 /// `Make` has the outputs, `Take` the body `take`, and `Pass` gives its own inputs to a `Take`.
