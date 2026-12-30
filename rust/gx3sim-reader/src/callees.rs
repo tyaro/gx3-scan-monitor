@@ -179,11 +179,9 @@ impl Callees {
                     plan.rows.extend(converted.rows);
                     plan.versions.extend(converted.versions);
                     if is_fb {
-                        let mut value = json!({"table":table,"rows":keys});
-                        if symbols.is_macro_fb(archive, &id)? {
-                            value["macro_type"] = json!(true);
-                        }
-                        self.ld_fbs.insert(name.clone(), value);
+                        let macro_type = symbols.is_macro_fb(archive, &id)?;
+                        self.ld_fbs
+                            .insert(name.clone(), json!({"table":table,"rows":keys,"macro_type":macro_type}));
                     } else {
                         self.ld_functions.insert(id, json!({
                             "table":table,"name":name,"version":"ld-function-bodies-provisional-1","rows":keys,

@@ -202,7 +202,10 @@ impl Ladder<'_> {
             ..Compiler::new(self.doc, self.rows)
         };
         let body = self.doc.fbd.as_ref().and_then(|section| section.ld_fbs.get(name)).ok_or("fb_body_unresolved")?;
-        if !body.macro_type {
+        let macro_type = body.macro_type.ok_or_else(|| {
+            format!("fb_type_unrecorded: this IR does not say whether {name} is a macro type FB; export the GX3 again")
+        })?;
+        if !macro_type {
             return compiler.compile_instance(name, instance, edge, depth).map(Body::Ld);
         }
         compiler.compile_ld_body(name, instance, arguments, edge, depth).map(|body| Body::Ld(Arc::new(body)))
@@ -1355,7 +1358,7 @@ mod tests {
         for macro_type in [false, true] {
             let mut doc = gx3sim_ir::read_ir(&path).unwrap();
             let rows = vec![doc.rows[0].key.clone()];
-            let body = gx3sim_ir::fbd::LdFbBody { table: "1".into(), rows, macro_type };
+            let body = gx3sim_ir::fbd::LdFbBody { table: "1".into(), rows, macro_type: Some(macro_type) };
             doc.fbd.as_mut().unwrap().ld_fbs.insert("Parent".into(), body);
             let rows = doc.rows.iter().map(|row| (&row.key, row)).collect();
             let compiler = Compiler::new(&doc, &rows);
@@ -1368,6 +1371,14 @@ mod tests {
             assert!(first > 0);
             assert_eq!(second > first, macro_type);
         }
+        // An IR from before the type was recorded: the calls from ST were refused, and still are.
+        let body = |value| serde_json::from_value::<gx3sim_ir::fbd::LdFbBody>(value).unwrap();
+        assert_eq!(body(serde_json::json!({"table": "1", "rows": [], "macro_type": false})).macro_type, Some(false));
+        let mut doc = gx3sim_ir::read_ir(&path).unwrap();
+        doc.fbd.as_mut().unwrap().ld_fbs.insert("Parent".into(), body(serde_json::json!({"table": "1", "rows": [doc.rows[0].key]})));
+        let rows = doc.rows.iter().map(|row| (&row.key, row)).collect();
+        let error = Compiler::new(&doc, &rows).ladder().compile("Parent", "_lid/9/1", &BTreeMap::new(), &mut 0, 1).err();
+        assert!(error.unwrap().starts_with("fb_type_unrecorded"));
     }
 
     #[test]
@@ -1384,7 +1395,7 @@ mod tests {
             LdFbBody {
                 table: "1".into(),
                 rows: vec![row.key.clone()],
-                macro_type: false,
+                macro_type: None,
             },
         );
         let rows = doc.rows.iter().map(|row| (&row.key, row)).collect();
