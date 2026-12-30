@@ -2165,7 +2165,7 @@ fn accepts(name: &str, code: &str, dest: &str) -> bool {
         || dest == "A32" && code == "A32s"
         || matches!(
             (name, code),
-            ("DINT_TO_INT" | "WORD_TO_INT" | "BOOL_TO_INT" | "REAL_TO_INT" | "STRING_TO_INT", "A16s") | ("INT_TO_WORD" | "BOOL_TO_WORD", "A16u")
+            ("DINT_TO_INT" | "WORD_TO_INT" | "BOOL_TO_INT" | "REAL_TO_INT", "A16s") | ("INT_TO_WORD" | "BOOL_TO_WORD", "A16u")
         )
 }
 
