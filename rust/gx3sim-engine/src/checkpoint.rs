@@ -39,12 +39,17 @@ impl Engine {
             let held = self.state.memory.sfc.held();
             let pid = &self.state.memory.cpu_pid;
             let with_pid = pid.iter().any(|bank| bank.in_use());
-            if !held.is_empty() || with_pid {
+            let block = self.state.memory.file_register_block();
+            if !held.is_empty() || with_pid || block != 0 {
                 codec().serialize_into(&mut bytes, &held)?;
             }
             // Only with PID control in use. The list of held blocks before it may be empty.
-            if with_pid {
+            if with_pid || block != 0 {
                 codec().serialize_into(&mut bytes, pid)?;
+            }
+            // Only in another block of the file register. The PID control before it may be unused.
+            if block != 0 {
+                codec().serialize_into(&mut bytes, &block)?;
             }
             Ok(())
         })?;
@@ -59,7 +64,7 @@ impl Engine {
             return Err("engine checkpoint exceeds size limit".into());
         }
         let mut engine = Self::new(doc)?;
-        let (number, edges, mut memory, triggers, held, pid) = with_origins(|| {
+        let (number, edges, mut memory, triggers, held, pid, block) = with_origins(|| {
             let mut data = data;
             let (number, edges, memory): (usize, Vec<bool>, Memory) = codec().deserialize_from(&mut data)?;
             let triggers = if engine.state.triggers.is_empty() {
@@ -68,8 +73,9 @@ impl Engine {
                 codec().deserialize_from(&mut data)?
             };
             let held: Option<Vec<u32>> = if data.is_empty() { None } else { Some(codec().deserialize_from(&mut data)?) };
-            let pid: Option<[Bank; 2]> = if data.is_empty() { None } else { Some(codec().deserialize(data)?) };
-            Ok((number, edges, memory, triggers, held, pid))
+            let pid: Option<[Bank; 2]> = if data.is_empty() { None } else { Some(codec().deserialize_from(&mut data)?) };
+            let block: Option<u32> = if data.is_empty() { None } else { Some(codec().deserialize(data)?) };
+            Ok((number, edges, memory, triggers, held, pid, block))
         })?;
         if number == 0
             || number == usize::MAX
@@ -77,7 +83,8 @@ impl Engine {
             || edges.len() != engine.state.edges.len()
             || triggers.len() != engine.state.triggers.len()
             || held.is_some_and(|held| held.is_empty() && pid.is_none() || !memory.sfc.hold(&held))
-            || pid.as_ref().is_some_and(|pid| !pid.iter().any(Bank::in_use))
+            || pid.as_ref().is_some_and(|pid| block.is_none() && !pid.iter().any(Bank::in_use))
+            || block == Some(0)
         {
             return Err("inconsistent engine checkpoint".into());
         }
@@ -86,6 +93,7 @@ impl Engine {
         memory.restore_counter_aliases()?;
         memory.check_assigned_strings(&engine.state.memory)?;
         memory.restore_layout(engine.state.memory);
+        memory.restore_file_register_block(block.unwrap_or(0))?;
         memory.first_run_scan = engine.program.first_run_scan(memory.scan_number);
         engine.state.memory = memory;
         engine.state.edges = edges;
@@ -376,6 +384,30 @@ mod tests {
         doc.register_file = Some(gx3sim_ir::RegisterFile { name: "3:FILEREG".into(), words: 65536 });
         let restored = Engine::import_end(&doc, &state).unwrap();
         assert_eq!(restored.state.memory.qdr, Some(("3:FILEREG".into(), 65536)));
+    }
+
+    #[test]
+    fn a_restart_goes_on_in_the_selected_block_whatever_sd312_shows() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json");
+        let mut doc = gx3sim_ir::read_ir(root).unwrap();
+        doc.register_file = Some(gx3sim_ir::RegisterFile { name: "3:FILEREG".into(), words: 65536 });
+        use crate::memory::Scalar;
+        let arg = |raw: &str| crate::memory::Arg::parse(raw, "A16", true).unwrap();
+        // The block that RSET selects, and what a program or a monitor writes to SD312 after that.
+        for (block, shown) in [(0, None), (0, Some(1)), (1, None), (1, Some(0)), (1, Some(9))] {
+            let mut cpu = Engine::new(&doc).unwrap();
+            cpu.scan().unwrap();
+            let memory = &mut cpu.state.memory;
+            memory.write(&arg("ZR0"), Scalar::Int(10)).unwrap();
+            memory.write(&arg("ZR32768"), Scalar::Int(11)).unwrap();
+            memory.select_file_register_block(block).unwrap();
+            if let Some(shown) = shown {
+                memory.write(&arg("SD312"), Scalar::Int(shown)).unwrap();
+            }
+            let restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+            assert_eq!(restored.state.memory.read(&arg("R0")), Ok(Scalar::Int(10 + block)), "{block} {shown:?}");
+            assert_eq!(restored.end_digest(), cpu.end_digest());
+        }
     }
 
     #[test]

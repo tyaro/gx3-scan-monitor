@@ -664,6 +664,13 @@ impl ProgramImage {
                     {
                         continue;
                     }
+                    // R and ZR are the same memory.
+                    if !released.file_register.is_empty() && matches!(area.as_str(), "R" | "ZR") {
+                        let cell = state.memory.device_cell(&area, first, last - first + 1);
+                        if cell.is_ok_and(|(_, n)| (n..=n + (last - first)).any(|n| released.file_register.contains(&n))) {
+                            continue;
+                        }
+                    }
                 }
             }
             let value = match &input.source {

@@ -2284,11 +2284,6 @@ impl Memory {
         if self.qdr.is_none() {
             self.qdr = initial.qdr;
         }
-        // A checkpoint keeps the block as the CPU shows it.
-        if let Some(WordCell::Number(block)) = self.words.get("SD", FILE_REGISTER_BLOCK) {
-            let block = u32::from(*block);
-            self.words.select_block(block);
-        }
     }
 
     /// The number of the block that R names now.
@@ -2298,6 +2293,22 @@ impl Memory {
 
     /// RSET. The CPU stops with 3405H on a block outside the file of the CPU parameters.
     pub(crate) fn select_file_register_block(&mut self, block: i64) -> Result<()> {
+        self.check_file_register_block(block)?;
+        if block as u32 != self.file_register_block() {
+            self.words.select_block(block as u32);
+            self.words.insert("SD", FILE_REGISTER_BLOCK, (block as u16).into());
+        }
+        Ok(())
+    }
+
+    /// Go on in the block of a checkpoint. SD312 only shows the block, so a value written there stays.
+    pub(crate) fn restore_file_register_block(&mut self, block: u32) -> Result<()> {
+        self.check_file_register_block(block.into())?;
+        self.words.select_block(block);
+        Ok(())
+    }
+
+    fn check_file_register_block(&self, block: i64) -> Result<()> {
         if block != 0 {
             let words = self
                 .qdr
@@ -2308,10 +2319,6 @@ impl Memory {
             if block < 0 || block * i64::from(bank::BLOCK_WORDS) >= words {
                 return Err(format!("file_register_block_range: {block}"));
             }
-        }
-        if block as u32 != self.file_register_block() {
-            self.words.select_block(block as u32);
-            self.words.insert("SD", FILE_REGISTER_BLOCK, (block as u16).into());
         }
         Ok(())
     }
@@ -3208,6 +3215,18 @@ impl Memory {
     pub fn load_cells(&mut self, state: &gx3sim_ir::InitialState) -> Result<()> {
         // The IR loader has validated the device areas and run bounds. A numeric
         // address here is already decoded, including for hexadecimal device areas.
+        // R names the words of block 0, where the trial starts. They are the same memory as ZR.
+        let run = |name: &'static str| state.words.iter().filter(move |(area, ..)| area == name);
+        let block = |(_, start, values): &(String, u32, Vec<u16>)| {
+            FILE_REGISTER_BLOCK.checked_sub(*start).and_then(|at| values.get(at as usize)).copied()
+        };
+        if run("SD").filter_map(block).any(|block| block != 0) {
+            return Err("initial_file_register_block: SD312 is not 0, and the trial starts in block 0".into());
+        }
+        for (area, start, values) in run("R").chain(run("ZR")) {
+            let words = u32::try_from(values.len()).map_err(|_| "initial memory address overflow")?;
+            self.device_cell(area, *start, words)?;
+        }
         fn load<T: Copy, Cell: From<T> + Clone>(
             table: &mut DeviceBank<Cell>,
             runs: &[gx3sim_ir::Run<T>],
@@ -3223,7 +3242,16 @@ impl Memory {
             }
             Ok(())
         }
-        load(&mut self.words, &state.words)?;
+        let (file, others): (Vec<_>, Vec<_>) = state.words.iter().cloned().partition(|(area, ..)| area == "R");
+        load(&mut self.words, &file)?;
+        for (area, start, values) in others.iter().filter(|(area, ..)| area == "ZR") {
+            for (address, value) in (*start..).zip(values) {
+                if matches!(self.words.get(area, address), Some(WordCell::Number(word)) if word != value) {
+                    return Err(format!("initial_file_register: R{address} and ZR{address} are one word with two values"));
+                }
+            }
+        }
+        load(&mut self.words, &others)?;
         load(&mut self.bits, &state.bits)
     }
 
@@ -5435,8 +5463,7 @@ mod tests {
         let bytes = bincode::serialize(&memory.words).unwrap();
         memory.words = bincode::deserialize(&bytes).unwrap();
         assert_eq!(memory.file_register_block(), 0);
-        let layout = Memory { qdr: memory.qdr.clone(), ..Default::default() };
-        memory.restore_layout(layout);
+        memory.restore_file_register_block(1).unwrap();
         assert_eq!(word(&memory, "R0"), Scalar::Int(8737));
 
         // 3405H outside the file, and 2820H outside the block or the file.
@@ -5459,6 +5486,29 @@ mod tests {
         assert!(memory.validate_disjoint_words(&cells("R5"), &cells("ZR5")).is_err());
         memory.select_file_register_block(1).unwrap();
         assert!(memory.validate_disjoint_words(&cells("R5"), &cells("ZR5")).is_ok());
+    }
+
+    #[test]
+    fn initial_words_of_the_file_register_are_checked_before_they_are_loaded() {
+        let load = |words: &[(&str, u32, Vec<u16>)]| {
+            let words: Vec<_> = words.iter().map(|(area, start, values)| (*area, *start, values)).collect();
+            let state = serde_json::json!({"words": words, "bits": [], "labels": null, "timers": []});
+            let state = serde_json::from_value(state).unwrap();
+            let mut memory = Memory { qdr: Some(("3:FILEREG".into(), 65536)), ..Default::default() };
+            memory.load_cells(&state).map(|()| memory)
+        };
+        let memory = load(&[("R", 32766, vec![7, 8]), ("ZR", 32767, vec![8, 9])]).unwrap();
+        for (raw, value) in [("ZR32766", 7), ("R32767", 8), ("ZR32768", 9)] {
+            assert_eq!(memory.read(&Arg::parse(raw, "A16", false).unwrap()), Ok(Scalar::Int(value)));
+        }
+        for (words, reason) in [
+            (vec![("R", 32767, vec![1, 2])], "2820H"),
+            (vec![("ZR", 65535, vec![1, 2])], "2820H"),
+            (vec![("R", 4, vec![0, 7]), ("ZR", 5, vec![8])], "R5 and ZR5"),
+            (vec![("SD", 311, vec![0, 1])], "SD312"),
+        ] {
+            assert!(load(&words).err().unwrap().contains(reason), "{reason}");
+        }
     }
 
     #[test]
