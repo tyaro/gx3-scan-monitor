@@ -149,9 +149,11 @@ impl Globals {
             if area == "L" {
                 continue;
             }
+            // The trial of an XML stays in block 0 of the file register, where R and ZR have the same numbers.
+            let latched = if area == "R" { "ZR" } else { area };
             // Ranges can follow each other.
             let mut next = *first;
-            for range in ranges.iter().filter(|range| range.area == *area) {
+            for range in ranges.iter().filter(|range| range.area == latched) {
                 if i64::from(range.start) <= next {
                     next = next.max(range.end as i64);
                 }
@@ -159,7 +161,7 @@ impl Globals {
             if next < end {
                 let device = row_name(area, next);
                 return Err(format!(
-                    "停電保持のグローバルラベル {name} の {device} が、ラッチ範囲に入っていません。--cpu-settings のJSONに \"latch_ranges\": [{{\"device\":\"D\",\"start\":100,\"points\":50,\"latch\":1}}] のようにCPUの設定を書いてください（B・D・W だけ）"
+                    "停電保持のグローバルラベル {name} の {device} が、ラッチ範囲に入っていません。--cpu-settings のJSONに \"latch_ranges\": [{{\"device\":\"D\",\"start\":100,\"points\":50,\"latch\":1}}] のようにCPUの設定を書いてください（B・D・W・ZR だけ。R は ZR の範囲で残ります）"
                 ));
             }
         }
