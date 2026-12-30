@@ -633,3 +633,7 @@ tools/check_timer_ticks.mjs
 samples/nested-for.gx3
 samples/nested-for/program.csv
 tools/check_nested_for.mjs
+samples/ld-file-register.gx3
+samples/ld-file-register/expected.json
+samples/ld-file-register/program.csv
+tools/check_file_register.mjs

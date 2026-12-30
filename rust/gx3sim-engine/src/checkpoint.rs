@@ -363,4 +363,36 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_state_without_a_file_register_setting_takes_the_one_of_the_project() {
+        let mut doc = gx3sim_ir::read_ir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
+        ).unwrap();
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.scan().unwrap();
+        assert_eq!(cpu.state.memory.qdr, None);
+        let state = cpu.export_end().unwrap();
+        doc.register_file = Some(gx3sim_ir::RegisterFile { name: "3:FILEREG".into(), words: 65536 });
+        let restored = Engine::import_end(&doc, &state).unwrap();
+        assert_eq!(restored.state.memory.qdr, Some(("3:FILEREG".into(), 65536)));
+    }
+
+    #[test]
+    fn a_file_register_set_through_the_engine_goes_on_after_a_restart() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cpu_registers");
+        let mut doc = gx3sim_ir::read_ir(root.join("file-bytes.json.gz")).unwrap();
+        for other in [None, Some(gx3sim_ir::RegisterFile { name: "3:OTHER".into(), words: 1024 })] {
+            doc.register_file = other;
+            let mut cpu = Engine::new(&doc).unwrap();
+            cpu.configure_register_file("3:設備".into(), 4);
+            cpu.scan().unwrap();
+            let mut restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+            assert_eq!(restored.state.memory.qdr, Some(("3:設備".into(), 4)));
+            // The next scan reads and writes the file with ZRRDB and ZRWRB.
+            cpu.scan().unwrap();
+            restored.scan().unwrap();
+            assert_eq!(restored.end_digest(), cpu.end_digest());
+        }
+    }
 }

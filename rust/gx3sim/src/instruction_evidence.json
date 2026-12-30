@@ -36,7 +36,8 @@
     "st-timer-fb": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/st-timer-fb.gx3"], "check": "tools/check_st_timer_fb.mjs", "expected": "samples/st-timer-fb/expected.json", "sha256": {"tools/check_st_timer_fb.mjs": "3e01a55fcbedff8af45326145c674a5ed4d4e1d153cfb51888f07307baddb6e9", "samples/st-timer-fb.gx3": "427a176706dd9df2fa33e6de6a06141a17fef56e393eedb0c5155d577d257c54", "samples/st-timer-fb/expected.json": "e12087d0f0f0439e6cc8cc9b050bc991c65ec7c68ba4c68970b64f813325ae6f"}},
     "st-library-calls": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/st-library-calls.gx3"], "check": "tools/check_st_library_calls.mjs", "expected": "samples/st-library-calls/expected.json", "sha256": {"tools/check_st_library_calls.mjs": "3882127ff5b41f53c6908a553ddfdf1c7b94841b3e9ef2aa6080d4141fed5141", "samples/st-library-calls.gx3": "0b87f024be77ad580539bc776dd96c0e11fb4b82a135ae96222c110c2cebce38", "samples/st-library-calls/expected.json": "2f2fd513fe2bf37cc5fda935efbaee2b571c5bc4699958c63be73407c0287e53"}},
     "st-fb-enable": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/st-fb-enable.gx3"], "check": "tools/check_st_fb_enable.mjs", "expected": "samples/st-fb-enable/expected.json", "sha256": {"tools/check_st_fb_enable.mjs": "7c92a550734d5fc2d708cd642fb522bc32e27745f96b250291e80330f7da47b0", "samples/st-fb-enable.gx3": "0a0ccbb8c8b2ef3b3aa53e70c84d67232d4232b38857fd4b48874b3f620ee5e2", "samples/st-fb-enable/expected.json": "4fabb725d82a0acf23036c1d4617afff2352fca8ae98cc0b8722b0e978ccbdb1"}},
-    "nested-for": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/nested-for.gx3"], "check": "tools/check_nested_for.mjs", "sha256": {"tools/check_nested_for.mjs": "e1353f472dda537c7fa4d5a98e112443b50ee9b8a462e677ce90d5ac8a991b9d", "samples/nested-for.gx3": "e53a792878a56bc29179cc0cb6883b7d08fb8bed092c8219acb319edb711fe48"}}
+    "nested-for": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/nested-for.gx3"], "check": "tools/check_nested_for.mjs", "sha256": {"tools/check_nested_for.mjs": "e1353f472dda537c7fa4d5a98e112443b50ee9b8a462e677ce90d5ac8a991b9d", "samples/nested-for.gx3": "e53a792878a56bc29179cc0cb6883b7d08fb8bed092c8219acb319edb711fe48"}},
+    "ld-file-register": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/ld-file-register.gx3"], "check": "tools/check_file_register.mjs", "expected": "samples/ld-file-register/expected.json", "sha256": {"tools/check_file_register.mjs": "6e3710e80f28f25680e688e3ee01176e80c9420c0faf0812d90c68a504aabdc4", "samples/ld-file-register.gx3": "a6c2ef7d50699bcfc983e9376b55ebfb1464314fad697edad4856d3ebd2b5b88", "samples/ld-file-register/expected.json": "45e48ebd66c489dd060db27a8756456caf83bc07900bc486d3188fd76a6cfc72"}}
   },
   "rows": [
     {"library": "standard", "name": "BOOL_TO_DINT", "language": "ST", "types": "Abl→A32", "records": {"st-for-limit": "D158", "iec-word": "D178"}},
@@ -112,7 +113,7 @@
     {"library": "instruction", "name": "BREAK", "language": "LD", "types": "A16,p", "records": {"nested-for": "D40"}},
     {"library": "instruction", "name": "CALL", "language": "LD", "types": "p", "records": {"ld-basics": "D1404"}},
     {"library": "instruction", "name": "CJ", "language": "LD", "types": "p", "records": {"ld-basics": "D1204"}},
-    {"library": "instruction", "name": "CMLB", "language": "LD", "types": "Abl,Abl", "records": {"ld-basics": "M1020"}},
+    {"library": "instruction", "name": "CMLB", "language": "LD", "types": "Abl,Abl", "records": {"ld-basics": "M1020", "ld-file-register": "D701"}},
     {"library": "instruction", "name": "DVAL", "language": "LD", "types": "Ass,A16sa,A32s", "records": {"ld-basics": "D530"}},
     {"library": "instruction", "name": "E+P", "language": "LD", "types": "Ar32,Ar32", "records": {"ld-basics": "D563"}},
     {"library": "instruction", "name": "EMOV", "language": "LD", "types": "Ar32,Ar32", "records": {"ld-basics": "D301", "ld-process": "D1011", "ld-real-math": "D184"}},
@@ -1041,6 +1042,24 @@
     {"library": "standard", "name": "F_TRIG_E", "language": "FB", "types": "", "records": {"st-fb-enable": "M4025"}},
     {"library": "standard", "name": "CTU_E", "language": "FB", "types": "", "records": {"st-fb-enable": "D3257"}},
     {"library": "standard", "name": "CTD_E", "language": "FB", "types": "", "records": {"st-fb-enable": "D3321"}},
-    {"library": "standard", "name": "CTUD_E", "language": "FB", "types": "", "records": {"st-fb-enable": "D3385"}}
+    {"library": "standard", "name": "CTUD_E", "language": "FB", "types": "", "records": {"st-fb-enable": "D3385"}},
+    {"library": "instruction", "name": "BON", "language": "LD", "types": "A16,Abl,A16", "records": {"ld-file-register": "D701"}},
+    {"library": "instruction", "name": "BONP", "language": "LD", "types": "A16,Abl,A16", "records": {"ld-file-register": "D705"}},
+    {"library": "instruction", "name": "CMLBP", "language": "LD", "types": "Abl,Abl", "records": {"ld-file-register": "D705"}},
+    {"library": "instruction", "name": "DBON", "language": "LD", "types": "A32,Abl,A16", "records": {"ld-file-register": "D701"}},
+    {"library": "instruction", "name": "DBONP", "language": "LD", "types": "A32,Abl,A16", "records": {"ld-file-register": "D705"}},
+    {"library": "instruction", "name": "DUTY", "language": "LD", "types": "A16,A16,Abl", "records": {"ld-file-register": "D606"}},
+    {"library": "instruction", "name": "ED-", "language": "LD", "types": "Ar64,Ar64,Ar64", "records": {"ld-file-register": "D143"}},
+    {"library": "instruction", "name": "ED-P", "language": "LD", "types": "Ar64,Ar64,Ar64", "records": {"ld-file-register": "D147"}},
+    {"library": "instruction", "name": "TCMP", "language": "LD", "types": "A16,A16,A16,A16a,Aba", "records": {"ld-file-register": "D701"}},
+    {"library": "instruction", "name": "TCMPP", "language": "LD", "types": "A16,A16,A16,A16a,Aba", "records": {"ld-file-register": "D705"}},
+    {"library": "instruction", "name": "ZPOP", "language": "LD", "types": "A16", "records": {"ld-file-register": "D251"}},
+    {"library": "instruction", "name": "ZPOPP", "language": "LD", "types": "A16", "records": {"ld-file-register": "D257"}},
+    {"library": "instruction", "name": "ZPUSH", "language": "LD", "types": "A16", "records": {"ld-file-register": "D202"}},
+    {"library": "instruction", "name": "ZPUSHP", "language": "LD", "types": "A16", "records": {"ld-file-register": "D803"}},
+    {"library": "instruction", "name": "ZRRDB", "language": "LD", "types": "A32,A16", "records": {"ld-file-register": "D302"}},
+    {"library": "instruction", "name": "ZRRDBP", "language": "LD", "types": "A32,A16", "records": {"ld-file-register": "D304"}},
+    {"library": "instruction", "name": "ZRWRB", "language": "LD", "types": "A32,A16", "records": {"ld-file-register": "D305"}},
+    {"library": "instruction", "name": "ZRWRBP", "language": "LD", "types": "A32,A16", "records": {"ld-file-register": "D306"}}
   ]
 }
