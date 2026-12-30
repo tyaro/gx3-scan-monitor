@@ -74,8 +74,10 @@ fn check_latch_numbers(ranges: &[LatchRange]) -> Result<()> {
 
 /// The ranges of the settings for a trial from an IEC XML, which has no CPU parameters.
 pub(crate) fn trial_latch_ranges(ranges: &[LatchRange]) -> Result<Vec<gx3sim_ir::LatchRange>> {
-    if let Some(range) = ranges.iter().find(|range| !LATCHED.contains(&range.device.as_str())) {
-        return Err(format!("{} のラッチ範囲は、IEC XMLの試走では使えません（B・D・W だけ）", range.device));
+    // The file register is one memory: its ranges are those of ZR.
+    if let Some(range) = ranges.iter().find(|range| range.device != "ZR" && !LATCHED.contains(&range.device.as_str())) {
+        let hint = if range.device == "R" { "。R の範囲は ZR で書いてください" } else { "" };
+        return Err(format!("{} のラッチ範囲は、IEC XMLの試走では使えません（B・D・W・ZR だけ{hint}）", range.device));
     }
     check_latch_numbers(ranges)?;
     ranges

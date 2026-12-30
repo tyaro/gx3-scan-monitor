@@ -866,6 +866,22 @@ fn latched_labels_have_to_lie_in_the_latch_ranges() {
 }
 
 #[test]
+fn the_ranges_of_zr_keep_the_labels_at_r_too() {
+    let source = with_addresses("Row ARRAY[0..3] OF DINT @R10, Far INT @ZR40000", ";").replace("<GlobalVars>", r#"<GlobalVars retain="true">"#);
+    let (_, globals) = parse_project(&xml(source.as_bytes()).unwrap(), true).unwrap();
+    let range = |area: &str, start, end| gx3sim_ir::LatchRange { area: area.into(), start, end };
+    globals.check_latched(&[range("ZR", 10, 18), range("ZR", 40000, 40001)]).unwrap();
+    for (ranges, part) in [
+        (&[range("D", 0, 50000)][..], "ROW の R10 が"),
+        (&[range("ZR", 10, 17)], "ROW の R17 が"),
+        (&[range("ZR", 0, 40000)], "FAR の ZR40000 が"),
+    ] {
+        let error = globals.check_latched(ranges).unwrap_err();
+        assert!(error.contains(part), "{part}: {error}");
+    }
+}
+
+#[test]
 fn an_fb_does_not_get_a_device_it_also_reaches_another_way() {
     let nest = |labels: &str, body: &str, text: &str| {
         with_addresses(labels, text).replace("<ST>Io := Io + 1;</ST>", &format!("<ST>{body}</ST>"))
