@@ -62,6 +62,9 @@ impl ExternalCell {
         if area_is_bit(area)? != matches!(self, Self::Bit(_, _)) {
             return Err(format!("external device unit mismatch: {area}{number}"));
         }
+        if area == "R" && *number >= super::bank::BLOCK_WORDS {
+            return Err(format!("device range out of bounds: {area}{number}"));
+        }
         if system_relay(area, *number).is_some() {
             return Err(format!("special_relay_write: {area}{number}"));
         }
@@ -100,6 +103,9 @@ pub(crate) struct RefreshRange {
 impl RefreshRange {
     pub(crate) fn new(area: String, cells: RangeInclusive<u32>, bit: bool) -> Result<Self> {
         let start = *cells.start();
+        if area == "R" && *cells.end() >= super::bank::BLOCK_WORDS {
+            return Err(format!("device range out of bounds: {area}"));
+        }
         check_writable_bit_range(&area, cells)?;
         Ok(Self {
             area,
@@ -251,6 +257,10 @@ impl Memory {
             _ => None,
         }
         .or_else(|| self.held_devices(arg))
+        .map(|(area, first, last)| match self.device_cell(&area, first, last - first + 1) {
+            Ok((cell, start)) if cell != area => (cell.into(), start, start + (last - first)),
+            _ => (area, first, last),
+        })
     }
 
     pub(crate) fn with_fb_references<T>(

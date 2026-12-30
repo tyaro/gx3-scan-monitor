@@ -2360,7 +2360,7 @@ mod tests {
     }
 
     #[test]
-    fn file_register_block_switch_only_accepts_bank_zero_when_powered() {
+    fn file_register_block_switch_needs_power_and_a_block_of_the_file() {
         let instruction =
             |position, kind: &str, operation: &str, logic: &str, operand: &str, code: &str| {
                 MilEntry::Instruction(MilInstruction {
@@ -2410,7 +2410,15 @@ mod tests {
         mem.write(&gate, Scalar::Bool(true)).unwrap();
         let error = row.run(&mut mem, &mut []).unwrap_err();
         assert!(error.contains("MIL 2"));
-        assert!(error.contains("file_register_block_unmodelled: R800=1"));
+        assert!(error.contains("file_register_configuration_unresolved"));
+        mem.qdr = Some(("3:FILEREG".into(), 65536));
+        mem.write(&bank, Scalar::Int(2)).unwrap();
+        assert!(row.run(&mut mem, &mut []).unwrap_err().contains("file_register_block_range: 2"));
+        mem.write(&bank, Scalar::Int(1)).unwrap();
+        assert!(!row.run(&mut mem, &mut []).unwrap());
+        assert_eq!(mem.file_register_block(), 1);
+        // R800 is now ZR33568.
+        assert_eq!(mem.read(&bank), Ok(Scalar::Int(0)));
         mem.write(&bank, Scalar::Int(0)).unwrap();
         assert!(!row.run(&mut mem, &mut []).unwrap());
     }

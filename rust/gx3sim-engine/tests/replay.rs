@@ -124,13 +124,14 @@ fn fbd_ld_fb_instances_preserve_work_arrays_jumps_and_edges() {
     let mut ir = gx3sim_ir::read_ir(fixture).unwrap();
     // Two instances share the LD definition, with separate rising-edge state
     // and packed WORD arrays. The powered CJ skips the array writes.
+    // R is the ZR of block 0 in the digest too.
     let expected = [
-        "1bdf4844cdea4d78aac2150edd2f340011f7e580ddfe028bcbb814c5803f06f5",
-        "c4ad6236ff6dc7d5e0a68b4867d7892a1d81598659e4e092a9d607e27c078477",
-        "045cd2ec715d4f85c01110ae2c5e4d3bd073c529ec9c639609cc3263022c4693",
-        "28fb4ef96c00c4b6efa09153bdd26b227329609591ce452f8457e5db0cd09243",
-        "2b2ce78a29c91c2b1f450284dca0a169cb327fa3970b63aaeaae1f0ddd6237f6",
-        "6baf5a9fc2f27f87a3a2bc612085e24c770de2502664178b019c7430c3c22772",
+        "e7f565ea2f0a2b50e1035f9e2f6840b83c0aafd644b725231a3acc31f180ba78",
+        "5a8eb4dfa6e297026e039078d366237ab1deabe28c4c40aca74a5c866519be42",
+        "3b41675ec24251fd71279d42b1bb41031b0aa49fc9286a68d1c5736a6f0f5ca6",
+        "e1c53fead7c6bf7b11a37a86fe31d9b970b85072dd660c5214efd232504e24b8",
+        "e5f846dab4d8f605020bf0b87bf3ad9da3266d6eedecf913c530b0bc7187a30c",
+        "ed69c40a77f173941f022dd80d3bb1c82336e1ae66adfde33965efc139c454b8",
     ];
     assert_eq!(gx3sim_engine::run(&ir, expected.len()).unwrap(), expected);
     // A re-ordered body table still runs by saved row position, including CJ.

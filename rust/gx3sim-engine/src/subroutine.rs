@@ -312,7 +312,10 @@ impl Subroutines {
             .ok_or_else(|| format!("interrupt_target_unresolved: {name}/I{number}"))?
             .as_ref()
             .map_err(Clone::clone)?;
+        // The interrupt starts in the block of the program it interrupts, and that program goes on in its own block.
+        let block = mem.file_register_block();
         let result = self.execute(rows, mem, edges, false, true);
+        mem.select_file_register_block(block.into())?;
         mem.frame.clear();
         result.map(|_| true)
     }

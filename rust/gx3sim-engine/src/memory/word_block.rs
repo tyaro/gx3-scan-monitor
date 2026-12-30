@@ -47,7 +47,8 @@ impl Memory {
         }
         if let Place::Word((area, start)) = &arg.place {
             start.checked_add(tail)?;
-            return Some((area.clone(), *start));
+            let (area, start) = self.device_cell(area, *start, u32::from(count)).ok()?;
+            return Some((area.into(), start));
         }
 
         let end = self.resolve_word_address(&arg.word_at(tail).ok()?).ok()?;
@@ -59,6 +60,8 @@ impl Memory {
         if area != last_area || start.checked_add(tail)? != last {
             return None;
         }
+        let (area, start) = self.device_cell(&area, start, u32::from(count)).ok()?;
+        let last = start + tail;
         if writing {
             // An indexed or indirect target is resolved afresh per word by
             // the general path. Only batch writes that cannot change it.
@@ -77,6 +80,7 @@ impl Memory {
                 else {
                     return None;
                 };
+                let (pointer_area, pointer_start) = self.device_cell(&pointer_area, pointer_start, 2).ok()?;
                 if pointer_area == area
                     && pointer_start <= last
                     && start <= pointer_start.checked_add(1)?
@@ -85,7 +89,7 @@ impl Memory {
                 }
             }
         }
-        Some((area, start))
+        Some((area.into(), start))
     }
 }
 

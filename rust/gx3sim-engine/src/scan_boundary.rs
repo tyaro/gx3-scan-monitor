@@ -471,7 +471,8 @@ fn span(area: &str, start: u32, unit: AccessUnit, points: usize) -> Result<bool>
         .and_then(|count| count.checked_sub(1))
         .and_then(|offset| u32::try_from(offset).ok())
         .and_then(|offset| start.checked_add(offset));
-    if last.is_none() {
+    // R names the words of one block.
+    if last.is_none_or(|last| area == "R" && last >= 32768) {
         return Err(format!("device range out of bounds: {area}"));
     }
     Ok(is_bit)

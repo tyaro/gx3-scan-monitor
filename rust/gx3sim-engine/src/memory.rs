@@ -284,6 +284,17 @@ fn system_relay(area: &str, number: u32) -> Option<SystemRelay> {
     }
 }
 
+/// The block number of R.
+const FILE_REGISTER_BLOCK: u32 = 312;
+
+fn word_count(code: Code) -> u32 {
+    if code == Code::Real64 {
+        4
+    } else {
+        1 + u32::from(code.double())
+    }
+}
+
 pub(crate) fn check_writable_bit_range(area: &str, cells: std::ops::RangeInclusive<u32>) -> Result<()> {
     if area == "SM" {
         if let Some(number) =
@@ -2273,6 +2284,52 @@ impl Memory {
         if self.qdr.is_none() {
             self.qdr = initial.qdr;
         }
+        // A checkpoint keeps the block as the CPU shows it.
+        if let Some(WordCell::Number(block)) = self.words.get("SD", FILE_REGISTER_BLOCK) {
+            let block = u32::from(*block);
+            self.words.select_block(block);
+        }
+    }
+
+    /// The number of the block that R names now.
+    pub(crate) fn file_register_block(&self) -> u32 {
+        self.words.locate("R", 0).map_or(0, |(_, start)| start / bank::BLOCK_WORDS)
+    }
+
+    /// RSET. The CPU stops with 3405H on a block outside the file of the CPU parameters.
+    pub(crate) fn select_file_register_block(&mut self, block: i64) -> Result<()> {
+        if block != 0 {
+            let words = self
+                .qdr
+                .as_ref()
+                .map(|(_, words)| i64::from(*words))
+                .filter(|words| *words > 0)
+                .ok_or("file_register_configuration_unresolved")?;
+            if block < 0 || block * i64::from(bank::BLOCK_WORDS) >= words {
+                return Err(format!("file_register_block_range: {block}"));
+            }
+        }
+        if block as u32 != self.file_register_block() {
+            self.words.select_block(block as u32);
+            self.words.insert("SD", FILE_REGISTER_BLOCK, (block as u16).into());
+        }
+        Ok(())
+    }
+
+    /// The cell of a word device, where R is the ZR of the selected block. The CPU stops with 2820H on a word outside
+    /// that block or outside the file: R does not continue into the next block.
+    pub(crate) fn device_cell<'a>(&self, area: &'a str, address: u32, words: u32) -> Result<(&'a str, u32)> {
+        if !matches!(area, "R" | "ZR") {
+            return Ok((area, address));
+        }
+        let last = address.checked_add(words.saturating_sub(1));
+        let cell = last.and_then(|last| self.words.locate(area, last)).filter(|(_, last)| {
+            self.qdr.as_ref().is_none_or(|(_, size)| *size == 0 || last < size)
+        });
+        match cell {
+            Some(_) => Ok(self.words.locate(area, address).expect("the last word is in the block")),
+            None => Err(format!("device_out_of_range: 2820H: {area}{address}")),
+        }
     }
 
     pub fn with_function_scope<T>(
@@ -2381,6 +2438,7 @@ impl Memory {
 
     fn read_words(&self, area: &str, address: u32, double: bool) -> Result<WordValue> {
         let empty = WordCell::default();
+        self.device_cell(area, address, 1 + u32::from(double))?;
         if double {
             address.checked_add(1).ok_or("device_out_of_range")?;
             let (low, high) = self.words.adjacent(area, address);
@@ -2790,7 +2848,8 @@ impl Memory {
             let address = start
                 .checked_add(u32::from(bit / 16))
                 .ok_or_else(|| format!("word_bit_out_of_range: {bit}"))?;
-            return Ok((Some(StorageKey::Word((area, address))), bit % 16));
+            let (area, address) = self.device_cell(&area, address, 1)?;
+            return Ok((Some(StorageKey::Word((area.into(), address))), bit % 16));
         }
         let key = match access {
             Some(access) if matches!(word.place, Place::Indexed { word: true, .. } | Place::Indirect(..)) => {
@@ -2820,7 +2879,10 @@ impl Memory {
             return self.storage_key(&device);
         }
         Ok(match &arg.place {
-            Place::Word(key) => Some(StorageKey::Word(key.clone())),
+            Place::Word((area, address)) => {
+                let (area, address) = self.device_cell(area, *address, word_count(arg.code))?;
+                Some(StorageKey::Word((area.into(), address)))
+            }
             Place::Label(key) => Some(StorageKey::Label(key.clone())),
             Place::IndexedElement(element) => {
                 self.storage_key(&element.resolve(self, arg.code)?)?
@@ -2891,7 +2953,12 @@ impl Memory {
         Ok(())
     }
 
-    pub fn store_address(&mut self, arg: &Arg, address: Address) -> Result<()> {
+    pub fn store_address(&mut self, arg: &Arg, mut address: Address) -> Result<()> {
+        // The address is that of the memory, so a later RSET does not move it.
+        if let Some(number) = address.base.strip_prefix('R').and_then(|number| number.parse().ok()) {
+            let (area, number) = self.device_cell("R", number, 1)?;
+            address.base = format!("{area}{number}").into();
+        }
         self.write_address(arg, &Arc::new(address))
     }
 
@@ -2922,6 +2989,7 @@ impl Memory {
                 "cpu_real_domain"
                 | "cpu_bcd_operand_invalid"
                 | "shift_block_range"
+                | "file_register_block_range"
                 | "band_bounds_inverted" => 0x3405,
                 _ => return None,
             })
@@ -3704,6 +3772,7 @@ impl Memory {
                 address
                     .checked_add(u32::from(count) - 1)
                     .ok_or("device_index_overflow")?;
+                self.device_cell(area, *address, u32::from(count))?;
                 for index in 0..count {
                     self.words.insert(
                         area,
@@ -3719,6 +3788,7 @@ impl Memory {
             Place::Word(key)
                 if matches!(arg.code, Code::Word | Code::Signed16 | Code::Unsigned16) =>
             {
+                self.device_cell(&key.0, key.1, 1)?;
                 self.words.insert(
                     &key.0,
                     key.1,
@@ -3818,6 +3888,7 @@ impl Memory {
             Place::Word((area, address)) if arg.code == Code::Real64 => {
                 let bits = normalized.long_real()?.to_bits();
                 address.checked_add(3).ok_or("device_out_of_range")?;
+                self.device_cell(area, *address, 4)?;
                 for index in 0..4 {
                     self.words.insert(
                         area,
@@ -3828,6 +3899,7 @@ impl Memory {
             }
             Place::Word(key) => {
                 let n = normalized.word_pattern()?;
+                self.device_cell(&key.0, key.1, word_count(arg.code))?;
                 if arg.code.double() {
                     let next = key.1.checked_add(1).ok_or("device_out_of_range")?;
                     self.words.insert(&key.0, next, ((n >> 16) as u16).into());
@@ -4793,18 +4865,18 @@ mod tests {
         assert!(memory.read(&narrow).is_err());
         assert!(memory.read(&bit).is_err());
         assert!(memory.write(&bit, Scalar::Bool(true)).is_err());
-        // Python DeviceMemory.end_digest() for R10 -> member -> R12,
+        // Python DeviceMemory.end_digest() for ZR10 -> member -> ZR12 (R10 and R12 in block 0),
         // then after writing 7 to the same label as A16.
         assert_eq!(
             memory.digest(),
-            "7b70d0670681411f26927a7d63741cf6fd90bc3f29beafaf97977adf3fef48ce"
+            "c0eeaa8120e72ffc948315639d45208b4966ef9b0a76f7c4ff8b4ca7fb8b010a"
         );
         memory.write(&narrow, Scalar::Int(7)).unwrap();
         assert!(memory.read_address(&label).unwrap().is_none());
         assert_eq!(memory.read(&label).unwrap(), Scalar::Int(7));
         assert_eq!(
             memory.digest(),
-            "c690da15ef0b1690e532b3fdc0ac5a714952261600165bdb5bd4bfee61944c42"
+            "2d831ac1b7b505c262b978dfbb40f71096f4acb91a7236b1ba9eba31dff2da71"
         );
     }
 
@@ -5342,6 +5414,63 @@ mod tests {
         assert_eq!(memory.held_devices(&bit(17)), Some((area.into(), 301, 301)));
         assert_eq!(memory.input_slot(&bit(17), "DINTLABEL.17").unwrap(), format!("{area}301.1"));
         assert_eq!(memory.input_slot(&bit(3), "DINTLABEL.3").unwrap(), format!("{area}300.3"));
+    }
+
+    #[test]
+    fn r_is_the_zr_of_the_selected_block() {
+        // Read from the CPU simulator of GX Works3 1.130 (R08ENCPU, a file of 64K words).
+        let mut memory = Memory { qdr: Some(("3:FILEREG".into(), 65536)), ..Default::default() };
+        let arg = |raw: &str, code: &str| Arg::parse(raw, code, true).unwrap();
+        let word = |memory: &Memory, raw: &str| memory.read(&arg(raw, "A16")).unwrap();
+        memory.write(&arg("ZR0", "A16"), Scalar::Int(4369)).unwrap();
+        memory.write(&arg("ZR32768", "A16"), Scalar::Int(8737)).unwrap();
+        assert_eq!(word(&memory, "R0"), Scalar::Int(4369));
+        memory.select_file_register_block(1).unwrap();
+        assert_eq!(word(&memory, "R0"), Scalar::Int(8737));
+        assert_eq!(word(&memory, "SD312"), Scalar::Int(1));
+        memory.write(&arg("R2", "A32s"), Scalar::Int(-2)).unwrap();
+        assert_eq!(memory.read(&arg("ZR32770", "A32s")), Ok(Scalar::Int(-2)));
+
+        // The trial goes on in the same block after it is saved.
+        let bytes = bincode::serialize(&memory.words).unwrap();
+        memory.words = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(memory.file_register_block(), 0);
+        let layout = Memory { qdr: memory.qdr.clone(), ..Default::default() };
+        memory.restore_layout(layout);
+        assert_eq!(word(&memory, "R0"), Scalar::Int(8737));
+
+        // 3405H outside the file, and 2820H outside the block or the file.
+        for block in [2, -1] {
+            assert!(memory.select_file_register_block(block).unwrap_err().contains("file_register_block_range"));
+        }
+        memory.select_file_register_block(0).unwrap();
+        memory.write(&arg("Z1", "A16"), Scalar::Int(1)).unwrap();
+        for (area, last) in [("R", 32767), ("ZR", 65535)] {
+            let place = Place::Indexed { base: (area.into(), last), register: 1, word: true, long: false };
+            let indexed = Arg { place, code: Code::Word };
+            assert!(memory.read(&indexed).unwrap_err().contains("2820H"), "{area}");
+            assert!(memory.write(&indexed, Scalar::Int(7)).unwrap_err().contains("2820H"), "{area}");
+        }
+        assert!(memory.read(&arg("R32767", "A32s")).unwrap_err().contains("2820H"));
+        assert!(!memory.try_physical_word_block(&arg("R32760", "A16"), &arg("D60", "A16"), 20, false).unwrap());
+
+        // R and ZR overlap as one memory.
+        let cells = |raw: &str| [arg(raw, "A16")];
+        assert!(memory.validate_disjoint_words(&cells("R5"), &cells("ZR5")).is_err());
+        memory.select_file_register_block(1).unwrap();
+        assert!(memory.validate_disjoint_words(&cells("R5"), &cells("ZR5")).is_ok());
+    }
+
+    #[test]
+    fn a_state_that_kept_r_apart_from_zr_moves_or_stops() {
+        let load = |cells: &[(&str, u32, u16)]| -> std::result::Result<super::bank::DeviceBank<WordCell>, String> {
+            let old: BTreeMap<Device, WordCell> =
+                cells.iter().map(|&(area, n, value)| ((area.into(), n), value.into())).collect();
+            bincode::deserialize(&bincode::serialize(&old).unwrap()).map_err(|error| error.to_string())
+        };
+        let moved = load(&[("R", 5, 7), ("ZR", 6, 8)]).unwrap();
+        assert!(matches!(moved.get("ZR", 5), Some(WordCell::Number(7))));
+        assert!(load(&[("R", 5, 7), ("ZR", 5, 8)]).err().unwrap().contains("R5 apart from ZR5"));
     }
 
     #[test]

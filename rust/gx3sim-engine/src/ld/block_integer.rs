@@ -33,8 +33,11 @@ impl Area {
             .ok_or("word address overflow")?;
         Ok(())
     }
-    fn overlaps(&self, other: &Self, words: u32) -> bool {
-        self.family == other.family && self.first.abs_diff(other.first) < words
+    /// R and ZR are the same memory, so compare the cells. The same first cell is allowed.
+    fn overlaps(&self, other: &Self, words: u32, mem: &Memory) -> Result<bool> {
+        let (area, first) = mem.device_cell(&self.family, self.first, words)?;
+        let (other, start) = mem.device_cell(&other.family, other.first, words)?;
+        Ok(area == other && first != start && first.abs_diff(start) < words)
     }
 }
 impl Source {
@@ -181,7 +184,7 @@ impl Block {
                 out.validate(words)?;
                 for input in [&self.left, &self.right] {
                     if let Source::Area(src) = input {
-                        if out.first != src.first && out.overlaps(src, words) {
+                        if out.overlaps(src, words, mem)? {
                             return Err(format!(
                                 "block_overlap: 2821H: {}{} / {}{}",
                                 src.family, src.first, out.family, out.first
