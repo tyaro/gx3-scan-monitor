@@ -152,6 +152,57 @@ fn the_gx3_side_refuses_structures() {
 }
 
 #[test]
+fn a_block_of_a_diagram_takes_and_gives_whole_arrays_and_structures() {
+    let link = |id: u32| format!(r#"<ConnectionPointIn><Connection refConnectionPointOutId="{id}"/></ConnectionPointIn>"#);
+    let out = |id: u32| format!(r#"<ConnectionPointOut connectionPointOutId="{id}"/>"#);
+    let source = |name: &str, id: u32| format!(r#"<FbdObject xsi:type="DataSource" identifier="{name}">{}</FbdObject>"#, out(id));
+    let sink = |name: &str, id: u32| format!(r#"<FbdObject xsi:type="DataSink" identifier="{name}">{}</FbdObject>"#, link(id));
+    let block = |ins: &[(&str, u32)], outs: &[(&str, u32)]| {
+        let ins: String = ins.iter().map(|(name, id)| format!(r#"<InputVariable parameterName="{name}">{}</InputVariable>"#, link(*id))).collect();
+        let outs: String = outs.iter().map(|(name, id)| format!(r#"<OutputVariable parameterName="{name}">{}</OutputVariable>"#, out(*id))).collect();
+        format!(r#"<FbdObject xsi:type="Block" typeName="Rows" instanceName="Unit"><InputVariables>{ins}</InputVariables><OutputVariables>{outs}</OutputVariables></FbdObject>"#)
+    };
+    let list = |own: &[(&str, &str)]| -> String {
+        own.iter().enumerate().map(|(i, (name, ty))| format!(r#"<Variable name="{name}" orderWithinParamSet="{i}"><Type><TypeName>{ty}</TypeName></Type></Variable>"#)).collect()
+    };
+    let compile = |macro_type: bool, body: String| {
+        let row = "ARRAY[0..2] OF INT";
+        let fb = format!(
+            r#"<FunctionBlock name="Rows"><Parameters><InputVars>{}</InputVars><OutputVars>{}</OutputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>Dest[1] := Src[2]; Copy := One;</ST></BodyContent></MainBody></FunctionBlock><Program name="Boxes"><Vars>{}</Vars><MainBody><BodyContent xsi:type="FBD"><Network evaluationOrder="1">{body}</Network></BodyContent></MainBody></Program></GlobalNamespace>"#,
+            list(&[("Src", row), ("One", "Spot")]),
+            list(&[("Dest", row), ("Copy", "Spot")]).replace("ParamSet=\"", "ParamSet=\"1"),
+            list(&[("From", row), ("Into", row), ("Short", "ARRAY[0..1] OF INT"), ("Lone", "Lane"), ("Num", "INT"), ("Unit", "Rows")]),
+        );
+        let text = project(TYPES, VARS, "").replacen("</GlobalNamespace>", &fb, 1);
+        let (mut pous, globals) = parse_project(&xml(text.as_bytes()).unwrap(), true)?;
+        pous.values_mut().filter(|pou| pou.name.eq_ignore_ascii_case("Rows")).for_each(|pou| pou.macro_type = macro_type);
+        Lower::new(&pous, &globals)?.program(&pous["BOXES"])
+    };
+    let sources = source("From", 1) + &source("Lone.SPOT", 2);
+    let all: &[(&str, u32)] = &[("Src", 1), ("One", 2)];
+    let whole = sources.clone() + &block(all, &[("Dest", 3), ("Copy", 4)]) + &sink("Into", 3) + &sink("Lone.SPOT", 4);
+    for macro_type in [false, true] {
+        // Three elements and two members: to the wires, the FB, its body, the wires, and the labels.
+        assert_eq!(compile(macro_type, whole.clone()).unwrap().len(), 5 + 5 + 3 + 5 + 5);
+        // Nothing takes the outputs, and one output feeds the next call.
+        assert_eq!(compile(macro_type, sources.clone() + &block(all, &[])).unwrap().len(), 5 + 5 + 3);
+        let twice = sources.clone() + &block(all, &[("Dest", 3)]) + &block(&[("Src", 3), ("One", 2)], &[("Dest", 5)]) + &sink("Into", 5);
+        assert_eq!(compile(macro_type, twice).unwrap().len(), 5 + (5 + 3 + 3) * 2 + 3);
+    }
+    for (body, reason) in [
+        (sources.clone() + &block(&[("Src", 1)], &[]), "接続されていない"),
+        (source("Short", 1) + &source("Lone.SPOT", 2) + &block(all, &[]), "型が一致しません"),
+        (source("Num", 1) + &source("Lone.SPOT", 2) + &block(all, &[]), "型が一致しません"),
+        (sources.clone() + &block(all, &[("Dest", 3)]) + &sink("Short", 3), "一致しません"),
+        (sources.clone() + &block(all, &[("Dest", 3)]) + &sink("Num", 3), "一致しません"),
+        (source("Lone.SPOT", 2) + &sink("Lone.SPOT", 2), "直に結ぶ形は未対応"),
+    ] {
+        let error = compile(false, body).err().unwrap_or_else(|| panic!("accepted, expected {reason}"));
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+}
+
+#[test]
 fn diagram_terminals_take_members_and_whole_structures() {
     let source = |identifier: &str, id: u32| format!(r#"<FbdObject xsi:type="DataSource" identifier="{identifier}"><ConnectionPointOut connectionPointOutId="{id}"/></FbdObject>"#);
     let link = |id: u32| format!(r#"<ConnectionPointIn><Connection refConnectionPointOutId="{id}"/></ConnectionPointIn>"#);

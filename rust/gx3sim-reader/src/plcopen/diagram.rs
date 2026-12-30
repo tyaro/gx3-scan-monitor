@@ -53,7 +53,8 @@ pub(super) fn parse<'d>(
 #[derive(Clone)]
 enum Wire {
     Power,
-    Array,
+    /// A whole array or structure, for an input or a VAR_IN_OUT of an FB.
+    Array(String),
     Value {
         name: String,
         enable: Option<String>,
@@ -117,6 +118,21 @@ impl Diagram<'_> {
             return Err("EN付きブロックの出力はデータ書込み先に接続してください".into());
         }
         Ok(value)
+    }
+
+    /// The wire of a whole array or structure, when the point has no other.
+    fn array(&self, point: &Node) -> Result<Option<Expr>> {
+        let mut links = point.children.iter().filter(|child| !child.metadata());
+        let (Some(link), None) = (links.next(), links.next()) else {
+            return Ok(None);
+        };
+        if link.tag != "Connection" {
+            return Ok(None);
+        }
+        Ok(match self.ports.get(&link.number("refConnectionPointOutId")?) {
+            Some(Wire::Array(name)) => Some(Expr::Name(name.clone())),
+            _ => None,
+        })
     }
 
     fn connected(&self, point: &Node, rail: bool) -> Result<(Expr, Option<String>)> {
@@ -191,7 +207,9 @@ impl Diagram<'_> {
                     let id = port.number("connectionPointOutId")?;
                     self.writable_sources.insert(id, name.clone());
                     if self.arrays.contains(name.as_str()) {
-                        if self.ports.insert(id, Wire::Array).is_some() {
+                        let name = format!("$NET{}/{id}", self.index);
+                        self.statements.push(Statement::DiagramSource(name.clone(), data));
+                        if self.ports.insert(id, Wire::Array(name)).is_some() {
                             return Err(format!("出力結線ID {id} が重複しています"));
                         }
                         return Ok(());
@@ -258,10 +276,11 @@ impl Diagram<'_> {
                         return Err("ブロックに複数の EN があります".into());
                     }
                 } else {
-                    args.push(Argument::Input(
-                        Some(name),
-                        pin.negate(self.input(point, false)?)?,
-                    ));
+                    let value = match self.array(point)?.filter(|_| instance.is_some()) {
+                        Some(value) => value,
+                        None => self.input(point, false)?,
+                    };
+                    args.push(Argument::Input(Some(name), pin.negate(value)?));
                 }
             }
         }

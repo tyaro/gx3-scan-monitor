@@ -11,7 +11,8 @@ const memberAddresses = (own) => own.array ? `<Array ${Object.entries(own.array)
 const variable = ([name, type, init, at, external], line, tag, order) => `<${tag} name="${name}"${order ? ` orderWithinParamSet="${line}"` : ''}><AddData>${data('VariableLineNumber', `<VariableLineNumber number="${line}"/>`)}${external ? data('VariableExternalDeviceAccess', '<VariableExternalDeviceAccess isAccess="true"/>') : ''}${at && typeof at === 'object' ? data('VariableStructDeviceAssignment', `<VariableStructDeviceAssignment>${memberAddresses(at)}</VariableStructDeviceAssignment>`) : ''}</AddData>`
   + `<Type><TypeName>${type}</TypeName></Type>${init ? `<InitialValue><SimpleValue value="${init}"/></InitialValue>` : ''}${typeof at === 'string' && at ? `<Address address="${at}"/>` : ''}</${tag}>`;
 
-const mainBody = (text) => `<MainBody><AddData>${data('BodyProperties', '<BodyProperties orderWithinBodyProperties="1" workSheetName="STSheet" executeOrder="1"/>')}</AddData><BodyContent xsi:type="ST"><ST>${esc(text)}</ST></BodyContent></MainBody>`;
+// 本文は ST の文字列か、LD・FBD の { language, body }（body は XML の回路）
+const mainBody = (text) => typeof text === 'object' ? `<MainBody><BodyContent xsi:type="${text.language}">${text.body}</BodyContent></MainBody>` : `<MainBody><AddData>${data('BodyProperties', '<BodyProperties orderWithinBodyProperties="1" workSheetName="STSheet" executeOrder="1"/>')}</AddData><BodyContent xsi:type="ST"><ST>${esc(text)}</ST></BodyContent></MainBody>`;
 const locals = (vars = [], start = 1, retain = false, access = 'private', constant = false) => vars.length
   ? `<Vars constant="${constant}" retain="${retain}" accessSpecifier="${access}">${vars.map((v, i) => variable(v, start + i, 'Variable')).join('\n')}</Vars>` : '';
 // FB のファイルは型ごとに分ける
