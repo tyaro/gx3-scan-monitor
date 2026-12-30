@@ -332,6 +332,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_real.mjs rust/target/release/gx3sim
 
+      - name: Check whole arrays given to the ports of an FB in PLCopen XML trials
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_iec_array_ports.mjs rust/target/release/gx3sim
+
       - name: Check the instruction support table with small libraries
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_instruction_support.mjs rust/target/release/gx3sim

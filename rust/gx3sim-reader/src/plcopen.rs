@@ -524,8 +524,8 @@ fn array_type(
     upper: &str,
     structs: &Structs,
 ) -> Result<DeclType> {
-    if !matches!(class, Class::Local | Class::Output | Class::InOut) {
-        return Err("配列はローカルVAR・出力・VAR_IN_OUTに対応しています".into());
+    if !matches!(class, Class::Local | Class::Input | Class::Output | Class::InOut) {
+        return Err("配列はローカルVAR・入力・出力・VAR_IN_OUTに対応しています".into());
     }
     let base = syntax::folded(base);
     let lower = lower.parse::<i32>().map_err(|_| "配列の下限が不正です")?;

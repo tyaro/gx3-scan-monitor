@@ -1085,6 +1085,8 @@ impl<'a> Lower<'a> {
         let mut aggregate_ports = Vec::new();
         let (mut structure_inputs, mut structure_outputs) = (Vec::new(), Vec::new());
         let (mut fed_outputs, mut structure_rows) = (BTreeSet::new(), Vec::new());
+        // The arrays given to the inputs and outputs of a macro type FB.
+        let (mut array_inputs, mut array_outputs) = (Vec::new(), Vec::new());
         let mut inout_rows = Vec::new();
         // The body of a macro type FB works on an argument that is one variable, not on a copy.
         let expanded = pou.macro_type && pou.language == "ST" && from_st;
@@ -1106,34 +1108,39 @@ impl<'a> Lower<'a> {
                         Self::writable(caller, name)?;
                     }
                 }
-                let array = matches!(callee.aggregates.get(pin), Some(Aggregate { shape: Shape::Array { .. }, .. }));
-                if output && array {
-                    return Err(format!("{target}: 出力 {pin} の配列は渡せません（呼出しの後で {target}.{pin} から読んでください）"));
-                }
                 let decl = pou.declarations.iter().find(|decl| {
                     decl.name == *pin
                         && decl.class == if output { Class::Output } else { Class::Input }
-                        && matches!(decl.ty, DeclType::Struct(_))
+                        && matches!(decl.ty, DeclType::Array { .. } | DeclType::Struct(_))
                 });
                 if let Some(decl) = decl {
                     next += usize::from(matches!(arg, Argument::Input(None, _)));
                     let formal = callee.aggregates[pin].clone();
-                    let actual = Self::structure_argument(caller, target, pin, value, &formal)?;
+                    let (name, actual) = Self::whole_argument(caller, target, pin, value, &formal)?;
                     if !(if output { &mut fed_outputs } else { &mut fed }).insert(pin.as_str()) {
                         return Err(format!("{target}: 端子 {pin} が重複しています"));
                     }
                     if !from_st || pou.language != "ST" {
-                        return Err(format!("{target}: 構造体の端子 {pin} は、STからSTのFBを呼ぶときだけに対応しています"));
+                        return Err(format!("{target}: 配列・構造体の端子 {pin} は、STからSTのFBを呼ぶときだけに対応しています"));
                     }
                     if output {
                         let rows = actual.rows();
                         if any_overlap(&structure_rows, &rows) {
-                            return Err(format!("{target}: 出力 {pin} の構造体は、ほかの出力と重なっています"));
+                            return Err(format!("{target}: 出力 {pin} の配列か構造体は、ほかの出力と重なっています"));
                         }
                         structure_rows.extend(rows);
                     }
+                    // GX Works3 has not been compared for an array of the macro type. It is copied, as in the trial of
+                    // a GX3, and a call that would show whether the body has the array itself is refused.
+                    let array = matches!(formal.shape, Shape::Array { .. });
+                    if expanded && array {
+                        let whole = Self::root(caller, name)?.rows();
+                        let kind = if output { "出力" } else { "入力" };
+                        self.check_direct_use(pou, target, &format!("{kind} {pin}"), name, &whole)?;
+                        if output { &mut array_outputs } else { &mut array_inputs }.extend(actual.rows());
+                    }
                     // A retained output stays in the instance, as below.
-                    if expanded && !decl.retain {
+                    if expanded && !array && !decl.retain {
                         if matches!(value, Expr::Name(name) if Self::writable(caller, name).is_err()) {
                             read_only.insert(pin.clone());
                         }
@@ -1168,7 +1175,7 @@ impl<'a> Lower<'a> {
                         }
                         // Which element it is shows only when it runs.
                         let rows = Self::root(caller, &element.path)?.rows();
-                        self.check_direct_use(pou, target, &decl.name, &element.path, &rows)?;
+                        self.check_direct_use(pou, target, &format!("VAR_IN_OUT {}", decl.name), &element.path, &rows)?;
                         reserve(&mut inout_rows, rows, target, &decl.name, &element.path)?;
                         let element = self.written_element(target, element, caller, steps)?;
                         outputs.insert(decl.name.as_str(), (Destination::Element(element.clone()), None));
@@ -1199,7 +1206,7 @@ impl<'a> Lower<'a> {
                         let itself = expanded
                             && callee.aggregates.get(&decl.name).is_none_or(|own| matches!(own.shape, Shape::Struct(_)));
                         if !itself {
-                            self.check_direct_use(pou, target, &decl.name, actual, &whole)?;
+                            self.check_direct_use(pou, target, &format!("VAR_IN_OUT {}", decl.name), actual, &whole)?;
                         }
                         reserve(&mut inout_rows, own, target, &decl.name, actual)?;
                         if let Some(formal) = callee.aggregates.get(&decl.name) {
@@ -1314,9 +1321,16 @@ impl<'a> Lower<'a> {
             }
         }
         if any_overlap(&written, &structure_rows) || any_overlap(&inout_rows, &structure_rows) {
-            return Err(format!("{target}: 出力の構造体は、ほかの出力かVAR_IN_OUTと重なっています"));
+            return Err(format!("{target}: 出力の配列か構造体は、ほかの出力かVAR_IN_OUTと重なっています"));
         }
         written.extend(structure_rows);
+        let mut given: Vec<_> = direct.iter().map(|(_, place)| place_rows(place)).collect();
+        given.extend(bits.values().map(|(word, _)| place_rows(word)));
+        given.extend(structures.iter().flat_map(|(_, own)| own.rows()));
+        given.extend_from_slice(&array_inputs);
+        if any_overlap(&array_inputs, &written) || any_overlap(&array_inputs, &inout_rows) || any_overlap(&array_outputs, &given) {
+            return Err(format!("{target}: マクロ型のFBの入力・出力に渡す配列が、ほかの引数と重なる呼出しは未対応です"));
+        }
         for (destination, _) in outputs.values() {
             let Destination::Element(element) = destination else { continue };
             if element
@@ -1387,25 +1401,26 @@ impl<'a> Lower<'a> {
             .transpose()?)
     }
 
-    /// The structure given to an input or output of the shape `formal`.
-    fn structure_argument(
+    /// The array or structure given to an input or output of the shape `formal`, with its name.
+    fn whole_argument<'e>(
         caller: &Scope,
         target: &str,
         pin: &str,
-        value: &Expr,
+        value: &'e Expr,
         formal: &Aggregate,
-    ) -> Result<Aggregate> {
+    ) -> Result<(&'e str, Aggregate)> {
         let Expr::Name(actual) = value else {
-            return Err(format!("{target}: 端子 {pin} には構造体のラベルが必要です（添字は整数定数だけです）"));
+            return Err(format!("{target}: 端子 {pin} には配列か構造体のラベルが必要です（添字は整数定数だけです）"));
         };
         Self::part(caller, actual)?
             .filter(|part| part.shape == formal.shape)
+            .map(|part| (actual.as_str(), part))
             .ok_or_else(|| format!("{target}: 端子 {pin} と {actual} の型が一致しません"))
     }
 
     /// A VAR_IN_OUT is written back after the body, over what the body wrote to the same global label
     /// or device itself. GX Works3 has not been compared, so such a call is refused.
-    fn check_direct_use(&self, pou: &'a Pou, target: &str, pin: &str, actual: &str, rows: &[Rows]) -> Result<()> {
+    fn check_direct_use(&self, pou: &'a Pou, target: &str, port: &str, actual: &str, rows: &[Rows]) -> Result<()> {
         let (mut seen, mut pending) = (BTreeSet::new(), vec![pou]);
         while let Some(pou) = pending.pop() {
             if !seen.insert(pou.name.as_str()) {
@@ -1435,7 +1450,7 @@ impl<'a> Lower<'a> {
                 };
                 if any_overlap(&used, rows) {
                     return Err(format!(
-                        "{target}: VAR_IN_OUT {pin} に渡す {actual} を、FBの本文でも {name} として直に使う呼出しは未対応です"
+                        "{target}: {port} に渡す {actual} を、FBの本文でも {name} として直に使う呼出しは未対応です"
                     ));
                 }
             }
