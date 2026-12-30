@@ -365,6 +365,7 @@ impl<'ir> CompileContext<'_, 'ir> {
             Self::Site(site) => CompileContext::Site(fb::Caller {
                 compiler: site.compiler,
                 enclosing: None,
+                arguments: None,
             }),
             Self::Standalone(compiler) => CompileContext::Standalone(compiler.as_deref_mut()),
         }
@@ -1171,6 +1172,7 @@ impl FbdRow {
             Some(compiler) => CompileContext::Site(fb::Caller {
                 compiler,
                 enclosing: None,
+                arguments: None,
             }),
             None => CompileContext::Standalone(None),
         };

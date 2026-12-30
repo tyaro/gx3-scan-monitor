@@ -547,6 +547,8 @@ pub(crate) struct CompiledFunction {
 #[derive(Default)]
 pub(super) struct Functions<'a> {
     pub(super) section: Option<&'a gx3sim_ir::fbd::FbdSection>,
+    /// Compiles the FB bodies in LD, where the caller has the rows of the document.
+    pub(super) ladder: Option<crate::fb::Ladder<'a>>,
     context: Option<&'a StContext>,
     pub(super) compiled: HashMap<String, (String, Arc<crate::fb::FunctionBody>)>,
     // The same body can be reached at different depths. Keep its validated

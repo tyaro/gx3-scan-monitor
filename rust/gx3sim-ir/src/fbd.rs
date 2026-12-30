@@ -208,6 +208,10 @@ pub struct FbBody {
 pub struct LdFbBody {
     pub table: String,
     pub rows: Vec<Key>,
+    /// An FB of the macro type: a call from ST expands this body on the arguments themselves.
+    /// An IR written before this was recorded does not say.
+    #[serde(default)]
+    pub macro_type: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

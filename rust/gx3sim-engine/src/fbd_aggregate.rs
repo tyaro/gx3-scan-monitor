@@ -70,6 +70,10 @@ impl AggregateOperand {
         })
     }
 
+    pub fn cells(&self) -> &[Arg] {
+        &self.elements
+    }
+
     pub fn read(&self, mem: &Memory) -> Result<AggregateSnapshot<'_>> {
         let values = self
             .elements

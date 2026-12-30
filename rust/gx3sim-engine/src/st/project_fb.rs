@@ -1,8 +1,9 @@
 use super::*;
-use crate::memory::TransferValue;
-use crate::fbd_aggregate::AggregateMove;
+use crate::memory::{Memory, Scalar, TransferValue};
+use crate::fbd_aggregate::{AggregateMove, AggregateOperand};
 use gx3sim_ir::st::{ActualSource, StArgumentBinding};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 pub(super) struct TextArrayMove {
     ports: Vec<(Arg, Arg)>,
@@ -197,24 +198,35 @@ impl Ports {
         Self(steps)
     }
 
+    /// The same, with each move in a step of its own.
+    fn one_by_one(moves: BTreeMap<i64, (Span, Statement)>, calculated: BTreeMap<i64, Calculated>) -> Self {
+        let mut steps: BTreeMap<(i64, bool), (StProgram, Option<Calculated>)> =
+            calculated.into_iter().map(|(position, port)| ((position, false), (program(BTreeMap::new()), Some(port)))).collect();
+        steps.extend(moves.into_iter().map(|(position, step)| ((position, true), (program(BTreeMap::from([(position, step)])), None))));
+        Self(steps.into_values().collect())
+    }
+
     fn prepare(&self, mem: &mut impl StMemory, inputs: &[Prepared]) -> Result<Vec<Prepared>> {
         let ports = self.0.iter().filter_map(|(_, port)| port.as_ref());
         ports.map(|port| port.prepare(mem, inputs)).collect()
     }
 
-    fn run(
+    /// `check` follows each step.
+    fn run<M: StMemory>(
         &self,
         prepared: Vec<Prepared>,
-        mem: &mut impl StMemory,
+        mem: &mut M,
         edges: &mut [bool],
+        check: impl Fn(&mut M) -> Result<()>,
     ) -> Result<()> {
         let mut prepared = prepared.into_iter();
         let mut written = Vec::new();
         for (moves, port) in &self.0 {
             moves.run(mem, edges)?;
-            if let Some((port, prepared)) = port.as_ref().zip(prepared.next()) {
+            if let Some((port, prepared)) = port.as_ref().and_then(|port| Some((port, prepared.next()?))) {
                 written.extend(port.run(prepared, mem)?.map(|element| (port, element)));
             }
+            check(mem)?;
         }
         // A later port may still have changed the index of one written before it.
         for (port, element) in written {
@@ -235,7 +247,7 @@ struct InOuts {
     elements: Vec<(Option<usize>, Address)>,
     /// Whole arrays, by their saved keys.
     arrays: Vec<String>,
-    structures: Vec<whole::WholeCells>,
+    structures: Vec<Arc<whole::WholeCells>>,
 }
 
 impl InOuts {
@@ -315,10 +327,62 @@ impl InOuts {
     }
 }
 
+enum CallBody {
+    St(StProgram),
+    Ladder(crate::fb::Body),
+}
+
+/// An FB with a body in LD, for the ports of a call. Its statements are not there: the rows are compiled on their own.
+fn ladder_body(name: &str, body: &gx3sim_ir::fbd::LdFbBody) -> Result<StBody> {
+    serde_json::from_value(serde_json::json!({
+        "name": name, "table": body.table, "version": gx3sim_ir::st::BODY_VERSION, "macro_type": body.macro_type == Some(true),
+        "models": {"operator": "", "control": "", "call": "", "constant": "", "empty": "", "function": ""},
+        "statements": [], "calls": null, "labels": [], "members": [], "devices": [], "shapes": {},
+        "operators": {"status": "bound", "assignments": [], "operators": [], "constructs": [], "construct_operations": [], "control": null}
+    }))
+    .map_err(|error| format!("invalid LD FB body: {error}"))
+}
+
+/// The arrays and structures that the body of a macro type FB works on itself. A port that is copied back after the
+/// body must leave them as they are: what GX Works3 does otherwise has not been compared.
+#[derive(Default)]
+struct Direct {
+    arrays: Vec<AggregateOperand>,
+    structures: Vec<Arc<whole::WholeCells>>,
+}
+
+/// Whether nothing changed: `0.0` and `-0.0` differ, and a NaN is the same as itself.
+fn same_value(one: &TransferValue, other: &TransferValue) -> bool {
+    match (one, other) {
+        (TransferValue::Scalar(Scalar::Float(one)), TransferValue::Scalar(Scalar::Float(other))) => {
+            one.bits() == other.bits()
+        }
+        (TransferValue::Scalar(Scalar::LongReal(one)), TransferValue::Scalar(Scalar::LongReal(other))) => {
+            one.to_bits() == other.to_bits()
+        }
+        _ => one == other,
+    }
+}
+
+impl Direct {
+    fn is_empty(&self) -> bool {
+        self.arrays.is_empty() && self.structures.is_empty()
+    }
+
+    fn cells(&self, mem: &mut impl StMemory) -> Result<Vec<Arg>> {
+        let mut cells: Vec<_> = self.arrays.iter().flat_map(|array| array.cells().iter().cloned()).collect();
+        for structure in &self.structures {
+            cells.extend(structure.cells(mem)?);
+        }
+        Ok(cells)
+    }
+}
+
 pub(super) struct Call {
+    direct: Direct,
     in_outs: InOuts,
     before: Ports,
-    body: StProgram,
+    body: CallBody,
     after: Ports,
 }
 
@@ -406,10 +470,14 @@ impl Call {
         if scope.fb_depth >= crate::fbd::MAX_CALL_DEPTH {
             return Err("ST nested FB call depth exceeded".into());
         }
-        let body = section
-            .st
-            .fb_body(&binding.fb_type)?
-            .ok_or_else(|| format!("ST nested FB body missing: {}", binding.fb_type))?;
+        let (body, ladder) = match section.st.fb_body(&binding.fb_type)? {
+            Some(body) => (body, false),
+            None => {
+                let body = section.ld_fbs.get(&binding.fb_type)
+                    .ok_or_else(|| format!("ST nested FB body missing: {}", binding.fb_type))?;
+                (ladder_body(&binding.fb_type, body)?, true)
+            }
+        };
         let Some((name, syntax)) = call.children.split_first() else {
             return Err("invalid ST nested FB call".into());
         };
@@ -436,6 +504,7 @@ impl Call {
         let mut backs = Vec::new();
         let mut writebacks = Vec::new();
         let mut in_outs = InOuts::default();
+        let mut whole = Direct::default();
         let mut structures = BTreeSet::new();
         // Elements whose place the body may change before they are copied back.
         let mut moving = BTreeSet::new();
@@ -537,6 +606,14 @@ impl Call {
                             .map(|mov| Statement::Aggregate(Box::new(mov)))
                     }
                 };
+                // The body of the macro type works on the array itself, as on a structure. An array of STRING and
+                // a VAR_IN_OUT have not been compared with GX Works3. The transfer checks the declarations.
+                if body.macro_type && !inout && port.string_capacity.is_none() && port.formal_class != "VAR_OUTPUT_RETAIN" {
+                    transfer(&actual, &member)?;
+                    whole.arrays.push(AggregateOperand::compile(&actual, code, false, shapes)?);
+                    arguments.insert(port.formal_row, actual);
+                    continue;
+                }
                 if inout {
                     let array = &actual;
                     in_outs.arrays.push(if array.contains('{') { array.to_string() } else { format!("l{{id={array}}}") });
@@ -560,17 +637,21 @@ impl Call {
                 let mut callee = Compiler::new(&body, scope.labels, scope.functions, scope.call_stack)?;
                 callee.instance = Some((&instance, &body.table));
                 let (inward, outward, cells) = scope.whole_port(&callee, node, port, &body.table)?;
+                let cells = Arc::new(cells);
+                let itself = body.macro_type && port.formal_class != "VAR_OUTPUT_RETAIN";
+                let itself = if itself { scope.structure_key(node)? } else { None };
+                if itself.is_some() {
+                    whole.structures.push(cells.clone());
+                }
                 if inout {
                     in_outs.structures.push(cells);
                     structures.insert(whole::root(&port.actual_operand));
                 }
                 // The body of the macro type works on the structure itself, but for a retained output as in
                 // `direct`. An array of structures has not been compared with GX Works3.
-                if body.macro_type && port.formal_class != "VAR_OUTPUT_RETAIN" {
-                    if let Some(actual) = scope.structure_key(node)? {
-                        arguments.insert(port.formal_row, actual);
-                        continue;
-                    }
+                if let Some(actual) = itself {
+                    arguments.insert(port.formal_row, actual);
+                    continue;
                 }
                 if output {
                     (Statement::Whole(Box::new(outward)), None)
@@ -717,18 +798,29 @@ impl Call {
                 return Err("invalid ST nested FB writeback position".into());
             }
         }
-        let mut compiler = Compiler::new(&body, scope.labels, scope.functions, scope.call_stack)?;
-        compiler.instance = Some((&instance, &body.table));
-        compiler.arguments = arguments;
-        compiler.fb_depth = scope.fb_depth + 1;
-        compiler.next_edge = scope.next_edge;
-        let prepared = compiler.compile_body(&body)?;
-        scope.next_edge = compiler.next_edge;
+        let prepared = if ladder {
+            let compiler = scope.functions.ladder.as_ref();
+            let (Some(compiler), Some(edge)) = (compiler, &mut scope.next_edge) else {
+                return Err(format!("ST nested FB body missing: {}", binding.fb_type));
+            };
+            CallBody::Ladder(compiler.compile(&binding.fb_type, &instance, &arguments, edge, scope.fb_depth + 1)?)
+        } else {
+            let mut compiler = Compiler::new(&body, scope.labels, scope.functions, scope.call_stack)?;
+            compiler.instance = Some((&instance, &body.table));
+            compiler.arguments = arguments;
+            compiler.fb_depth = scope.fb_depth + 1;
+            compiler.next_edge = scope.next_edge;
+            let prepared = compiler.compile_body(&body)?;
+            scope.next_edge = compiler.next_edge;
+            CallBody::St(prepared)
+        };
+        let after = if whole.is_empty() { Ports::new(after, late) } else { Ports::one_by_one(after, late) };
         Ok(Self {
+            direct: whole,
             in_outs,
             before: Ports::new(before, early),
             body: prepared,
-            after: Ports::new(after, late),
+            after,
         })
     }
 
@@ -737,9 +829,26 @@ impl Call {
         self.in_outs.check(mem, &inputs)?;
         self.in_outs.check_structures(mem, &inputs)?;
         let outputs = self.after.prepare(mem, &inputs)?;
-        self.before.run(inputs, mem, edges)?;
-        self.body.run(mem, edges)?;
-        self.after.run(outputs, mem, edges)
+        self.before.run(inputs, mem, edges, |_| Ok(()))?;
+        match &self.body {
+            CallBody::St(body) => body.run(mem, edges)?,
+            CallBody::Ladder(body) => body.run(mem.shared_memory()?, edges)?,
+        }
+        if self.direct.is_empty() {
+            return self.after.run(outputs, mem, edges, |_| Ok(()));
+        }
+        let cells = self.direct.cells(mem)?;
+        let read = |mem: &Memory| cells.iter().map(|cell| mem.read_transfer(cell)).collect::<Result<Vec<_>>>();
+        let kept = read(mem.shared_memory()?)?;
+        self.after.run(outputs, mem, edges, |mem| {
+            let mem = mem.shared_memory()?;
+            let now = read(mem)?;
+            let changed = cells.iter().zip(kept.iter().zip(&now)).find(|(_, (kept, now))| !same_value(kept, now));
+            let Some((cell, _)) = changed else { return Ok(()) };
+            let cell = std::slice::from_ref(cell);
+            let name = mem.shared_cell(cell, cell).unwrap_or_default();
+            Err(format!("fb_direct_argument_overlap: a macro FB works on {name} itself, and another argument is copied back to it"))
+        })
     }
 }
 
@@ -778,6 +887,42 @@ mod tests {
         memory.store(address, Scalar::Int(value)).unwrap();
     }
 
+    /// The body works on D10 to D12 itself and writes 7 to D11. The ports after it are copied back.
+    #[test]
+    fn a_port_copied_back_must_not_change_what_the_body_works_on() {
+        let moves = |list: &[(&str, i64)]| -> BTreeMap<i64, (Span, Statement)> {
+            let step = |&(to, value): &(&str, i64)| (SPAN, Statement::Move(device(to), Expression::Literal(Scalar::Int(value))));
+            (1..).zip(list.iter().map(step)).collect()
+        };
+        let run = |after: BTreeMap<i64, (Span, Statement)>, calculated| {
+            let mut memory = Memory::default();
+            (10..13).for_each(|i| set(&mut memory, &device(&format!("D{i}")), i));
+            let cells = (10..13).map(|i| Arg::parse(&format!("D{i}"), "A16s", false).unwrap()).collect();
+            let call = Call {
+                direct: Direct { structures: vec![whole::WholeCells::fixed(cells).into()], ..Default::default() },
+                in_outs: InOuts::default(),
+                before: Ports::new(BTreeMap::new(), BTreeMap::new()),
+                body: CallBody::St(program(moves(&[("D11", 7)]))),
+                after: Ports::one_by_one(after, calculated),
+            };
+            call.run(&mut memory, &mut []).map(|()| memory.load(&device("D11")).unwrap())
+        };
+        assert_eq!(run(moves(&[("D9", 1), ("D13", 1)]), BTreeMap::new()), Ok(Scalar::Int(7)));
+        let double = Statement::Move(Address::Shared(Arg::parse("D9", "A32s", true).unwrap()), Expression::Literal(Scalar::Int(65536)));
+        let transfer = Transfer::Value { from: Expression::Literal(Scalar::Int(3)), to: device("D10") };
+        for (after, calculated) in [
+            (moves(&[("D11", 11)]), BTreeMap::new()),
+            // A later port puts the value back.
+            (moves(&[("D11", 11), ("D11", 7)]), BTreeMap::new()),
+            // The second word of a double word.
+            (BTreeMap::from([(1, (SPAN, double))]), BTreeMap::new()),
+            (moves(&[("D20", 1), ("D21", 1)]), BTreeMap::from([(3, Calculated { span: SPAN, transfer })])),
+        ] {
+            let error = run(after, calculated).unwrap_err();
+            assert!(error.contains("fb_direct_argument_overlap"), "{error}");
+        }
+    }
+
     /// `Inst(Pos := D1, Value := LIST[Inst.Pos + 1], Other := Inst.Pos + 1)` with Inst.Pos at D0.
     #[test]
     fn calculated_inputs_use_the_values_before_the_ports_are_copied() {
@@ -800,7 +945,7 @@ mod tests {
             ]),
         );
         let prepared = ports.prepare(&mut memory, &[]).unwrap();
-        ports.run(prepared, &mut memory, &mut []).unwrap();
+        ports.run(prepared, &mut memory, &mut [], |_| Ok(())).unwrap();
         let shown = ["D0", "D2", "D3"].map(|name| memory.load(&device(name)).unwrap());
         assert_eq!(shown, [5, 103, 3].map(Scalar::Int));
     }
@@ -821,7 +966,7 @@ mod tests {
         let ports = Ports::new(moves, BTreeMap::from([(1, Calculated { span: SPAN, transfer })]));
         let prepared = ports.prepare(&mut memory, &[]).unwrap();
         set(&mut memory, &device("D0"), 7);
-        ports.run(prepared, &mut memory, &mut []).unwrap();
+        ports.run(prepared, &mut memory, &mut [], |_| Ok(())).unwrap();
         let shown = [5, 7].map(|i| {
             memory.load(&element(Expression::Literal(Scalar::Int(i)))).unwrap()
         });
@@ -885,8 +1030,8 @@ mod tests {
         let bit = |i: i32, row: i32| {
             Arg::parse(&format!("M{{b=I{{b=A{{a=l{{id=_lid/2/1}}:i=[c{{s=K_1:v={i}:t={i}:si=s}}]}}:m=pl{{id=_lid/3/{row}}}}}:m=c{{s=Dots:v=3}}}}"), "Abl", true).unwrap()
         };
-        let whole = |i: i32| whole::WholeCells::fixed(vec![member(i, 1), member(i, 2)]);
-        let check = |structures: Vec<whole::WholeCells>, scalars: Vec<Arg>| {
+        let whole = |i: i32| Arc::new(whole::WholeCells::fixed(vec![member(i, 1), member(i, 2)]));
+        let check = |structures: Vec<Arc<whole::WholeCells>>, scalars: Vec<Arg>| {
             let elements = scalars.into_iter().map(|cell| (None, Address::Shared(cell))).collect();
             InOuts { elements, structures, ..InOuts::default() }.check_structures(&mut Memory::default(), &[])
         };
@@ -917,7 +1062,7 @@ mod tests {
             check(vec![whole(1), whole(2)], vec![member(2, 2)]),
             check(vec![whole(1)], vec![bit(1, 2)]),
             // A part of the other structure.
-            check(vec![whole(1), whole::WholeCells::fixed(vec![member(1, 2)])], vec![]),
+            check(vec![whole(1), whole::WholeCells::fixed(vec![member(1, 2)]).into()], vec![]),
         ] {
             assert!(overlapping.unwrap_err().starts_with("fb_in_out_overlap"));
         }
@@ -942,7 +1087,7 @@ mod tests {
             set(&mut memory, &at(2), body);
             set(&mut memory, &device("D1"), first);
             set(&mut memory, &device("D2"), 140);
-            after.run(prepared, &mut memory, &mut []).map(|()| [3, 4].map(|i| memory.load(&at(i)).unwrap()))
+            after.run(prepared, &mut memory, &mut [], |_| Ok(())).map(|()| [3, 4].map(|i| memory.load(&at(i)).unwrap()))
         };
         let moved = |result: Result<_>| result.unwrap_err().starts_with("fb_argument_moved");
         for (inout, write_position) in [(true, 1), (true, 3), (false, 1), (false, 3)] {
@@ -986,11 +1131,11 @@ mod tests {
         let after = ports(2, Transfer::Back { from: device("D1"), to: element(next("D0")), input: 0 });
         let inputs = before.prepare(&mut memory, &[]).unwrap();
         let outputs = after.prepare(&mut memory, &inputs).unwrap();
-        before.run(inputs, &mut memory, &mut []).unwrap();
+        before.run(inputs, &mut memory, &mut [], |_| Ok(())).unwrap();
         assert_eq!(memory.load(&device("D1")).unwrap(), Scalar::Int(105));
         set(&mut memory, &device("D0"), 7);
         set(&mut memory, &device("D1"), 33);
-        after.run(outputs, &mut memory, &mut []).unwrap();
+        after.run(outputs, &mut memory, &mut [], |_| Ok(())).unwrap();
         let shown = [5, 8].map(|i| memory.load(&element(Expression::Literal(Scalar::Int(i)))).unwrap());
         assert_eq!(shown, [33, 108].map(Scalar::Int));
     }
