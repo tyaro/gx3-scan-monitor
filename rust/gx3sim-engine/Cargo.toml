@@ -11,8 +11,6 @@ gx3sim-ir.workspace = true
 hex.workspace = true
 itoa = "1"
 # PID history stores Ratio<BigInt>. Both numeric types need serialization.
-num-bigint = { version = "0.4", features = ["serde"] }
-num-traits = "0.2.19"
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true

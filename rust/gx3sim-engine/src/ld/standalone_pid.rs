@@ -235,7 +235,7 @@ mod tests {
         }
         let area = Arg::word_block("D0", "A16", false, &LabelShapes::default()).unwrap();
         let pid = Standalone::new(area, word("D30"));
-        let mut sample = |mem: &mut Memory, now: f64, pv| {
+        let sample = |mem: &mut Memory, now: f64, pv| {
             mem.now_ms = now;
             pid.run(mem, 500, pv).unwrap();
             mem.read(&word("D30")).unwrap().integer().unwrap()
