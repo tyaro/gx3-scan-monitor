@@ -166,6 +166,18 @@ impl Statements {
                         var_node,
                     )
                 }
+                // The result of a function goes to a temporary of its own first.
+                call @ Expr::Call(..) => {
+                    let (begin, finish) = call.range();
+                    let result = self.arithmetic.bind(&call, entries, bindings, "temporary")?;
+                    let (init, ops, types) = super::super::call_frame::move_entry(entries)?;
+                    if types != ["A16", "A16"] || ops[0] != result.operand || result.code != "A16" {
+                        return Err("FOR initial MOV differs from the result of its call".into());
+                    }
+                    self.arithmetic.used(&result, init, "MOV", begin, finish);
+                    let var_node = var.address(&ops[1], "A16", bindings)?.0;
+                    (init, "MOV".to_owned(), types, result.node, "transfer", "temporary", ops[1].clone(), var_node)
+                }
                 expression => {
                     let result = self.arithmetic.bind(
                         &expression,
@@ -452,6 +464,16 @@ impl Statements {
                 self.arithmetic.still_hold(&index)?;
                 let (value, kind) = selector.source(&ops[0], "A16", bindings)?;
                 (copy, "MOV".to_owned(), types, value, "transfer", kind, ops.swap_remove(1))
+            }
+            // The result of a function goes to a temporary of its own first.
+            call @ Expr::Call(..) => {
+                let result = self.arithmetic.bind(&call, entries, bindings, "temporary")?;
+                let (copy, mut ops, types) = super::super::call_frame::move_entry(entries)?;
+                if types != ["A16", "A16"] || ops[0] != result.operand || result.code != "A16" {
+                    return Err("ST CASE selector differs from the result of its call".into());
+                }
+                self.arithmetic.used(&result, copy, "MOV", begin, finish);
+                (copy, "MOV".to_owned(), types, result.node, "transfer", "temporary", ops.swap_remove(1))
             }
             expression => {
                 let result = self.arithmetic.bind(&expression, entries, bindings, "assignment_target")?;

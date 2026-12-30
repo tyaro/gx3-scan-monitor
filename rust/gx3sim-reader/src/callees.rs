@@ -396,10 +396,7 @@ impl Callees {
                     operand.find("_lid/").is_some_and(|at| operand[at..].starts_with(&prefix))
                 })
             });
-            if body["table"] != *table
-                || !own_members
-                || body["devices"].as_array().is_none_or(|devices| !devices.is_empty())
-            {
+            if body["table"] != *table || !own_members {
                 return Err(format!(
                     "ST expression function {} has non-local operands",
                     target.name
@@ -430,6 +427,7 @@ impl Callees {
                         "version": body["models"]["function"], "verification": "provisional_oracle",
                         "statements": body["statements"], "operators": body["operators"],
                         "calls": body["calls"], "rows": rows, "members": body["members"],
+                        "devices": body["devices"],
                         "shapes": body["shapes"], "lines": body["lines"],
                         "string_limits": body.get("string_limits").cloned().unwrap_or_else(|| json!({})),
                     },

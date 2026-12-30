@@ -119,6 +119,11 @@ pub(crate) trait StMemory {
         self.store(addr, value.scalar()?)
     }
 
+    /// The devices of the CPU, which a function uses too.
+    fn devices(&mut self) -> Option<&mut Memory> {
+        self.shared_memory().ok()
+    }
+
     fn shared_memory(&mut self) -> Result<&mut Memory> {
         Err("ST nonlocal function call in private frame".into())
     }
@@ -211,13 +216,16 @@ impl StMemory for Memory {
     }
 }
 
-struct Frame {
+#[derive(Default)]
+struct Frame<'m> {
     rows: HashMap<i64, (Code, TransferValue)>,
     text_rows: HashMap<i64, Vec<u8>>,
     wide_rows: HashMap<i64, Vec<u16>>,
     /// The elements and the members of the function's own arrays and structures, by operand. Most
     /// functions have none.
     labels: Option<Box<Memory>>,
+    /// The memory of the CPU, while the body runs.
+    devices: Option<&'m mut Memory>,
 }
 
 /// Whether a value may be read as another type of the same width: the reader gives it its sign.
@@ -231,7 +239,11 @@ pub(crate) fn readable(written: Code, read: Code) -> bool {
         )
 }
 
-impl StMemory for Frame {
+impl StMemory for Frame<'_> {
+    fn devices(&mut self) -> Option<&mut Memory> {
+        self.devices.as_deref_mut()
+    }
+
     fn load_wide(&mut self, row: i64) -> Result<Vec<u16>> {
         self.wide_rows.get(&row).cloned().ok_or_else(|| format!("function_local_unset: WSTRING row {row}"))
     }
@@ -328,7 +340,9 @@ impl StMemory for Frame {
     }
 
     fn load_cell(&mut self, cell: &Arg) -> Result<TransferValue> {
-        let (label, written) = self.label(cell).ok_or("ST function nonlocal read")?;
+        let Some((label, written)) = self.label(cell) else {
+            return self.devices().ok_or("ST function nonlocal read")?.read_transfer(cell);
+        };
         match &self.labels {
             Some(labels) if written => labels.read_transfer(cell),
             // A copy of a structure may carry this on. Any other use of the value is refused.
@@ -339,7 +353,14 @@ impl StMemory for Frame {
     }
 
     fn store_cell(&mut self, cell: &Arg, value: TransferValue) -> Result<()> {
-        let (label, written) = self.label(cell).ok_or("ST function nonlocal write")?;
+        let Some((label, written)) = self.label(cell) else {
+            return fc_trace::observe_label_write(
+                self.devices().ok_or("ST function nonlocal write")?,
+                || cell.trace_target(),
+                |memory| Reading::new(0, Some(cell.code), memory.read(cell)),
+                |memory| memory.write_transfer(cell, value),
+            );
+        };
         if !written && cell.label_name().is_none() {
             // The other bits of the word would stay unset.
             return Err(format!("function_local_unset: {label}"));
@@ -356,10 +377,25 @@ impl StMemory for Frame {
     }
 }
 
+/// An output of a function and where the call puts it.
+pub(crate) struct Output {
+    pub row: i64,
+    pub code: Code,
+    pub target: Address,
+    /// The length of the STRING label that receives it.
+    pub capacity: usize,
+}
+
+enum OutputValue {
+    Text(Vec<u8>),
+    Value(TransferValue),
+}
+
 pub(crate) struct FunctionCall {
     pub inputs: Vec<(Address, Expression)>,
     /// The inputs that are arrays or structures, with the row of each.
     pub wholes: Vec<(i64, super::whole::WholeMove)>,
+    pub outputs: Vec<Output>,
     pub function: Arc<CompiledFunction>,
     pub result: Code,
     pub consumer: Code,
@@ -382,12 +418,7 @@ impl FunctionCall {
     }
 
     fn run<T>(&self, caller: &mut impl StMemory, result: impl FnOnce(&mut Frame) -> Result<(T, Reading)>) -> Result<T> {
-        let mut frame = Frame {
-            rows: HashMap::with_capacity(self.inputs.len() + 1),
-            text_rows: HashMap::new(),
-            wide_rows: HashMap::new(),
-            labels: None,
-        };
+        let mut frame = Frame { rows: HashMap::with_capacity(self.inputs.len() + 1), ..Frame::default() };
         for (_, whole) in &self.wholes {
             fc_trace::with_call(None, || whole.pass(caller, &mut frame))?;
         }
@@ -423,10 +454,12 @@ impl FunctionCall {
                     .0,
             );
         }
+        frame.devices = caller.devices();
         self.function
             .program
             .run_traced(&mut frame, &mut [], trace)?;
         let (result, reading) = result(&mut frame)?;
+        let outputs = self.outputs.iter().map(|output| frame.output(output)).collect::<Result<Vec<_>>>()?;
         if let Some(index) = trace {
             let (values, omitted) = frame.snapshot(self.function.rows.iter().copied(), &self.function.whole_rows);
             fc_trace::finish(
@@ -436,11 +469,31 @@ impl FunctionCall {
                 omitted,
             );
         }
+        for (output, value) in self.outputs.iter().zip(outputs) {
+            match value {
+                OutputValue::Text(bytes) => caller.write_text(&output.target, bytes, output.capacity)?,
+                OutputValue::Value(value) => caller.store_transfer(&output.target, value)?,
+            }
+        }
         Ok(result)
     }
 }
 
-impl Frame {
+impl Frame<'_> {
+    /// The value of an output for the caller. GX Works3 leaves what an earlier call put there when this one has not
+    /// written it, which the trial does not follow: the caller gets a value it cannot use.
+    fn output(&mut self, output: &Output) -> Result<OutputValue> {
+        let row = output.row;
+        if output.code == Code::Text {
+            return Ok(OutputValue::Text(self.load_text(&Address::Row(row, Code::Text))?));
+        }
+        Ok(OutputValue::Value(if self.rows.contains_key(&row) {
+            self.load_transfer(&Address::Row(row, output.code))?
+        } else {
+            TransferValue::Unknown(UnwrittenValue::whole(format!("function_output_unset: row {row}")))
+        }))
+    }
+
     /// The label a cell or a bit of it is stored under, and whether it has been written.
     fn label<'c>(&self, cell: &'c Arg) -> Option<(&'c str, bool)> {
         let label = cell.stored_label()?;
@@ -487,6 +540,8 @@ pub(crate) struct CompiledFunction {
     /// The rows that are arrays or structures.
     whole_rows: std::collections::BTreeSet<i64>,
     string_limits: HashMap<i64, usize>,
+    /// Whether the body, or a function it calls, uses devices of the CPU.
+    pub(super) uses_devices: bool,
 }
 
 #[derive(Default)]
@@ -537,6 +592,7 @@ impl<'a> Functions<'a> {
         let mut nested = stack.to_vec();
         nested.push(pou.to_owned());
         let mut compiler = Compiler::new(&body, labels, self, &nested)?;
+        let uses_devices = !body.devices.is_empty() || compiler.calls_with_devices()?;
         let program = compiler.compile_body(&body)?;
         let rows = body
             .labels
@@ -553,6 +609,7 @@ impl<'a> Functions<'a> {
             .collect();
         let function = Arc::new(CompiledFunction {
             whole_rows,
+            uses_devices,
             pou: pou.into(),
             program,
             table: body.table,
@@ -578,11 +635,13 @@ mod tests {
         let call = FunctionCall {
             inputs: vec![(Address::Row(1, Code::Text), Expression::Address(Address::Shared(input.clone())))],
             wholes: vec![],
+            outputs: vec![],
             function: Arc::new(CompiledFunction {
                 pou: "22".into(),
                 table: "10".into(),
                 rows: [-1, 1].into(),
                 whole_rows: Default::default(),
+                uses_devices: false,
                 string_limits: [(1, 32)].into(),
                 program: StProgram {
                     positions: vec![],
@@ -616,11 +675,13 @@ mod tests {
         let call = FunctionCall {
             inputs: vec![(Address::Row(2, Code::Text), Expression::Address(Address::Shared(input.clone())))],
             wholes: vec![],
+            outputs: vec![],
             function: Arc::new(CompiledFunction {
                 pou: "22".into(),
                 table: "10".into(),
                 rows: [-1].into(),
                 whole_rows: Default::default(),
+                uses_devices: false,
                 string_limits: HashMap::new(),
                 program: StProgram {
                     positions: vec![],
@@ -644,6 +705,7 @@ mod tests {
             table: "10".into(),
             rows: [-1, 2].into(),
             whole_rows: Default::default(),
+            uses_devices: false,
             string_limits: HashMap::new(),
             program: StProgram::default(),
         });
@@ -663,11 +725,13 @@ mod tests {
                 Expression::Address(Address::Shared(cond.clone())),
             )],
             wholes: vec![],
+            outputs: vec![],
             function: Arc::new(CompiledFunction {
                 pou: "123".into(),
                 table: "10".into(),
                 rows: [-1, 1].into(),
                 whole_rows: Default::default(),
+                uses_devices: false,
                 string_limits: HashMap::new(),
                 program: StProgram {
                     positions: Vec::new(),
@@ -710,12 +774,7 @@ mod tests {
         mem.write(&cond, Scalar::Bool(false)).unwrap();
         assert_eq!(call.read(&mut mem).unwrap_err(), "function_result_unset");
 
-        let mut frame = Frame {
-            rows: HashMap::new(),
-            text_rows: HashMap::new(),
-            wide_rows: HashMap::new(),
-            labels: None,
-        };
+        let mut frame = Frame::default();
         assert!(frame
             .load(&Address::Row(2, Code::Real32))
             .unwrap_err()
@@ -731,12 +790,7 @@ mod tests {
 
     #[test]
     fn private_word_block_preserves_utf16_and_checks_bounds() {
-        let mut frame = Frame {
-            rows: HashMap::new(),
-            text_rows: HashMap::new(),
-            wide_rows: HashMap::new(),
-            labels: None,
-        };
+        let mut frame = Frame::default();
         let element = |index| Address::Indexed {
             base: "_lid/10/2".into(),
             code: "A16",
@@ -755,12 +809,7 @@ mod tests {
 
     #[test]
     fn unset_members_stay_unset_when_a_structure_is_copied() {
-        let mut frame = Frame {
-            rows: HashMap::new(),
-            text_rows: HashMap::new(),
-            wide_rows: HashMap::new(),
-            labels: None,
-        };
+        let mut frame = Frame::default();
         let cell = |row, member, code| {
             Arg::parse(&format!("I{{b=l{{id=_lid/10/{row}}}:m=pl{{id=_lid/20/{member}}}}}"), code, false).unwrap()
         };
@@ -782,6 +831,48 @@ mod tests {
         let device = Address::Shared(Arg::parse("D0", "A16", true).unwrap());
         assert!(frame.load(&device).unwrap_err().contains("nonlocal"));
         assert!(frame.store(&device, Scalar::Int(1)).unwrap_err().contains("nonlocal"));
+    }
+
+    #[test]
+    fn a_function_uses_devices_and_stores_its_outputs_after_it_has_run() {
+        let device = |name: &str| Address::Shared(Arg::parse(name, "A16", true).unwrap());
+        let output = |row, name: &str| Output { row, code: Code::Word, target: device(name), capacity: 0 };
+        let call = FunctionCall {
+            inputs: vec![(Address::Row(1, Code::Word), Expression::Address(device("D1")))],
+            wholes: vec![],
+            // Row 3 is never written.
+            outputs: vec![output(2, "D1"), output(3, "D2")],
+            function: Arc::new(CompiledFunction {
+                pou: "22".into(),
+                table: "10".into(),
+                rows: [-1, 1, 2, 3].into(),
+                whole_rows: Default::default(),
+                uses_devices: true,
+                string_limits: HashMap::new(),
+                program: StProgram {
+                    positions: vec![],
+                    block_span: None,
+                    source: None,
+                    statements: vec![
+                        Statement::Move(device("D0"), Expression::Address(Address::Row(1, Code::Word))),
+                        Statement::Move(Address::Row(2, Code::Word), Expression::Literal(Scalar::Int(9))),
+                        // The caller's operand still has its value here.
+                        Statement::Move(Address::Row(-1, Code::Word), Expression::Address(device("D1"))),
+                    ],
+                },
+            }),
+            result: Code::Word,
+            consumer: Code::Word,
+            site: "ST".into(),
+        };
+        let mut memory = Memory::default();
+        for (name, value) in [("D1", 5), ("D2", 7)] {
+            memory.store(&device(name), Scalar::Int(value)).unwrap();
+        }
+        assert_eq!(call.read(&mut memory).unwrap(), Scalar::Int(5));
+        assert_eq!(memory.load(&device("D0")).unwrap(), Scalar::Int(5));
+        assert_eq!(memory.load(&device("D1")).unwrap(), Scalar::Int(9));
+        assert!(memory.load(&device("D2")).unwrap_err().contains("function_output_unset"));
     }
 
     #[test]
@@ -810,11 +901,13 @@ mod tests {
                 ),
             ],
             wholes: vec![],
+            outputs: vec![],
             function: Arc::new(CompiledFunction {
                 pou: "20".into(),
                 table: "10".into(),
                 rows: [-1, 1, 2, 3, 4].into(),
                 whole_rows: Default::default(),
+                uses_devices: false,
                 string_limits: HashMap::new(),
                 program: StProgram {
                     positions: vec![(0, 11), (12, 90), (91, 108)],

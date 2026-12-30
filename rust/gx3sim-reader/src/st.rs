@@ -25,6 +25,13 @@ pub(crate) const MODELS: [&str; 6] = [
     "st-user-functions-provisional-1",
 ];
 
+/// `K4M120`: up to 16 bits from a bit device as a word, 4 for each digit.
+fn digit_group(name: &str) -> Option<(u8, crate::device::Device<'_>)> {
+    let rest = name.strip_prefix('K')?;
+    let digits = rest.bytes().next().filter(|digit| (b'1'..=b'4').contains(digit))? - b'0';
+    Some((digits, crate::device::parse(&rest[1..]).filter(|device| device.bit)?))
+}
+
 struct Source<'a> {
     rest: &'a str,
     offset: usize,
@@ -368,6 +375,14 @@ impl Span<'_> {
                     .insert((self.start, self.end(), saved.to_owned()));
                 return Ok(node("name", self.start, self.end(), self.raw, vec![]));
             }
+        }
+        if let Some((digits, device)) = digit_group(&name).filter(|_| suffix.is_none()) {
+            let expected = format!("M{{b=d{{s={}:a={}:vt=nn}}:m=c{{s=Ks:v={digits}}}}}", device.area, device.address);
+            if !matches!(code, "A16" | "A16s" | "A16u") || saved != expected {
+                return Err(format!("STデバイス {} とMIL {saved} ({code}) が不一致", self.raw));
+            }
+            bindings.devices.insert((self.start, self.end(), expected));
+            return Ok(node("name", self.start, self.end(), self.raw, vec![]));
         }
         let (device, index) = if let Some(device) = crate::device::parse(&name) {
             (device, None)
@@ -997,8 +1012,10 @@ fn worksheet_body(
         );
     }
     if let Some(entry) = mil.next() {
-        if !matches!(entry, MilEntry::Instruction { operation, operands, .. } if operation == "END" && operands.is_empty())
-            || !mil.all(|entry| rounded_constant_warning(&entry))
+        // A function has no END.
+        let end = matches!(&entry, MilEntry::Instruction { operation, operands, .. } if operation == "END" && operands.is_empty());
+        if !(end || accepted_warning(&entry))
+            || !mil.all(|entry| accepted_warning(&entry))
         {
             return Err("STソースに対応しないMILがある".into());
         }
@@ -1019,11 +1036,14 @@ fn worksheet_body(
     Ok(body)
 }
 
-/// GX Works3 rounded a constant with more digits: seven digits for REAL, 15 for LREAL. It saves this after END.
-fn rounded_constant_warning(entry: &MilEntry) -> bool {
+/// The warnings GX Works3 saves after END: it rounded a constant with more digits, seven for REAL and 15 for LREAL, or
+/// it put an INT_TO_DINT around an operand, which `expression::converted` binds.
+fn accepted_warning(entry: &MilEntry) -> bool {
     let MilEntry::Annotation { key, parameters, .. } = entry else { return false };
     let has = |key: &str, value: &str| parameters.iter().any(|(k, v)| k == key && v == value);
-    key == "@BE/ERROR" && has("CODE", "286140681") && has("TOKEN1", "7") && has("TOKEN2", "15")
+    key == "@BE/ERROR"
+        && (has("CODE", "286140681") && has("TOKEN1", "7") && has("TOKEN2", "15")
+            || has("CODE", "285487060") && has("TOKEN1", "INT") && has("TOKEN2", "DINT"))
 }
 
 #[cfg(test)]

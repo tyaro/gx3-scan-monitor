@@ -651,3 +651,8 @@ rust/gx3sim-engine/src/st/control.rs
 samples/st-pid-loops.gx3
 samples/st-pid-loops/expected.json
 tools/check_st_pid_loops.mjs
+rust/gx3sim-engine/src/st/order.rs
+samples/st-function-forms.gx3
+samples/st-function-forms/build.mjs
+samples/st-function-forms/expected.json
+tools/check_st_function_forms.mjs

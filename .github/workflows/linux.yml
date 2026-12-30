@@ -208,6 +208,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_file_register_block.mjs rust/target/release/gx3sim
 
+      - name: Verify functions with devices and outputs in ST expressions against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_st_function_forms.mjs rust/target/release/gx3sim
+
       - name: Verify latches, edge detectors and counters with EN against GX Works3 values
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_fb_enable.mjs rust/target/release/gx3sim

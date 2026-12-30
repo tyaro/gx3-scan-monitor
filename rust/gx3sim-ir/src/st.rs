@@ -76,6 +76,9 @@ struct StFunctionDefinition {
     /// The members and the elements of the function's own structures.
     #[serde(default)]
     members: Vec<(i64, i64, String)>,
+    /// The devices of the CPU that the body reads and writes.
+    #[serde(default)]
+    devices: Vec<(i64, i64, String)>,
     statements: Vec<StNode>,
     operators: StOperatorBindings,
     calls: Option<StCallBindings>,
@@ -119,7 +122,7 @@ impl crate::fbd::StContext {
             calls: definition.calls,
             labels,
             members: definition.members,
-            devices: vec![],
+            devices: definition.devices,
             shapes: definition.shapes,
             string32_labels: Vec::new(),
             string_limits: definition.string_limits,
@@ -173,6 +176,10 @@ pub struct StOperatorBinding {
     pub operand_kinds: Vec<String>,
     pub result: String,
     pub operand_types: Vec<String>,
+    /// Where the operands of joined terms are read, for those that are read before a call which comes before
+    /// `position`. 0 for the others.
+    #[serde(default)]
+    pub read_positions: Vec<i64>,
 }
 
 #[derive(Debug, Deserialize)]
