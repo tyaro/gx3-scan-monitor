@@ -43,7 +43,7 @@ impl Actual {
             .map(|s| {
                 (
                     Code::parse(s).expect("registered LD scalar type"),
-                    Arg::for_ld(raw, s, false, labels),
+                    Arg::for_call(raw, s, false, labels),
                 )
             })
             .collect();
@@ -64,7 +64,7 @@ impl Actual {
 /// Whether a run accepts this CALL/ECALL argument where the subroutine reads
 /// or writes it with the given type. Static reports use the same rule.
 pub fn call_argument_fits(ir: &TrialIr, raw: &str, type_code: &str, write: bool) -> bool {
-    Arg::for_ld(raw, type_code, write, &ir.labels).is_ok()
+    Arg::for_call(raw, type_code, write, &ir.labels).is_ok()
 }
 
 enum Argument {
@@ -424,5 +424,35 @@ impl Subroutines {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::Scalar;
+
+    /// The place of an argument is used for reading and writing alike.
+    #[test]
+    fn an_array_element_of_an_fb_instance_is_no_call_argument() {
+        let labels: LabelShapes = serde_json::from_value(serde_json::json!({
+            "declarations": {"_lid/20/1": [4, [[0, 3]]], "_lid/20/2": [4, []]},
+            "fb_tables": [], "member_locations": [], "member_at": []
+        }))
+        .unwrap();
+        let own = |row: i32| format!("I{{b=l{{id=_lid/10/1}}:m=l{{id=_lid/20/{row}}}}}");
+        let element = format!("A{{a={}:i=[c{{s=K_1:v=2:t=2:si=s}}]}}", own(1));
+        assert!(Arg::for_ld(&element, "A16s", false, &labels).is_ok());
+        let actual = Actual::new(&element, &labels);
+        for code in ["Abl", "A16", "A16u", "A16s", "A32", "A32u", "A32s", "Ar32"] {
+            let error = actual.operand(Code::parse(code).unwrap()).unwrap_err();
+            assert!(error.starts_with("unsupported LD label shape"), "{code}: {error}");
+        }
+        // A single value of the instance still goes both ways.
+        let actual = Actual::new(&own(2), &labels);
+        let value = actual.operand(Code::parse("A16s").unwrap()).unwrap();
+        let mut memory = Memory::default();
+        memory.write(value, Scalar::Int(7)).unwrap();
+        assert_eq!(memory.read(value), Ok(Scalar::Int(7)));
     }
 }

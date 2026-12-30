@@ -1373,6 +1373,12 @@ impl Arg {
         Ok(Some(Self { place: Place::Timer(owner.into(), kind), code }))
     }
 
+    /// An argument of CALL/ECALL. The subroutine may write what it is given, so an element that a ladder only
+    /// reads is refused here.
+    pub(crate) fn for_call(raw: &str, code: &str, target: bool, labels: &gx3sim_ir::LabelShapes) -> Result<Self> {
+        Self::for_ld(raw, code, target || is_instance_element(raw, code, labels), labels)
+    }
+
     pub fn for_ld(
         raw: &str,
         code: &str,
