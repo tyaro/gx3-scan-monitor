@@ -1,5 +1,7 @@
 //! Name checks for the GX3 generation workflow.
 use super::{Node, Result};
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 // Common IEC names and MELSEC instructions used in this workflow. GX Works3
 // remains the authority for model-specific instructions and libraries.
@@ -33,6 +35,28 @@ const WINDOWS_FILE_NAMES: &str = "
     LPT1 LPT2 LPT3 LPT4 LPT5 LPT6 LPT7 LPT8 LPT9
 ";
 
+// Instructions of the CPU that the table of compared instructions leaves out.
+const MORE_INSTRUCTIONS: &str = "FEND LEDR NEXT NOPLF PHASERST RET STOP";
+
+/// The instructions, standard functions and standard FBs whose values were compared with GX Works3.
+fn instructions() -> &'static HashSet<String> {
+    static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        #[derive(serde::Deserialize)]
+        struct Table {
+            rows: Vec<Row>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Row {
+            name: String,
+        }
+        let table: Table = serde_json::from_str(include_str!("../../../gx3sim/src/instruction_evidence.json"))
+            .expect("valid instruction evidence");
+        let more = MORE_INSTRUCTIONS.split_ascii_whitespace().map(String::from);
+        table.rows.into_iter().map(|row| row.name).chain(more).collect()
+    })
+}
+
 fn contains(words: &str, name: &str) -> bool {
     words.split_ascii_whitespace().any(|word| word == name)
 }
@@ -57,6 +81,9 @@ fn collision(raw: &str, data_name: bool) -> Option<&'static str> {
         })
     {
         Some("MELSECのデバイス番地")
+    } else if !data_name && instructions().contains(&name) {
+        // The manual lets some data names be instructions, without saying which.
+        Some("MELSECの命令・汎用FUN・汎用FBの名前")
     } else {
         None
     }
@@ -105,8 +132,14 @@ pub(super) fn check(root: &Node) -> Result<()> {
         }
     }
     for config in root.required("Instances")?.all("Configuration") {
+        for variable in config.all("GlobalVars").flat_map(|section| section.all("Variable")) {
+            inspect(variable, "GlobalVars", false)?;
+        }
         for resource in config.all("Resource") {
             let name = resource.attr("name")?;
+            for variable in resource.all("GlobalVars").flat_map(|section| section.all("Variable")) {
+                inspect(variable, &format!("Resource {name} / GlobalVars"), false)?;
+            }
             inspect(resource, &format!("Resource {name}"), true)?;
             for instance in resource.all("ProgramInstance") {
                 inspect(
@@ -195,5 +228,31 @@ mod tests {
         let error = check(&super::super::xml(source("Sum").as_bytes()).unwrap()).unwrap_err();
         assert!(error.contains("「Sum」"), "{error}");
         check(&super::super::xml(source("SumUp").as_bytes()).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_label_cannot_be_named_after_an_instruction() {
+        // GX Works3 refused each of these as a label.
+        for name in ["bOn", "sIn", "vaL", "eVal", "dSum", "From", "Stop"] {
+            assert!(collision(name, false).is_some(), "{name}");
+        }
+        for name in ["bOnline", "nVal", "SumValue"] {
+            assert!(collision(name, false).is_none(), "{name}");
+        }
+        // A data name may be one, so it is left to GX Works3.
+        assert!(collision("VAL", true).is_none());
+    }
+
+    #[test]
+    fn global_labels_are_checked_too() {
+        let source = |name: &str| {
+            format!(
+                r#"<Project xmlns="www.iec.ch/public/TC65SC65BWG7TF10"><Types><GlobalNamespace /></Types><Instances><Configuration name="Example"><Resource name="MAIN"><GlobalVars><Variable name="{name}"><Type><TypeName>INT</TypeName></Type></Variable></GlobalVars></Resource><GlobalVars><Variable name="{name}"><Type><TypeName>INT</TypeName></Type></Variable></GlobalVars></Configuration></Instances></Project>"#
+            )
+        };
+        let error = check(&super::super::xml(source("vaL").as_bytes()).unwrap()).unwrap_err();
+        assert!(error.contains("Resource MAIN / GlobalVars:「vaL」"), "{error}");
+        assert_eq!(error.lines().count(), 3);
+        check(&super::super::xml(source("nVal").as_bytes()).unwrap()).unwrap();
     }
 }
