@@ -630,3 +630,6 @@ samples/timer-ticks.gx3
 samples/timer-ticks/expected.json
 samples/timer-ticks/program.csv
 tools/check_timer_ticks.mjs
+samples/nested-for.gx3
+samples/nested-for/program.csv
+tools/check_nested_for.mjs

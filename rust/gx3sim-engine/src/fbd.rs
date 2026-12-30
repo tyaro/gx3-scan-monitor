@@ -1236,7 +1236,7 @@ impl FbdRow {
         let mut in_fb_frame = None;
         let mut edge = *next_edge;
         let mut ops = Vec::new();
-        let mut depth = 0;
+        let mut loop_depth = 0;
         let mut users: HashMap<&str, Arc<UserFunction>> = HashMap::new();
         let mut entries = row.entries.iter();
         while let Some(entry) = entries.next() {
@@ -1506,14 +1506,14 @@ impl FbdRow {
                 ));
             }
             let loop_error = match &op {
-                Op::For { .. } if depth == crate::ld::MAX_DEPTH => Some("for_depth"),
-                Op::Next { .. } if depth == 0 => Some("next_without_for"),
-                Op::Return if depth > 0 => Some("return_in_loop"),
-                Op::Contact(_, Test::Bit { edge: Some(_), .. }) if depth > 0 => {
+                Op::For { .. } if loop_depth == crate::ld::MAX_DEPTH => Some("for_depth"),
+                Op::Next { .. } if loop_depth == 0 => Some("next_without_for"),
+                Op::Return if loop_depth > 0 => Some("return_in_loop"),
+                Op::Contact(_, Test::Bit { edge: Some(_), .. }) if loop_depth > 0 => {
                     Some("edge_in_loop")
                 }
                 Op::Bound(BoundFunction::Pulse { .. } | BoundFunction::Rising { .. })
-                    if depth > 0 =>
+                    if loop_depth > 0 =>
                 {
                     Some("edge_in_loop")
                 }
@@ -1523,13 +1523,13 @@ impl FbdRow {
                 return Err(format!("FBD {:?} MIL {position}: {error}", sheet.key));
             }
             match op {
-                Op::For { .. } => depth += 1,
-                Op::Next { .. } => depth -= 1,
+                Op::For { .. } => loop_depth += 1,
+                Op::Next { .. } => loop_depth -= 1,
                 _ => {}
             }
             ops.push((position, op));
         }
-        if depth > 0 {
+        if loop_depth > 0 {
             return Err(format!("FBD {:?}: for_unclosed", sheet.key));
         }
         if !ld_forms.is_empty() {
@@ -1899,6 +1899,75 @@ mod tests {
         assert_eq!(events[1]["circuit"]["position"], 2);
         assert_eq!(events[1]["target"], "_lid/10/-1");
         assert_eq!(events[1]["after"]["value"], true);
+    }
+
+    #[test]
+    fn open_loops_and_calls_are_counted_apart() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/fbd-words.json.gz");
+        let mut doc = gx3sim_ir::read_ir(path).unwrap();
+        let start =
+            serde_json::json!({"position": 1, "annotation":"@FE/FUN_START","parameters":[]});
+        let end = serde_json::json!({"position": 3, "annotation":"@FE/FUN_END","parameters":[]});
+        // A function that calls another one inside the given number of open loops.
+        let caller = |loops: usize| -> gx3sim_ir::fbd::FunctionBody {
+            let mut entries = Vec::new();
+            let mut forms = Vec::new();
+            for turn in 0..loops {
+                for (position, operation, model, operands, types) in [
+                    (100 + turn, "FOR", "loop_start", vec!["D0"], vec!["A16"]),
+                    (200 + turn, "NEXT", "loop_end", vec![], vec![]),
+                ] {
+                    entries.push(serde_json::json!({"position": position, "kind":"cl","operation":operation,"logic_type":"","condition":"a","operands":operands,"operand_types":types}));
+                    forms.push(serde_json::json!({"position": position, "operation":operation,"model":model,"version":"ld-loops-provisional-1"}));
+                }
+            }
+            entries.sort_by_key(|entry| entry["position"].as_u64());
+            let frame = [
+                start.clone(),
+                serde_json::json!({"position": 2, "kind":"cl","operation":"FUNCALL","logic_type":"","condition":"a","operands":["e{id=_pouid/20}"],"operand_types":["fun"]}),
+                end.clone(),
+            ];
+            entries.splice(loops..loops, frame);
+            serde_json::from_value(serde_json::json!({
+                "table": "10", "name": "caller", "classes": [],
+                "rows": [{"entries": entries, "binding": {"functions": [{"position":2,"table":"20","pou_id":"20","reads":[],"writes":[],"sources":[],"targets":[]}], "ld_forms": forms, "fb_calls": []}}]
+            }))
+            .unwrap()
+        };
+        doc.fbd.as_mut().unwrap().functions.insert(
+            "20".into(),
+            serde_json::from_value(serde_json::json!({
+                "table": "20", "name": "called", "classes": [],
+                "rows": [{"entries": [
+                    {"position": 1, "kind":"lct","operation":"A","logic_type":"l","condition":"a","operands":["SM400"],"operand_types":["Abl"]}
+                ], "binding": {"functions": [], "ld_forms": [], "fb_calls": []}}]
+            }))
+            .unwrap(),
+        );
+        let rows = Default::default();
+        let mut compiler = fb::Compiler::new(&doc, &rows);
+        let mut context = CompileContext::Standalone(Some(&mut compiler));
+        let section = doc.fbd.as_ref().unwrap();
+        let mut compile = |loops, calls| {
+            UserFunction::compile(
+                "1",
+                &caller(loops),
+                &doc.labels,
+                section,
+                calls,
+                &mut context,
+            )
+            .err()
+            .unwrap_or_default()
+        };
+        for loops in [0, 1, crate::ld::MAX_DEPTH] {
+            assert_eq!(compile(loops, 0), "", "{loops} loops");
+            // The caller is the last one that may be called, however many loops are open.
+            let error = compile(loops, MAX_CALL_DEPTH - 1);
+            assert!(error.contains("function_call_depth: called"), "{error}");
+        }
+        assert!(compile(crate::ld::MAX_DEPTH + 1, 0).contains("for_depth"));
     }
 
     #[test]

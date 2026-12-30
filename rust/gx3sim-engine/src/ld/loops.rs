@@ -6,7 +6,7 @@ pub(crate) enum LoopAction<'a> {
     Next,
     Break(&'a Arg, &'a JumpTarget),
 }
-/// How deep FOR may nest. The manuals of the Q and FX5 CPUs give 16; for the R CPU it is assumed.
+/// How deep FOR may nest. The CPU simulator of GX Works3 stops an R08EN with error 3361H at the 17th.
 pub(crate) const MAX_DEPTH: usize = 16;
 /// Rows that one outermost loop may run, so that a trial ends where the CPU would stop on its watchdog.
 const ROW_LIMIT: usize = 10_000_000;
