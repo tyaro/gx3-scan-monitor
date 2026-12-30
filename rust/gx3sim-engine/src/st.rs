@@ -1009,8 +1009,8 @@ impl<'a> Compiler<'a> {
             gx3sim_ir::st::ActualSource::Writer((position, operation, start, end))
                 if input_binding.actual_operand.starts_with("tl{")
                     && *position < input_binding.move_position
-                    && (*start, *end) == (written.start, written.end)
-                    && self.operators.get(&(*start, *end)).is_some_and(|op| {
+                    && crate::st_expression::names_value((*start, *end), source, written)
+                    && self.operators.get(&(written.start, written.end)).is_some_and(|op| {
                         op.position == *position && &op.operation == operation
                     }) =>
             {
@@ -1115,7 +1115,7 @@ impl<'a> Compiler<'a> {
                 .0,
             ),
             gx3sim_ir::st::ActualSource::Writer((position, operation, start, end))
-                if (*start, *end) == (written.start, written.end)
+                if crate::st_expression::names_value((*start, *end), source, written)
                     && *position < binding.frame_start
                     && input_binding.actual_operand.starts_with("tl{")
                     && self

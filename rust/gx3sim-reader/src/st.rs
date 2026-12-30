@@ -1144,10 +1144,21 @@ mod tests {
             }
             entries
         };
-        let run = |source: &str, ports: Vec<(&'static str, Declaration)>, entries: Vec<MilEntry>, words: &[(u32, i64)]| {
-            let declarations = ports.into_iter().map(|(id, port)| (id, port)).collect();
+        // `saved` replaces the span of the writer of the calculated argument.
+        let run = |source: &str,
+                   ports: &[(&'static str, i64, &str, &str, i64)],
+                   entries: &[MilEntry],
+                   words: &[(u32, i64)],
+                   saved: Option<(usize, usize)>| {
+            let declarations = ports.iter().map(|(id, at, name, class, kind)| (*id, row(*at, name, class, *kind))).collect();
             let symbols = Symbols::for_test(declarations, vec![], &[]);
-            let body = super::worksheet_entries("p", source, numbered(entries), "P", Some(&symbols), None)?;
+            let mut body = super::worksheet_entries("p", source, numbered(entries.to_vec()), "P", Some(&symbols), None)?;
+            if let Some((start, end)) = saved {
+                let arguments = body["calls"]["calls"][0]["arguments"].as_array_mut().unwrap();
+                let argument = arguments.iter_mut().find(|a| a["actual_source"] != json!([])).unwrap();
+                argument["actual_source"][2] = json!(start);
+                argument["actual_source"][3] = json!(end);
+            }
             let key = ["P", "ST"];
             let doc = crate::decode(&json!({
                 "format": "gx3reader.trial", "version": 2, "model_versions": [gx3sim_ir::st::BODY_VERSION],
@@ -1189,12 +1200,17 @@ mod tests {
                 free(),
             ];
             let ports = vec![
-                ("_lid/F/-1", row(-1, "FLT2INT", "", 0)),
-                ("_lid/F/1", row(1, "s", "VAR_INPUT", 217)),
-                ("_lid/F/2", row(2, "d", "VAR_OUTPUT", 220)),
+                ("_lid/F/-1", -1, "FLT2INT", "", 0),
+                ("_lid/F/1", 1, "s", "VAR_INPUT", 217),
+                ("_lid/F/2", 2, "d", "VAR_OUTPUT", 220),
             ];
             let words = [(0, 0), (1, 0x3FC0), (2, 0), (3, 0x4020)];
-            assert_eq!(run(&source, ports, entries, &words).as_deref(), Ok(&[4, 0][..]), "{source}");
+            assert_eq!(run(&source, &ports, &entries, &words, None).as_deref(), Ok(&[4, 0][..]), "{source}");
+            // gx3sim up to v0.3.0 exported the span with its parentheses. No other span is the value.
+            let whole = (14, 14 + "D0:E + D2:E".len() + 2 * open.len());
+            assert_eq!(run(&source, &ports, &entries, &words, Some(whole)).as_deref(), Ok(&[4, 0][..]), "{source}");
+            let error = run(&source, &ports, &entries, &words, Some((whole.0, whole.1 + 1))).unwrap_err();
+            assert!(error.contains("ST conversion input binding differs"), "{error}");
 
             let source = format!("SET({open}D0 > D1{close}, M10);");
             let entries = vec![
@@ -1210,10 +1226,10 @@ mod tests {
                 free(),
             ];
             let ports = vec![
-                ("_lid/F/-1", row(-1, "SET", "", 0)),
-                ("_lid/F/1", row(1, "d", "VAR_OUTPUT", 1)),
+                ("_lid/F/-1", -1, "SET", "", 0),
+                ("_lid/F/1", 1, "d", "VAR_OUTPUT", 1),
             ];
-            assert_eq!(run(&source, ports, entries, &[(0, 3), (1, 2)]).as_deref(), Ok(&[0, 1][..]), "{source}");
+            assert_eq!(run(&source, &ports, &entries, &[(0, 3), (1, 2)], None).as_deref(), Ok(&[0, 1][..]), "{source}");
         }
     }
 

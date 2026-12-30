@@ -684,6 +684,12 @@ pub(crate) fn strip_parens(mut node: &StNode) -> Result<&StNode> {
     Ok(node)
 }
 
+/// Whether the saved span of a writer names the value of this argument: the value itself, or the whole argument with
+/// the parentheses around it, as gx3sim up to v0.3.0 exported it.
+pub(crate) fn names_value(saved: (i64, i64), argument: &StNode, value: &StNode) -> bool {
+    saved == (value.start, value.end) || saved == (argument.start, argument.end)
+}
+
 impl Expression {
     /// The address of a reference that has members after an index, or calculated indexes.
     pub(crate) fn indexed(
