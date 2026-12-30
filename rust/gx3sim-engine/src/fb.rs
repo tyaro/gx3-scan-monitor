@@ -1,7 +1,7 @@
 //! Prepared FB bodies and their instance-specific execution state.
 use crate::fbd::{CompileContext, FbdRow, UserFunction, MAX_CALL_DEPTH};
 use crate::fc_memory::Layout as FunctionLayout;
-use crate::ld::{resolve_targets, BodyLoop, Row, RowFlow, RowState, Step};
+use crate::ld::{resolve_targets, BodyLoop, Row, RowFlow, RowState, Step, WiredOutputs};
 use crate::library_fb::Prepared as LibraryFb;
 use crate::memory::{Arg, Memory};
 use crate::st::StProgram;
@@ -234,7 +234,9 @@ impl Caller<'_, '_> {
         let mut steps = Vec::with_capacity(call.segments.len());
         let mut function = None;
         let mut gate = None;
-        let own = if is_function { OwnOutputs::default() } else { self.own_outputs(call)? };
+        let mut own = if is_function { OwnOutputs::default() } else { self.own_outputs(call)? };
+        let wired = Arc::new(WiredOutputs::new(std::mem::take(&mut own.cells)));
+        // Where the body stands in `steps`, if it writes outputs itself.
         let mut invoked = None;
         for segment in &call.segments {
             let step = match segment.kind.as_str() {
@@ -251,7 +253,10 @@ impl Caller<'_, '_> {
                 "input_grid" | "output_grid" => {
                     let grid = segment.grid.as_ref().ok_or("fb_grid_missing")?;
                     let site = format!("{}#{}", row.key.1, segment.formal);
-                    let steps = compile_grid(&site, grid, edge)?;
+                    let mut steps = compile_grid(&site, grid, edge)?;
+                    if invoked.is_some() {
+                        steps = steps.into_iter().flat_map(|step| [step, Step::wired_outputs(&wired, None)]).collect();
+                    }
                     Step::grid(
                         Row {
                             key: row.key.clone(),
@@ -374,10 +379,12 @@ impl Caller<'_, '_> {
             steps.push(step);
         }
         if let Some(at) = invoked.filter(|at| at + 1 < steps.len()) {
-            let copied = steps[at + 1..].iter().flat_map(Step::port_targets).collect();
-            let [keep, check] = Step::wired_outputs(own.cells, copied);
-            steps.insert(at + 1, keep);
-            steps.push(check);
+            let outputs = steps.split_off(at + 1);
+            let copied = outputs.iter().flat_map(Step::port_targets).collect();
+            steps.push(Step::wired_outputs(&wired, Some(copied)));
+            for output in outputs {
+                steps.extend([output, Step::wired_outputs(&wired, None)]);
+            }
         }
         if let Some((at, body)) = function {
             let outputs = Row {
@@ -1102,6 +1109,13 @@ mod tests {
             memory.write(&arg("D0"), Scalar::Int(13)).unwrap();
             memory.write(&arg("D20"), Scalar::Int(99)).unwrap();
             memory.write(&arg("Z0"), Scalar::Int(2)).unwrap();
+            memory.write(&arg("D31"), Scalar::Int(14)).unwrap();
+            for (label, device) in [("_lid/7/3", 9), ("_lid/7/4", 11)] {
+                memory.label_device_aliases.insert(label.into(), ("D".into(), device));
+                memory.assigned_string_sizes.insert(label.into(), 4);
+            }
+            let text = Arg::parse("I{b=l{id=_lid/1/1}:m=l{id=_lid/2/8}}", "Ass", true).unwrap();
+            memory.write_text_with_limit(&text, b"ABCD".to_vec(), 4).unwrap();
             let on = Arg::parse("I{b=l{id=_lid/1/1}:m=l{id=_lid/2/3}}", "Abl", true).unwrap();
             memory.write(&on, Scalar::Bool(true)).unwrap();
             caller.resume(&mut memory, &mut [], &mut RowState::default())?;
@@ -1181,28 +1195,73 @@ mod tests {
         for target in ["D9", "D10"] {
             assert!(run(&block(target)).unwrap_err().contains("fb_wired_output_overlap"), "{target}");
         }
+        // `BMOV D20 D10 K2`, `MOV D10 D30` and `MOV D31 D10` in that grid: D10 has its value again at the end.
+        let carried = |doc: &mut TrialIr| {
+            block("D10")(doc);
+            for segment in &mut doc.rows[0].call.as_mut().unwrap().segments {
+                if segment.kind == "output_grid" {
+                    let grid = segment.grid.as_mut().unwrap();
+                    for (at, operands) in [["D10", "D30"], ["D31", "D10"]].into_iter().enumerate() {
+                        let mut step = grid.last().unwrap().clone();
+                        (step.cell, step.operation, step.ld_operation) = (format!("{},0", at + 2), "MOV".into(), "MOV".into());
+                        step.model = serde_json::from_value(
+                            json!({"name": "transfer", "version": "ld-contacts-provisional-1", "pulse": false}),
+                        )
+                        .unwrap();
+                        step.operands = operands.map(|raw| gx3sim_ir::Operand { operand: raw.into(), type_code: "A16".into() }).into();
+                        grid.push(step);
+                    }
+                }
+            }
+        };
+        assert!(run(&carried).unwrap_err().contains("fb_wired_output_overlap: a macro FB writes D10,"));
         // A retained output is copied to a device with an index.
-        let copied = |target: &'static str| {
+        let port = |row: i64, class: &'static str, target: &'static str| {
             move |doc: &mut TrialIr| {
-                doc.labels.declarations.insert("_lid/2/6".into(), (Some(2), vec![]));
-                doc.fbd.as_mut().unwrap().table_classes.get_mut("2").unwrap().push((6, "VAR_OUTPUT_RETAIN".into()));
+                doc.labels.declarations.insert(format!("_lid/2/{row}"), (Some(2), vec![]));
+                doc.fbd.as_mut().unwrap().table_classes.get_mut("2").unwrap().push((row, class.into()));
                 let segments = &mut doc.rows[0].call.as_mut().unwrap().segments;
                 let own = segments.iter().find(|segment| segment.kind == "output_value").unwrap();
                 let (Some(MilEntry::Instruction(load)), Some(MilEntry::Instruction(mov))) = (own.instructions.first(), own.instructions.last()) else {
                     panic!()
                 };
                 let mut mov = mov.clone();
-                mov.operands = vec!["I{b=l{id=_lid/1/1}:m=l{id=_lid/2/6}}".into(), target.into()];
+                mov.operands = vec![format!("I{{b=l{{id=_lid/1/1}}:m=l{{id=_lid/2/{row}}}}}"), target.into()];
                 let port = gx3sim_ir::CallSegment {
-                    kind: "output_value".into(), formal: "_lid/2/6".into(), actual: target.into(),
+                    kind: "output_value".into(), formal: format!("_lid/2/{row}"), actual: target.into(),
                     instructions: vec![MilEntry::Instruction(load.clone()), MilEntry::Instruction(mov)],
                     disconnected_cells: vec![], grid: None, string_capacity: None,
                 };
                 segments.push(port);
             }
         };
+        let copied = |target| port(6, "VAR_OUTPUT_RETAIN", target);
         assert_eq!(run(&copied("M{b=d{s=D:a=9:vt=nn}:m=d{s=Zs:a=0:vt=nn}}")), Ok((14, 0)));
         assert!(run(&copied("M{b=d{s=D:a=8:vt=nn}:m=d{s=Zs:a=0:vt=nn}}")).unwrap_err().contains("fb_wired_output_overlap"));
+        // "ABCD" in a STRING(4) takes the word after its first one. The labels lie at D9 and D11.
+        let text = |target: &'static str| {
+            move |doc: &mut TrialIr| {
+                port(8, "VAR_OUTPUT", target)(doc);
+                let segment = doc.rows[0].call.as_mut().unwrap().segments.last_mut().unwrap();
+                segment.string_capacity = Some(4);
+                if let Some(MilEntry::Instruction(mov)) = segment.instructions.last_mut() {
+                    mov.operand_types = vec!["Ass".into(), "Ass".into()];
+                }
+            }
+        };
+        assert_eq!(run(&text("l{id=_lid/7/4}")), Ok((14, 0)));
+        assert!(run(&text("l{id=_lid/7/3}")).unwrap_err().contains("fb_wired_output_overlap: a macro FB writes D10,"));
+        // The body writes 14 to Z0, which was 2: the copy goes to 14 after its base. Both cells there are 0.
+        let moved = |base: &'static str| {
+            move |doc: &mut TrialIr| {
+                to("Z0")(doc);
+                port(7, "VAR_OUTPUT", "D44")(doc);
+                port(6, "VAR_OUTPUT_RETAIN", base)(doc);
+            }
+        };
+        assert_eq!(run(&moved("M{b=d{s=D:a=42:vt=nn}:m=d{s=Zs:a=0:vt=nn}}")), Ok((14, 0)));
+        let error = run(&moved("M{b=d{s=D:a=30:vt=nn}:m=d{s=Zs:a=0:vt=nn}}")).unwrap_err();
+        assert!(error.contains("a macro FB writes D44,"), "{error}");
     }
 
     #[test]

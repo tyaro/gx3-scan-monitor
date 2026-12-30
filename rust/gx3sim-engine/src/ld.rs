@@ -186,15 +186,17 @@ enum CallMode {
 
 /// The variables that the body of a macro type FB writes itself. Whatever follows the body in the same call must leave
 /// them as they are: what GX Works3 does otherwise has not been compared.
-struct WiredOutputs {
+pub(crate) struct WiredOutputs {
     own: Vec<Arg>,
-    /// Where the other value ports are copied to.
-    copied: Vec<Arg>,
     /// What the body left in `own`.
     kept: std::sync::Mutex<Vec<Scalar>>,
 }
 
 impl WiredOutputs {
+    pub fn new(own: Vec<Arg>) -> Self {
+        Self { own, kept: Default::default() }
+    }
+
     fn read(&self, mem: &Memory) -> Result<Vec<Scalar>> {
         self.own.iter().map(|arg| mem.read(arg)).collect()
     }
@@ -203,15 +205,16 @@ impl WiredOutputs {
         format!("fb_wired_output_overlap: a macro FB writes {name}, and so does another output after it")
     }
 
-    fn keep(&self, mem: &Memory) -> Result<()> {
-        if let Some(name) = mem.shared_cell(&self.own, &self.copied) {
+    fn keep(&self, mem: &Memory, copied: &[Arg]) -> Result<()> {
+        if let Some(name) = mem.shared_cell(&self.own, copied) {
             return Err(Self::overlap(&name));
         }
         *self.kept.lock().map_err(|_| "wired outputs are not available")? = self.read(mem)?;
         Ok(())
     }
 
-    /// Also finds what a range, a text, an index or an instruction in the grid of an output reached.
+    /// Also finds what a range, a text, an index or an instruction in the grid of an output reached. It has to run
+    /// after each instruction, before the next one can take the value elsewhere or put the old one back.
     fn check(&self, mem: &Memory) -> Result<()> {
         let kept = self.kept.lock().map_err(|_| "wired outputs are not available")?;
         let now = self.read(mem)?;
@@ -278,8 +281,9 @@ enum Op {
     CopyPort(Arg, Arg),
     CopyTextPort(Arg, Arg, usize),
     CopyAggregatePort(AggregateMove),
-    /// Right after the body of a macro type FB, and true once more after its other outputs.
-    WiredOutputs(std::sync::Arc<WiredOutputs>, bool),
+    /// Right after the body of a macro type FB, with the cells that the other value ports are copied to. Without
+    /// them, after each instruction that follows.
+    WiredOutputs(std::sync::Arc<WiredOutputs>, Option<Vec<Arg>>),
     Invoke(Body),
     Function(Box<FunctionBody>, Box<Row>),
     Jump(JumpTarget),
@@ -460,15 +464,9 @@ impl Step {
         }
     }
 
-    /// Around the outputs that follow the body.
-    pub fn wired_outputs(own: Vec<Arg>, copied: Vec<Arg>) -> [Self; 2] {
-        let wired = std::sync::Arc::new(WiredOutputs { own, copied, kept: Default::default() });
-        [false, true].map(|after| Self {
-            op: Op::WiredOutputs(wired.clone(), after),
-            edge: 0,
-            clear_edge: false,
-            cell: "FB".into(),
-        })
+    /// Before the outputs that follow the body with the cells they are copied to, and after each of them without.
+    pub fn wired_outputs(wired: &std::sync::Arc<WiredOutputs>, copied: Option<Vec<Arg>>) -> Self {
+        Self { op: Op::WiredOutputs(wired.clone(), copied), edge: 0, clear_edge: false, cell: "FB".into() }
     }
 
     /// The cells that this step of an output port writes.
@@ -2398,8 +2396,8 @@ impl Row {
                     Op::CopyPort(source, dest) => mem.transfer(source, dest)?,
                     Op::CopyTextPort(source, dest, capacity) => mem.copy_text_with_limit(source, dest, *capacity)?,
                     Op::CopyAggregatePort(transfer) => transfer.run(mem)?,
-                    Op::WiredOutputs(wired, false) => wired.keep(mem)?,
-                    Op::WiredOutputs(wired, true) => wired.check(mem)?,
+                    Op::WiredOutputs(wired, Some(copied)) => wired.keep(mem, copied)?,
+                    Op::WiredOutputs(wired, None) => wired.check(mem)?,
                     Op::Invoke(body) => body.run(mem, edges)?,
                     Op::Function(body, outputs) => mem.with_function_scope(|mem| {
                         let site = crate::fc_trace::requested()
