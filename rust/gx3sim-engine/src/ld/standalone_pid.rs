@@ -2,27 +2,46 @@
 //! after the parameters, in hundredths, so a cleared work area starts again from the first sample.
 use super::{Arg, LabelShapes, Memory, Result, Scalar};
 use gx3sim_ir::Instruction;
+use std::collections::BTreeMap;
 
-/// The place of the history in a checkpoint of version 0.3.0. It kept the history outside the devices, so a
-/// trial that used the instruction cannot be resumed. The layout stays for the trials without it.
-#[derive(Clone, Default)]
-pub(crate) struct NoHistory;
+/// Whether a trial ran the instruction, in the place where a checkpoint of version 0.3.0 has the history. That version
+/// kept the history outside the devices, so neither version can resume such a trial of the other. The bytes of the
+/// trials without the instruction stay the same.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub(crate) struct Used(pub(crate) bool);
 
-impl serde::Serialize for NoHistory {
+/// The history of version 0.3.0 begins with an `Option`, whose byte is 0 or 1, so it refuses this one.
+const USED: (usize, u8) = (0, 2);
+
+impl serde::Serialize for Used {
     fn serialize<S: serde::Serializer>(&self, out: S) -> std::result::Result<S::Ok, S::Error> {
-        serde::Serialize::serialize(&std::collections::BTreeMap::<usize, ()>::new(), out)
+        serde::Serialize::serialize(&BTreeMap::from_iter(self.0.then_some(USED)), out)
     }
 }
-impl<'de> serde::Deserialize<'de> for NoHistory {
+impl<'de> serde::Deserialize<'de> for Used {
     fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
-        let old = <std::collections::BTreeMap<usize, ()> as serde::Deserialize>::deserialize(input)?;
-        if old.is_empty() {
-            return Ok(Self);
+        struct Entries;
+        impl<'de> serde::de::Visitor<'de> for Entries {
+            type Value = Used;
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                out.write_str("the use of the PID instruction")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Used, A::Error> {
+                let old = || {
+                    serde::de::Error::custom(
+                        "a trial with the PID instruction saved by version 0.3.0 or earlier cannot be resumed: \
+                         start a new trial, or resume it with the version that saved it",
+                    )
+                };
+                // The first entry tells the versions apart. The rest of an old one has another shape.
+                match map.next_entry::<usize, u8>()? {
+                    None => Ok(Used(false)),
+                    Some(USED) if map.next_entry::<usize, u8>()?.is_none() => Ok(Used(true)),
+                    Some(_) => Err(old()),
+                }
+            }
         }
-        Err(serde::de::Error::custom(
-            "a trial with the PID instruction saved by version 0.3.0 or earlier cannot be resumed: \
-             start a new trial, or resume it with the version that saved it",
-        ))
+        input.deserialize_map(Entries)
     }
 }
 
@@ -184,6 +203,7 @@ impl Standalone {
         } else {
             now + ts
         };
+        mem.standalone_pid = Used(true);
         let differentiated = if started && td != 0 { DIFFERENTIATED } else { 0 };
         for (offset, value) in
             [(PROGRESS, STARTED | differentiated), (NEXT_TIME, next), (LAST_TIME, now)]
@@ -211,15 +231,53 @@ impl Standalone {
 mod tests {
     use super::*;
     use crate::Engine;
-    use std::collections::BTreeMap;
+    use bincode::Options;
+
+    /// One history of version 0.3.0: the time, and four fractions of a sign and digits.
+    type Fraction = ((i8, Vec<u32>), (i8, Vec<u32>));
+    type Old = BTreeMap<usize, (Option<f64>, Fraction, Fraction, Fraction, Fraction)>;
 
     #[test]
-    fn a_saved_trial_that_used_the_old_history_is_refused() {
-        let none = serde_json::to_string(&BTreeMap::<usize, ()>::new()).unwrap();
-        assert_eq!(serde_json::to_string(&NoHistory).unwrap(), none);
-        assert!(serde_json::from_str::<NoHistory>(&none).is_ok());
-        let old = serde_json::from_str::<NoHistory>(r#"{"3": null}"#).err().unwrap();
-        assert!(old.to_string().contains("version 0.3.0"), "{old}");
+    fn a_checkpoint_resumes_the_instruction_and_versions_refuse_the_history_of_each_other() {
+        let codec = bincode::DefaultOptions::new;
+        let unused = codec().serialize(&Used(false)).unwrap();
+        assert_eq!(unused, codec().serialize(&Old::new()).unwrap());
+        assert_eq!(codec().deserialize::<Used>(&unused).unwrap(), Used(false));
+        let used = codec().serialize(&Used(true)).unwrap();
+        assert_eq!(codec().deserialize::<Used>(&used).unwrap(), Used(true));
+        assert!(codec().deserialize::<Old>(&used).is_err());
+        for time in [None, Some(250.)] {
+            let one = || ((1, vec![3]), (1, vec![7]));
+            let old = codec().serialize(&Old::from([(0, (time, one(), one(), one(), one()))])).unwrap();
+            assert!(codec().deserialize::<Old>(&old).is_ok());
+            let error = codec().deserialize::<Used>(&old).unwrap_err().to_string();
+            assert!(error.contains("start a new trial"), "{error}");
+        }
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json");
+        let doc = gx3sim_ir::read_ir(path).unwrap();
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.scan().unwrap();
+        let word = |device: &str| Arg::parse(device, "A16", true).unwrap();
+        for (i, v) in [1, 1, 0, 150, 40, 0, 80].into_iter().enumerate() {
+            cpu.state.memory.write(&word(&format!("D{i}")), Scalar::Int(v)).unwrap();
+        }
+        let area = Arg::word_block("D0", "A16", false, &LabelShapes::default()).unwrap();
+        let pid = Standalone::new(area, word("D30"));
+        let sample = |cpu: &mut Engine, pv| {
+            cpu.state.memory.now_ms += 1.;
+            pid.run(&mut cpu.state.memory, 500, pv).unwrap();
+            cpu.state.memory.read(&word("D30")).unwrap().integer().unwrap()
+        };
+        for pv in [400, 407, 413] {
+            sample(&mut cpu, pv);
+        }
+        let mut restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+        assert_eq!(restored.state.memory.standalone_pid, Used(true));
+        for pv in [413, 440, 455] {
+            assert_eq!(sample(&mut cpu, pv), sample(&mut restored, pv));
+        }
+        assert!(cpu.export_end().unwrap() == restored.export_end().unwrap());
     }
 
     #[test]

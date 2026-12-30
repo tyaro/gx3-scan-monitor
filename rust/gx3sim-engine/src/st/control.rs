@@ -19,14 +19,17 @@ pub(super) struct Control {
 impl Control {
     pub(super) fn run(&self, caller: &mut impl StMemory) -> Result<()> {
         let memory = caller.shared_memory()?;
-        if !self.enable.read(memory)?.bit()? {
-            return Ok(());
-        }
+        let enabled = self.enable.read(memory)?.bit()?;
         match &self.kind {
-            Kind::Loops(pid) => pid.run(memory),
+            Kind::Loops(pid) if enabled => pid.run(memory),
+            Kind::Loops(_) => Ok(()),
             Kind::Standalone { sv, pv, control } => {
+                // The compiled code calculates the inputs before the frame of the call, so also while EN is off.
                 let (sv, pv) = (sv.read(memory)?.integer()?, pv.read(memory)?.integer()?);
-                control.run(memory, sv, pv)
+                if enabled {
+                    control.run(memory, sv, pv)?;
+                }
+                Ok(())
             }
         }
     }
@@ -82,5 +85,28 @@ impl Compiler<'_> {
             Kind::Loops(Pid::statement(&binding.callee, first)?)
         };
         Ok(Control { enable, kind })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{Arg, Memory, Scalar};
+    use crate::real::Real32;
+    use crate::st_expression::BinaryOp;
+
+    #[test]
+    fn inputs_written_as_expressions_are_calculated_while_en_is_off() {
+        let real = |value| Box::new(Expression::Literal(Scalar::Float(Real32::new(value).unwrap())));
+        let call = |sv| {
+            let area = Arg::word_block("D0", "A16", false, &Default::default()).unwrap();
+            let control = Standalone::new(area, Arg::parse("D30", "A16", true).unwrap());
+            let pv = Expression::Literal(Scalar::Int(1));
+            Control { enable: Expression::Literal(Scalar::Bool(false)), kind: Kind::Standalone { sv, pv, control } }
+        };
+        let mut memory = Memory::default();
+        // The parameters are all 0, which PID itself would refuse.
+        call(Expression::Literal(Scalar::Int(1))).run(&mut memory).unwrap();
+        assert!(call(Expression::Binary(BinaryOp::RealDivide, real(5.), real(0.))).run(&mut memory).is_err());
     }
 }
