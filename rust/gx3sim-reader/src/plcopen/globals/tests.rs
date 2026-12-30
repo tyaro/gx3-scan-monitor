@@ -684,6 +684,7 @@ fn a_structure_is_given_to_an_input_and_an_output() {
             ("Unit(Src := Nested, Dest => Nested.In);", "型が一致しません"),
             ("Unit(Src := Pair[1], Dest => D0);", "型が一致しません"),
             ("Unit(Src := 1, Dest => Nested.In);", "構造体のラベルが必要です"),
+            ("Unit(Src := Pair[Count], Dest => Nested.In);", "構造体のラベルが必要です"),
             ("Unit(Pair[1]);", "引数の数が一致しません"),
             ("Unit(Pair[1], 1);", "変数が必要です"),
             ("Nested.In := Unit.Src;", "出力だけ"),
@@ -695,6 +696,87 @@ fn a_structure_is_given_to_an_input_and_an_output() {
             assert!(error.contains(reason), "{macro_type} {st}: {error}");
         }
     }
+}
+
+#[test]
+fn a_whole_array_is_given_to_an_input_and_an_output() {
+    let compile = |macro_type: bool, language: &'static str, body: &str, st: &str| {
+        let block = format!(
+            r#"<FunctionBlock name="Rows"><Parameters><InputVars>{}</InputVars><OutputVars>{}</OutputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>{body}</ST></BodyContent></MainBody></FunctionBlock><Program "#,
+            variables("Src ARRAY[0..3] OF INT, Two ARRAY[0..1] OF Spot, Add INT, More ARRAY[0..3] OF INT, One Spot, Bit BOOL"),
+            variables("Dest ARRAY[0..3] OF INT, Sum INT").replace("ParamSet=\"", "ParamSet=\"1"),
+        );
+        let labels = "From ARRAY[0..3] OF INT @D10, Into ARRAY[0..3] OF INT @D20, Late ARRAY[0..3] OF INT @D22, Short ARRAY[0..2] OF INT @D30, Moved ARRAY[1..4] OF INT @D40, Word INT @D11, Spots ARRAY[0..1] OF Spot, Total INT, Rest ARRAY[0..3] OF INT @D50, Near ARRAY[0..3] OF INT @D13, After ARRAY[0..3] OF INT @D14, Lone Spot";
+        let source = with_addresses(labels, st)
+            .replacen("<Program ", &block, 1)
+            .replace("<TypeName>Swap</TypeName>", "<TypeName>Rows</TypeName>");
+        let (mut pous, globals) = parse_project(&xml(source.as_bytes()).unwrap(), true)?;
+        pous.values_mut().filter(|pou| pou.name.eq_ignore_ascii_case("Rows")).for_each(|pou| (pou.macro_type, pou.language) = (macro_type, language));
+        Lower::new(&pous, &globals)?.program(&pous["TRIAL"])
+    };
+    let body = "Dest[1] := Src[2] + Add; Sum := Two[1].PX;";
+    let call = |src: &str, dest: &str, sum: &str| format!("Unit(Src := {src}, Two := Spots, Add := 5, More := Rest, One := Lone, Bit := FALSE, Dest => {dest}, Sum => {sum});");
+    for macro_type in [false, true] {
+        let steps = compile(macro_type, "ST", body, &call("From", "Into", "Total")).unwrap();
+        let pairs: Vec<_> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Assign { target, value: Value::Read(from) } => Some((target.name.as_str(), from.name.as_str())),
+                _ => None,
+            })
+            .collect();
+        // Both types copy every element in, and out after the body.
+        for at in 0..4 {
+            let (own, given) = (format!("D{}", 10 + at), format!("D{}", 20 + at));
+            let input = pairs.iter().position(|(_, from)| *from == own).unwrap();
+            let output = pairs.iter().position(|(to, _)| *to == given).unwrap();
+            assert!(input < output, "{pairs:?}");
+        }
+        assert_eq!(pairs.iter().filter(|(to, _)| to.starts_with("D2")).count(), 4, "{pairs:?}");
+        compile(macro_type, "ST", body, "Unit(From, Spots, 5, Rest, Lone, FALSE, Into, Total);").unwrap();
+        assert!(compile(macro_type, "LD", body, &call("From", "Into", "Total")).err().unwrap().contains("STからST"));
+        for (src, dest, sum, reason) in [
+            ("Short", "Into", "Total", "型が一致しません"),
+            ("Moved", "Into", "Total", "型が一致しません"),
+            ("From", "Short", "Total", "型が一致しません"),
+            ("From[1]", "Into", "Total", "型が一致しません"),
+            ("5", "Into", "Total", "配列か構造体のラベルが必要です"),
+            ("From", "Into", "Late[0]", "重なっています"),
+        ] {
+            let error = compile(macro_type, "ST", body, &call(src, dest, sum)).err().unwrap_or_else(|| panic!("accepted {src} {dest} {sum}"));
+            assert!(error.contains(reason), "{src} {dest} {sum}: {error}");
+        }
+    }
+    // Whether the body of the macro type has the arrays themselves would show in these. The other type always copies.
+    let shown = |body: &str, call: &str, reason: &str| {
+        compile(false, "ST", body, call).unwrap();
+        let error = compile(true, "ST", body, call).err().unwrap_or_else(|| panic!("accepted {body} {call}"));
+        assert!(error.contains(reason), "{body} {call}: {error}");
+    };
+    shown(body, &call("From", "From", "Total"), "ほかの引数と重なる");
+    shown(body, &call("Late", "Into", "Total"), "ほかの引数と重なる");
+    shown(body, &call("From", "Into", "Word"), "ほかの引数と重なる");
+    // The inputs: a value, a bit, a structure and another array, which the body of the macro type could write.
+    let given = |src: &str, add: &str, more: &str, one: &str, bit: &str| {
+        format!("Unit(Src := {src}, Two := Spots, Add := {add}, More := {more}, One := {one}, Bit := {bit}, Dest => Into, Sum => Total);")
+    };
+    for own in [
+        given("From", "Into[1]", "Rest", "Lone", "FALSE"),
+        given("From", "From[0]", "Rest", "Lone", "FALSE"),
+        given("From", "5", "Rest", "Lone", "From[2].3"),
+        given("From", "5", "Rest", "Spots[1]", "FALSE"),
+        given("From", "5", "From", "Lone", "FALSE"),
+        given("From", "5", "Near", "Lone", "FALSE"),
+        given("Near", "5", "From", "Lone", "FALSE"),
+    ] {
+        shown(body, &own, "ほかの引数と重なる");
+    }
+    // Next to each other, and a calculated value, which is a copy.
+    for own in [given("From", "Rest[0] + 1", "After", "Lone", "Rest[0].3"), given("From", "From[0] + 1", "Rest", "Lone", "FALSE")] {
+        compile(true, "ST", body, &own).unwrap();
+    }
+    shown("Dest[1] := Src[2]; Word := 7; Sum := Add;", &call("From", "Into", "Total"), "入力 SRC に渡す FROM");
+    shown("Dest[1] := Src[2]; Sum := D21;", &call("From", "Into", "Total"), "出力 DEST に渡す INTO");
 }
 
 /// `Make` has the outputs, `Take` the body `take`, and `Pass` gives its own inputs to a `Take`.

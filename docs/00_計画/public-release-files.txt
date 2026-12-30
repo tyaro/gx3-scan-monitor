@@ -656,3 +656,5 @@ samples/st-function-forms.gx3
 samples/st-function-forms/build.mjs
 samples/st-function-forms/expected.json
 tools/check_st_function_forms.mjs
+samples/iec-array-ports/build.mjs
+tools/check_iec_array_ports.mjs
