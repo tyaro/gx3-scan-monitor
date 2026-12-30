@@ -18,8 +18,8 @@ struct Loop {
     stopped: bool,
     /// The part of the elapsed time below the 10 ms unit kept in the area.
     below_unit_ms: f64,
-    /// Whether the last sample was manual; `None` before the first sample.
-    manual: Option<bool>,
+    /// Whether there has been a sample, in any area.
+    sampled: bool,
 }
 
 impl Bank {
@@ -72,8 +72,22 @@ const ELAPSED: usize = 10;
 const RAW_MV: usize = 11;
 const TAKEN_PV: usize = 13;
 const STOPPED: usize = 14;
+const STATE: usize = 15;
 const REMAINDER: usize = 16;
 const DERIVATIVE: usize = 18;
+
+// What the last sample left in `STATE`.
+/// It was the first automatic one after a manual one, or the error has been large ever since.
+const RETURNED: i64 = 0xff;
+const WAS_MANUAL: i64 = 0x100;
+const NEGATIVE_ERROR: i64 = 0x200;
+const LIMITED_MV: i64 = 0x2000;
+const LIMITED_PV: i64 = 0x4000;
+/// After `RETURNED`, the derivative term stays off while the error is larger. The CPU simulator does so with an
+/// error of 21 and not with 16; the values between have not been compared.
+const LARGE_ERROR: i64 = 20;
+/// The integral time for control without the integral term.
+const NO_INTEGRAL: i64 = 32767;
 
 enum Command {
     Init,
@@ -82,7 +96,7 @@ enum Command {
     Stop,
     Parameters,
 }
-pub(super) struct Pid {
+pub(crate) struct Pid {
     op: Command,
     extended: bool,
     first: Arg,
@@ -193,7 +207,18 @@ impl Pid {
             table,
         })
     }
-    pub(super) fn run(&self, mem: &mut Memory) -> Result<()> {
+    /// `PIDINIT` or `PIDCONT` called in ST, with `S_` for incomplete derivation.
+    pub(crate) fn statement(name: &str, first: Arg) -> Result<Self> {
+        let name = name.to_ascii_uppercase();
+        let operation = name.strip_prefix("S_").unwrap_or(&name);
+        let op = match operation {
+            "PIDINIT" => Command::Init,
+            "PIDCONT" => Command::Continue,
+            _ => return Err("PID operation".into()),
+        };
+        Ok(Self { op, extended: operation != name, first, table: None })
+    }
+    pub(crate) fn run(&self, mem: &mut Memory) -> Result<()> {
         let index = usize::from(self.extended);
         let mut bank = std::mem::take(&mut mem.cpu_pid[index]);
         let result = self.update(mem, &mut bank);
@@ -340,28 +365,35 @@ impl Pid {
         let sign = if p[0] != 0 { -1 } else { 1 };
         let filtered = (pv * 100 + p[5] * (last_pv - pv)) / 100;
         let mut error = (sign * (filtered - sv)).clamp(-32768, 32767);
-        let was_manual = l.manual == Some(true);
+        let state = read(STATE)?;
+        let was_manual = state & WAS_MANUAL != 0;
         if was_manual {
             let relay = if self.extended { "SM794" } else { "SM792" };
             if !mem.read(&Arg::parse(relay, "Abl", false)?)?.bit()? {
-                self.put(mem, base + SV, pv)?;
+                self.put(mem, base + SV, filtered)?;
                 error = 0;
             }
         }
-        let acceleration = sign * (filtered - 2 * last_pv + older_pv);
+        let derivative_off = state & RETURNED != 0 && error.abs() > LARGE_ERROR;
+        let acceleration = if derivative_off { 0 } else { sign * (filtered - 2 * last_pv + older_pv) };
         let mut derivative = 0;
+        let mut added = 0;
         let proportional = if self.extended {
             // Kept in units of 0.01.
             let divisor = p[11] * period + 100 * derivative_time;
-            if divisor != 0 {
+            if derivative_off {
+                derivative = last_derivative;
+            } else if divisor != 0 {
                 derivative =
                     derivative_time * (p[11] * acceleration + last_derivative) * 100 / divisor;
+                added = derivative;
             }
-            gain * ((error - last_error) * 100 + derivative) / 10_000
+            gain * ((error - last_error) * 100 + added) / 10_000
         } else {
             gain * ((error - last_error) * period + derivative_time * acceleration) / (100 * period)
         };
-        let accumulated = error * gain * period + remainder;
+        let accumulated =
+            if integral_time == NO_INTEGRAL { 0 } else { error * gain * period + remainder };
         let divisor = integral_time * 1000;
         let raw = mv + proportional + accumulated / divisor;
         if (raw - last_raw).abs() > p[8] {
@@ -371,8 +403,23 @@ impl Pid {
             alarm |= 1
         }
         let output = raw.clamp(p[6], p[7]);
-        mv = if mode == 1 && l.manual == Some(false) {
-            // The first manual sample after an automatic one hands its output to the manual MV.
+        let mut state = match mode {
+            1 => WAS_MANUAL,
+            _ if was_manual || derivative_off => RETURNED,
+            _ => 0,
+        };
+        for (flag, on) in [
+            (NEGATIVE_ERROR, error < 0),
+            (LIMITED_MV, raw != output),
+            (LIMITED_PV, pv != taken),
+        ] {
+            if on {
+                state |= flag;
+            }
+        }
+        mv = if mode == 1 && !was_manual && l.sampled {
+            // The first manual sample after an automatic one, or in another area, hands its output to the
+            // manual MV. The very first sample of the loop takes the manual MV instead.
             self.put(mem, base + MANUAL_MV, output)?;
             output
         } else if mode == 1 || was_manual {
@@ -391,6 +438,7 @@ impl Pid {
             (RAW_MV, raw),
             (RAW_MV + 1, raw >> 16),
             (TAKEN_PV, taken),
+            (STATE, state),
             (REMAINDER, accumulated % divisor),
             (REMAINDER + 1, (accumulated % divisor) >> 16),
         ] {
@@ -400,7 +448,7 @@ impl Pid {
             self.put(mem, base + DERIVATIVE, derivative)?;
             self.put(mem, base + DERIVATIVE + 1, derivative >> 16)?;
         }
-        l.manual = Some(mode == 1);
+        l.sampled = true;
         Ok(())
     }
 }

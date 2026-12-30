@@ -2171,7 +2171,7 @@ pub(crate) struct Memory {
     pub library_delays: BTreeMap<String, LibraryDelay>,
     pub(crate) qdr: Option<(String, u32)>,
     pub(crate) watchdog_elapsed_ms: u64,
-    pub(crate) standalone_pid: BTreeMap<usize, crate::ld::standalone_pid::History>,
+    pub(crate) standalone_pid: crate::ld::standalone_pid::Used,
     #[serde(skip)]
     pub(crate) redundancy: Option<crate::ld::redundancy::Endpoint>,
     // Banks in use are at the end of a checkpoint.

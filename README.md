@@ -55,10 +55,14 @@ CPU パラメータの「プログラム共通のファイルを使用する」�
 
 割込みの許可と禁止の見本 [`samples/ld-interrupts.gx3`](samples/ld-interrupts.gx3)（R08EN）は、[`samples/iec-periodic.gx3`](samples/iec-periodic.gx3) にラダーを 1 本足したものです。ラダーの `EI` と `DI` で、50ms ごとの定周期のプログラムが動き始め、止まり、また動くことを確かめます。ワードを 0 にする `RST` と、接点が ON のままでも `EMOVP`・`E+P`・`E-P`・`DATEWRP` が 1 回だけ動くことも確かめます。`--tree-from` に `samples/ld-interrupts/companion.gx3` を渡します。[`tools/check_ld_interrupts.mjs`](tools/check_ld_interrupts.mjs) で、GX Works3 の CPU シミュレータの値と比べています。数える速さは比べていません。
 
-PID 制御命令の見本 [`samples/ld-pid.gx3`](samples/ld-pid.gx3)（R08EN）は、`PIDINIT`・`PIDCONT`・`PIDSTOP`・`PIDRUN`・`PIDPRMW` とその `P` の形、不完全微分の `S.`・`SP.` の形を、6 ループずつ動かします。約 16 秒の間に、測定値の変更、停止と再開、手動と自動の切替え、設定値の変更を行い、入出力データを 10 回控えます。[`tools/check_ld_pid.mjs`](tools/check_ld_pid.mjs) で、GX Works3 の CPU シミュレータの値と比べています。次の 2 つは CPU シミュレータの値と合っていないので、比べていません。
+PID 制御命令の見本 [`samples/ld-pid.gx3`](samples/ld-pid.gx3)（R08EN）は、`PIDINIT`・`PIDCONT`・`PIDSTOP`・`PIDRUN`・`PIDPRMW` とその `P` の形、不完全微分の `S.`・`SP.` の形を、6 ループずつ動かします。約 16 秒の間に、測定値の変更、停止と再開、手動と自動の切替え、設定値の変更を行い、入出力データを 10 回控えます。[`tools/check_ld_pid.mjs`](tools/check_ld_pid.mjs) で、GX Works3 の CPU シミュレータの値と比べています。単独の `PID` 命令 8 本の出力も比べます。
 
-- 手動を 1 サンプルだけ挟んだ後の、自動の 2 回目の操作量。CPU シミュレータでは微分の項が入りませんが、その理由が分かっていません。
-- 単独の `PID` 命令の出力。CPU シミュレータは最初の実行から出力しますが、この試走は次のサンプルから出力します。
+ST から呼ぶ `PID`・`PIDINIT`・`PIDCONT`・`S_PIDINIT`・`S_PIDCONT` の見本は [`samples/st-pid.gx3`](samples/st-pid.gx3)（R08EN）です。約 20 秒の間に、手動と自動のくり返し、入出力領域の交換、`S_PIDINIT` のやり直しを行い、1 秒ごとに作業域と入出力領域を控えます。[`tools/check_st_pid.mjs`](tools/check_st_pid.mjs) で、作業域の内部の値まで GX Works3 の CPU シミュレータの値と比べています。次は比べていないか、決まりの一部を推定しています。
+
+- 手動から自動に戻した後、偏差が大きい間は、微分の項が入りません。境目は偏差 16 と 21 の間にあることだけが分かっているので、試走は 20 を超える間としています。
+- 単独の `PID` は、続きの計算に要る値を作業域（設定の先頭から 7〜19 ワード目）に持ちます。実行を止めてから再び始めたときの動き、上下限と警報（動作の設定のビット 1・2・5）、周期の境目で測定値が変わるときの値は比べていません。
+- 単独の `PID` か `PIDCONT` を使った試走の保存した状態は、v0.3.0 までの版との間では、どちらの向きにも開けません。
+- ST の `PIDSTOP`・`PIDRUN`・`PIDPRMW` は未対応です。ST の設定と作業域に、添字が変数の要素は渡せません。
 
 1 回路に 1 命令ずつ置いた見本が 14 本あります。入力を入れて接点を ON にし、1 スキャン後の値を [`tools/check_ld_circuits.mjs`](tools/check_ld_circuits.mjs) で、GX Works3 の CPU シミュレータの値と比べています。R08P の 12 本は、`--tree-from` に `samples/<見本名>/companion.gx3` を渡します。
 

@@ -8,8 +8,8 @@ use gx3sim_ir::fbd::LibraryFb;
 /// that runs without being listed fails the tests.
 pub const ST_INSTRUCTIONS: &[&str] = &[
     "ADRSET", "BIN", "BMOV", "DATERD", "DBL2FLT", "DI", "EI", "EMOVP", "FLT2INT", "FMOV", "GP_CONCLOSE",
-    "GP_CONOPEN", "GP_SOCRCV", "GP_SOCSND", "INT2FLT", "OUT_C", "OUT_T", "PLS", "RST", "SET",
-    "SWAP", "UDINT2DBL", "XCH",
+    "GP_CONOPEN", "GP_SOCRCV", "GP_SOCSND", "INT2FLT", "OUT_C", "OUT_T", "PID", "PIDCONT", "PIDINIT",
+    "PLS", "RST", "SET", "SWAP", "S_PIDCONT", "S_PIDINIT", "UDINT2DBL", "XCH",
 ];
 
 pub fn st_instruction(name: &str) -> bool {

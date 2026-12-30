@@ -211,7 +211,7 @@ enum Op {
     CpuService(Box<service::Service>, bool),
     CpuReal(Box<real_cpu::RealInstruction>, bool),
     CpuRange(Box<range::Range>, bool),
-    StandalonePid(Box<standalone_pid::Standalone>),
+    StandalonePid(Box<standalone_pid::Written>),
     Redundancy(Box<redundancy::Redundancy>, bool),
     CpuRegister(Box<registers::Register>, bool),
     CpuPid(Box<cpu_pid::Pid>, bool),
@@ -1993,7 +1993,6 @@ impl Row {
                     return Err(format!("nonexecution_fb_unresolved: {}", self.key.1))
                 }
                 Op::Sort(op) => op.nonexecuted(edges, step.edge),
-                Op::StandalonePid(_) => standalone_pid::Standalone::off(mem, step.edge),
                 Op::Return => flow = RowFlow::Return,
                 Op::End => flow = RowFlow::End,
                 Op::Pulse(_, arg) => mem.write(arg, Scalar::Bool(false))?,
@@ -2913,7 +2912,11 @@ impl Row {
                             op.run(mem)?
                         }
                     }
-                    Op::StandalonePid(op) => op.run(mem, step.edge, rail.get()?)?,
+                    Op::StandalonePid(op) => {
+                        if rail.get()? {
+                            op.run(mem)?
+                        }
+                    }
                     Op::CalendarClock(op, pulse) => {
                         let power = rail.get()?;
                         if if *pulse {
