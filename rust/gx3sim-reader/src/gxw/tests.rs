@@ -360,6 +360,9 @@ fn constants_leave_out_only_zeros() {
     assert_eq!(read(&[0xe9, 0xff, 0xff, 0xff, 0xff]), "MOV K-1 D0");
     assert_eq!(read(&[0xea, 0xff, 0xff]), "MOV HFFFF D0");
     assert_eq!(read(&[0xee, 0x83, 0x5c]), "MOV \"ソ\" D0");
+    // The same operands as the unread ones of the next test, in their known form.
+    assert_eq!(read(&[0xed, 0, 0, 0x80, 0x3f]), "MOV E1.0+0 D0");
+    assert_eq!(read(&[0x9f, 0]), "MOV FY0 D0");
 }
 
 #[test]
@@ -421,7 +424,15 @@ fn does_not_guess_what_it_does_not_know() {
             &[0xab, 0],
         ],
         &[&[0], &[0xf0, 1], &[0xdf, b'n']],
+        // FX and FY past 9, and real numbers in both ways of writing that are infinite,
+        // not a number, or of another length.
         &[&[0], &[0x9e, 10]],
+        &[&[0], &[0x9f, 10]],
+        &[&[0x4c, 2, 0], &[0xec, 0, 0, 0x80, 0x7f], &[0xa8, 0]],
+        &[&[0x4c, 2, 0], &[0xed, 0, 0, 0x80, 0x7f], &[0xa8, 0]],
+        &[&[0x4c, 2, 0], &[0xed, 0, 0, 0xc0, 0x7f], &[0xa8, 0]],
+        &[&[0x4c, 2, 0], &[0xed, 0, 0x80, 0x3f], &[0xa8, 0]],
+        &[&[0x4c, 2, 0], &[0xed, 0, 0, 0, 0x80, 0x3f], &[0xa8, 0]],
         &[&[0], &[0xa8]],
         &[&[0], &[0xa8, 0, 0, 0, 0, 0]],
         &[&[0x80, 1, 0x83]],

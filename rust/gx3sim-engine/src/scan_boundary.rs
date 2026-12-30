@@ -1105,6 +1105,38 @@ mod tests {
     }
 
     #[test]
+    fn in_block_1_a_write_releases_a_trial_input_held_on_the_word_that_r_names_there() {
+        // R0 of block 1 is ZR32768. ZR0 is R0 of block 0, so a write to it leaves the input alone.
+        for (held, area, start, released) in [
+            ("R0", "ZR", 32768, true),
+            ("ZR32768", "R", 0, true),
+            ("R0", "R", 0, true),
+            ("R0", "ZR", 0, false),
+            ("ZR32768", "ZR", 0, false),
+        ] {
+            let mut doc = fixture("relay.json");
+            doc.trial.inputs = vec![
+                serde_json::from_value(serde_json::json!({"operand": held, "type": "A16", "value": 5})).unwrap(),
+            ];
+            let mut engine = Engine::new(&doc).unwrap();
+            engine.state.memory.qdr = Some(("3:FILEREG".into(), 65536));
+            engine.state.memory.select_file_register_block(1).unwrap();
+            let mut cpu = ScanRunner::new(engine);
+            let io = cpu.io();
+            cpu.scan().unwrap();
+            assert_eq!(read_words(&io, "ZR", 32768, 1), [5], "{held}");
+            io.accept(&[DeviceWrite { area: area.into(), start, values: vec![8], unit: AccessUnit::Word }]).unwrap();
+            cpu.scan().unwrap();
+            // An input that is still held puts its value back over this one.
+            let word = Arg::parse("ZR32768", "A16", true).unwrap();
+            cpu.engine.state.memory.write(&word, Scalar::Int(9)).unwrap();
+            cpu.scan().unwrap();
+            let shown = if released { 9 } else { 5 };
+            assert_eq!(read_words(&io, "ZR", 32768, 1), [shown], "{held} {area}{start}");
+        }
+    }
+
+    #[test]
     fn a_label_write_releases_a_trial_input_held_on_that_label() {
         let mut cpu = runner("relay.json");
         let skipped = cpu.set_labels(vec![("L".into(), "_lid/9/1".into(), "A16s")]).unwrap();
