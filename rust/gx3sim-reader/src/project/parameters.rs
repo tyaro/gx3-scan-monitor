@@ -75,7 +75,7 @@ pub(crate) fn memory_setting_id(cpu: &[u8]) -> Result<Option<[u8; 8]>, String> {
 pub(crate) struct FileRegisterCapacity {
     pub(crate) words: u32,
     last_word: u32,
-    file_name: String,
+    pub(crate) file_name: String,
     source: &'static str,
 }
 

@@ -363,4 +363,18 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_state_without_a_file_register_setting_takes_the_one_of_the_project() {
+        let mut doc = gx3sim_ir::read_ir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
+        ).unwrap();
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.scan().unwrap();
+        assert_eq!(cpu.state.memory.qdr, None);
+        let state = cpu.export_end().unwrap();
+        doc.register_file = Some(gx3sim_ir::RegisterFile { name: "3:FILEREG".into(), words: 65536 });
+        let restored = Engine::import_end(&doc, &state).unwrap();
+        assert_eq!(restored.state.memory.qdr, Some(("3:FILEREG".into(), 65536)));
+    }
 }

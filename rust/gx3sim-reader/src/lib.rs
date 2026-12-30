@@ -598,6 +598,11 @@ fn convert_schedule(
     if !label_bit_aliases.is_empty() {
         doc["label_bit_aliases"] = json!(label_bit_aliases);
     }
+    // Without a setting that can be read, the instructions that need the capacity stop the trial.
+    if let Ok(file) = project::parameters::file_register_capacity(archive) {
+        // QDRSET names the file with its drive; the common file is on drive 3.
+        doc["register_file"] = json!({ "name": format!("3:{}", file.file_name), "words": file.words });
+    }
     if !label_constants.is_empty() {
         doc["label_constants"] = json!(label_constants);
     }
@@ -856,6 +861,22 @@ mod converted_mil_tests {
 
 #[cfg(all(test, gx3sim_private_regressions))]
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../private-regressions/gx3sim-reader/lib.rs"));
+
+#[cfg(test)]
+mod file_register_tests {
+    use super::*;
+
+    #[test]
+    fn the_file_register_of_the_cpu_parameters_reaches_the_trial() {
+        let read = |sample: &str| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples").join(sample);
+            let (_, ir) = convert(&path, &Options::default()).unwrap();
+            ir.register_file.map(|file| (file.name, file.words))
+        };
+        assert_eq!(read("ld-file-register.gx3"), Some(("3:FILEREG".into(), 65536)));
+        assert_eq!(read("ld-pid.gx3"), None);
+    }
+}
 
 #[cfg(test)]
 mod trigger_tests {

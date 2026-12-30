@@ -2269,6 +2269,8 @@ impl Memory {
         self.member_locations = initial.member_locations;
         self.member_at = initial.member_at;
         self.initial_labels = initial.initial_labels;
+        // A state saved by an earlier version has no file register setting.
+        self.qdr = initial.qdr;
     }
 
     pub fn with_function_scope<T>(

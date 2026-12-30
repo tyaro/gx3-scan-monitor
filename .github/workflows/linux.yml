@@ -200,6 +200,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_nested_for.mjs rust/target/release/gx3sim
 
+      - name: Verify the file register of the CPU parameters against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_file_register.mjs rust/target/release/gx3sim
+
       - name: Verify latches, edge detectors and counters with EN against GX Works3 values
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_fb_enable.mjs rust/target/release/gx3sim
