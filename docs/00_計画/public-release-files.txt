@@ -658,3 +658,5 @@ samples/st-function-forms/expected.json
 tools/check_st_function_forms.mjs
 samples/iec-array-ports/build.mjs
 tools/check_iec_array_ports.mjs
+samples/iec-diagram-ports/build.mjs
+tools/check_iec_diagram_ports.mjs

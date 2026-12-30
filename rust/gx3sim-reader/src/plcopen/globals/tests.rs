@@ -676,7 +676,9 @@ fn a_structure_is_given_to_an_input_and_an_output() {
     let itself = format!("{:?}", lowered(true, call).unwrap());
     assert!(itself.contains("target: Place { name: \"D60\""), "{itself}");
     for macro_type in [false, true] {
-        assert!(compile(macro_type, "LD", call).err().unwrap().contains("STからST"));
+        // From ST, a macro type FB with a body in LD is not compared.
+        let ladder = compile(macro_type, "LD", call);
+        assert!(if macro_type { ladder.err().unwrap().contains("本文がLD・FBD") } else { ladder.unwrap().len() == 5 });
         for (st, reason) in [
             ("Unit(Dest => Nested.In);", "接続されていない"),
             ("Unit(Src := Pair[1], Src := Pair[0], Dest => Nested.In);", "重複"),
@@ -734,7 +736,8 @@ fn a_whole_array_is_given_to_an_input_and_an_output() {
         }
         assert_eq!(pairs.iter().filter(|(to, _)| to.starts_with("D2")).count(), 4, "{pairs:?}");
         compile(macro_type, "ST", body, "Unit(From, Spots, 5, Rest, Lone, FALSE, Into, Total);").unwrap();
-        assert!(compile(macro_type, "LD", body, &call("From", "Into", "Total")).err().unwrap().contains("STからST"));
+        let ladder = compile(macro_type, "LD", body, &call("From", "Into", "Total"));
+        assert!(if macro_type { ladder.err().unwrap().contains("本文がLD・FBD") } else { ladder.is_ok() });
         for (src, dest, sum, reason) in [
             ("Short", "Into", "Total", "型が一致しません"),
             ("Moved", "Into", "Total", "型が一致しません"),

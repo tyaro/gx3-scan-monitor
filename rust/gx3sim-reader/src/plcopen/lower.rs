@@ -109,6 +109,8 @@ struct Scope {
     bits: BTreeMap<String, (Place, u8)>,
     /// The inputs of a macro type FB that are an output of an FB instance itself, not a copy.
     read_only: BTreeSet<String>,
+    /// The wires of a diagram that start at a whole array or structure.
+    whole_sources: BTreeSet<String>,
 }
 
 pub(super) struct Lower<'a> {
@@ -246,6 +248,7 @@ impl<'a> Lower<'a> {
             aggregates: BTreeMap::new(),
             bits: BTreeMap::new(),
             read_only: BTreeSet::new(),
+            whole_sources: BTreeSet::new(),
             instances: BTreeMap::new(),
         };
         let mut next_array_row = declarations.len() as i64 + 1;
@@ -329,6 +332,8 @@ impl<'a> Lower<'a> {
         steps: &mut Vec<Step>,
     ) -> Result<()> {
         let input_types = self.diagram_input_types(source, frame)?;
+        let mut fed = BTreeSet::new();
+        fed_wires(source, &mut fed);
         for statement in source {
             self.tick()?;
             if let Statement::Assign(name, _)
@@ -429,8 +434,14 @@ impl<'a> Lower<'a> {
                     self.statements(otherwise, frame, &mut rest)?;
                     steps.push(Step::Case { selector, arms: inner, otherwise: rest });
                 }
-                // Only an IN_OUT pin can take a whole array or structure, by its name.
-                Statement::DiagramSource(_, Expr::Name(name)) if Self::whole(frame, name)?.is_some() => {}
+                // Read here, like one value. An IN_OUT pin takes the label itself, by its name.
+                Statement::DiagramSource(wire, Expr::Name(name)) if Self::whole(frame, name)?.is_some() => {
+                    if let Some(own) = Self::whole(frame, name)?.filter(|_| fed.contains(wire.as_str())) {
+                        let kept = self.whole_wire(frame, wire, own.shape.clone());
+                        self.copy(&Self::fixed(name, own), &Self::fixed(wire, kept), steps)?;
+                    }
+                    frame.whole_sources.insert(wire.clone());
+                }
                 Statement::DiagramSource(wire, expr) => {
                     let value = match (expr, input_types.get(wire.as_str())) {
                         (Expr::Name(name), Some(&ty)) => {
@@ -443,6 +454,13 @@ impl<'a> Lower<'a> {
                 Statement::DiagramSink(name, expr) if Self::bit(frame, name).is_some() => {
                     let target = self.value(&Expr::Name(name.clone()), frame, steps)?;
                     self.assign_bit(name, target, expr, frame, steps)?;
+                }
+                Statement::DiagramSink(name, Expr::Name(wire)) if frame.whole_sources.contains(wire) => {
+                    return Err(format!("{name}: 配列・構造体の全体を、変数から変数へ直に結ぶ形は未対応です（ST の代入で書いてください）"));
+                }
+                Statement::DiagramSink(name, expr @ Expr::Name(wire)) if frame.aggregates.contains_key(wire) => {
+                    let target = Self::whole(frame, name)?.map(|part| Self::fixed(name, part));
+                    self.assign_whole(name, target, expr, frame, steps)?;
                 }
                 Statement::DiagramSink(name, expr) => {
                     let value = self.value(expr, frame, steps)?;
@@ -550,6 +568,14 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(types)
+    }
+
+    /// A place of its own for the whole array or structure on a wire.
+    fn whole_wire(&mut self, frame: &mut Scope, wire: &str, shape: Shape) -> Aggregate {
+        let cells = Cells::Run { table: format!("_lid/{}", self.new_scope()), first: 1, step: 1 };
+        let own = Aggregate { cells, shape, row: 0 };
+        frame.aggregates.insert(wire.to_owned(), own.clone());
+        own
     }
 
     fn wired_place(frame: &Scope, name: &str, ty: Type) -> Result<Place> {
@@ -1114,14 +1140,20 @@ impl<'a> Lower<'a> {
                         && matches!(decl.ty, DeclType::Array { .. } | DeclType::Struct(_))
                 });
                 if let Some(decl) = decl {
+                    // From ST, a macro type FB works on the argument itself. With such a body it is not compared.
+                    if from_st && pou.macro_type && !expanded {
+                        return Err(format!("{target}: 本文がLD・FBDのマクロ型のFBに、STから配列・構造体を渡す形は未対応です（端子 {pin}）"));
+                    }
                     next += usize::from(matches!(arg, Argument::Input(None, _)));
                     let formal = callee.aggregates[pin].clone();
+                    if let (true, Expr::Name(wire)) = (output && !from_st, value) {
+                        if wire.starts_with('$') && !caller.aggregates.contains_key(wire) {
+                            self.whole_wire(caller, wire, formal.shape.clone());
+                        }
+                    }
                     let (name, actual) = Self::whole_argument(caller, target, pin, value, &formal)?;
                     if !(if output { &mut fed_outputs } else { &mut fed }).insert(pin.as_str()) {
                         return Err(format!("{target}: 端子 {pin} が重複しています"));
-                    }
-                    if !from_st || pou.language != "ST" {
-                        return Err(format!("{target}: 配列・構造体の端子 {pin} は、STからSTのFBを呼ぶときだけに対応しています"));
                     }
                     if output {
                         let rows = actual.rows();
@@ -1573,6 +1605,23 @@ impl<'a> Lower<'a> {
             return Err(format!("{name}: 出力が接続されていません"));
         }
         Ok(Some(result))
+    }
+}
+
+/// The wires that the inputs of the blocks take.
+fn fed_wires<'s>(source: &'s [Statement], fed: &mut BTreeSet<&'s str>) {
+    for statement in source {
+        match statement {
+            Statement::Call(_, args) => fed.extend(args.iter().filter_map(|arg| match arg {
+                Argument::Input(_, Expr::Name(wire)) if wire.starts_with('$') => Some(wire.as_str()),
+                _ => None,
+            })),
+            Statement::If(_, yes, no) => {
+                fed_wires(yes, fed);
+                fed_wires(no, fed);
+            }
+            _ => {}
+        }
     }
 }
 
