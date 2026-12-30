@@ -1401,6 +1401,10 @@ impl<'a> Lower<'a> {
         if fed.len() != inputs.len() {
             return Err(format!("{target}: 接続されていない入力ピンがあります"));
         }
+        // The single variables that the body has itself, and the arrays and structures among what is written back.
+        let mut own_singles: Vec<_> = direct.iter().map(|(_, place)| place_rows(place)).collect();
+        own_singles.extend(bits.values().map(|(word, _)| place_rows(word)));
+        let whole_back = written_back.clone();
         let mut written = Vec::new();
         for (pin, (destination, _)) in &outputs {
             let rows = match destination {
@@ -1418,6 +1422,7 @@ impl<'a> Lower<'a> {
         }
         // GX Works3 has not been compared for these copies.
         let shared = any_overlap(&own_inputs, &written_back)
+            || any_overlap(&own_singles, &whole_back)
             || any_overlap(&copied, &own_inputs)
             || any_overlap(&copied, &structure_rows);
         written.extend(structure_rows);
