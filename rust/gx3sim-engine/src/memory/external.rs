@@ -263,6 +263,29 @@ impl Memory {
         })
     }
 
+    /// The first cell of `cells` that one of `others` also names, or has a device in common with.
+    pub(crate) fn shared_cell(&self, cells: &[Arg], others: &[Arg]) -> Option<String> {
+        let place = |arg: &Arg| {
+            // A bit of a device word has no range of its own.
+            let word = if let Place::WordBit(word, _) = &arg.place { word } else { arg };
+            (arg.stored_label().map(str::to_owned), self.referenced_devices(word))
+        };
+        let others: Vec<_> = others.iter().map(place).collect();
+        cells.iter().map(place).find_map(|(name, devices)| {
+            let shared = others.iter().any(|(other_name, other)| {
+                name.is_some() && name == *other_name
+                    || devices.as_ref().zip(other.as_ref()).is_some_and(|((area, first, last), (other, start, end))| {
+                        area == other && first <= end && start <= last
+                    })
+            });
+            shared.then(|| match (name, devices) {
+                (Some(name), _) => name,
+                (None, Some((area, first, _))) => format!("{area}{first}"),
+                (None, None) => String::new(),
+            })
+        })
+    }
+
     pub(crate) fn with_fb_references<T>(
         &mut self,
         bindings: &[(String, Arg)],

@@ -1,9 +1,9 @@
 //! Prepared FB bodies and their instance-specific execution state.
 use crate::fbd::{CompileContext, FbdRow, UserFunction, MAX_CALL_DEPTH};
 use crate::fc_memory::Layout as FunctionLayout;
-use crate::ld::{resolve_targets, BodyLoop, Row, RowFlow, RowState, Step};
+use crate::ld::{resolve_targets, BodyLoop, Row, RowFlow, RowState, Step, WiredOutputs};
 use crate::library_fb::Prepared as LibraryFb;
-use crate::memory::Memory;
+use crate::memory::{Arg, Memory};
 use crate::st::StProgram;
 use gx3sim_ir::fbd::{FbCall, FbdSheet, MilEntry};
 use gx3sim_ir::{Instruction, Key, LdCall, TrialIr};
@@ -180,6 +180,29 @@ pub(crate) struct Compiler<'a> {
     ld_functions: HashMap<String, Arc<LdFunction>>,
 }
 
+/// The outputs of one ladder call that the body writes at the end of their wire.
+#[derive(Default)]
+struct OwnOutputs {
+    table: String,
+    /// The operand in the body by declaration row.
+    arguments: BTreeMap<i64, String>,
+    cells: Vec<Arg>,
+}
+
+impl OwnOutputs {
+    fn is_port(&self, row: i64, formal: &str) -> bool {
+        formal.strip_prefix("_lid/").and_then(|own| own.strip_prefix(self.table.as_str())).and_then(|own| own.strip_prefix('/'))
+            == Some(row.to_string().as_str())
+    }
+}
+
+/// The declared type of the variable, structure member or array element.
+fn declared_kind(labels: &gx3sim_ir::LabelShapes, raw: &str) -> Option<i64> {
+    let name = if raw.starts_with("A{") { raw.rsplit_once(":i=[")?.0 } else { raw };
+    let declared = &name[name.rfind("_lid/")?..];
+    labels.declarations.get(declared.split('}').next()?)?.0
+}
+
 /// The declaration identifies the FB type; its enclosing instance identifies
 /// the live child whose members and edge memory the compiled body addresses.
 pub(crate) struct Caller<'a, 'ir> {
@@ -211,6 +234,10 @@ impl Caller<'_, '_> {
         let mut steps = Vec::with_capacity(call.segments.len());
         let mut function = None;
         let mut gate = None;
+        let mut own = if is_function { OwnOutputs::default() } else { self.own_outputs(call)? };
+        let wired = Arc::new(WiredOutputs::new(std::mem::take(&mut own.cells)));
+        // Where the body stands in `steps`, if it writes outputs itself.
+        let mut invoked = None;
         for segment in &call.segments {
             let step = match segment.kind.as_str() {
                 "enable_grid" if !is_function && steps.is_empty() && gate.is_none() => {
@@ -226,7 +253,10 @@ impl Caller<'_, '_> {
                 "input_grid" | "output_grid" => {
                     let grid = segment.grid.as_ref().ok_or("fb_grid_missing")?;
                     let site = format!("{}#{}", row.key.1, segment.formal);
-                    let steps = compile_grid(&site, grid, edge)?;
+                    let mut steps = compile_grid(&site, grid, edge)?;
+                    if invoked.is_some() {
+                        steps = steps.into_iter().flat_map(|step| [step, Step::wired_outputs(&wired, None)]).collect();
+                    }
                     Step::grid(
                         Row {
                             key: row.key.clone(),
@@ -236,6 +266,7 @@ impl Caller<'_, '_> {
                         segment.formal.clone(),
                     )
                 }
+                "output_value" if own.arguments.keys().any(|row| own.is_port(*row, &segment.formal)) => continue,
                 "input_value" | "output_value" => {
                     let [MilEntry::Instruction(_), MilEntry::Instruction(mov)] =
                         segment.instructions.as_slice()
@@ -323,6 +354,14 @@ impl Caller<'_, '_> {
                             self.compiler
                                 .compile_fbd_instance(name, &instance, edge, depth)?,
                         )
+                    } else if !own.arguments.is_empty() {
+                        invoked = Some(steps.len());
+                        Body::St(Arc::new(self.compiler.compile_st_body(
+                            name,
+                            &instance,
+                            edge,
+                            own.arguments.clone(),
+                        )?))
                     } else if section.st.fb_bodies.contains_key(name) {
                         Body::St(self.compiler.compile_st_instance(name, &instance, edge)?)
                     } else {
@@ -338,6 +377,14 @@ impl Caller<'_, '_> {
                 kind => return Err(format!("unsupported FB/FC segment: {kind}")),
             };
             steps.push(step);
+        }
+        if let Some(at) = invoked.filter(|at| at + 1 < steps.len()) {
+            let outputs = steps.split_off(at + 1);
+            let copied = outputs.iter().flat_map(Step::port_targets).collect();
+            steps.push(Step::wired_outputs(&wired, Some(copied)));
+            for output in outputs {
+                steps.extend([output, Step::wired_outputs(&wired, None)]);
+            }
         }
         if let Some((at, body)) = function {
             let outputs = Row {
@@ -356,6 +403,51 @@ impl Caller<'_, '_> {
             steps = gate;
         }
         Ok((steps, nested_depth))
+    }
+
+    /// The numbers that a ladder wires from a macro type FB with a body in ST to one variable each. In GX Works3 the
+    /// body writes that variable itself, and the instance keeps what it had. The other outputs, and those of an
+    /// FB with another body, have not been compared: they are copied from the instance, as in the subroutine type.
+    fn own_outputs(&self, call: &LdCall) -> Result<OwnOutputs> {
+        let mut own = OwnOutputs::default();
+        let Some(section) = self.compiler.doc.fbd.as_ref() else { return Ok(own) };
+        let name = &call.type_name;
+        if section.ld_fbs.contains_key(name) || section.fb_bodies.contains_key(name) {
+            return Ok(own);
+        }
+        let Some(body) = section.st.fb_body(name)?.filter(|body| body.macro_type) else { return Ok(own) };
+        let Some(classes) = section.table_classes.get(&body.table) else { return Ok(own) };
+        let instance = self.bind(&call.target)?;
+        let labels = &self.compiler.doc.labels;
+        own.table.clone_from(&body.table);
+        for (row, _) in classes.iter().filter(|(_, class)| class == "VAR_OUTPUT") {
+            let mut ports = call.segments.iter().filter(|segment| own.is_port(*row, &segment.formal));
+            let (Some(port), None) = (ports.next(), ports.next()) else { continue };
+            // Another form goes on to the copy, which refuses it.
+            let ("output_value", [MilEntry::Instruction(_), MilEntry::Instruction(mov)]) = (port.kind.as_str(), port.instructions.as_slice()) else {
+                continue;
+            };
+            let ([source, target], [code, dest_code]) = (mov.operands.as_slice(), mov.operand_types.as_slice()) else { continue };
+            if mov.operation != "MOV"
+                || code != dest_code
+                || !matches!(code.as_str(), "A16" | "A32" | "Ar32")
+                || self.bind(source)? != format!("I{{b=l{{id={instance}}}:m=l{{id={}}}}}", port.formal)
+            {
+                continue;
+            }
+            let target = self.bind(target)?;
+            let cell = Arg::for_ld(&target, code, true, labels)?;
+            // The body takes the cell for a variable of the type of the output.
+            let kind = declared_kind(labels, &port.formal);
+            let actual = match cell.label_name() {
+                Some(name) if kind.is_some() && declared_kind(labels, &target) == kind => name.to_owned(),
+                None if !target.contains('{') && Arg::as_base(&target).is_some() => target,
+                _ => continue,
+            };
+            own.arguments.insert(*row, actual);
+            own.cells.push(cell);
+        }
+        Ok(own)
     }
 
     pub fn compile(
@@ -529,20 +621,25 @@ impl<'a> Compiler<'a> {
         instance: &str,
         edge: &mut usize,
     ) -> Result<Arc<StProgram>> {
-        let section = self.doc.fbd.as_ref().ok_or("fb_body_unresolved")?;
         if let Some(body) = self.st_instances.get(instance) {
             return Ok(body.clone());
         }
-        let body = section.st.fb_body(name)?.ok_or("fb_body_unresolved")?;
-        let prepared = Arc::new(StProgram::compile_instance(
-            &body,
-            &self.doc.labels,
-            instance,
-            edge,
-            section,
-        )?);
+        let prepared = Arc::new(self.compile_st_body(name, instance, edge, BTreeMap::new())?);
         self.st_instances.insert(instance.into(), prepared.clone());
         Ok(prepared)
+    }
+
+    /// The body for one call, with the operands that stand for its arguments by declaration row.
+    fn compile_st_body(
+        &self,
+        name: &str,
+        instance: &str,
+        edge: &mut usize,
+        arguments: BTreeMap<i64, String>,
+    ) -> Result<StProgram> {
+        let section = self.doc.fbd.as_ref().ok_or("fb_body_unresolved")?;
+        let body = section.st.fb_body(name)?.ok_or("fb_body_unresolved")?;
+        StProgram::compile_instance(&body, &self.doc.labels, instance, edge, section, arguments)
     }
 
     fn compile_fbd_instance(
@@ -958,6 +1055,213 @@ mod tests {
                 .unwrap();
             assert_eq!(memory.read(&target).unwrap(), Scalar::Int(value));
         }
+    }
+
+    /// A ladder calls an FB with `Next := Given + 1;` in ST and wires Next to D10. In the CPU simulator of GX Works3 the
+    /// instance of the macro type keeps its own Next at 0.
+    #[test]
+    fn a_ladder_wires_a_number_of_a_macro_fb_to_the_variable_itself() {
+        use crate::memory::Scalar;
+        use serde_json::json;
+
+        let run = |change: &dyn Fn(&mut TrialIr)| -> Result<(i64, i64)> {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ld-call.json.gz");
+            let mut doc = gx3sim_ir::read_ir(path).unwrap();
+            doc.labels.declarations.extend([("_lid/7/1".into(), (Some(2), vec![])), ("_lid/7/2".into(), (Some(4), vec![]))]);
+            let section = doc.fbd.as_mut().unwrap();
+            let node = |kind: &str, value: &str, start: i64, end: i64, children: serde_json::Value| {
+                json!({"kind": kind, "value": value, "start": start, "end": end, "children": children})
+            };
+            let types = json!(["A16u", "A16u", "A16u"]);
+            section.st.fb_bodies.insert("Gives".into(), json!({
+                "name": "Gives", "table": "2", "version": gx3sim_ir::st::BODY_VERSION, "macro_type": true,
+                "models": {"call": "st-calls-provisional-1", "constant": "st-constants-provisional-1",
+                    "control": "st-control-provisional-1", "empty": "st-empty-provisional-1",
+                    "function": "st-user-functions-provisional-1", "operator": "st-operators-provisional-1"},
+                "statements": [node("assign", ":=", 0, 17, json!([
+                    node("name", "Next", 0, 4, json!([])),
+                    node("binary", "+", 8, 17, json!([node("name", "Given", 8, 13, json!([])), node("number", "1", 16, 17, json!([]))])),
+                ]))],
+                "operators": {"status": "bound", "construct_operations": [], "constructs": [], "control": null,
+                    "assignments": [{"condition_load": false, "start": 0, "end": 17, "operand_types": types, "operation": "StAddOp",
+                        "position": 1, "reason": "", "source_kind": "", "status": "fused"}],
+                    "operators": [{"arity": 2, "start": 8, "end": 17, "operand_kinds": ["label", "constant"], "operand_types": types,
+                        "operation": "StAddOp", "operator": "+", "position": 1, "reason": "", "result": "assignment_target", "status": "bound"}]},
+                "calls": null, "labels": [[0, 4, "_lid/2/5"], [8, 13, "_lid/2/4"]], "members": [], "devices": [],
+                "shapes": {}, "string_limits": {}, "lines": [0]
+            }));
+            section.table_classes.insert(
+                "2".into(),
+                [(1, "VAR_INPUT"), (3, "VAR_OUTPUT"), (4, "VAR_INPUT"), (5, "VAR_OUTPUT")].map(|(row, class)| (row, class.to_owned())).into(),
+            );
+            section.fb_instances.insert("_lid/1/1".into(), "Gives".into());
+            doc.rows[0].call.as_mut().unwrap().type_name = "Gives".into();
+            change(&mut doc);
+            let rows = doc.rows.iter().map(|row| (&row.key, row)).collect();
+            let mut compiler = Compiler::new(&doc, &rows);
+            let row = &doc.rows[0];
+            let steps = compiler.compile_ld_call(row, row.call.as_ref().unwrap(), &mut 0, |_, instructions, edge| {
+                instructions.iter().map(|inst| Step::compile(inst, *edge, &doc.labels)).collect()
+            })?;
+            let caller = Row { key: row.key.clone(), steps, pointers: vec![] };
+            let arg = |raw: &str| Arg::parse(raw, "A16", true).unwrap();
+            let mut memory = Memory::default();
+            memory.write(&arg("D0"), Scalar::Int(13)).unwrap();
+            memory.write(&arg("D20"), Scalar::Int(99)).unwrap();
+            memory.write(&arg("Z0"), Scalar::Int(2)).unwrap();
+            memory.write(&arg("D31"), Scalar::Int(14)).unwrap();
+            for (label, device) in [("_lid/7/3", 9), ("_lid/7/4", 11)] {
+                memory.label_device_aliases.insert(label.into(), ("D".into(), device));
+                memory.assigned_string_sizes.insert(label.into(), 4);
+            }
+            let text = Arg::parse("I{b=l{id=_lid/1/1}:m=l{id=_lid/2/8}}", "Ass", true).unwrap();
+            memory.write_text_with_limit(&text, b"ABCD".to_vec(), 4).unwrap();
+            let on = Arg::parse("I{b=l{id=_lid/1/1}:m=l{id=_lid/2/3}}", "Abl", true).unwrap();
+            memory.write(&on, Scalar::Bool(true)).unwrap();
+            caller.resume(&mut memory, &mut [], &mut RowState::default())?;
+            let target = doc.rows[0].call.as_ref().unwrap().segments.iter().find_map(|segment| wired(segment).map(|mov| mov.operands[1].clone())).unwrap();
+            let read = |raw: &str| memory.read(&arg(raw)).unwrap().integer().unwrap();
+            Ok((read(&target), read("I{b=l{id=_lid/1/1}:m=l{id=_lid/2/5}}")))
+        };
+        fn wired(segment: &gx3sim_ir::CallSegment) -> Option<&gx3sim_ir::fbd::MilInstruction> {
+            match (segment.kind.as_str(), segment.instructions.last()) {
+                ("output_value", Some(MilEntry::Instruction(mov))) => Some(mov),
+                _ => None,
+            }
+        }
+        let to = |target: &'static str| {
+            move |doc: &mut TrialIr| {
+                for segment in &mut doc.rows[0].call.as_mut().unwrap().segments {
+                    if let ("output_value", Some(MilEntry::Instruction(mov))) = (segment.kind.as_str(), segment.instructions.last_mut()) {
+                        mov.operands[1] = target.into();
+                    }
+                }
+            }
+        };
+        let class = |doc: &mut TrialIr, class: &str| {
+            doc.fbd.as_mut().unwrap().table_classes.get_mut("2").unwrap()[3].1 = class.into();
+        };
+        // The body writes the device, or the label of the same type.
+        assert_eq!(run(&|_| {}), Ok((14, 0)));
+        assert_eq!(run(&to("_lid/7/1")), Ok((14, 0)));
+        // The rest is copied from the instance: a label of another type, a retained output, the subroutine type.
+        assert_eq!(run(&to("_lid/7/2")), Ok((14, 14)));
+        assert_eq!(run(&|doc| class(doc, "VAR_OUTPUT_RETAIN")), Ok((14, 14)));
+        assert_eq!(
+            run(&|doc| doc.fbd.as_mut().unwrap().st.fb_bodies.get_mut("Gives").unwrap()["macro_type"] = json!(false)),
+            Ok((14, 14))
+        );
+        // Another instruction or another type of the port is refused, as in a copy.
+        let mov = |change: &'static dyn Fn(&mut gx3sim_ir::fbd::MilInstruction)| {
+            move |doc: &mut TrialIr| {
+                for segment in &mut doc.rows[0].call.as_mut().unwrap().segments {
+                    if let ("output_value", Some(MilEntry::Instruction(mov))) = (segment.kind.as_str(), segment.instructions.last_mut()) {
+                        change(mov);
+                    }
+                }
+            }
+        };
+        assert!(run(&mov(&|mov| mov.operation = "INC".into())).unwrap_err().contains("value_port_unobserved"));
+        assert!(run(&mov(&|mov| mov.operand_types[1] = "A32".into())).unwrap_err().contains("value_port_unobserved"));
+        // Y0 is the coil of the other output of the same call.
+        let coil = |target: &'static str| {
+            move |doc: &mut TrialIr| {
+                for segment in &mut doc.rows[0].call.as_mut().unwrap().segments {
+                    if segment.kind == "output_grid" {
+                        segment.grid.as_mut().unwrap().last_mut().unwrap().operands[0].operand = target.into();
+                    }
+                }
+            }
+        };
+        assert_eq!(run(&coil("M{b=d{s=D:a=11:vt=nn}:m=c{s=Dots:v=0}}")), Ok((14, 0)));
+        let error = run(&coil("M{b=d{s=D:a=10:vt=nn}:m=c{s=Dots:v=0}}")).unwrap_err();
+        assert!(error.contains("fb_wired_output_overlap: a macro FB writes D10,"), "{error}");
+        // `BMOV D20 <target> K2` in that grid, whose last operand is no target.
+        let block = |target: &'static str| {
+            move |doc: &mut TrialIr| {
+                for segment in &mut doc.rows[0].call.as_mut().unwrap().segments {
+                    if segment.kind == "output_grid" {
+                        let step = segment.grid.as_mut().unwrap().last_mut().unwrap();
+                        (step.operation, step.ld_operation) = ("BMOV".into(), "BMOV".into());
+                        step.model = serde_json::from_value(json!({"name": "block_move", "version": "ld-blocks-provisional-1", "pulse": false})).unwrap();
+                        step.operands = ["D20", target, "c{s=K_1:v=2:t=2:si=s}"]
+                            .map(|raw| gx3sim_ir::Operand { operand: raw.into(), type_code: "A16".into() })
+                            .into();
+                    }
+                }
+            }
+        };
+        assert_eq!(run(&block("D11")), Ok((14, 0)));
+        for target in ["D9", "D10"] {
+            assert!(run(&block(target)).unwrap_err().contains("fb_wired_output_overlap"), "{target}");
+        }
+        // `BMOV D20 D10 K2`, `MOV D10 D30` and `MOV D31 D10` in that grid: D10 has its value again at the end.
+        let carried = |doc: &mut TrialIr| {
+            block("D10")(doc);
+            for segment in &mut doc.rows[0].call.as_mut().unwrap().segments {
+                if segment.kind == "output_grid" {
+                    let grid = segment.grid.as_mut().unwrap();
+                    for (at, operands) in [["D10", "D30"], ["D31", "D10"]].into_iter().enumerate() {
+                        let mut step = grid.last().unwrap().clone();
+                        (step.cell, step.operation, step.ld_operation) = (format!("{},0", at + 2), "MOV".into(), "MOV".into());
+                        step.model = serde_json::from_value(
+                            json!({"name": "transfer", "version": "ld-contacts-provisional-1", "pulse": false}),
+                        )
+                        .unwrap();
+                        step.operands = operands.map(|raw| gx3sim_ir::Operand { operand: raw.into(), type_code: "A16".into() }).into();
+                        grid.push(step);
+                    }
+                }
+            }
+        };
+        assert!(run(&carried).unwrap_err().contains("fb_wired_output_overlap: a macro FB writes D10,"));
+        // A retained output is copied to a device with an index.
+        let port = |row: i64, class: &'static str, target: &'static str| {
+            move |doc: &mut TrialIr| {
+                doc.labels.declarations.insert(format!("_lid/2/{row}"), (Some(2), vec![]));
+                doc.fbd.as_mut().unwrap().table_classes.get_mut("2").unwrap().push((row, class.into()));
+                let segments = &mut doc.rows[0].call.as_mut().unwrap().segments;
+                let own = segments.iter().find(|segment| segment.kind == "output_value").unwrap();
+                let (Some(MilEntry::Instruction(load)), Some(MilEntry::Instruction(mov))) = (own.instructions.first(), own.instructions.last()) else {
+                    panic!()
+                };
+                let mut mov = mov.clone();
+                mov.operands = vec![format!("I{{b=l{{id=_lid/1/1}}:m=l{{id=_lid/2/{row}}}}}"), target.into()];
+                let port = gx3sim_ir::CallSegment {
+                    kind: "output_value".into(), formal: format!("_lid/2/{row}"), actual: target.into(),
+                    instructions: vec![MilEntry::Instruction(load.clone()), MilEntry::Instruction(mov)],
+                    disconnected_cells: vec![], grid: None, string_capacity: None,
+                };
+                segments.push(port);
+            }
+        };
+        let copied = |target| port(6, "VAR_OUTPUT_RETAIN", target);
+        assert_eq!(run(&copied("M{b=d{s=D:a=9:vt=nn}:m=d{s=Zs:a=0:vt=nn}}")), Ok((14, 0)));
+        assert!(run(&copied("M{b=d{s=D:a=8:vt=nn}:m=d{s=Zs:a=0:vt=nn}}")).unwrap_err().contains("fb_wired_output_overlap"));
+        // "ABCD" in a STRING(4) takes the word after its first one. The labels lie at D9 and D11.
+        let text = |target: &'static str| {
+            move |doc: &mut TrialIr| {
+                port(8, "VAR_OUTPUT", target)(doc);
+                let segment = doc.rows[0].call.as_mut().unwrap().segments.last_mut().unwrap();
+                segment.string_capacity = Some(4);
+                if let Some(MilEntry::Instruction(mov)) = segment.instructions.last_mut() {
+                    mov.operand_types = vec!["Ass".into(), "Ass".into()];
+                }
+            }
+        };
+        assert_eq!(run(&text("l{id=_lid/7/4}")), Ok((14, 0)));
+        assert!(run(&text("l{id=_lid/7/3}")).unwrap_err().contains("fb_wired_output_overlap: a macro FB writes D10,"));
+        // The body writes 14 to Z0, which was 2: the copy goes to 14 after its base. Both cells there are 0.
+        let moved = |base: &'static str| {
+            move |doc: &mut TrialIr| {
+                to("Z0")(doc);
+                port(7, "VAR_OUTPUT", "D44")(doc);
+                port(6, "VAR_OUTPUT_RETAIN", base)(doc);
+            }
+        };
+        assert_eq!(run(&moved("M{b=d{s=D:a=42:vt=nn}:m=d{s=Zs:a=0:vt=nn}}")), Ok((14, 0)));
+        let error = run(&moved("M{b=d{s=D:a=30:vt=nn}:m=d{s=Zs:a=0:vt=nn}}")).unwrap_err();
+        assert!(error.contains("a macro FB writes D44,"), "{error}");
     }
 
     #[test]

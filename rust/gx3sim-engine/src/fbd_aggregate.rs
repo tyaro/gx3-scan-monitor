@@ -213,6 +213,11 @@ impl AggregateMove {
         self.target.bind_labels(compiler);
     }
 
+    /// The cells that this writes.
+    pub fn targets(&self) -> &[Arg] {
+        &self.target.elements
+    }
+
     pub fn compile(source: &str, target: &str, code: &str, shapes: &Aggregates) -> Result<Self> {
         let from = AggregateOperand::compile(source, code, false, shapes)?;
         let to = AggregateOperand::compile(target, code, true, shapes)?;

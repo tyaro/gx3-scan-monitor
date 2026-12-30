@@ -184,6 +184,47 @@ enum CallMode {
     ExecuteOrClear,
 }
 
+/// The variables that the body of a macro type FB writes itself. Whatever follows the body in the same call must leave
+/// them as they are: what GX Works3 does otherwise has not been compared.
+pub(crate) struct WiredOutputs {
+    own: Vec<Arg>,
+    /// What the body left in `own`.
+    kept: std::sync::Mutex<Vec<Scalar>>,
+}
+
+impl WiredOutputs {
+    pub fn new(own: Vec<Arg>) -> Self {
+        Self { own, kept: Default::default() }
+    }
+
+    fn read(&self, mem: &Memory) -> Result<Vec<Scalar>> {
+        self.own.iter().map(|arg| mem.read(arg)).collect()
+    }
+
+    fn overlap(name: &str) -> String {
+        format!("fb_wired_output_overlap: a macro FB writes {name}, and so does another output after it")
+    }
+
+    fn keep(&self, mem: &Memory, copied: &[Arg]) -> Result<()> {
+        if let Some(name) = mem.shared_cell(&self.own, copied) {
+            return Err(Self::overlap(&name));
+        }
+        *self.kept.lock().map_err(|_| "wired outputs are not available")? = self.read(mem)?;
+        Ok(())
+    }
+
+    /// Also finds what a range, a text, an index or an instruction in the grid of an output reached. It has to run
+    /// after each instruction, before the next one can take the value elsewhere or put the old one back.
+    fn check(&self, mem: &Memory) -> Result<()> {
+        let kept = self.kept.lock().map_err(|_| "wired outputs are not available")?;
+        let now = self.read(mem)?;
+        match self.own.iter().zip(kept.iter().zip(&now)).find(|(_, (before, after))| before != after) {
+            Some((arg, _)) => Err(Self::overlap(&mem.shared_cell(std::slice::from_ref(arg), std::slice::from_ref(arg)).unwrap_or_default())),
+            None => Ok(()),
+        }
+    }
+}
+
 enum Op {
     Sfc(Box<sfc::Operation>),
     MasterControl(Arg),
@@ -240,6 +281,9 @@ enum Op {
     CopyPort(Arg, Arg),
     CopyTextPort(Arg, Arg, usize),
     CopyAggregatePort(AggregateMove),
+    /// Right after the body of a macro type FB, with the cells that the other value ports are copied to. Without
+    /// them, after each instruction that follows.
+    WiredOutputs(std::sync::Arc<WiredOutputs>, Option<Vec<Arg>>),
     Invoke(Body),
     Function(Box<FunctionBody>, Box<Row>),
     Jump(JumpTarget),
@@ -417,6 +461,20 @@ impl Step {
             edge: 0,
             clear_edge: false,
             cell: "FB".into(),
+        }
+    }
+
+    /// Before the outputs that follow the body with the cells they are copied to, and after each of them without.
+    pub fn wired_outputs(wired: &std::sync::Arc<WiredOutputs>, copied: Option<Vec<Arg>>) -> Self {
+        Self { op: Op::WiredOutputs(wired.clone(), copied), edge: 0, clear_edge: false, cell: "FB".into() }
+    }
+
+    /// The cells that this step of an output port writes.
+    pub fn port_targets(&self) -> Vec<Arg> {
+        match &self.op {
+            Op::CopyPort(_, to) | Op::CopyTextPort(_, to, _) => vec![to.clone()],
+            Op::CopyAggregatePort(transfer) => transfer.targets().to_vec(),
+            _ => Vec::new(),
         }
     }
 
@@ -1988,6 +2046,7 @@ impl Row {
                 | Op::CopyPort(..)
                 | Op::CopyTextPort(..)
                 | Op::CopyAggregatePort(_)
+                | Op::WiredOutputs(..)
                 | Op::Invoke(_)
                 | Op::Function(..) => {
                     return Err(format!("nonexecution_fb_unresolved: {}", self.key.1))
@@ -2065,6 +2124,7 @@ impl Row {
                             | Op::CopyPort(..)
                             | Op::CopyTextPort(..)
                             | Op::CopyAggregatePort(_)
+                            | Op::WiredOutputs(..)
                             | Op::Invoke(_)
                             | Op::Function(..)
                     )
@@ -2336,6 +2396,8 @@ impl Row {
                     Op::CopyPort(source, dest) => mem.transfer(source, dest)?,
                     Op::CopyTextPort(source, dest, capacity) => mem.copy_text_with_limit(source, dest, *capacity)?,
                     Op::CopyAggregatePort(transfer) => transfer.run(mem)?,
+                    Op::WiredOutputs(wired, Some(copied)) => wired.keep(mem, copied)?,
+                    Op::WiredOutputs(wired, None) => wired.check(mem)?,
                     Op::Invoke(body) => body.run(mem, edges)?,
                     Op::Function(body, outputs) => mem.with_function_scope(|mem| {
                         let site = crate::fc_trace::requested()
