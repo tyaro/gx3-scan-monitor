@@ -660,3 +660,5 @@ samples/iec-array-ports/build.mjs
 tools/check_iec_array_ports.mjs
 samples/iec-diagram-ports/build.mjs
 tools/check_iec_diagram_ports.mjs
+samples/iec-diagram-reads/build.mjs
+tools/check_iec_diagram_reads.mjs

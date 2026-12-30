@@ -315,9 +315,6 @@ impl<'a> Lower<'a> {
             if let Some(name) = named.labels.iter().find(|name| Self::indexed(frame, name).is_some()) {
                 return Err(format!("{}: {name}: Z で修飾したデバイスは、ST の中だけに書けます", pou.name));
             }
-            if let Some(name) = named.labels.into_iter().find(|name| frame.instances.contains_key(*name)) {
-                return Err(format!("{}: {name}: FBのインスタンスの出力は、ST の中だけで読めます", pou.name));
-            }
         }
         self.active.push(&pou.name);
         let result = self.statements(&pou.body, frame, steps);
@@ -337,6 +334,7 @@ impl<'a> Lower<'a> {
         for statement in source {
             self.tick()?;
             if let Statement::Assign(name, _)
+            | Statement::DiagramSink(name, _)
             | Statement::AssignElement(syntax::Element { path: name, .. }, _)
             | Statement::For { control: name, .. } = statement
             {
