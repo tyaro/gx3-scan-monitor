@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 pub(crate) struct Released {
     pub(crate) devices: HashMap<String, HashSet<u32>>,
     pub(crate) labels: HashSet<String>,
+    /// The ZR that a write to R or ZR reached. R is another ZR after RSET.
+    pub(crate) file_register: HashSet<u32>,
 }
 
 impl Released {
@@ -471,7 +473,8 @@ fn span(area: &str, start: u32, unit: AccessUnit, points: usize) -> Result<bool>
         .and_then(|count| count.checked_sub(1))
         .and_then(|offset| u32::try_from(offset).ok())
         .and_then(|offset| start.checked_add(offset));
-    if last.is_none() {
+    // R names the words of one block.
+    if last.is_none_or(|last| area == "R" && last >= 32768) {
         return Err(format!("device range out of bounds: {area}"));
     }
     Ok(is_bit)
@@ -877,15 +880,28 @@ impl ScanRunner {
         self.engine.submit_socket()?;
 
         let started = Instant::now();
+        let mut file_register = Vec::new();
+        let mut reached = |memory: &Memory, area: &str, first: u32, last: u32| {
+            if matches!(area, "R" | "ZR") {
+                if let Ok((_, cell)) = memory.device_cell(area, first, last - first + 1) {
+                    file_register.extend(cell..=cell + (last - first));
+                }
+            }
+        };
         for request in &accepted {
             match request {
                 Request::Devices(cells) => {
                     for cell in cells.iter() {
+                        let (area, number) = cell.key();
+                        reached(&self.engine.state.memory, area, *number, *number);
                         cell.apply(&mut self.engine.state.memory);
                     }
                 }
                 Request::Labels(cells) => {
                     for (index, value) in cells.iter() {
+                        if let Some((area, first, last)) = &labels.held[*index] {
+                            reached(&self.engine.state.memory, area, *first, *last);
+                        }
                         // The value was checked against the label's type when accepted,
                         // and the operand was readable when the labels were set.
                         let _ = self
@@ -914,6 +930,9 @@ impl ScanRunner {
         let mut state = self.io.lock()?;
         let publish_locked = Instant::now();
         state.pending.drain(..accepted.len());
+        if !file_register.is_empty() {
+            Arc::make_mut(&mut state.released).file_register.extend(file_register);
+        }
         for request in state.pending.iter() {
             match request {
                 Request::Devices(cells) => {
@@ -1061,6 +1080,28 @@ mod tests {
         .unwrap()
         .pop()
         .unwrap()
+    }
+
+    #[test]
+    fn a_write_to_zr_releases_a_trial_input_held_on_the_same_word_of_r() {
+        for (held, written) in [("R0", "ZR"), ("ZR0", "R"), ("R0", "R")] {
+            let mut doc = fixture("relay.json");
+            doc.trial.inputs = vec![
+                serde_json::from_value(serde_json::json!({"operand": held, "type": "A16", "value": 5})).unwrap(),
+            ];
+            let mut cpu = ScanRunner::new(Engine::new(&doc).unwrap());
+            let io = cpu.io();
+            cpu.scan().unwrap();
+            assert_eq!(read_words(&io, "ZR", 0, 1), [5]);
+            // Another word leaves the input alone.
+            for (start, value, shown) in [(1, 7, 5), (0, 8, 8)] {
+                io.accept(&[DeviceWrite { area: written.into(), start, values: vec![value], unit: AccessUnit::Word }]).unwrap();
+                for _ in 0..3 {
+                    cpu.scan().unwrap();
+                }
+                assert_eq!(read_words(&io, "R", 0, 1), [shown], "{held} {written}{start}");
+            }
+        }
     }
 
     #[test]

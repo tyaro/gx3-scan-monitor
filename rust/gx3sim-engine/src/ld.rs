@@ -233,7 +233,7 @@ enum Op {
         carry: Arg,
     },
     WordReset(Arg),
-    FileRegisterBlock(Arg, String, bool),
+    FileRegisterBlock(Arg, bool),
     Call(Call),
     Grid(Box<Row>),
     InvokeWhenPowered(Box<Row>),
@@ -931,7 +931,6 @@ impl Step {
             | ("data", "cl", "RSETP", "RSET", "p", ["A16"]) => (
                 Op::FileRegisterBlock(
                     arg(0, false)?,
-                    i.operands[0].operand.clone(),
                     i.condition == "p",
                 ),
                 "file_register_block",
@@ -2197,7 +2196,7 @@ impl Row {
                             mem.write(target, Scalar::Int(0))?;
                         }
                     }
-                    Op::FileRegisterBlock(source, raw, pulse) => {
+                    Op::FileRegisterBlock(source, pulse) => {
                         let power = rail.get()?;
                         if if *pulse {
                             edge(edges, power, true)
@@ -2205,11 +2204,7 @@ impl Row {
                             power
                         } {
                             let block = mem.read(source)?.integer()?;
-                            if block != 0 {
-                                return Err(format!(
-                                    "file_register_block_unmodelled: {raw}={block}"
-                                ));
-                            }
+                            mem.select_file_register_block(block)?;
                         }
                     }
                     Op::CpuSetting(setting, pulse) => {

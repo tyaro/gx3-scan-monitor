@@ -133,6 +133,8 @@ pub(super) struct DeviceBank<T> {
     areas: [BTreeMap<u32, Arc<Page<T>>>; AREAS.len()],
     digest_order: [OnceLock<Arc<DeviceOrder>>; AREAS.len()],
     len: usize,
+    /// The first ZR of the block that RSET selected.
+    block_start: u32,
 }
 
 impl<T> Default for DeviceBank<T> {
@@ -141,16 +143,33 @@ impl<T> Default for DeviceBank<T> {
             areas: std::array::from_fn(|_| BTreeMap::new()),
             digest_order: std::array::from_fn(|_| OnceLock::new()),
             len: 0,
+            block_start: 0,
         }
     }
 }
 
+/// R names the 32768 words of one block, and ZR numbers the words of all blocks.
+pub(super) const BLOCK_WORDS: u32 = 32768;
+
 impl<T> DeviceBank<T> {
+    /// The cell of a device. R is the ZR of the selected block, so R has no cells of its own.
+    pub fn locate<'a>(&self, area: &'a str, address: u32) -> Option<(&'a str, u32)> {
+        if area != "R" {
+            return Some((area, address));
+        }
+        Some(("ZR", self.block_start.checked_add(address).filter(|_| address < BLOCK_WORDS)?))
+    }
+
+    pub fn select_block(&mut self, block: u32) {
+        self.block_start = block * BLOCK_WORDS;
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
 
     pub fn get(&self, area: &str, address: u32) -> Option<&T> {
+        let (area, address) = self.locate(area, address)?;
         let pages = &self.areas[area_index(area)?];
         let page = pages.get(&(address / PAGE_WORDS as u32))?;
         page.get((address % PAGE_WORDS as u32) as u8)
@@ -158,6 +177,9 @@ impl<T> DeviceBank<T> {
 
     /// Read adjacent words after the caller has checked that address + 1 fits.
     pub fn adjacent(&self, area: &str, address: u32) -> (Option<&T>, Option<&T>) {
+        let Some((area, address)) = self.locate(area, address) else {
+            return (None, None);
+        };
         let Some(index) = area_index(area) else {
             return (None, None);
         };
@@ -208,6 +230,7 @@ impl<T> DeviceBank<T> {
 
 impl<T: Clone> DeviceBank<T> {
     pub fn insert(&mut self, area: &str, address: u32, value: T) {
+        let (area, address) = self.locate(area, address).expect("validated device address");
         let index = area_index(area).expect("validated device area");
         let pages = &mut self.areas[index];
         let page = Arc::make_mut(pages.entry(address / PAGE_WORDS as u32).or_default());
@@ -233,6 +256,7 @@ impl<T: Clone> DeviceBank<T> {
     }
 
     fn write_span(&mut self, area: &str, start: u32, points: usize, value: impl Fn(usize) -> T) {
+        let (area, start) = self.locate(area, start).expect("validated device address");
         let index = area_index(area).expect("validated device area");
         let pages = &mut self.areas[index];
         let previous_len = self.len;
@@ -258,6 +282,7 @@ impl<T: Clone> DeviceBank<T> {
         address: u32,
         create: impl FnOnce() -> T,
     ) -> &mut T {
+        let (area, address) = self.locate(area, address).expect("validated device address");
         let index = area_index(area).expect("validated device area");
         let pages = &mut self.areas[index];
         let page = pages.entry(address / PAGE_WORDS as u32).or_default();
@@ -300,13 +325,27 @@ impl<'de, T: Clone + Deserialize<'de>> Deserialize<'de> for DeviceBank<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let flat = BTreeMap::<Device, T>::deserialize(deserializer)?;
         let mut bank = Self::default();
+        let mut first_block = Vec::new();
         for ((area, address), value) in flat {
             if area_index(&area).is_none() {
                 return Err(serde::de::Error::custom(format!(
                     "unknown checkpoint device area: {area}"
                 )));
             }
-            bank.insert(&area, address, value);
+            if area == "R" {
+                first_block.push((address, value));
+            } else {
+                bank.insert(&area, address, value);
+            }
+        }
+        // Version 0.3.0 and earlier kept R apart from ZR, and ran block 0 only.
+        for (address, value) in first_block {
+            if address >= BLOCK_WORDS || bank.get("ZR", address).is_some() {
+                return Err(serde::de::Error::custom(format!(
+                    "a trial saved by version 0.3.0 or earlier has R{address} apart from ZR{address}: start a new trial"
+                )));
+            }
+            bank.insert("ZR", address, value);
         }
         Ok(bank)
     }

@@ -331,7 +331,7 @@ mod tests {
             samples.extend([power - 1, power, power + 1, power + power / 2]);
         }
         for address in samples {
-            bank.insert("R", address, 0);
+            bank.insert("W", address, 0);
         }
 
         let mut expected = bank.iter().collect::<Vec<_>>();

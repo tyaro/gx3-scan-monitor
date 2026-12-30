@@ -6,15 +6,16 @@ fn ld_and_fbd_overlapping_moves_match_python() {
     let ir = gx3sim_ir::read_ir(fixture).unwrap();
     // Both overlap directions, a runtime LD count including zero, BMOVP
     // retrigger, and an FBD constant-count FMOV and overlapping BMOV.
+    // R is the ZR of block 0 in the digest too.
     let expected = [
-        "ddd35a54b1798e5b38c97184d6fda2b76ce4760d075e69d7b8c4c0e34f976c3e",
-        "c9999906db01c207001b8d36bf1269abd927dee2d2c651249308e258f4d78f7f",
-        "5ce361b78e62d603a03d86558b9c6be963604ced42dbf3db49a8e45397b4caa7",
-        "5625ad47130a93cfb276a7faaac106fb418f3de180c7a1d218cc3efd74d20ee7",
-        "2fe10ba57165d8a803a2f2e2f9f41fdf2ce21f2ac830ba9f06857aec76dbcddb",
-        "72efa488c338258fe47c4b61f64efdfa6e352ce1d6a42875d7edf83d22c0cdcb",
-        "72efa488c338258fe47c4b61f64efdfa6e352ce1d6a42875d7edf83d22c0cdcb",
-        "72efa488c338258fe47c4b61f64efdfa6e352ce1d6a42875d7edf83d22c0cdcb",
+        "47009e613f8c15ab3b9a3108049a1bef71c9b6b52f6100b70f5042db38afa630",
+        "7ca553d1d8df2756cab04f47041235ff84c639eab7c01ec4f80530e57178cf16",
+        "be6451301b0b17616aea15d8979b849e9e7d26be1e0d5ef2eed6e1bba84f1b8e",
+        "0e4a7e41f4d712ca75acdae304678d2c34baa36f2653de88f4e0677cc44fd635",
+        "ead333a31e9d094f754628414b3bfdd8129f32bb37c42d2a5322c7435fdb0d93",
+        "debbf7012868f93e56e18eb99bc5a6573242784c1a269d7e3f3a4196b7c2eeaa",
+        "debbf7012868f93e56e18eb99bc5a6573242784c1a269d7e3f3a4196b7c2eeaa",
+        "debbf7012868f93e56e18eb99bc5a6573242784c1a269d7e3f3a4196b7c2eeaa",
     ];
     assert_eq!(gx3sim_engine::run(&ir, expected.len()).unwrap(), expected);
 }
@@ -71,13 +72,14 @@ fn ld_and_fbd_share_cpu_pointers_and_known_bits() {
     let ir = gx3sim_ir::read_ir(fixture).unwrap();
     // LD sets and copies the address, then FBD offsets the copy, stores through
     // it, and changes bits both in the pointee and in the original pointer.
+    // R is the ZR of block 0 in the digest too.
     let expected = [
-        "e69d2bb8a91b42494894c81a3587da87f28c55292cbfe6f2eb7e00fff3a91ba6",
-        "7ab5edf1a3f6b54b9b3acbb38eb1843639b2fe10c4a94a593bb5cfd25a44a9b5",
-        "043ef3bab67611c6b06e50fc162db93616018271f119441ba736730f32c17b5d",
-        "9cf9bb139436ee46bc78ba633aa88332f3cd818dda0b927f2a523f96f2bc5c97",
-        "9cf9bb139436ee46bc78ba633aa88332f3cd818dda0b927f2a523f96f2bc5c97",
-        "435152e25017a86e1bf17f6f653cd6e8750373a1903a196350c7b70f045b9b06",
+        "251b059f39c5fbcf0ab634efc57a86fcc5d79fd2e634a01ccefc52aa6c31254a",
+        "f8a4f476a8c1c8852a97a6208cda3dfde6948022b283a5209bfd4d1fe7238252",
+        "3b22a2bc5158e7574d5c5c095ebadf698d8c9a2e6c6c300eb8faa8eb19fac92d",
+        "e450c73eccacf6e78b3f7a0c8d046f313fa77dab42c8474a717648ef7c021adf",
+        "e450c73eccacf6e78b3f7a0c8d046f313fa77dab42c8474a717648ef7c021adf",
+        "95dd810cbcc53cffbea738793e9611b848806f0f4f94ad1965004fd3328ede50",
     ];
     assert_eq!(gx3sim_engine::run(&ir, expected.len()).unwrap(), expected);
 }
