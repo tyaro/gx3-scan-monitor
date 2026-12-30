@@ -231,6 +231,23 @@ impl<'a> Lower<'a> {
             let mut own = Self::scope(self.instance(id, &name, fb)?, &fb.declarations, |_| Ok(()))?;
             for decl in fb.declarations.iter().filter(|decl| decl.class == Class::Output) {
                 let path = format!("{name}.{}", decl.name);
+                let read = |found: &&&str| found.strip_prefix(&path).is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']));
+                if pou.language != "ST" && fb.macro_type && named.paths.iter().any(|found| read(&found)) {
+                    let mut wires = Vec::new();
+                    output_wires(&pou.body, &name, &decl.name, &mut wires);
+                    // A pin whose wire leads nowhere is the same as one without a wire.
+                    let used = |wire: &str| {
+                        let mut sinks = Vec::new();
+                        wire_sinks(&pou.body, wire, &mut sinks);
+                        !sinks.is_empty()
+                    };
+                    if wires.iter().any(|wire| used(wire) && Self::own_sink(pou, fb, decl, wire, &frame).is_none()) {
+                        return Err(format!(
+                            "{}: {path}: 端子にも結んだ、マクロ型のFBの出力をインスタンスから読む形は、LDで数値の出力を変数1つに結ぶときだけに対応しています",
+                            pou.name
+                        ));
+                    }
+                }
                 if let Some(place) = own.variables.remove(&decl.name) {
                     frame.variables.insert(path, place);
                 } else if let Some(part) = own.aggregates.remove(&decl.name) {
@@ -566,6 +583,23 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(types)
+    }
+
+    /// Where the body of `fb` writes its output itself, when `wire` takes it to one variable and nowhere else. The
+    /// instance then keeps what it had. In GX Works3 a ladder does so for a number of an FB with a body in ST; the
+    /// other forms have not been compared.
+    fn own_sink(pou: &Pou, fb: &Pou, decl: &Decl, wire: &str, frame: &Scope) -> Option<Place> {
+        let DeclType::Scalar(ty) = decl.ty else { return None };
+        if pou.language != "LD" || !fb.macro_type || fb.language != "ST" || ty == Type::Bool || decl.retain {
+            return None;
+        }
+        let mut sinks = Vec::new();
+        wire_sinks(&pou.body, wire, &mut sinks);
+        let [Some(name)] = sinks[..] else { return None };
+        if Self::indexed(frame, name).is_some() || Self::writable(frame, name).is_err() {
+            return None;
+        }
+        Self::wired_place(frame, name, ty).ok().filter(|place| place.ty == ty)
     }
 
     /// A place of its own for the whole array or structure on a wire.
@@ -1330,6 +1364,14 @@ impl<'a> Lower<'a> {
                             return Err(format!("{target}: 出力ピン {pin} に、Z で修飾したデバイス {name} は渡せません"));
                         }
                         Expr::Name(name) => {
+                            let decl = pou.declarations.iter().find(|decl| decl.name == pin);
+                            let own = decl.filter(|_| name.starts_with('$')).and_then(|decl| {
+                                Self::own_sink(&self.pous[*self.active.last()?], pou, decl, name, caller)
+                            });
+                            if let Some(place) = own {
+                                caller.variables.insert(name.clone(), place.clone());
+                                direct.push((pin, place));
+                            }
                             // A retained output stays in the instance: a CPU restart can clear the argument.
                             let decl = pou.declarations.iter().find(|decl| decl.name == pin && !decl.retain);
                             if let (true, Some(DeclType::Scalar(ty))) = (expanded, decl.map(|decl| &decl.ty)) {
@@ -1624,6 +1666,44 @@ fn fed_wires<'s>(source: &'s [Statement], fed: &mut BTreeSet<&'s str>) {
                 fed_wires(no, fed);
             }
             _ => {}
+        }
+    }
+}
+
+/// The wires that the calls of `instance` put its output `pin` on.
+fn output_wires<'s>(body: &'s [Statement], instance: &str, pin: &str, found: &mut Vec<&'s str>) {
+    for statement in body {
+        match statement {
+            Statement::Call(target, args) if target == instance => {
+                found.extend(args.iter().filter_map(|arg| match arg {
+                    Argument::Output(name, Expr::Name(wire)) if name == pin => Some(wire.as_str()),
+                    _ => None,
+                }));
+            }
+            Statement::If(_, yes, no) => {
+                output_wires(yes, instance, pin, found);
+                output_wires(no, instance, pin, found);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Everything that uses `wire`, apart from the call that writes it: the variable of a DataSink, or None.
+fn wire_sinks<'s>(body: &'s [Statement], wire: &str, found: &mut Vec<Option<&'s str>>) {
+    for statement in body {
+        match statement {
+            Statement::DiagramSink(name, Expr::Name(from)) if from == wire => found.push(Some(name)),
+            Statement::Call(_, args) if args.iter().any(|arg| matches!(arg, Argument::Output(_, Expr::Name(to)) if to == wire)) => {}
+            Statement::If(condition, yes, no) if !matches!(condition, Expr::Name(name) if name == wire) => {
+                wire_sinks(yes, wire, found);
+                wire_sinks(no, wire, found);
+            }
+            _ => {
+                let mut named = syntax::Named::default();
+                syntax::named(std::slice::from_ref(statement), &mut named);
+                found.extend(named.labels.contains(wire).then_some(None));
+            }
         }
     }
 }

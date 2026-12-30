@@ -153,7 +153,7 @@ fn the_gx3_side_refuses_structures() {
 
 #[test]
 fn a_diagram_reads_the_outputs_of_an_instance_and_does_not_write_them() {
-    let compile = |language: &str, parts: &str| {
+    let compile_as = |macro_type: bool, language: &str, parts: &str| {
         let group = if language == "LD" { "Rung" } else { "Network" };
         let list = |own: &str| variables("Variable", own);
         let fb = format!(
@@ -165,9 +165,11 @@ fn a_diagram_reads_the_outputs_of_an_instance_and_does_not_write_them() {
             list("Unit Gives, Taker Takes, Into Spot, Row ARRAY[0..2] OF INT, Total INT, No INT, Flag BOOL"),
         );
         let text = project(TYPES, VARS, "").replacen("</GlobalNamespace>", &fb, 1);
-        let (pous, globals) = parse_project(&xml(text.as_bytes()).unwrap(), true)?;
+        let (mut pous, globals) = parse_project(&xml(text.as_bytes()).unwrap(), true)?;
+        pous.get_mut("GIVES").unwrap().macro_type = macro_type;
         Lower::new(&pous, &globals)?.program(&pous["BOXES"])
     };
+    let compile = |language: &str, parts: &str| compile_as(false, language, parts);
     let link = |id: u32| format!(r#"<ConnectionPointIn><Connection refConnectionPointOutId="{id}"/></ConnectionPointIn>"#);
     let source = |name: &str| format!(r#"<FbdObject xsi:type="DataSource" identifier="{name}"><ConnectionPointOut connectionPointOutId="1"/></FbdObject>"#);
     let sink = |name: &str| format!(r#"<FbdObject xsi:type="DataSink" identifier="{name}">{}</FbdObject>"#, link(1));
@@ -185,6 +187,36 @@ fn a_diagram_reads_the_outputs_of_an_instance_and_does_not_write_them() {
     for name in ["Unit.Num", "Unit.Dest.PY", "Unit.Nums[2]"] {
         assert_eq!(compile("FBD", &(source(name) + &sink("Total"))).unwrap().len(), 2, "{name}");
     }
+    // The instance of a macro type FB keeps what it had when a ladder wires a number to one variable.
+    let wired = |pin: &str, after: &str| {
+        format!(
+            r#"{}<FbdObject xsi:type="Block" typeName="Gives" instanceName="Unit"><InputVariables><InputVariable parameterName="Given">{}</InputVariable></InputVariables><OutputVariables><OutputVariable parameterName="{pin}"><ConnectionPointOut connectionPointOutId="5"/></OutputVariable></OutputVariables></FbdObject>{after}"#,
+            source("No"), link(1)
+        )
+    };
+    let to = |id: u32, name: &str| format!(r#"<FbdObject xsi:type="DataSink" identifier="{name}">{}</FbdObject>"#, link(id));
+    let from = |id: u32, name: &str| format!(r#"<FbdObject xsi:type="DataSource" identifier="{name}"><ConnectionPointOut connectionPointOutId="{id}"/></FbdObject>"#);
+    let read_after = |name: &str| from(7, name) + &to(7, "Total");
+    for own in [false, true] {
+        let steps = compile_as(own, "LD", &wired("Num", &(to(5, "D9") + &read_after("Unit.Num")))).unwrap();
+        // The subroutine type goes through the wire. The macro type writes D9 in the body, which here does not write it.
+        let reads_itself = steps.iter().any(|step| matches!(step, Step::Assign { target, value: Value::Read(from) } if target.name == "D9" && from.name == "D9"));
+        assert_eq!(reads_itself, own, "{steps:?}");
+    }
+    for (language, pin, after) in [
+        ("FBD", "Num", to(5, "D9") + &read_after("Unit.Num")),
+        ("LD", "Num", to(5, "D9") + &to(5, "D8") + &read_after("Unit.Num")),
+        ("LD", "On", to(5, "M9") + &from(7, "Unit.On") + &to(7, "Flag")),
+        ("LD", "Dest", to(5, "Into") + &read_after("Unit.Dest.PX")),
+        ("LD", "Nums", to(5, "Row") + &read_after("Unit.Nums[1]")),
+    ] {
+        compile_as(false, language, &wired(pin, &after)).unwrap();
+        let error = compile_as(true, language, &wired(pin, &after)).err().unwrap_or_else(|| panic!("accepted {language} {pin} {after}"));
+        assert!(error.contains("端子にも結んだ"), "{pin}: {error}");
+    }
+    // Another output of the same call can be read, and so can one whose wire leads nowhere.
+    compile_as(true, "LD", &wired("Num", &read_after("Unit.Num"))).unwrap();
+    compile_as(true, "FBD", &wired("Num", &(to(5, "D9") + &read_after("Unit.Dest.PX")))).unwrap();
     // Every pin of the other FB is given, so one name at a time is what is refused.
     let taker = |see: [&str; 3], change: [&str; 3]| {
         let (mut sources, mut pins) = (String::new(), [String::new(), String::new()]);

@@ -54,14 +54,14 @@ bFirst := nScan = 1;
 nRow[0] := nScan;
 nRow[2] := nScan + 1;` },
     P_LD: { locals: [['uM', 'FB_GM'], ['uS', 'FB_GS'], ['uHold', 'FB_GM'], ['uOut', 'FB_OUTER']], text: diagram('LD',
-      // 呼出しより前なので、前のスキャンの値
+      // マクロ型の nNext は D111 に結ぶので、インスタンスには入らない（D110・D112 は 0 のまま）
       move('uM.nNext', 'D110'),
       [source('nScan', 1), block('FB_GM', 'uM', { nGiven: 1 }, { nNext: 2 }), sink('D111', 2)],
       [source('nScan', 1), block('FB_GS', 'uS', { nGiven: 1 })],
       [rail, contact('uM.bOdd', 1), coil('M0', 1)],
       [rail, contact('uS.nNext.0', 1), coil('M1', 1)],
       ...reads('uM', 112), ...reads('uS', 116),
-      // EN が OFF になった後は、インスタンスも送り先も前の値のまま
+      // EN が OFF になった後は、インスタンスも送り先も前の値のまま。結んだ nNext はインスタンスに入らない
       [rail, contact('bFirst', 1), source('nScan', 2), block('FB_GM', 'uHold', { EN: 1, nGiven: 2 }, { nNext: 3 }), sink('D120', 3)],
       move('uHold.nNext', 'D121'), move('uHold.sDst.PX', 'D122'),
       [source('nScan', 1), block('FB_OUTER', 'uOut', { nGiven: 1 }, { nBack: 2 }), sink('D123', 2)]) },
