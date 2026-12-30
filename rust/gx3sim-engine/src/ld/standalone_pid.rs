@@ -105,6 +105,8 @@ impl Standalone {
         mem.write(&target, Scalar::Int(value & 0xffff))
     }
     pub(crate) fn run(&self, mem: &mut Memory, sv: i64, pv: i64) -> Result<()> {
+        // Also when it only waits: the project may start with a history in the work area.
+        mem.standalone_pid = Used(true);
         let param = |i| self.word(mem, i);
         let (ts, act, alpha, kp, ti, kd, td) =
             (param(0)?, param(1)?, param(2)?, param(3)?, param(4)?, param(5)?, param(6)?);
@@ -203,7 +205,6 @@ impl Standalone {
         } else {
             now + ts
         };
-        mem.standalone_pid = Used(true);
         let differentiated = if started && td != 0 { DIFFERENTIATED } else { 0 };
         for (offset, value) in
             [(PROGRESS, STARTED | differentiated), (NEXT_TIME, next), (LAST_TIME, now)]
@@ -272,12 +273,27 @@ mod tests {
         for pv in [400, 407, 413] {
             sample(&mut cpu, pv);
         }
-        let mut restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
-        assert_eq!(restored.state.memory.standalone_pid, Used(true));
+        let resumed = |cpu: &Engine| {
+            let restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+            assert_eq!(restored.state.memory.standalone_pid, Used(true));
+            restored
+        };
+        let mut restored = resumed(&cpu);
         for pv in [413, 440, 455] {
             assert_eq!(sample(&mut cpu, pv), sample(&mut restored, pv));
         }
         assert!(cpu.export_end().unwrap() == restored.export_end().unwrap());
+
+        // A project that starts with a history whose next sample is still to come.
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.scan().unwrap();
+        let next = cpu.state.memory.now_ms as i64 + 100;
+        for (i, v) in [1000, 1, 0, 150, 40, 0, 80, STARTED, next].into_iter().enumerate() {
+            cpu.state.memory.write(&word(&format!("D{i}")), Scalar::Int(v)).unwrap();
+        }
+        assert_eq!(cpu.state.memory.standalone_pid, Used(false));
+        assert_eq!(sample(&mut cpu, 400), 0);
+        resumed(&cpu);
     }
 
     #[test]
