@@ -1004,11 +1004,12 @@ impl<'a> Compiler<'a> {
         {
             return Err("unsupported ST bit output frame".into());
         }
+        let written = crate::st_expression::strip_parens(source)?;
         let computed = match &input_binding.actual_source {
             gx3sim_ir::st::ActualSource::Writer((position, operation, start, end))
                 if input_binding.actual_operand.starts_with("tl{")
                     && *position < input_binding.move_position
-                    && (*start, *end) == (source.start, source.end)
+                    && (*start, *end) == (written.start, written.end)
                     && self.operators.get(&(*start, *end)).is_some_and(|op| {
                         op.position == *position && &op.operation == operation
                     }) =>
@@ -1102,7 +1103,7 @@ impl<'a> Compiler<'a> {
             true,
             Some(&output_binding.actual_operand),
         )?;
-        let operator_source = crate::st_expression::strip_parens(source)?;
+        let written = crate::st_expression::strip_parens(source)?;
         let source = match &input_binding.actual_source {
             gx3sim_ir::st::ActualSource::Empty(_) => Expression::Address(
                 self.address(
@@ -1114,12 +1115,12 @@ impl<'a> Compiler<'a> {
                 .0,
             ),
             gx3sim_ir::st::ActualSource::Writer((position, operation, start, end))
-                if (*start, *end) == (source.start, source.end)
+                if (*start, *end) == (written.start, written.end)
                     && *position < binding.frame_start
                     && input_binding.actual_operand.starts_with("tl{")
                     && self
                         .operators
-                        .get(&(operator_source.start, operator_source.end))
+                        .get(&(written.start, written.end))
                         .is_some_and(|op| {
                             op.position == *position && op.operation == *operation
                         }) =>

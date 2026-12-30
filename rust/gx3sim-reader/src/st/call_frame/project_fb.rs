@@ -303,7 +303,8 @@ pub(super) fn bind(
                     return Err("ST FB input expression differs from its saved MOV".into());
                 }
                 arithmetic.used(&result, at, "MOV", span.start, span.end());
-                source = json!([result.position, result.operation, span.start, span.end()]);
+                let written = crate::st::expression::written(&result.node);
+                source = json!([result.position, result.operation, written["start"], written["end"]]);
                 result.node
             } else if output || inout {
                 span.address(actual, code, bindings)?.0
