@@ -806,6 +806,20 @@ fn a_whole_array_is_given_to_an_input_and_an_output() {
         let own = compile_as(true, "ST", retained, body, &call("From", dest, sum));
         assert!(own.as_ref().err().map_or(apart, |error| !apart && error.contains("写して渡すほかの引数と重なる")), "{retained} {dest} {sum}: {own:?}");
     }
+    // So is a retained array, which the single values that the body has itself must not touch.
+    for (add, bit, sum, apart) in [
+        ("Into[1]", "FALSE", "Total", false),
+        ("Late[0]", "FALSE", "Total", false),
+        ("5", "Into[3].2", "Total", false),
+        ("Rest[1]", "Rest[2].3", "Total", true),
+        ("Into[1] + 1", "FALSE", "Total", true),
+    ] {
+        let st = format!("Unit(Src := From, Two := Spots, Add := {add}, More := Rest, One := Lone, Bit := {bit}, Dest => Into, Sum => {sum});");
+        compile_as(false, "ST", "DEST", body, &st).unwrap();
+        compile_as(true, "ST", "", body, &st).unwrap();
+        let own = compile_as(true, "ST", "DEST", body, &st);
+        assert!(own.as_ref().err().map_or(apart, |error| !apart && error.contains("写して渡すほかの引数と重なる")), "{st}: {own:?}");
+    }
     shown("Dest[1] := Src[2]; Word := 7; Sum := Add;", &call("From", "Into", "Total"), true);
     shown("Dest[1] := Src[2]; Sum := D21;", &call("From", "Into", "Total"), true);
 }
