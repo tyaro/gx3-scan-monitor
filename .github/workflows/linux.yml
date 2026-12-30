@@ -132,6 +132,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_data_access.mjs rust/target/release/gx3sim
 
+      - name: Verify the values that labels start from
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_label_initial.mjs rust/target/release/gx3sim
+
       - name: Verify ST array indexes against GX Works3 values
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_index.mjs rust/target/release/gx3sim
