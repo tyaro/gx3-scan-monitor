@@ -1100,6 +1100,139 @@ mod tests {
         assert!(error.contains("array shape"), "{error}");
     }
 
+    /// Parentheses around an argument do not change where its value is written. The body read from the source and the
+    /// saved MIL runs in the engine.
+    #[test]
+    fn a_calculated_argument_runs_with_any_parentheses_around_it() {
+        use crate::mil::MilEntry;
+        use crate::symbols::{Declaration, Symbols};
+        use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, ScanRunner};
+        use serde_json::json;
+        let row = |row, name: &str, class: &str, type_id| Declaration {
+            table: "F".into(),
+            row,
+            name: name.into(),
+            class: class.into(),
+            type_id,
+            type_name: String::new(),
+            target_table: None,
+            array: false,
+            external: false,
+        };
+        let code = |kind: &str, operation: &str, operands: &[&str], types: &[&str]| MilEntry::Instruction {
+            position: 0,
+            kind: kind.into(),
+            operation: operation.into(),
+            logic_type: if kind == "lct" { "l".into() } else { String::new() },
+            condition: if kind == "m" { String::new() } else { "a".into() },
+            operands: operands.iter().map(|o| (*o).into()).collect(),
+            operand_types: types.iter().map(|t| (*t).into()).collect(),
+        };
+        let note = |key: &str| MilEntry::Annotation { position: 0, key: key.into(), parameters: vec![] };
+        let temporary_note = |key: &str, rest: &[(&str, &str)]| MilEntry::Annotation {
+            position: 0,
+            key: key.into(),
+            parameters: [("ID", "1")].iter().chain(rest).map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+        };
+        let define = |kind| temporary_note("@BE/DEF_TEMP", &[("TYPE", kind), ("ALLLOC", "NO")]);
+        let free = || temporary_note("@BE/FREE_TEMP", &[]);
+        let numbered = |mut entries: Vec<MilEntry>| {
+            for (at, entry) in entries.iter_mut().enumerate() {
+                match entry {
+                    MilEntry::Instruction { position, .. } | MilEntry::Annotation { position, .. } => *position = at + 1,
+                }
+            }
+            entries
+        };
+        // `saved` replaces the span of the writer of the calculated argument.
+        let run = |source: &str,
+                   ports: &[(&'static str, i64, &str, &str, i64)],
+                   entries: &[MilEntry],
+                   words: &[(u32, i64)],
+                   saved: Option<(usize, usize)>| {
+            let declarations = ports.iter().map(|(id, at, name, class, kind)| (*id, row(*at, name, class, *kind))).collect();
+            let symbols = Symbols::for_test(declarations, vec![], &[]);
+            let mut body = super::worksheet_entries("p", source, numbered(entries.to_vec()), "P", Some(&symbols), None)?;
+            if let Some((start, end)) = saved {
+                let arguments = body["calls"]["calls"][0]["arguments"].as_array_mut().unwrap();
+                let argument = arguments.iter_mut().find(|a| a["actual_source"] != json!([])).unwrap();
+                argument["actual_source"][2] = json!(start);
+                argument["actual_source"][3] = json!(end);
+            }
+            let key = ["P", "ST"];
+            let doc = crate::decode(&json!({
+                "format": "gx3reader.trial", "version": 2, "model_versions": [gx3sim_ir::st::BODY_VERSION],
+                "source": {"name": "parentheses", "sha256": "0".repeat(64)},
+                "trial": {
+                    "initial": "zero", "control_system": false, "clock": [2026, 11, 26, 12, 0, 0, 4],
+                    "indeterminate": "stop", "operation_error": "stop", "scans": 1, "scan_ms": 10,
+                    "inputs": words.iter().map(|(at, value)| json!([format!("D{at}"), "A16", value])).collect::<Vec<_>>(),
+                    "timed_inputs": []
+                },
+                "plan": {"sheets": [{"program_position": 1, "program_name": "P", "block_position": 0,
+                    "block_name": "P", "key": key, "language": "ST"}],
+                    "not_run": [], "other_languages": {}, "skipped_programs": []},
+                "rows": [], "initial_state": {"words": [], "bits": [], "timers": []}, "st": [{"key": key, "body": body}],
+                "labels": {"declarations": {}, "fb_tables": [], "member_locations": [], "member_at": []}
+            }))
+            .map_err(|error| error.to_string())?;
+            let mut runner = ScanRunner::new(gx3sim_engine::Engine::new(&doc)?);
+            let range = |area: &str, start, unit| DeviceRange { area: area.into(), start, points: 1, unit };
+            let ranges = [range("D", 10, AccessUnit::Word), range("M", 10, AccessUnit::Bit)];
+            let (_, values) = runner.scan_observed(&ranges).map_err(|error| error.to_string())?;
+            Ok::<_, String>(values.into_iter().map(|value| value.unwrap()[0]).collect::<Vec<_>>())
+        };
+        let temporary = "tl{id=_iid/1}";
+        for (open, close) in [("", ""), ("(", ")"), ("((", "))")] {
+            // 1.5 + 2.5 as an integer.
+            let source = format!("FLT2INT(TRUE, {open}D0:E + D2:E{close}, D10);");
+            let entries = vec![
+                define("REAL"),
+                code("lct", "A", &["SM400"], &["Abl"]),
+                code("m", "StAddOp", &["d{s=D:a=0:vt=r}", "d{s=D:a=2:vt=r}", temporary], &["Ar32", "Ar32", "Ar32"]),
+                note("@FE/FUN_START"),
+                code("cl", "MOV", &["SM400", "_lid/F/-2"], &["Abl", "Abl"]),
+                code("cl", "MOV", &[temporary, "_lid/F/1"], &["Ar32", "Ar32"]),
+                code("cl", "FUNCALL", &["e{id=_pouid/77}"], &["fun"]),
+                code("lct", "A", &["SM400"], &["Abl"]),
+                code("cl", "MOV", &["_lid/F/2", "D10"], &["A16", "A16"]),
+                note("@FE/FUN_END"),
+                free(),
+            ];
+            let ports = vec![
+                ("_lid/F/-1", -1, "FLT2INT", "", 0),
+                ("_lid/F/1", 1, "s", "VAR_INPUT", 217),
+                ("_lid/F/2", 2, "d", "VAR_OUTPUT", 220),
+            ];
+            let words = [(0, 0), (1, 0x3FC0), (2, 0), (3, 0x4020)];
+            assert_eq!(run(&source, &ports, &entries, &words, None).as_deref(), Ok(&[4, 0][..]), "{source}");
+            // gx3sim up to v0.3.0 exported the span with its parentheses. No other span is the value.
+            let whole = (14, 14 + "D0:E + D2:E".len() + 2 * open.len());
+            assert_eq!(run(&source, &ports, &entries, &words, Some(whole)).as_deref(), Ok(&[4, 0][..]), "{source}");
+            let error = run(&source, &ports, &entries, &words, Some((whole.0, whole.1 + 1))).unwrap_err();
+            assert!(error.contains("ST conversion input binding differs"), "{error}");
+
+            let source = format!("SET({open}D0 > D1{close}, M10);");
+            let entries = vec![
+                define("BOOL"),
+                code("lct", "A", &["SM400"], &["Abl"]),
+                code("m", "StGtOp", &["D0", "D1", temporary], &["A16s", "A16s", "Abl"]),
+                note("@FE/FUN_START"),
+                code("cl", "MOV", &[temporary, "_lid/F/-2"], &["Abl", "Abl"]),
+                code("cl", "FUNCALL", &["e{id=_pouid/77}"], &["fun"]),
+                code("lct", "A", &["SM400"], &["Abl"]),
+                code("cl", "MOV", &["_lid/F/1", "M10"], &["Abl", "Abl"]),
+                note("@FE/FUN_END"),
+                free(),
+            ];
+            let ports = vec![
+                ("_lid/F/-1", -1, "SET", "", 0),
+                ("_lid/F/1", 1, "d", "VAR_OUTPUT", 1),
+            ];
+            assert_eq!(run(&source, &ports, &entries, &[(0, 3), (1, 2)], None).as_deref(), Ok(&[0, 1][..]), "{source}");
+        }
+    }
+
     #[test]
     fn distinguishes_subtraction_from_signed_real_literals() {
         for (text, operand, rest) in [

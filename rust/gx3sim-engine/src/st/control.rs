@@ -1,14 +1,16 @@
-//! `PID(EN, sv, pv, parameters, mv);` and `PIDINIT(EN, table);`, `PIDCONT(EN, area);` with their `S_` forms,
-//! written as ST statements. Each runs as it does in a ladder while EN is on.
+//! `PID(EN, sv, pv, parameters, mv);` and `PIDINIT(EN, table);`, `PIDCONT(EN, area);`, `PIDSTOP(EN, loop);`,
+//! `PIDRUN(EN, loop);`, `PIDPRMW(EN, loop, table);` with their `S_` forms, written as ST statements.
+//! Each runs as it does in a ladder while EN is on.
 use super::chained::Block;
 use super::frame::{Address, StMemory};
 use super::{Compiler, Result};
-use crate::ld::{cpu_pid::Pid, standalone_pid::Standalone};
+use crate::ld::{cpu_pid::{OneLoop, Pid}, standalone_pid::Standalone};
 use crate::st_expression::Expression;
 use gx3sim_ir::st::{StCallBinding, StNode};
 
 enum Kind {
     Loops(Pid),
+    OneLoop { number: Expression, change: OneLoop },
     Standalone { sv: Expression, pv: Expression, control: Standalone },
 }
 pub(super) struct Control {
@@ -23,8 +25,15 @@ impl Control {
         match &self.kind {
             Kind::Loops(pid) if enabled => pid.run(memory),
             Kind::Loops(_) => Ok(()),
+            // The compiled code calculates the inputs before the frame of the call, so also while EN is off.
+            Kind::OneLoop { number, change } => {
+                let number = number.read(memory)?.integer()?;
+                if enabled {
+                    change.run(memory, number)?;
+                }
+                Ok(())
+            }
             Kind::Standalone { sv, pv, control } => {
-                // The compiled code calculates the inputs before the frame of the call, so also while EN is off.
                 let (sv, pv) = (sv.read(memory)?.integer()?, pv.read(memory)?.integer()?);
                 if enabled {
                     control.run(memory, sv, pv)?;
@@ -40,11 +49,20 @@ impl Compiler<'_> {
         let [callee, syntax @ ..] = call.children.as_slice() else {
             return Err("invalid ST PID arguments".into());
         };
-        let standalone = binding.callee.eq_ignore_ascii_case("PID");
-        let ports: &[(i64, &str, &str)] = if standalone {
-            &[(-2, "input", "Abl"), (1, "input", "A16"), (2, "input", "A16"), (3, "input", "A16"), (4, "output", "A16")]
-        } else {
-            &[(-2, "input", "Abl"), (1, "input", "A16")]
+        let name = binding.callee.to_ascii_uppercase();
+        let ports: &[(i64, &str, &str)] = match name.trim_start_matches("S_") {
+            "PID" => {
+                &[(-2, "input", "Abl"), (1, "input", "A16"), (2, "input", "A16"), (3, "input", "A16"), (4, "output", "A16")]
+            }
+            "PIDPRMW" => &[(-2, "input", "Abl"), (1, "input", "A16"), (2, "input", "A16")],
+            _ => &[(-2, "input", "Abl"), (1, "input", "A16")],
+        };
+        // The argument that is the first word of an area.
+        let place = match name.trim_start_matches("S_") {
+            "PID" => Some(3),
+            "PIDPRMW" => Some(2),
+            "PIDSTOP" | "PIDRUN" => None,
+            _ => Some(1),
         };
         if call.kind != "call"
             || callee.kind != "name"
@@ -67,12 +85,22 @@ impl Compiler<'_> {
         }
         let bound = &binding.arguments;
         let enable = self.call_input(&syntax[0].children[0], "Abl", &bound[0])?;
-        let place = if standalone { 3 } else { 1 };
-        let Block::Fixed(first) = self.block_operand(&syntax[place].children[0], &bound[place].actual_operand, false)?
-        else {
-            return Err("the PID area of ST with a calculated index is unsupported".into());
+        let area = match place {
+            Some(place) => {
+                match self.block_operand(&syntax[place].children[0], &bound[place].actual_operand, false)? {
+                    Block::Fixed(first) => Some(first),
+                    Block::Elements(_) => {
+                        return Err("the PID area of ST with a calculated index is unsupported".into())
+                    }
+                }
+            }
+            None => None,
         };
-        let kind = if standalone {
+        let kind = if place.is_none_or(|place| place == 2) {
+            let number = self.call_input(&syntax[1].children[0], "A16", &bound[1])?;
+            Kind::OneLoop { number, change: OneLoop::statement(&name, area)? }
+        } else if name == "PID" {
+            let first = area.ok_or("missing ST PID area")?;
             let sv = self.call_input(&syntax[1].children[0], "A16", &bound[1])?;
             let pv = self.call_input(&syntax[2].children[0], "A16", &bound[2])?;
             let (Address::Shared(mv), _) =
@@ -82,7 +110,7 @@ impl Compiler<'_> {
             };
             Kind::Standalone { sv, pv, control: Standalone::new(first, mv) }
         } else {
-            Kind::Loops(Pid::statement(&binding.callee, first)?)
+            Kind::Loops(Pid::statement(&name, area.ok_or("missing ST PID area")?)?)
         };
         Ok(Control { enable, kind })
     }
@@ -108,5 +136,12 @@ mod tests {
         // The parameters are all 0, which PID itself would refuse.
         call(Expression::Literal(Scalar::Int(1))).run(&mut memory).unwrap();
         assert!(call(Expression::Binary(BinaryOp::RealDivide, real(5.), real(0.))).run(&mut memory).is_err());
+
+        let one = |number| {
+            let change = OneLoop::statement("PIDSTOP", None).unwrap();
+            Control { enable: Expression::Literal(Scalar::Bool(false)), kind: Kind::OneLoop { number, change } }
+        };
+        one(Expression::Literal(Scalar::Int(1))).run(&mut memory).unwrap();
+        assert!(one(Expression::Binary(BinaryOp::RealDivide, real(5.), real(0.))).run(&mut memory).is_err());
     }
 }

@@ -927,7 +927,8 @@ impl<'a> Compiler<'a> {
                 self.block_transfer(call, binding)?,
             ))),
             "OUT_T" | "OUT_C" => Ok(Statement::TimerCoil(Box::new(self.timer_coil(call, binding)?))),
-            "PID" | "PIDINIT" | "PIDCONT" | "S_PIDINIT" | "S_PIDCONT" => {
+            "PID" | "PIDINIT" | "PIDCONT" | "PIDSTOP" | "PIDRUN" | "PIDPRMW" | "S_PIDINIT" | "S_PIDCONT"
+            | "S_PIDSTOP" | "S_PIDRUN" | "S_PIDPRMW" => {
                 Ok(Statement::Control(Box::new(self.control(call, binding)?)))
             }
             "DATERD" => Ok(Statement::ClockRead(Box::new(self.clock_read(call, binding)?))),
@@ -1003,12 +1004,13 @@ impl<'a> Compiler<'a> {
         {
             return Err("unsupported ST bit output frame".into());
         }
+        let written = crate::st_expression::strip_parens(source)?;
         let computed = match &input_binding.actual_source {
             gx3sim_ir::st::ActualSource::Writer((position, operation, start, end))
                 if input_binding.actual_operand.starts_with("tl{")
                     && *position < input_binding.move_position
-                    && (*start, *end) == (source.start, source.end)
-                    && self.operators.get(&(*start, *end)).is_some_and(|op| {
+                    && crate::st_expression::names_value((*start, *end), source, written)
+                    && self.operators.get(&(written.start, written.end)).is_some_and(|op| {
                         op.position == *position && &op.operation == operation
                     }) =>
             {
@@ -1101,7 +1103,7 @@ impl<'a> Compiler<'a> {
             true,
             Some(&output_binding.actual_operand),
         )?;
-        let operator_source = crate::st_expression::strip_parens(source)?;
+        let written = crate::st_expression::strip_parens(source)?;
         let source = match &input_binding.actual_source {
             gx3sim_ir::st::ActualSource::Empty(_) => Expression::Address(
                 self.address(
@@ -1113,12 +1115,12 @@ impl<'a> Compiler<'a> {
                 .0,
             ),
             gx3sim_ir::st::ActualSource::Writer((position, operation, start, end))
-                if (*start, *end) == (source.start, source.end)
+                if crate::st_expression::names_value((*start, *end), source, written)
                     && *position < binding.frame_start
                     && input_binding.actual_operand.starts_with("tl{")
                     && self
                         .operators
-                        .get(&(operator_source.start, operator_source.end))
+                        .get(&(written.start, written.end))
                         .is_some_and(|op| {
                             op.position == *position && op.operation == *operation
                         }) =>

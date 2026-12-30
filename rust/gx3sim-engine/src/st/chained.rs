@@ -421,11 +421,17 @@ pub(super) struct BlockTransfer {
 impl BlockTransfer {
     pub(super) fn run(&self, caller: &mut impl StMemory) -> Result<()> {
         let memory = caller.shared_memory()?;
-        if !self.enable.read(memory)?.bit()? {
+        let enabled = self.enable.read(memory)?.bit()?;
+        // The compiled code calculates the inputs before the frame of the call, so also while EN is off.
+        let fill = match &self.source {
+            Source::Fill(value) => Some(value.read(memory)?),
+            Source::Block(_) => None,
+        };
+        let count = self.count.read(memory)?.integer()?;
+        if !enabled {
             return Ok(());
         }
-        let count =
-            u16::try_from(self.count.read(memory)?.integer()?).map_err(|_| "invalid word count")?;
+        let count = u16::try_from(count).map_err(|_| "invalid word count")?;
         if let (Source::Block(Block::Fixed(source)), Block::Fixed(target)) =
             (&self.source, &self.target)
         {
@@ -435,9 +441,9 @@ impl BlockTransfer {
         }
         let targets = self.target.words(memory, count)?;
         // Read every source word first: the two ranges may overlap.
-        let values = match &self.source {
-            Source::Fill(value) => vec![value.read(memory)?; targets.len()],
-            Source::Block(block) => block
+        let values = match (&self.source, fill) {
+            (Source::Fill(_), fill) => vec![fill.ok_or("missing ST fill value")?; targets.len()],
+            (Source::Block(block), _) => block
                 .words(memory, count)?
                 .iter()
                 .map(|word| memory.read(word))
@@ -545,13 +551,33 @@ impl Compiler<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{advance, closing_bracket, has_calculated_index, must_stay, named, saved_count, Chained, PLACEHOLDER};
+    use super::{
+        advance, closing_bracket, has_calculated_index, must_stay, named, saved_count, Block, BlockTransfer, Chained,
+        Source, PLACEHOLDER,
+    };
     use gx3sim_ir::st::StNode;
-    use crate::memory::{Memory, Scalar};
-    use crate::st_expression::Expression;
+    use crate::memory::{Arg, Memory, Scalar};
+    use crate::real::Real32;
+    use crate::st_expression::{BinaryOp, Expression};
 
     fn constant(value: i64) -> Expression {
         Expression::Literal(Scalar::Int(value))
+    }
+
+    #[test]
+    fn the_value_and_count_of_a_block_transfer_are_calculated_while_en_is_off() {
+        let real = |value| Box::new(Expression::Literal(Scalar::Float(Real32::new(value).unwrap())));
+        let fails = || Expression::Binary(BinaryOp::RealDivide, real(5.), real(0.));
+        let run = |value, count| {
+            let target = Arg::word_block("D0", "A16", true, &Default::default()).unwrap();
+            let enable = Expression::Literal(Scalar::Bool(false));
+            BlockTransfer { enable, source: Source::Fill(value), count, target: Block::Fixed(target) }
+                .run(&mut Memory::default())
+        };
+        // A count that the instruction itself would refuse.
+        run(constant(1), constant(-1)).unwrap();
+        assert!(run(fails(), constant(1)).is_err());
+        assert!(run(constant(1), fails()).is_err());
     }
 
     #[test]
