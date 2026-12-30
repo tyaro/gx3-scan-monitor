@@ -14,7 +14,7 @@ mod loops;
 mod misc_extended;
 mod module_io;
 pub(crate) mod sfc;
-pub(crate) use loops::BodyLoop;
+pub(crate) use loops::{BodyLoop, MAX_DEPTH};
 mod application;
 use loops::LoopAction;
 mod calendar_clock;

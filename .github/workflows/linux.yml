@@ -196,6 +196,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_timer_ticks.mjs rust/target/release/gx3sim
 
+      - name: Verify nested FOR loops and BREAK against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_nested_for.mjs rust/target/release/gx3sim
+
       - name: Verify latches, edge detectors and counters with EN against GX Works3 values
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_fb_enable.mjs rust/target/release/gx3sim

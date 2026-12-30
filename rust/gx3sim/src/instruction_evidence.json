@@ -35,7 +35,8 @@
     "ld-pid": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/ld-pid.gx3"], "check": "tools/check_ld_pid.mjs", "sha256": {"tools/check_ld_pid.mjs": "c50b808cac76c1ff8b7b15ada622c02d6f86c1fdcfbf360ae8851b6cef9baa8d", "samples/ld-pid.gx3": "101cea5ae4a88a1676e2d8aa38af0f69dd5a2c573c758510384c19a142aba24c"}},
     "st-timer-fb": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/st-timer-fb.gx3"], "check": "tools/check_st_timer_fb.mjs", "expected": "samples/st-timer-fb/expected.json", "sha256": {"tools/check_st_timer_fb.mjs": "3e01a55fcbedff8af45326145c674a5ed4d4e1d153cfb51888f07307baddb6e9", "samples/st-timer-fb.gx3": "427a176706dd9df2fa33e6de6a06141a17fef56e393eedb0c5155d577d257c54", "samples/st-timer-fb/expected.json": "e12087d0f0f0439e6cc8cc9b050bc991c65ec7c68ba4c68970b64f813325ae6f"}},
     "st-library-calls": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/st-library-calls.gx3"], "check": "tools/check_st_library_calls.mjs", "expected": "samples/st-library-calls/expected.json", "sha256": {"tools/check_st_library_calls.mjs": "3882127ff5b41f53c6908a553ddfdf1c7b94841b3e9ef2aa6080d4141fed5141", "samples/st-library-calls.gx3": "0b87f024be77ad580539bc776dd96c0e11fb4b82a135ae96222c110c2cebce38", "samples/st-library-calls/expected.json": "2f2fd513fe2bf37cc5fda935efbaee2b571c5bc4699958c63be73407c0287e53"}},
-    "st-fb-enable": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/st-fb-enable.gx3"], "check": "tools/check_st_fb_enable.mjs", "expected": "samples/st-fb-enable/expected.json", "sha256": {"tools/check_st_fb_enable.mjs": "7c92a550734d5fc2d708cd642fb522bc32e27745f96b250291e80330f7da47b0", "samples/st-fb-enable.gx3": "0a0ccbb8c8b2ef3b3aa53e70c84d67232d4232b38857fd4b48874b3f620ee5e2", "samples/st-fb-enable/expected.json": "4fabb725d82a0acf23036c1d4617afff2352fca8ae98cc0b8722b0e978ccbdb1"}}
+    "st-fb-enable": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/st-fb-enable.gx3"], "check": "tools/check_st_fb_enable.mjs", "expected": "samples/st-fb-enable/expected.json", "sha256": {"tools/check_st_fb_enable.mjs": "7c92a550734d5fc2d708cd642fb522bc32e27745f96b250291e80330f7da47b0", "samples/st-fb-enable.gx3": "0a0ccbb8c8b2ef3b3aa53e70c84d67232d4232b38857fd4b48874b3f620ee5e2", "samples/st-fb-enable/expected.json": "4fabb725d82a0acf23036c1d4617afff2352fca8ae98cc0b8722b0e978ccbdb1"}},
+    "nested-for": {"method": "gxworks3-simulator", "cpu": "R08EN", "gx_works3": "1.130", "projects": ["samples/nested-for.gx3"], "check": "tools/check_nested_for.mjs", "sha256": {"tools/check_nested_for.mjs": "e1353f472dda537c7fa4d5a98e112443b50ee9b8a462e677ce90d5ac8a991b9d", "samples/nested-for.gx3": "e53a792878a56bc29179cc0cb6883b7d08fb8bed092c8219acb319edb711fe48"}}
   },
   "rows": [
     {"library": "standard", "name": "BOOL_TO_DINT", "language": "ST", "types": "Abl→A32", "records": {"st-for-limit": "D158", "iec-word": "D178"}},
@@ -108,6 +109,7 @@
     {"library": "instruction", "name": "ANDP", "language": "LD", "types": "Abl", "records": {"ld-basics": "M1004"}},
     {"library": "instruction", "name": "ANDPI", "language": "LD", "types": "Abl", "records": {"ld-basics": "M1006"}},
     {"library": "instruction", "name": "ASC2INT", "language": "LD", "types": "Ass,A16,A16", "records": {"ld-basics": "D515"}},
+    {"library": "instruction", "name": "BREAK", "language": "LD", "types": "A16,p", "records": {"nested-for": "D40"}},
     {"library": "instruction", "name": "CALL", "language": "LD", "types": "p", "records": {"ld-basics": "D1404"}},
     {"library": "instruction", "name": "CJ", "language": "LD", "types": "p", "records": {"ld-basics": "D1204"}},
     {"library": "instruction", "name": "CMLB", "language": "LD", "types": "Abl,Abl", "records": {"ld-basics": "M1020"}},
@@ -116,7 +118,7 @@
     {"library": "instruction", "name": "EMOV", "language": "LD", "types": "Ar32,Ar32", "records": {"ld-basics": "D301", "ld-process": "D1011", "ld-real-math": "D184"}},
     {"library": "instruction", "name": "ENEG", "language": "LD", "types": "Ar32", "records": {"ld-basics": "D565"}},
     {"library": "instruction", "name": "FF", "language": "LD", "types": "Abl", "records": {"ld-basics": "M1015"}},
-    {"library": "instruction", "name": "FOR", "language": "LD", "types": "A16", "records": {"ld-basics": "D1301"}},
+    {"library": "instruction", "name": "FOR", "language": "LD", "types": "A16", "records": {"ld-basics": "D1301", "nested-for": "D0"}},
     {"library": "instruction", "name": "INC", "language": "LD", "types": "A16s", "records": {"ld-basics": "D1000", "ld-process": "D2700", "ld-calls-units": "D0", "ld-call-counts": "D0", "ld-transfer-math": "D544"}},
     {"library": "instruction", "name": "INV", "language": "LD", "types": "", "records": {"ld-basics": "M1014"}},
     {"library": "instruction", "name": "LD<", "language": "LD", "types": "A16s,A16s", "records": {"ld-basics": "M1136", "ld-process": "D1002", "ld-calls-units": "D0", "ld-call-counts": "D0"}},

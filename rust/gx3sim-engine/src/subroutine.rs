@@ -374,7 +374,10 @@ impl Subroutines {
                     .next(&flow, current.row, current.rows.len(), mem, in_call)?
             {
                 current.row = next;
-                current.finished_rows += 1;
+                // The loops have a limit of their own.
+                if !current.loops.is_open() {
+                    current.finished_rows += 1;
+                }
                 current.state.advance();
                 continue;
             }
