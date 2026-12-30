@@ -519,7 +519,7 @@ fn word_layout(
     found: &mut WordLayout,
 ) -> Option<()> {
     let only_bits = structure_points(id, false, layers, children, declarations)? == 0;
-    place.begin(only_bits).ok()?;
+    place.begin();
     let mut members = Vec::new();
     for child in children.get(&id)? {
         let key = &layers.get(child)?.1;

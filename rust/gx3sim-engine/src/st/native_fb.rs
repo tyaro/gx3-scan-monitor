@@ -1,5 +1,5 @@
 //! Direct native FB calls share their instance members with FBD.
-use super::{Address, Arg, Compiler, Result, StCallBinding, StMemory, StNode};
+use super::{fc_trace, Address, Arg, Compiler, Expression, Result, StCallBinding, StMemory, StNode};
 use crate::library_fb::Prepared;
 use gx3sim_ir::st::ActualSource;
 
@@ -9,14 +9,28 @@ enum TransferGate {
     EnabledOnly,
 }
 
+/// An input written as an expression. The compiled code calculates all of them before it copies the inputs.
+struct Calculated {
+    span: (i64, i64),
+    value: Expression,
+    to: Address,
+}
+
+enum Source {
+    Cell(Address),
+    /// The place in `Call::calculated`.
+    Calculated(usize),
+}
+
 struct Transfer {
     position: i64,
-    from: Address,
+    from: Source,
     to: Address,
     gate: TransferGate,
 }
 
 pub(super) struct Call {
+    calculated: Vec<Calculated>,
     inputs: Vec<Transfer>,
     body: Prepared,
     outputs: Vec<Transfer>,
@@ -24,7 +38,7 @@ pub(super) struct Call {
 
 impl Call {
     pub(super) fn compile(
-        scope: &Compiler<'_>,
+        scope: &mut Compiler<'_>,
         node: &StNode,
         call: &StCallBinding,
     ) -> Result<Self> {
@@ -63,6 +77,7 @@ impl Call {
             .ok_or("missing ST FB port classes")?;
         let body = Prepared::compile(&call.fb_type, definition, &call.fb_instance, scope.labels)?;
         let mut compiled = Self {
+            calculated: Vec::new(),
             inputs: Vec::new(),
             body,
             outputs: Vec::new(),
@@ -125,7 +140,7 @@ impl Call {
                 || !positions.insert(binding.move_position)
                 || !(lower < binding.move_position && binding.move_position < upper)
                 || definition.rows.get(&binding.formal_name) != Some(&binding.formal_row)
-                || !matches!(binding.actual_source, ActualSource::Empty(_))
+                || output && !matches!(binding.actual_source, ActualSource::Empty(_))
                 || source != destination
             {
                 return Err("invalid ST FB port transfer".into());
@@ -135,6 +150,24 @@ impl Call {
                 call.fb_instance, call.callee_table, binding.formal_row
             );
             let formal = Address::Shared(Arg::parse(&raw, source, !output)?);
+            // The compiled code copies every input, the clocks included, under the contact of EN.
+            let gate = match (special, output) {
+                (true, false) => TransferGate::Enable,
+                (true, true) => TransferGate::Always,
+                _ => TransferGate::EnabledOnly,
+            };
+            if let ActualSource::Writer((position, ..)) = &binding.actual_source {
+                if *position >= call.frame_start {
+                    return Err("invalid ST FB input expression".into());
+                }
+                let value = scope.source(actual, source, "temporary", Some(*position))?;
+                let to = Address::Shared(Arg::parse(&raw, source, true)?);
+                let span = (binding.start, binding.end);
+                let from = Source::Calculated(compiled.calculated.len());
+                compiled.calculated.push(Calculated { span, value, to });
+                compiled.inputs.push(Transfer { position: binding.move_position, from, to: formal, gate });
+                continue;
+            }
             let mut actual = actual;
             while actual.kind == "paren" {
                 let [child] = actual.children.as_slice() else {
@@ -182,12 +215,6 @@ impl Call {
                     .address(actual, source, output, Some(&binding.actual_operand))?
                     .0
             };
-            // The compiled code copies every input, the clocks included, under the contact of EN.
-            let gate = match (special, output) {
-                (true, false) => TransferGate::Enable,
-                (true, true) => TransferGate::Always,
-                _ => TransferGate::EnabledOnly,
-            };
             let (list, from, to) = if output {
                 (&mut compiled.outputs, formal, actual)
             } else {
@@ -195,7 +222,7 @@ impl Call {
             };
             list.push(Transfer {
                 position: binding.move_position,
-                from,
+                from: Source::Cell(from),
                 to,
                 gate,
             });
@@ -206,10 +233,26 @@ impl Call {
     }
 
     pub(super) fn run(&self, memory: &mut impl StMemory) -> Result<()> {
+        // By place, and `None` when the calculation failed and the trial continues.
+        let mut values = Vec::with_capacity(self.calculated.len());
+        for Calculated { span, value, to } in &self.calculated {
+            let value = fc_trace::statement(Some(*span), || value.assignment_value(memory, Some(to)).map(Some));
+            values.push(match value {
+                Err(error) if memory.skip_operation_error(&error, 0) => None,
+                value => value?,
+            });
+        }
         let mut enabled = true;
         for transfer in &self.inputs {
             if enabled || !matches!(transfer.gate, TransferGate::EnabledOnly) {
-                memory.copy_value(&transfer.from, &transfer.to)?;
+                match &transfer.from {
+                    Source::Cell(from) => memory.copy_value(from, &transfer.to)?,
+                    Source::Calculated(at) => {
+                        if let Some(value) = values.get_mut(*at).and_then(Option::take) {
+                            memory.store_transfer(&transfer.to, value)?;
+                        }
+                    }
+                }
                 if matches!(transfer.gate, TransferGate::Enable) {
                     enabled = memory.load(&transfer.to)?.bit()?;
                 }
@@ -218,7 +261,9 @@ impl Call {
         self.body.run(memory.shared_memory()?)?;
         for transfer in &self.outputs {
             if enabled || matches!(transfer.gate, TransferGate::Always) {
-                memory.copy_value(&transfer.from, &transfer.to)?;
+                if let Source::Cell(from) = &transfer.from {
+                    memory.copy_value(from, &transfer.to)?;
+                }
             }
         }
         Ok(())

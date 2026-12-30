@@ -409,12 +409,13 @@ impl FormatAs {
             }
             Self::Word => format!("{:04X}", value.integer()?),
             Self::Dword => format!("{:08X}", value.integer()?),
-            Self::Bcd(_) => {
+            // Right-aligned, with spaces and not zeros in front.
+            Self::Bcd(wide) => {
                 let result = format!("{:X}", value.integer()?);
                 if !result.bytes().all(|c| c.is_ascii_digit()) {
                     return Err(format!("bcd_digit_invalid: {result}H"));
                 }
-                result
+                format!("{result:>width$}", width = if *wide { 8 } else { 4 })
             }
             Self::Int | Self::Dint | Self::Time => {
                 let raw = value.integer()?;
