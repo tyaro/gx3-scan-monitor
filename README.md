@@ -244,7 +244,7 @@ CPUの時計は、`DATERD(EN, d);` で読めます。書き方と入る値は[GX
 
 [`tools/check_iec_index_register.mjs`](tools/check_iec_index_register.mjs) は、`Z` で修飾したデバイスの見本 [`samples/iec-index-register/build.mjs`](samples/iec-index-register/build.mjs) を確かめます。GX Works3 1.130で変換した [`samples/iec-index-register.gx3`](samples/iec-index-register.gx3) も同じ期待値で確かめます。`D` と `M` の値は、GX Works3のCPUシミュレータとも一致しました（`B` と `W` は読んでいません）。
 
-日本語の名前の見本は [`samples/iec-japanese-names`](samples/iec-japanese-names/build.mjs) と、それをGX Works3（R08EN）に取り込んで全変換した [`samples/iec-japanese-names.gx3`](samples/iec-japanese-names.gx3) です。どちらも [`tools/check_iec_japanese_names.mjs`](tools/check_iec_japanese_names.mjs) で、GX Works3のCPUシミュレータの値と比べています。GX Works3では `カウンタ`・`タイマ`・`ポインタ`・`ビット`・`文字列`・`時間` なども予約語で、ラベルの名前に使うと変換エラーになります。`--check-plcopen-names` は、確かめた11語をプログラム・FBとその変数の名前で見つけます。試走では止めません。
+日本語の名前の見本は [`samples/iec-japanese-names`](samples/iec-japanese-names/build.mjs) と、それをGX Works3（R08EN）に取り込んで全変換した [`samples/iec-japanese-names.gx3`](samples/iec-japanese-names.gx3) です。どちらも [`tools/check_iec_japanese_names.mjs`](tools/check_iec_japanese_names.mjs) で、GX Works3のCPUシミュレータの値と比べています。GX Works3では `カウンタ`・`タイマ`・`ポインタ`・`ビット`・`文字列`・`時間` なども予約語で、ラベルの名前に使うと変換エラーになります。`--check-plcopen-names` は、確かめた11語をプログラム・FBとその変数・グローバルラベルの名前で見つけます。`VAL`・`BON` のような命令・汎用FUN・汎用FBの名前も、値を比べた命令の表にあるものを、変数とグローバルラベルの名前で見つけます。GX Works3の予約語の全部は見ないので、最後はGX Works3の変換で確かめてください。試走では止めません。
 
 グローバルラベルと定数も使えます。
 
