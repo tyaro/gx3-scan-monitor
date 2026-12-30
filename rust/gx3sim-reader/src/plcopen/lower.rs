@@ -1137,7 +1137,11 @@ impl<'a> Lower<'a> {
                         let whole = Self::root(caller, name)?.rows();
                         let kind = if output { "出力" } else { "入力" };
                         self.check_direct_use(pou, target, &format!("{kind} {pin}"), name, &whole)?;
-                        if output { &mut array_outputs } else { &mut array_inputs }.extend(actual.rows());
+                        let rows = actual.rows();
+                        if !output && any_overlap(&array_inputs, &rows) {
+                            return Err(shared_array(target));
+                        }
+                        if output { &mut array_outputs } else { &mut array_inputs }.extend(rows);
                     }
                     // A retained output stays in the instance, as below.
                     if expanded && !array && !decl.retain {
@@ -1327,9 +1331,14 @@ impl<'a> Lower<'a> {
         let mut given: Vec<_> = direct.iter().map(|(_, place)| place_rows(place)).collect();
         given.extend(bits.values().map(|(word, _)| place_rows(word)));
         given.extend(structures.iter().flat_map(|(_, own)| own.rows()));
-        given.extend_from_slice(&array_inputs);
-        if any_overlap(&array_inputs, &written) || any_overlap(&array_inputs, &inout_rows) || any_overlap(&array_outputs, &given) {
-            return Err(format!("{target}: マクロ型のFBの入力・出力に渡す配列が、ほかの引数と重なる呼出しは未対応です"));
+        // The body can write an input, too, and the others are not copied.
+        let shared = any_overlap(&array_inputs, &given)
+            || any_overlap(&array_inputs, &written)
+            || any_overlap(&array_inputs, &inout_rows)
+            || any_overlap(&array_outputs, &given)
+            || any_overlap(&array_outputs, &array_inputs);
+        if shared {
+            return Err(shared_array(target));
         }
         for (destination, _) in outputs.values() {
             let Destination::Element(element) = destination else { continue };
@@ -1565,6 +1574,10 @@ impl<'a> Lower<'a> {
         }
         Ok(Some(result))
     }
+}
+
+fn shared_array(target: &str) -> String {
+    format!("{target}: マクロ型のFBの入力・出力に渡す配列が、ほかの引数と重なる呼出しは未対応です")
 }
 
 /// The arguments of an FB call without names, with those of its ports. GX Works3 takes them in the declared

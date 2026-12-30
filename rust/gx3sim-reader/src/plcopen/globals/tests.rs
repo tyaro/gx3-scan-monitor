@@ -703,10 +703,10 @@ fn a_whole_array_is_given_to_an_input_and_an_output() {
     let compile = |macro_type: bool, language: &'static str, body: &str, st: &str| {
         let block = format!(
             r#"<FunctionBlock name="Rows"><Parameters><InputVars>{}</InputVars><OutputVars>{}</OutputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>{body}</ST></BodyContent></MainBody></FunctionBlock><Program "#,
-            variables("Src ARRAY[0..3] OF INT, Two ARRAY[0..1] OF Spot, Add INT"),
+            variables("Src ARRAY[0..3] OF INT, Two ARRAY[0..1] OF Spot, Add INT, More ARRAY[0..3] OF INT, One Spot, Bit BOOL"),
             variables("Dest ARRAY[0..3] OF INT, Sum INT").replace("ParamSet=\"", "ParamSet=\"1"),
         );
-        let labels = "From ARRAY[0..3] OF INT @D10, Into ARRAY[0..3] OF INT @D20, Late ARRAY[0..3] OF INT @D22, Short ARRAY[0..2] OF INT @D30, Moved ARRAY[1..4] OF INT @D40, Word INT @D11, Spots ARRAY[0..1] OF Spot, Total INT";
+        let labels = "From ARRAY[0..3] OF INT @D10, Into ARRAY[0..3] OF INT @D20, Late ARRAY[0..3] OF INT @D22, Short ARRAY[0..2] OF INT @D30, Moved ARRAY[1..4] OF INT @D40, Word INT @D11, Spots ARRAY[0..1] OF Spot, Total INT, Rest ARRAY[0..3] OF INT @D50, Near ARRAY[0..3] OF INT @D13, After ARRAY[0..3] OF INT @D14, Lone Spot";
         let source = with_addresses(labels, st)
             .replacen("<Program ", &block, 1)
             .replace("<TypeName>Swap</TypeName>", "<TypeName>Rows</TypeName>");
@@ -715,7 +715,7 @@ fn a_whole_array_is_given_to_an_input_and_an_output() {
         Lower::new(&pous, &globals)?.program(&pous["TRIAL"])
     };
     let body = "Dest[1] := Src[2] + Add; Sum := Two[1].PX;";
-    let call = |src: &str, dest: &str, sum: &str| format!("Unit(Src := {src}, Two := Spots, Add := 5, Dest => {dest}, Sum => {sum});");
+    let call = |src: &str, dest: &str, sum: &str| format!("Unit(Src := {src}, Two := Spots, Add := 5, More := Rest, One := Lone, Bit := FALSE, Dest => {dest}, Sum => {sum});");
     for macro_type in [false, true] {
         let steps = compile(macro_type, "ST", body, &call("From", "Into", "Total")).unwrap();
         let pairs: Vec<_> = steps
@@ -733,7 +733,7 @@ fn a_whole_array_is_given_to_an_input_and_an_output() {
             assert!(input < output, "{pairs:?}");
         }
         assert_eq!(pairs.iter().filter(|(to, _)| to.starts_with("D2")).count(), 4, "{pairs:?}");
-        compile(macro_type, "ST", body, "Unit(From, Spots, 5, Into, Total);").unwrap();
+        compile(macro_type, "ST", body, "Unit(From, Spots, 5, Rest, Lone, FALSE, Into, Total);").unwrap();
         assert!(compile(macro_type, "LD", body, &call("From", "Into", "Total")).err().unwrap().contains("STからST"));
         for (src, dest, sum, reason) in [
             ("Short", "Into", "Total", "型が一致しません"),
@@ -756,7 +756,25 @@ fn a_whole_array_is_given_to_an_input_and_an_output() {
     shown(body, &call("From", "From", "Total"), "ほかの引数と重なる");
     shown(body, &call("Late", "Into", "Total"), "ほかの引数と重なる");
     shown(body, &call("From", "Into", "Word"), "ほかの引数と重なる");
-    shown(body, "Unit(Src := From, Two := Spots, Add := Into[1], Dest => Into, Sum => Total);", "ほかの引数と重なる");
+    // The inputs: a value, a bit, a structure and another array, which the body of the macro type could write.
+    let given = |src: &str, add: &str, more: &str, one: &str, bit: &str| {
+        format!("Unit(Src := {src}, Two := Spots, Add := {add}, More := {more}, One := {one}, Bit := {bit}, Dest => Into, Sum => Total);")
+    };
+    for own in [
+        given("From", "Into[1]", "Rest", "Lone", "FALSE"),
+        given("From", "From[0]", "Rest", "Lone", "FALSE"),
+        given("From", "5", "Rest", "Lone", "From[2].3"),
+        given("From", "5", "Rest", "Spots[1]", "FALSE"),
+        given("From", "5", "From", "Lone", "FALSE"),
+        given("From", "5", "Near", "Lone", "FALSE"),
+        given("Near", "5", "From", "Lone", "FALSE"),
+    ] {
+        shown(body, &own, "ほかの引数と重なる");
+    }
+    // Next to each other, and a calculated value, which is a copy.
+    for own in [given("From", "Rest[0] + 1", "After", "Lone", "Rest[0].3"), given("From", "From[0] + 1", "Rest", "Lone", "FALSE")] {
+        compile(true, "ST", body, &own).unwrap();
+    }
     shown("Dest[1] := Src[2]; Word := 7; Sum := Add;", &call("From", "Into", "Total"), "入力 SRC に渡す FROM");
     shown("Dest[1] := Src[2]; Sum := D21;", &call("From", "Into", "Total"), "出力 DEST に渡す INTO");
 }
