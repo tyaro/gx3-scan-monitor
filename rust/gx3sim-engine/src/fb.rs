@@ -373,24 +373,11 @@ impl Caller<'_, '_> {
             };
             steps.push(step);
         }
-        if let Some(at) = invoked {
-            let mut copied: Vec<_> = steps[at + 1..].iter().flat_map(Step::port_targets).collect();
-            // A coil or an instruction in the grid of an output writes its last operand.
-            for instruction in call
-                .segments
-                .iter()
-                .filter(|segment| segment.kind == "output_grid")
-                .flat_map(|segment| segment.grid.iter().flatten())
-                .filter(|instruction| instruction.ld_category != "ct")
-            {
-                if let Some(operand) = instruction.operands.last().filter(|operand| operand.type_code != "p") {
-                    let raw = self.bind(&operand.operand)?;
-                    copied.extend(Arg::for_ld(&raw, &operand.type_code, true, &self.compiler.doc.labels));
-                }
-            }
-            if !copied.is_empty() {
-                steps.insert(at, Step::wired_outputs(own.cells, copied));
-            }
+        if let Some(at) = invoked.filter(|at| at + 1 < steps.len()) {
+            let copied = steps[at + 1..].iter().flat_map(Step::port_targets).collect();
+            let [keep, check] = Step::wired_outputs(own.cells, copied);
+            steps.insert(at + 1, keep);
+            steps.push(check);
         }
         if let Some((at, body)) = function {
             let outputs = Row {
@@ -429,11 +416,14 @@ impl Caller<'_, '_> {
         for (row, _) in classes.iter().filter(|(_, class)| class == "VAR_OUTPUT") {
             let mut ports = call.segments.iter().filter(|segment| own.is_port(*row, &segment.formal));
             let (Some(port), None) = (ports.next(), ports.next()) else { continue };
-            let ("output_value", [_, MilEntry::Instruction(mov)]) = (port.kind.as_str(), port.instructions.as_slice()) else {
+            // Another form goes on to the copy, which refuses it.
+            let ("output_value", [MilEntry::Instruction(_), MilEntry::Instruction(mov)]) = (port.kind.as_str(), port.instructions.as_slice()) else {
                 continue;
             };
-            let ([source, target], [code, _]) = (mov.operands.as_slice(), mov.operand_types.as_slice()) else { continue };
-            if !matches!(code.as_str(), "A16" | "A32" | "Ar32")
+            let ([source, target], [code, dest_code]) = (mov.operands.as_slice(), mov.operand_types.as_slice()) else { continue };
+            if mov.operation != "MOV"
+                || code != dest_code
+                || !matches!(code.as_str(), "A16" | "A32" | "Ar32")
                 || self.bind(source)? != format!("I{{b=l{{id={instance}}}:m=l{{id={}}}}}", port.formal)
             {
                 continue;
@@ -1110,6 +1100,10 @@ mod tests {
             let arg = |raw: &str| Arg::parse(raw, "A16", true).unwrap();
             let mut memory = Memory::default();
             memory.write(&arg("D0"), Scalar::Int(13)).unwrap();
+            memory.write(&arg("D20"), Scalar::Int(99)).unwrap();
+            memory.write(&arg("Z0"), Scalar::Int(2)).unwrap();
+            let on = Arg::parse("I{b=l{id=_lid/1/1}:m=l{id=_lid/2/3}}", "Abl", true).unwrap();
+            memory.write(&on, Scalar::Bool(true)).unwrap();
             caller.resume(&mut memory, &mut [], &mut RowState::default())?;
             let target = doc.rows[0].call.as_ref().unwrap().segments.iter().find_map(|segment| wired(segment).map(|mov| mov.operands[1].clone())).unwrap();
             let read = |raw: &str| memory.read(&arg(raw)).unwrap().integer().unwrap();
@@ -1143,6 +1137,18 @@ mod tests {
             run(&|doc| doc.fbd.as_mut().unwrap().st.fb_bodies.get_mut("Gives").unwrap()["macro_type"] = json!(false)),
             Ok((14, 14))
         );
+        // Another instruction or another type of the port is refused, as in a copy.
+        let mov = |change: &'static dyn Fn(&mut gx3sim_ir::fbd::MilInstruction)| {
+            move |doc: &mut TrialIr| {
+                for segment in &mut doc.rows[0].call.as_mut().unwrap().segments {
+                    if let ("output_value", Some(MilEntry::Instruction(mov))) = (segment.kind.as_str(), segment.instructions.last_mut()) {
+                        change(mov);
+                    }
+                }
+            }
+        };
+        assert!(run(&mov(&|mov| mov.operation = "INC".into())).unwrap_err().contains("value_port_unobserved"));
+        assert!(run(&mov(&|mov| mov.operand_types[1] = "A32".into())).unwrap_err().contains("value_port_unobserved"));
         // Y0 is the coil of the other output of the same call.
         let coil = |target: &'static str| {
             move |doc: &mut TrialIr| {
@@ -1156,6 +1162,47 @@ mod tests {
         assert_eq!(run(&coil("M{b=d{s=D:a=11:vt=nn}:m=c{s=Dots:v=0}}")), Ok((14, 0)));
         let error = run(&coil("M{b=d{s=D:a=10:vt=nn}:m=c{s=Dots:v=0}}")).unwrap_err();
         assert!(error.contains("fb_wired_output_overlap: a macro FB writes D10,"), "{error}");
+        // `BMOV D20 <target> K2` in that grid, whose last operand is no target.
+        let block = |target: &'static str| {
+            move |doc: &mut TrialIr| {
+                for segment in &mut doc.rows[0].call.as_mut().unwrap().segments {
+                    if segment.kind == "output_grid" {
+                        let step = segment.grid.as_mut().unwrap().last_mut().unwrap();
+                        (step.operation, step.ld_operation) = ("BMOV".into(), "BMOV".into());
+                        step.model = serde_json::from_value(json!({"name": "block_move", "version": "ld-blocks-provisional-1", "pulse": false})).unwrap();
+                        step.operands = ["D20", target, "c{s=K_1:v=2:t=2:si=s}"]
+                            .map(|raw| gx3sim_ir::Operand { operand: raw.into(), type_code: "A16".into() })
+                            .into();
+                    }
+                }
+            }
+        };
+        assert_eq!(run(&block("D11")), Ok((14, 0)));
+        for target in ["D9", "D10"] {
+            assert!(run(&block(target)).unwrap_err().contains("fb_wired_output_overlap"), "{target}");
+        }
+        // A retained output is copied to a device with an index.
+        let copied = |target: &'static str| {
+            move |doc: &mut TrialIr| {
+                doc.labels.declarations.insert("_lid/2/6".into(), (Some(2), vec![]));
+                doc.fbd.as_mut().unwrap().table_classes.get_mut("2").unwrap().push((6, "VAR_OUTPUT_RETAIN".into()));
+                let segments = &mut doc.rows[0].call.as_mut().unwrap().segments;
+                let own = segments.iter().find(|segment| segment.kind == "output_value").unwrap();
+                let (Some(MilEntry::Instruction(load)), Some(MilEntry::Instruction(mov))) = (own.instructions.first(), own.instructions.last()) else {
+                    panic!()
+                };
+                let mut mov = mov.clone();
+                mov.operands = vec!["I{b=l{id=_lid/1/1}:m=l{id=_lid/2/6}}".into(), target.into()];
+                let port = gx3sim_ir::CallSegment {
+                    kind: "output_value".into(), formal: "_lid/2/6".into(), actual: target.into(),
+                    instructions: vec![MilEntry::Instruction(load.clone()), MilEntry::Instruction(mov)],
+                    disconnected_cells: vec![], grid: None, string_capacity: None,
+                };
+                segments.push(port);
+            }
+        };
+        assert_eq!(run(&copied("M{b=d{s=D:a=9:vt=nn}:m=d{s=Zs:a=0:vt=nn}}")), Ok((14, 0)));
+        assert!(run(&copied("M{b=d{s=D:a=8:vt=nn}:m=d{s=Zs:a=0:vt=nn}}")).unwrap_err().contains("fb_wired_output_overlap"));
     }
 
     #[test]

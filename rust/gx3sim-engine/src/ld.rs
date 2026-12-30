@@ -184,6 +184,44 @@ enum CallMode {
     ExecuteOrClear,
 }
 
+/// The variables that the body of a macro type FB writes itself. Whatever follows the body in the same call must leave
+/// them as they are: what GX Works3 does otherwise has not been compared.
+struct WiredOutputs {
+    own: Vec<Arg>,
+    /// Where the other value ports are copied to.
+    copied: Vec<Arg>,
+    /// What the body left in `own`.
+    kept: std::sync::Mutex<Vec<Scalar>>,
+}
+
+impl WiredOutputs {
+    fn read(&self, mem: &Memory) -> Result<Vec<Scalar>> {
+        self.own.iter().map(|arg| mem.read(arg)).collect()
+    }
+
+    fn overlap(name: &str) -> String {
+        format!("fb_wired_output_overlap: a macro FB writes {name}, and so does another output after it")
+    }
+
+    fn keep(&self, mem: &Memory) -> Result<()> {
+        if let Some(name) = mem.shared_cell(&self.own, &self.copied) {
+            return Err(Self::overlap(&name));
+        }
+        *self.kept.lock().map_err(|_| "wired outputs are not available")? = self.read(mem)?;
+        Ok(())
+    }
+
+    /// Also finds what a range, a text, an index or an instruction in the grid of an output reached.
+    fn check(&self, mem: &Memory) -> Result<()> {
+        let kept = self.kept.lock().map_err(|_| "wired outputs are not available")?;
+        let now = self.read(mem)?;
+        match self.own.iter().zip(kept.iter().zip(&now)).find(|(_, (before, after))| before != after) {
+            Some((arg, _)) => Err(Self::overlap(&mem.shared_cell(std::slice::from_ref(arg), std::slice::from_ref(arg)).unwrap_or_default())),
+            None => Ok(()),
+        }
+    }
+}
+
 enum Op {
     Sfc(Box<sfc::Operation>),
     MasterControl(Arg),
@@ -240,8 +278,8 @@ enum Op {
     CopyPort(Arg, Arg),
     CopyTextPort(Arg, Arg, usize),
     CopyAggregatePort(AggregateMove),
-    /// The variables that the body of a macro type FB writes itself, which the outputs copied after it must not reach.
-    WiredOutputs(Vec<Arg>, Vec<Arg>),
+    /// Right after the body of a macro type FB, and true once more after its other outputs.
+    WiredOutputs(std::sync::Arc<WiredOutputs>, bool),
     Invoke(Body),
     Function(Box<FunctionBody>, Box<Row>),
     Jump(JumpTarget),
@@ -422,8 +460,15 @@ impl Step {
         }
     }
 
-    pub fn wired_outputs(own: Vec<Arg>, copied: Vec<Arg>) -> Self {
-        Self { op: Op::WiredOutputs(own, copied), edge: 0, clear_edge: false, cell: "FB".into() }
+    /// Around the outputs that follow the body.
+    pub fn wired_outputs(own: Vec<Arg>, copied: Vec<Arg>) -> [Self; 2] {
+        let wired = std::sync::Arc::new(WiredOutputs { own, copied, kept: Default::default() });
+        [false, true].map(|after| Self {
+            op: Op::WiredOutputs(wired.clone(), after),
+            edge: 0,
+            clear_edge: false,
+            cell: "FB".into(),
+        })
     }
 
     /// The cells that this step of an output port writes.
@@ -2353,13 +2398,8 @@ impl Row {
                     Op::CopyPort(source, dest) => mem.transfer(source, dest)?,
                     Op::CopyTextPort(source, dest, capacity) => mem.copy_text_with_limit(source, dest, *capacity)?,
                     Op::CopyAggregatePort(transfer) => transfer.run(mem)?,
-                    Op::WiredOutputs(own, copied) => {
-                        if let Some(name) = mem.shared_cell(own, copied) {
-                            return Err(format!(
-                                "fb_wired_output_overlap: a macro FB writes {name}, and so does another output copied after it"
-                            ));
-                        }
-                    }
+                    Op::WiredOutputs(wired, false) => wired.keep(mem)?,
+                    Op::WiredOutputs(wired, true) => wired.check(mem)?,
                     Op::Invoke(body) => body.run(mem, edges)?,
                     Op::Function(body, outputs) => mem.with_function_scope(|mem| {
                         let site = crate::fc_trace::requested()
