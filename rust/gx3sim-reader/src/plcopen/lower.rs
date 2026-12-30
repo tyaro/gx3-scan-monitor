@@ -602,6 +602,33 @@ impl<'a> Lower<'a> {
         Self::wired_place(frame, name, ty).ok().filter(|place| place.ty == ty)
     }
 
+    /// Where the wires of the other outputs of a call end. None when an index leaves it open.
+    fn copied_sinks(&self, args: &[Argument], own: &BTreeMap<&str, Rows>, caller: &Scope) -> Result<Option<Vec<Rows>>> {
+        let pou = &self.pous[*self.active.last().ok_or("呼出し元がありません")?];
+        let mut rows = Vec::new();
+        for arg in args {
+            let Argument::Output(_, Expr::Name(wire)) = arg else { continue };
+            if own.contains_key(wire.as_str()) {
+                continue;
+            }
+            let mut sinks = Vec::new();
+            wire_sinks(&pou.body, wire, &mut sinks);
+            for name in sinks.into_iter().flatten() {
+                if Self::indexed(caller, name).is_some() {
+                    return Ok(None);
+                }
+                if let Some(part) = Self::part(caller, name)? {
+                    rows.extend(part.rows());
+                } else if let Some((word, _)) = Self::bit(caller, name) {
+                    rows.push(place_rows(&Self::place(caller, word)?));
+                } else {
+                    rows.push(place_rows(&Self::place(caller, name)?));
+                }
+            }
+        }
+        Ok(Some(rows))
+    }
+
     /// A place of its own for the whole array or structure on a wire.
     fn whole_wire(&mut self, frame: &mut Scope, wire: &str, shape: Shape) -> Aggregate {
         let cells = Cells::Run { table: format!("_lid/{}", self.new_scope()), first: 1, step: 1 };
@@ -1145,6 +1172,8 @@ impl<'a> Lower<'a> {
         let (mut fed_outputs, mut structure_rows) = (BTreeSet::new(), Vec::new());
         // What the body of a macro type FB has itself at its inputs, and the arrays and structures written back after it.
         let (mut own_inputs, mut written_back) = (Vec::new(), Vec::new());
+        // The outputs that the body writes at the end of their wire.
+        let mut own_sinks = BTreeMap::new();
         let mut inout_rows = Vec::new();
         // The body of a macro type FB works on an argument that is one variable, not on a copy.
         let expanded = pou.macro_type && pou.language == "ST" && from_st;
@@ -1374,6 +1403,7 @@ impl<'a> Lower<'a> {
                             });
                             if let Some(place) = own {
                                 caller.variables.insert(name.clone(), place.clone());
+                                own_sinks.insert(name.as_str(), place_rows(&place));
                                 direct.push((pin, place));
                             }
                             // A retained output stays in the instance: a CPU restart can clear the argument.
@@ -1400,6 +1430,16 @@ impl<'a> Lower<'a> {
         }
         if fed.len() != inputs.len() {
             return Err(format!("{target}: 接続されていない入力ピンがあります"));
+        }
+        if !own_sinks.is_empty() {
+            let copied = self.copied_sinks(args, &own_sinks, caller)?;
+            if own_sinks.values().any(|own| any_overlap(std::slice::from_ref(own), &inout_rows))
+                || copied.is_none_or(|copied| own_sinks.values().any(|own| any_overlap(std::slice::from_ref(own), &copied)))
+            {
+                return Err(format!(
+                    "{target}: マクロ型のFBの出力を結んだ変数が、VAR_IN_OUTか、写して渡すほかの出力の送り先と重なる呼出しは未対応です"
+                ));
+            }
         }
         // The single variables that the body has itself, and the arrays and structures among what is written back.
         let mut own_singles: Vec<_> = direct.iter().map(|(_, place)| place_rows(place)).collect();

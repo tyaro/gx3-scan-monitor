@@ -157,16 +157,20 @@ fn a_diagram_reads_the_outputs_of_an_instance_and_does_not_write_them() {
         let group = if language == "LD" { "Rung" } else { "Network" };
         let list = |own: &str| variables("Variable", own);
         let fb = format!(
-            r#"<FunctionBlock name="Gives"><Parameters><InputVars>{}</InputVars><OutputVars>{}</OutputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>On := Given = 1;</ST></BodyContent></MainBody></FunctionBlock><FunctionBlock name="Takes"><Parameters><InputVars>{}</InputVars><InoutVars>{}</InoutVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>;</ST></BodyContent></MainBody></FunctionBlock><Program name="Boxes"><Vars>{}</Vars><MainBody><BodyContent xsi:type="{language}"><{group} evaluationOrder="1">{parts}</{group}></BodyContent></MainBody></Program></GlobalNamespace>"#,
+            r#"<FunctionBlock name="Gives"><Parameters><InputVars>{}</InputVars><OutputVars>{}</OutputVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>On := Given = 1;</ST></BodyContent></MainBody></FunctionBlock><FunctionBlock name="Takes"><Parameters><InputVars>{}</InputVars><InoutVars>{}</InoutVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>;</ST></BodyContent></MainBody></FunctionBlock><FunctionBlock name="Mixes"><Parameters><OutputVars>{}</OutputVars><InoutVars>{}</InoutVars></Parameters><MainBody><BodyContent xsi:type="ST"><ST>;</ST></BodyContent></MainBody></FunctionBlock><Program name="Boxes"><Vars>{}</Vars><MainBody><BodyContent xsi:type="{language}"><{group} evaluationOrder="1">{parts}</{group}></BodyContent></MainBody></Program></GlobalNamespace>"#,
             list("Given INT"),
             list("On BOOL, Num INT, Dest Spot, Nums ARRAY[0..2] OF INT").replace("ParamSet=\"", "ParamSet=\"1"),
             list("See INT, SeeSpot Spot, SeeRow ARRAY[0..2] OF INT"),
             list("Num INT, Dest Spot, Row ARRAY[0..2] OF INT").replace("ParamSet=\"", "ParamSet=\"1"),
-            list("Unit Gives, Taker Takes, Into Spot, Row ARRAY[0..2] OF INT, Total INT, No INT, Flag BOOL"),
+            list("Num INT, Big DINT, Nums ARRAY[0..2] OF INT"),
+            list("Keep INT, Wide DINT, Row ARRAY[0..2] OF INT").replace("ParamSet=\"", "ParamSet=\"1"),
+            list("Unit Gives, Taker Takes, Mixer Mixes, Near ARRAY[0..2] OF INT, Into Spot, Row ARRAY[0..2] OF INT, Total INT, No INT, Flag BOOL"),
         );
         let text = project(TYPES, VARS, "").replacen("</GlobalNamespace>", &fb, 1);
         let (mut pous, globals) = parse_project(&xml(text.as_bytes()).unwrap(), true)?;
-        pous.get_mut("GIVES").unwrap().macro_type = macro_type;
+        for name in ["GIVES", "MIXES"] {
+            pous.get_mut(name).unwrap().macro_type = macro_type;
+        }
         Lower::new(&pous, &globals)?.program(&pous["BOXES"])
     };
     let compile = |language: &str, parts: &str| compile_as(false, language, parts);
@@ -217,6 +221,37 @@ fn a_diagram_reads_the_outputs_of_an_instance_and_does_not_write_them() {
     // Another output of the same call can be read, and so can one whose wire leads nowhere.
     compile_as(true, "LD", &wired("Num", &read_after("Unit.Num"))).unwrap();
     compile_as(true, "FBD", &wired("Num", &(to(5, "D9") + &read_after("Unit.Dest.PX")))).unwrap();
+    // What is copied after the body must not reach the variable that the body writes at the end of a wire.
+    let mixed = |outputs: [&str; 3], inouts: [&str; 3]| {
+        let (mut text, mut pins, mut wires, mut sinks) = (String::new(), String::new(), String::new(), String::new());
+        for (at, (pin, name)) in ["Keep", "Wide", "Row"].into_iter().zip(inouts).enumerate() {
+            text += &from(at as u32 + 11, name);
+            pins += &format!(r#"<InOutVariable parameterName="{pin}">{}</InOutVariable>"#, link(at as u32 + 11));
+        }
+        for (at, (pin, name)) in ["Num", "Big", "Nums"].into_iter().zip(outputs).enumerate() {
+            let id = at as u32 + 21;
+            wires += &format!(r#"<OutputVariable parameterName="{pin}"><ConnectionPointOut connectionPointOutId="{id}"/></OutputVariable>"#);
+            sinks += &to(id, name);
+        }
+        format!(r#"{text}<FbdObject xsi:type="Block" typeName="Mixes" instanceName="Mixer"><InOutVariables>{pins}</InOutVariables><OutputVariables>{wires}</OutputVariables></FbdObject>{sinks}"#)
+    };
+    for (outputs, inouts, apart) in [
+        (["D9", "D30", "Row"], ["D8", "D10", "Near"], true),
+        (["D9", "D30", "Row"], ["D9", "D10", "Near"], false),
+        (["D11", "D30", "Row"], ["D8", "D10", "Near"], false),
+        (["D9", "D30", "Row"], ["D31", "D10", "Near"], false),
+        (["Near[1]", "D30", "Row"], ["D8", "D10", "Near"], false),
+        (["Near[2]", "D30", "Near"], ["D8", "D10", "Row"], false),
+        (["Into.PX", "D30", "Near"], ["D8", "D10", "Row"], true),
+        // The body writes both of these.
+        (["D30", "D30", "Row"], ["D8", "D10", "Near"], true),
+    ] {
+        let parts = mixed(outputs, inouts);
+        compile_as(false, "LD", &parts).unwrap();
+        compile_as(true, "FBD", &parts).unwrap();
+        let own = compile_as(true, "LD", &parts);
+        assert!(own.as_ref().err().map_or(apart, |error| !apart && error.contains("出力を結んだ変数が")), "{outputs:?} {inouts:?}: {own:?}");
+    }
     // Every pin of the other FB is given, so one name at a time is what is refused.
     let taker = |see: [&str; 3], change: [&str; 3]| {
         let (mut sources, mut pins) = (String::new(), [String::new(), String::new()]);
