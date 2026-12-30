@@ -358,6 +358,56 @@ mod tests {
         }
     }
 
+    /// `uP(nTbl := gPlainIn, nCopy => gPlainOut)` of `samples/macro-fb-arrays.gx3` with the input made a VAR_IN_OUT,
+    /// whose array is copied in and back. The body writes `nCopy[1]` in `gPlainOut` (D283 to D285) itself.
+    #[test]
+    fn a_whole_array_in_out_must_not_undo_what_a_macro_fb_wrote_in_an_array() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/macro-fb-arrays.gx3");
+        let (sample, _) = convert(&path, Options::default()).unwrap();
+        let scan = |same: bool, first: u32| {
+            let mut doc = sample.clone();
+            let sheets = doc["st"].as_array_mut().unwrap();
+            let body = &mut sheets.iter_mut().find(|sheet| sheet["body"]["name"] == "P_PLAIN").unwrap()["body"];
+            let mut own = String::new();
+            // The program calls the FB twice.
+            for at in 0..2 {
+                let call = &mut body["calls"]["calls"][at];
+                assert_eq!(call["fb_type"], "FB_PLAIN");
+                let after = call["funcall_position"].as_i64().unwrap() + 1;
+                let output = call["arguments"][1]["actual_operand"].clone();
+                let input = &mut call["arguments"][0];
+                assert_eq!((&input["formal_name"], &input["formal_row"]), (&json!("nTbl"), &json!(1)));
+                own = input["actual_operand"].as_str().unwrap().to_owned();
+                input["direction"] = json!("inout");
+                input["formal_class"] = json!("VAR_IN_OUT");
+                input["post_move_position"] = json!(after);
+                if same {
+                    input["actual_operand"] = output.clone();
+                    let start = input["start"].clone();
+                    let labels = body["labels"].as_array_mut().unwrap();
+                    labels.iter_mut().find(|label| label[0] == start).unwrap()[2] = output;
+                }
+            }
+            let table = body["calls"]["calls"][0]["callee_table"].as_str().unwrap().to_owned();
+            let classes = doc["fbd"]["table_classes"][&table].as_array_mut().unwrap();
+            classes.iter_mut().find(|class| class[0] == 1).unwrap()[1] = json!("VAR_IN_OUT");
+            // `nTbl[0] + 1` would be the value that `nCopy[1]` already has when both name one array.
+            let one = &mut doc["fbd"]["st"]["fb_bodies"]["FB_PLAIN"]["statements"][0]["children"][1]["children"][1]["value"];
+            assert_eq!(*one, "1");
+            *one = json!("2");
+            assert_eq!(doc["label_device_aliases"][&own], json!(["D", 280]));
+            doc["label_device_aliases"][&own] = json!(["D", first]);
+            gx3sim_engine::Engine::new(&gx3sim_reader::decode(&doc).unwrap()).unwrap().scan()
+        };
+        // D280 to D282 end just before the other array.
+        scan(false, 280).unwrap();
+        // The same array, and one that shares only D283 and D284 with it.
+        for error in [scan(true, 280), scan(false, 282)] {
+            let error = error.unwrap_err();
+            assert!(error.contains("fb_direct_argument_overlap"), "{error}");
+        }
+    }
+
     /// `samples/st-fb-index.gx3` with one constant changed so that an index leaves its array.
     #[test]
     fn an_index_out_of_range_in_a_scan_names_the_st_body_and_line() {
