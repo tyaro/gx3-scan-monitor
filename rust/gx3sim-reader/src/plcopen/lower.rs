@@ -602,15 +602,22 @@ impl<'a> Lower<'a> {
         Self::wired_place(frame, name, ty).ok().filter(|place| place.ty == ty)
     }
 
-    /// Where the wires of the other outputs of a call end. None when an index leaves it open.
-    fn copied_sinks(&self, args: &[Argument], own: &BTreeMap<&str, Rows>, caller: &Scope) -> Result<Option<Vec<Rows>>> {
+    /// Where the wires of the other outputs of a call of `fb` end. None when an index leaves it open.
+    fn copied_sinks(
+        &self,
+        fb: &Pou,
+        args: &[Argument],
+        own: &BTreeMap<&str, Rows>,
+        caller: &Scope,
+    ) -> Result<Option<Vec<Rows>>> {
         let pou = &self.pous[*self.active.last().ok_or("呼出し元がありません")?];
         let mut rows = Vec::new();
         for arg in args {
-            let Argument::Output(_, Expr::Name(wire)) = arg else { continue };
+            let Argument::Output(pin, Expr::Name(wire)) = arg else { continue };
             if own.contains_key(wire.as_str()) {
                 continue;
             }
+            let ty = fb.declarations.iter().find(|decl| &decl.name == pin).map(|decl| &decl.ty);
             let mut sinks = Vec::new();
             wire_sinks(&pou.body, wire, &mut sinks);
             for name in sinks.into_iter().flatten() {
@@ -622,7 +629,12 @@ impl<'a> Lower<'a> {
                 } else if let Some((word, _)) = Self::bit(caller, name) {
                     rows.push(place_rows(&Self::place(caller, word)?));
                 } else {
-                    rows.push(place_rows(&Self::place(caller, name)?));
+                    // A device takes the type of the output, and so two words for a DINT or a REAL.
+                    let place = match ty {
+                        Some(DeclType::Scalar(ty)) => Self::wired_place(caller, name, *ty)?,
+                        _ => Self::place(caller, name)?,
+                    };
+                    rows.push(place_rows(&place));
                 }
             }
         }
@@ -1432,7 +1444,7 @@ impl<'a> Lower<'a> {
             return Err(format!("{target}: 接続されていない入力ピンがあります"));
         }
         if !own_sinks.is_empty() {
-            let copied = self.copied_sinks(args, &own_sinks, caller)?;
+            let copied = self.copied_sinks(pou, args, &own_sinks, caller)?;
             if own_sinks.values().any(|own| any_overlap(std::slice::from_ref(own), &inout_rows))
                 || copied.is_none_or(|copied| own_sinks.values().any(|own| any_overlap(std::slice::from_ref(own), &copied)))
             {

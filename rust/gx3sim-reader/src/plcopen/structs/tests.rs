@@ -162,7 +162,7 @@ fn a_diagram_reads_the_outputs_of_an_instance_and_does_not_write_them() {
             list("On BOOL, Num INT, Dest Spot, Nums ARRAY[0..2] OF INT").replace("ParamSet=\"", "ParamSet=\"1"),
             list("See INT, SeeSpot Spot, SeeRow ARRAY[0..2] OF INT"),
             list("Num INT, Dest Spot, Row ARRAY[0..2] OF INT").replace("ParamSet=\"", "ParamSet=\"1"),
-            list("Num INT, Big DINT, Nums ARRAY[0..2] OF INT"),
+            list("Num INT, Big DINT, Nums ARRAY[0..2] OF INT, Level REAL"),
             list("Keep INT, Wide DINT, Row ARRAY[0..2] OF INT").replace("ParamSet=\"", "ParamSet=\"1"),
             list("Unit Gives, Taker Takes, Mixer Mixes, Near ARRAY[0..2] OF INT, Into Spot, Row ARRAY[0..2] OF INT, Total INT, No INT, Flag BOOL"),
         );
@@ -251,6 +251,15 @@ fn a_diagram_reads_the_outputs_of_an_instance_and_does_not_write_them() {
         compile_as(true, "FBD", &parts).unwrap();
         let own = compile_as(true, "LD", &parts);
         assert!(own.as_ref().err().map_or(apart, |error| !apart && error.contains("出力を結んだ変数が")), "{outputs:?} {inouts:?}: {own:?}");
+    }
+    // A number that is wired twice is copied, a DINT and a REAL to both words of the device.
+    for pin in ["Big", "Level"] {
+        for (num, apart) in [("D29", true), ("D30", false), ("D31", false), ("D32", true), ("D41", false), ("D42", true)] {
+            let parts = mixed([num, "D30", "Row"], ["D8", "D10", "Near"]).replace("\"Big\"", &format!("\"{pin}\"")) + &to(22, "D40");
+            compile_as(false, "LD", &parts).unwrap();
+            let own = compile_as(true, "LD", &parts);
+            assert!(own.as_ref().err().map_or(apart, |error| !apart && error.contains("出力を結んだ変数が")), "{pin} {num}: {own:?}");
+        }
     }
     // Every pin of the other FB is given, so one name at a time is what is refused.
     let taker = |see: [&str; 3], change: [&str; 3]| {
