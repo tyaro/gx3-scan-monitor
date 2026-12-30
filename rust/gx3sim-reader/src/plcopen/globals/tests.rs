@@ -460,6 +460,7 @@ fn with_array(array: &str, text: &str) -> String {
         ("Front", "B1 BOOL, In Flags"),
         ("Back", "In Flags, B1 BOOL"),
         ("Row", "Ins ARRAY[0..1] OF Flags"),
+        ("Both", "In Flags, Ins ARRAY[0..1] OF Flags"),
         ("Apart", "In Flags, A1 INT, Ins ARRAY[0..0] OF Flags"),
         ("Plain", "A1 INT"),
     ]
@@ -520,6 +521,14 @@ fn an_array_of_structures_has_one_start_and_one_distance() {
     assert_eq!(names(long, text), [word(108, 15), word(109, 0), word(109, 1), "D108.0+1".into()]);
     let edge = r#"Edge: isBitDesignation="1" wordAddress="D100" wordOffset="8""#;
     assert_eq!(names(edge, "Lots[2].B1 := TRUE; Lots[2].In.On := TRUE; Lots[2].In.A1 := 1;"), [word(109, 0), word(109, 1), "D110".into()]);
+    // Structures of BOOLs alone.
+    for (ty, text, place) in [
+        ("Front", "Lots[1].In.B2 := TRUE;", word(100, 2)),
+        ("Back", "Lots[2].B1 := TRUE;", word(109, 0)),
+        ("Row", "Lots[2].Ins[1].B2 := TRUE;", word(109, 1)),
+    ] {
+        assert_eq!(names(&format!(r#"{ty}: isBitDesignation="1" wordAddress="D100" wordOffset="8""#), text), [place], "{ty}");
+    }
     let apart = r#"Apart: isBitDesignation="1" wordAddress="D100" wordOffset="8""#;
     assert_eq!(names(apart, "Lots[1].In.B2 := TRUE; Lots[1].Ins[0].B1 := TRUE;"), [word(100, 1), word(102, 0)]);
 }
@@ -539,9 +548,7 @@ fn array_addresses_that_do_not_fit_are_refused() {
         (r#"Mixed: wordAddress="D4294967290" wordOffset="8""#, "", "表現できる範囲"),
         (r#"Mixed: wordAddress="D1" wordOffset="18446744073709551615""#, "", "wordOffset"),
         (r#"Plain: wordAddress="D1" wordOffset="1" bitAddress="M0" bitOffset="1""#, "", "使うメンバーがありません"),
-        (r#"Front: isBitDesignation="1" wordAddress="D100" wordOffset="8""#, "", "BOOL だけの構造体"),
-        (r#"Back: isBitDesignation="1" wordAddress="D100" wordOffset="8""#, "", "BOOL だけの構造体"),
-        (r#"Row: isBitDesignation="1" wordAddress="D100" wordOffset="8""#, "", "BOOL だけの構造体"),
+        (r#"Both: isBitDesignation="1" wordAddress="D100" wordOffset="8""#, "", "BOOL だけの構造体"),
         (fine, "Lots[1].In[1].PX := 1;", "配列でない所"),
     ] {
         refused(&with_array(array, text), part);

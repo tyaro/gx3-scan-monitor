@@ -31,7 +31,7 @@ impl Layout {
                 let mut leaves = Vec::new();
                 shape.leaves(&mut leaves);
                 let only_bits = self.in_words && leaves.iter().all(|leaf| *leaf == Type::Bool);
-                self.words.begin(only_bits)?;
+                self.words.begin();
                 ty.members.iter().try_for_each(|(_, _, shape)| self.walk(shape))?;
                 self.words.end(only_bits);
                 Ok(())

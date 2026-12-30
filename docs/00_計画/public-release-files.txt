@@ -641,3 +641,6 @@ samples/ld-file-register-block.gx3
 samples/ld-file-register-block/expected.json
 samples/ld-file-register-block/program.csv
 tools/check_file_register_block.mjs
+samples/st-bool-members.gx3
+samples/st-bool-members/expected.json
+tools/check_st_bool_members.mjs
