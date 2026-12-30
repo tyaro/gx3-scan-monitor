@@ -7,7 +7,9 @@ use crate::memory::{Arg, Memory};
 use crate::st::StProgram;
 use gx3sim_ir::fbd::{FbCall, FbdSheet, MilEntry};
 use gx3sim_ir::{Instruction, Key, LdCall, TrialIr};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, String>;
@@ -169,14 +171,52 @@ impl LdFb {
     }
 }
 
+/// Bodies by instance. The compilers of one document share them, so that every call of an instance has the same edges.
+type Shared<T> = Rc<RefCell<HashMap<String, Arc<T>>>>;
+
+/// What a call from ST needs to compile a body in LD.
+#[derive(Clone)]
+pub(crate) struct Ladder<'a> {
+    doc: &'a TrialIr,
+    rows: &'a BTreeMap<&'a Key, &'a gx3sim_ir::Row>,
+    instances: Shared<LdFb>,
+    fbd_instances: Shared<[FbdRow]>,
+    st_instances: Shared<StProgram>,
+}
+
+impl Ladder<'_> {
+    /// `arguments` are the operands that stand for the arguments of a macro type FB, by declaration row.
+    /// The macro type is expanded at each call, so each one has its own edges.
+    pub(crate) fn compile(
+        &self,
+        name: &str,
+        instance: &str,
+        arguments: &BTreeMap<i64, String>,
+        edge: &mut usize,
+        depth: usize,
+    ) -> Result<Body> {
+        let mut compiler = Compiler {
+            instances: self.instances.clone(),
+            fbd_instances: self.fbd_instances.clone(),
+            st_instances: self.st_instances.clone(),
+            ..Compiler::new(self.doc, self.rows)
+        };
+        let body = self.doc.fbd.as_ref().and_then(|section| section.ld_fbs.get(name)).ok_or("fb_body_unresolved")?;
+        if !body.macro_type {
+            return compiler.compile_instance(name, instance, edge, depth).map(Body::Ld);
+        }
+        compiler.compile_ld_body(name, instance, arguments, edge, depth).map(|body| Body::Ld(Arc::new(body)))
+    }
+}
+
 pub(crate) struct Compiler<'a> {
     pub(crate) label_slots: crate::memory::LabelSlots,
     initial_labels: Option<crate::initial::PreparedLabels>,
     doc: &'a TrialIr,
     rows: &'a BTreeMap<&'a Key, &'a gx3sim_ir::Row>,
-    instances: HashMap<String, Arc<LdFb>>,
-    fbd_instances: HashMap<String, Arc<[FbdRow]>>,
-    st_instances: HashMap<String, Arc<StProgram>>,
+    instances: Shared<LdFb>,
+    fbd_instances: Shared<[FbdRow]>,
+    st_instances: Shared<StProgram>,
     ld_functions: HashMap<String, Arc<LdFunction>>,
 }
 
@@ -208,12 +248,14 @@ fn declared_kind(labels: &gx3sim_ir::LabelShapes, raw: &str) -> Option<i64> {
 pub(crate) struct Caller<'a, 'ir> {
     pub compiler: &'a mut Compiler<'ir>,
     pub enclosing: Option<(&'a str, &'a str)>,
+    /// In the body of a macro type FB, the operands of the call by declaration row.
+    pub arguments: Option<&'a BTreeMap<i64, String>>,
 }
 
 impl Caller<'_, '_> {
     pub(crate) fn bind(&self, raw: &str) -> Result<String> {
         match self.enclosing {
-            Some((table, owner)) => bind_operand(raw, table, owner),
+            Some((table, owner)) => bind_body_operand(raw, table, owner, self.arguments),
             None => Ok(raw.into()),
         }
     }
@@ -324,6 +366,7 @@ impl Caller<'_, '_> {
                             &mut CompileContext::Site(Caller {
                                 compiler: self.compiler,
                                 enclosing: None,
+                                arguments: None,
                             }),
                         )?)
                     } else {
@@ -361,9 +404,10 @@ impl Caller<'_, '_> {
                             &instance,
                             edge,
                             own.arguments.clone(),
+                            depth,
                         )?))
                     } else if section.st.fb_bodies.contains_key(name) {
-                        Body::St(self.compiler.compile_st_instance(name, &instance, edge)?)
+                        Body::St(self.compiler.compile_st_instance(name, &instance, edge, depth)?)
                     } else {
                         return Err(format!("fb_body_unresolved: {name}"));
                     };
@@ -495,10 +539,20 @@ impl<'a> Compiler<'a> {
             initial_labels: None,
             doc,
             rows,
-            instances: HashMap::new(),
-            fbd_instances: HashMap::new(),
-            st_instances: HashMap::new(),
+            instances: Default::default(),
+            fbd_instances: Default::default(),
+            st_instances: Default::default(),
             ld_functions: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn ladder(&self) -> Ladder<'a> {
+        Ladder {
+            doc: self.doc,
+            rows: self.rows,
+            instances: self.instances.clone(),
+            fbd_instances: self.fbd_instances.clone(),
+            st_instances: self.st_instances.clone(),
         }
     }
 
@@ -600,7 +654,7 @@ impl<'a> Compiler<'a> {
             Some("fbd") => self
                 .compile_fbd_instance(name, instance, edge, depth)
                 .map(Body::Fbd),
-            Some("st") => self.compile_st_instance(name, instance, edge).map(Body::St),
+            Some("st") => self.compile_st_instance(name, instance, edge, depth).map(Body::St),
             Some("library") => {
                 let section = self.doc.fbd.as_ref().ok_or("fb_body_unresolved")?;
                 let definition = section.library_fbs.get(name).ok_or("fb_body_unresolved")?;
@@ -620,12 +674,13 @@ impl<'a> Compiler<'a> {
         name: &str,
         instance: &str,
         edge: &mut usize,
+        depth: usize,
     ) -> Result<Arc<StProgram>> {
-        if let Some(body) = self.st_instances.get(instance) {
+        if let Some(body) = self.st_instances.borrow().get(instance) {
             return Ok(body.clone());
         }
-        let prepared = Arc::new(self.compile_st_body(name, instance, edge, BTreeMap::new())?);
-        self.st_instances.insert(instance.into(), prepared.clone());
+        let prepared = Arc::new(self.compile_st_body(name, instance, edge, BTreeMap::new(), depth)?);
+        self.st_instances.borrow_mut().insert(instance.into(), prepared.clone());
         Ok(prepared)
     }
 
@@ -636,10 +691,11 @@ impl<'a> Compiler<'a> {
         instance: &str,
         edge: &mut usize,
         arguments: BTreeMap<i64, String>,
+        depth: usize,
     ) -> Result<StProgram> {
         let section = self.doc.fbd.as_ref().ok_or("fb_body_unresolved")?;
         let body = section.st.fb_body(name)?.ok_or("fb_body_unresolved")?;
-        StProgram::compile_instance(&body, &self.doc.labels, instance, edge, section, arguments)
+        StProgram::compile_instance(&body, &self.doc.labels, instance, edge, section, self.ladder(), arguments, depth)
     }
 
     fn compile_fbd_instance(
@@ -653,7 +709,7 @@ impl<'a> Compiler<'a> {
         if depth >= MAX_CALL_DEPTH {
             return Err(format!("fb_call_depth: {name}"));
         }
-        if let Some(body) = self.fbd_instances.get(instance) {
+        if let Some(body) = self.fbd_instances.borrow().get(instance) {
             // A global instance may also be reached from a deeper caller.
             if depth + FbdRow::body_depth(body) > MAX_CALL_DEPTH {
                 return Err(format!("fb_call_depth: {name}"));
@@ -692,12 +748,13 @@ impl<'a> Compiler<'a> {
                 CompileContext::Site(Caller {
                     compiler: self,
                     enclosing: Some((&body.table, instance)),
+                    arguments: None,
                 }),
                 depth + 1,
             )?);
         }
         let body: Arc<[_]> = prepared.into();
-        self.fbd_instances.insert(instance.into(), body.clone());
+        self.fbd_instances.borrow_mut().insert(instance.into(), body.clone());
         Ok(body)
     }
 
@@ -711,6 +768,7 @@ impl<'a> Compiler<'a> {
         Caller {
             compiler: self,
             enclosing: None,
+            arguments: None,
         }
         .compile_ld_call(row, call, edge, compile_grid, 0)
         .map(|(steps, _)| steps)
@@ -723,15 +781,32 @@ impl<'a> Compiler<'a> {
         edge: &mut usize,
         depth: usize,
     ) -> Result<Arc<LdFb>> {
-        let section = self.doc.fbd.as_ref().ok_or("fb_body_unresolved")?;
         if depth >= MAX_CALL_DEPTH {
             return Err(format!("fb_call_depth: {name}"));
         }
-        if let Some(body) = self.instances.get(instance) {
+        if let Some(body) = self.instances.borrow().get(instance) {
             if depth + body.depth > MAX_CALL_DEPTH {
                 return Err(format!("fb_call_depth: {name}"));
             }
             return Ok(body.clone());
+        }
+        let body = Arc::new(self.compile_ld_body(name, instance, &BTreeMap::new(), edge, depth)?);
+        self.instances.borrow_mut().insert(instance.into(), body.clone());
+        Ok(body)
+    }
+
+    /// The body for one instance. With `arguments`, for one call of a macro type FB.
+    fn compile_ld_body(
+        &mut self,
+        name: &str,
+        instance: &str,
+        arguments: &BTreeMap<i64, String>,
+        edge: &mut usize,
+        depth: usize,
+    ) -> Result<LdFb> {
+        let section = self.doc.fbd.as_ref().ok_or("fb_body_unresolved")?;
+        if depth >= MAX_CALL_DEPTH {
+            return Err(format!("fb_call_depth: {name}"));
         }
         let body = section.ld_fbs.get(name).ok_or("fb_body_unresolved")?;
         let mut saved_rows = body
@@ -759,7 +834,10 @@ impl<'a> Compiler<'a> {
                 |scope: &str, instructions: &[Instruction], edge: &mut usize| {
                     let mut steps = Vec::with_capacity(instructions.len());
                     for inst in instructions {
-                        let bound = bind_instruction(inst, &body.table, instance)?;
+                        let mut bound = inst.clone();
+                        for operand in bound.operands.iter_mut().filter(|operand| operand.type_code != "p") {
+                            operand.operand = bind_body_operand(&operand.operand, &body.table, instance, Some(arguments))?;
+                        }
                         let site = sites
                             .entry((scope.to_owned(), inst.cell.clone()))
                             .or_insert(*edge);
@@ -777,6 +855,7 @@ impl<'a> Compiler<'a> {
                 let (steps, nested_depth) = Caller {
                     compiler: self,
                     enclosing: Some((&body.table, instance)),
+                    arguments: Some(arguments),
                 }
                 .compile_ld_call(row, call, edge, compile_steps, depth + 1)
                 .map_err(|error| format!("{name} {:?}: {error}", row.key))?;
@@ -796,12 +875,10 @@ impl<'a> Compiler<'a> {
             });
         }
         resolve_targets(&mut rows);
-        let body = Arc::new(LdFb {
+        Ok(LdFb {
             rows,
             depth: body_depth,
-        });
-        self.instances.insert(instance.into(), body.clone());
-        Ok(body)
+        })
     }
 }
 
@@ -852,6 +929,14 @@ pub(crate) fn bind_macro_operand(
     }
     bound.push_str(rest);
     bind_operand(&bound, table, instance)
+}
+
+/// The operand in a body, with the arguments that a macro type FB uses themselves, if there are any.
+fn bind_body_operand(raw: &str, table: &str, instance: &str, arguments: Option<&BTreeMap<i64, String>>) -> Result<String> {
+    match arguments.filter(|arguments| !arguments.is_empty()) {
+        Some(arguments) => bind_macro_operand(raw, table, instance, arguments),
+        None => bind_operand(raw, table, instance),
+    }
 }
 
 pub(crate) fn bind_operand(raw: &str, table: &str, instance: &str) -> Result<String> {
@@ -1265,6 +1350,27 @@ mod tests {
     }
 
     #[test]
+    fn a_macro_ladder_has_its_own_edges_at_each_call_from_st() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ld-call.json.gz");
+        for macro_type in [false, true] {
+            let mut doc = gx3sim_ir::read_ir(&path).unwrap();
+            let rows = vec![doc.rows[0].key.clone()];
+            let body = gx3sim_ir::fbd::LdFbBody { table: "1".into(), rows, macro_type };
+            doc.fbd.as_mut().unwrap().ld_fbs.insert("Parent".into(), body);
+            let rows = doc.rows.iter().map(|row| (&row.key, row)).collect();
+            let compiler = Compiler::new(&doc, &rows);
+            let mut edges = 0;
+            let mut compile = || {
+                compiler.ladder().compile("Parent", "_lid/9/1", &BTreeMap::new(), &mut edges, 1).unwrap();
+                edges
+            };
+            let (first, second) = (compile(), compile());
+            assert!(first > 0);
+            assert_eq!(second > first, macro_type);
+        }
+    }
+
+    #[test]
     fn nested_ld_ports_and_timers_use_the_full_instance_path() {
         use crate::memory::{Arg, Scalar};
         use gx3sim_ir::fbd::LdFbBody;
@@ -1278,6 +1384,7 @@ mod tests {
             LdFbBody {
                 table: "1".into(),
                 rows: vec![row.key.clone()],
+                macro_type: false,
             },
         );
         let rows = doc.rows.iter().map(|row| (&row.key, row)).collect();

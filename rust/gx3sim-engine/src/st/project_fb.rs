@@ -315,10 +315,26 @@ impl InOuts {
     }
 }
 
+enum CallBody {
+    St(StProgram),
+    Ladder(crate::fb::Body),
+}
+
+/// An FB with a body in LD, for the ports of a call. Its statements are not there: the rows are compiled on their own.
+fn ladder_body(name: &str, body: &gx3sim_ir::fbd::LdFbBody) -> Result<StBody> {
+    serde_json::from_value(serde_json::json!({
+        "name": name, "table": body.table, "version": gx3sim_ir::st::BODY_VERSION, "macro_type": body.macro_type,
+        "models": {"operator": "", "control": "", "call": "", "constant": "", "empty": "", "function": ""},
+        "statements": [], "calls": null, "labels": [], "members": [], "devices": [], "shapes": {},
+        "operators": {"status": "bound", "assignments": [], "operators": [], "constructs": [], "construct_operations": [], "control": null}
+    }))
+    .map_err(|error| format!("invalid LD FB body: {error}"))
+}
+
 pub(super) struct Call {
     in_outs: InOuts,
     before: Ports,
-    body: StProgram,
+    body: CallBody,
     after: Ports,
 }
 
@@ -406,10 +422,14 @@ impl Call {
         if scope.fb_depth >= crate::fbd::MAX_CALL_DEPTH {
             return Err("ST nested FB call depth exceeded".into());
         }
-        let body = section
-            .st
-            .fb_body(&binding.fb_type)?
-            .ok_or_else(|| format!("ST nested FB body missing: {}", binding.fb_type))?;
+        let (body, ladder) = match section.st.fb_body(&binding.fb_type)? {
+            Some(body) => (body, false),
+            None => {
+                let body = section.ld_fbs.get(&binding.fb_type)
+                    .ok_or_else(|| format!("ST nested FB body missing: {}", binding.fb_type))?;
+                (ladder_body(&binding.fb_type, body)?, true)
+            }
+        };
         let Some((name, syntax)) = call.children.split_first() else {
             return Err("invalid ST nested FB call".into());
         };
@@ -537,6 +557,13 @@ impl Call {
                             .map(|mov| Statement::Aggregate(Box::new(mov)))
                     }
                 };
+                // The body of the macro type works on the array itself, as on a structure. An array of STRING and
+                // a VAR_IN_OUT have not been compared with GX Works3. The transfer checks the declarations.
+                if body.macro_type && !inout && port.string_capacity.is_none() && port.formal_class != "VAR_OUTPUT_RETAIN" {
+                    transfer(&actual, &member)?;
+                    arguments.insert(port.formal_row, actual);
+                    continue;
+                }
                 if inout {
                     let array = &actual;
                     in_outs.arrays.push(if array.contains('{') { array.to_string() } else { format!("l{{id={array}}}") });
@@ -717,13 +744,22 @@ impl Call {
                 return Err("invalid ST nested FB writeback position".into());
             }
         }
-        let mut compiler = Compiler::new(&body, scope.labels, scope.functions, scope.call_stack)?;
-        compiler.instance = Some((&instance, &body.table));
-        compiler.arguments = arguments;
-        compiler.fb_depth = scope.fb_depth + 1;
-        compiler.next_edge = scope.next_edge;
-        let prepared = compiler.compile_body(&body)?;
-        scope.next_edge = compiler.next_edge;
+        let prepared = if ladder {
+            let compiler = scope.functions.ladder.as_ref();
+            let (Some(compiler), Some(edge)) = (compiler, &mut scope.next_edge) else {
+                return Err(format!("ST nested FB body missing: {}", binding.fb_type));
+            };
+            CallBody::Ladder(compiler.compile(&binding.fb_type, &instance, &arguments, edge, scope.fb_depth + 1)?)
+        } else {
+            let mut compiler = Compiler::new(&body, scope.labels, scope.functions, scope.call_stack)?;
+            compiler.instance = Some((&instance, &body.table));
+            compiler.arguments = arguments;
+            compiler.fb_depth = scope.fb_depth + 1;
+            compiler.next_edge = scope.next_edge;
+            let prepared = compiler.compile_body(&body)?;
+            scope.next_edge = compiler.next_edge;
+            CallBody::St(prepared)
+        };
         Ok(Self {
             in_outs,
             before: Ports::new(before, early),
@@ -738,7 +774,10 @@ impl Call {
         self.in_outs.check_structures(mem, &inputs)?;
         let outputs = self.after.prepare(mem, &inputs)?;
         self.before.run(inputs, mem, edges)?;
-        self.body.run(mem, edges)?;
+        match &self.body {
+            CallBody::St(body) => body.run(mem, edges)?,
+            CallBody::Ladder(body) => body.run(mem.shared_memory()?, edges)?,
+        }
         self.after.run(outputs, mem, edges)
     }
 }

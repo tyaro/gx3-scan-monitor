@@ -183,6 +183,10 @@ impl StProgram {
         })?;
         let mut functions = Functions::new(section.map(|s| &s.st));
         functions.section = section;
+        functions.ladder = match &calls {
+            ProjectCalls::Scheduled(compiler) => Some(compiler.ladder()),
+            ProjectCalls::Inline { compiler, .. } => compiler.as_ref().map(|compiler| compiler.ladder()),
+        };
         if let Some(bindings) = &body.calls {
             for call in &bindings.calls {
                 if call.callee_origin != "project"
@@ -251,19 +255,24 @@ impl StProgram {
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compile_instance(
         body: &StBody,
         labels: &LabelShapes,
         instance: &str,
         next_edge: &mut usize,
         section: &gx3sim_ir::fbd::FbdSection,
+        ladder: crate::fb::Ladder<'_>,
         arguments: BTreeMap<i64, String>,
+        depth: usize,
     ) -> Result<Self> {
         let mut functions = Functions::new(Some(&section.st));
         functions.section = Some(section);
+        functions.ladder = Some(ladder);
         let mut compiler = Compiler::new(body, labels, &functions, &[])?;
         compiler.instance = Some((instance, &body.table));
         compiler.arguments = arguments;
+        compiler.fb_depth = depth;
         compiler.next_edge = Some(*next_edge);
         let result = compiler.compile_body(body)?;
         *next_edge = compiler.next_edge.unwrap();
