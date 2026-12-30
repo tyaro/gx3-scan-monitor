@@ -4,7 +4,7 @@
 // whose contacts stay ON. Loop 5 stops and runs again, and loop 6 gets new parameters while it runs.
 // The ladder copies the input/output area ten times, always between two samples. The expected values were read from the
 // CPU simulator of GX Works3 1.130 running this project.
-// Two values are not compared (see KNOWN), and the values of the standalone PID instruction are not compared either.
+// Eight standalone PID instructions run beside them, and the ladder copies their outputs ten times.
 // Usage: node tools/check_ld_pid.mjs <gx3sim>
 import assert from 'node:assert/strict';
 import { withMonitor } from './gx3_monitor.mjs';
@@ -15,9 +15,6 @@ assert.ok(executable, 'Usage: node tools/check_ld_pid.mjs <gx3sim>');
 // The words of a loop: SV, PV, MV, filtered PV, manual MV, manual or automatic, alarm, and the stop mark of the system.
 const WORDS = [0, 1, 2, 3, 4, 5, 6, 14];
 const KINDS = { plain: { first: 2000, record: 120, loop: 18 }, incomplete: { first: 3200, record: 150, loop: 23 } };
-// Loop 3 goes manual for a single sample. In the CPU simulator the second automatic sample after it has no derivative
-// term, for a reason we do not know, so the MV of that sample differs here.
-const KNOWN = ({ record, loop, word }) => record === 9 && loop === 2 && word === 2;
 // Ten records, six loops, eight words.
 const EXPECTED = {
   plain: [
@@ -46,6 +43,20 @@ const EXPECTED = {
   ],
 };
 
+// The outputs of the standalone PID instructions, from D5500 every ten words.
+const STANDALONE = [
+  [900, 888, 916, 916, 900, 875, 1166, 1108],
+  [900, 888, 916, 916, 900, 875, 1166, 1108],
+  [900, 868, 916, 916, 900, 861, 1216, 1116],
+  [900, 868, 916, 916, 900, 861, 1216, 1116],
+  [960, 920, 1000, 993, 930, 965, 1146, 1080],
+  [960, 920, 1000, 993, 930, 965, 1146, 1080],
+  [1035, 1002, 1081, 1077, 982, 1101, 1016, 1006],
+  [1035, 1002, 1081, 1077, 982, 1101, 1016, 1006],
+  [1010, 979, 1016, 1027, 996, 1028, 1049, 1001],
+  [1010, 979, 1016, 1027, 996, 1028, 1049, 1001],
+];
+
 await withMonitor(executable, 'samples/ld-pid.gx3', ['--scan-ms', '50'], async ({ command, read }) => {
   // D401 turns ON after 16 s.
   let scans = 0;
@@ -58,11 +69,14 @@ await withMonitor(executable, 'samples/ld-pid.gx3', ['--scan-ms', '50'], async (
       const devices = wanted.map(({ loop, word }) => `D${first + size * record + 10 + width * loop + word}`);
       const got = await read(devices, 'word');
       wanted.forEach((item, i) => {
-        if (KNOWN(item)) return;
         const where = `${kind} record ${record + 1}, loop ${item.loop + 1}, word +${item.word} (${devices[i]})`;
         assert.equal((got[i] << 16) >> 16, item.value, where);
       });
     }
+  }
+  for (const [record, wanted] of STANDALONE.entries()) {
+    const got = await read(wanted.map((_, i) => `D${5500 + 10 * record + i}`), 'signed_word');
+    assert.deepEqual(got, wanted, `standalone PID, record ${record + 1}`);
   }
 });
 console.log('Ladder PID control instructions passed: every checked value matches the CPU simulator of GX Works3.');

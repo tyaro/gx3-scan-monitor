@@ -142,7 +142,7 @@ pub(super) fn compile(
                 && types == ["A16", "A16", "A16", "A16"] =>
         {
             (
-                Op::StandalonePid(Box::new(standalone_pid::Standalone::compile(i, labels)?)),
+                Op::StandalonePid(Box::new(standalone_pid::Written::compile(i, labels)?)),
                 "cpu_standalone_pid",
                 "ld-r08en-misc-provisional-1",
                 false,

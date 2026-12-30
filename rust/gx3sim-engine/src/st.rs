@@ -3,6 +3,7 @@
 pub(crate) mod bit_array;
 mod case;
 mod clock;
+mod control;
 pub(crate) mod chained;
 mod for_loop;
 pub(crate) mod frame;
@@ -61,6 +62,7 @@ enum Statement {
     BlockTransfer(Box<chained::BlockTransfer>),
     ClockRead(Box<clock::ClockRead>),
     TimerCoil(Box<timer_coil::TimerCoil>),
+    Control(Box<control::Control>),
     TextMove(Address, Expression, usize),
     Library(Box<native_fb::Call>),
     Exit,
@@ -334,6 +336,10 @@ impl StProgram {
                         Flow::Next
                     }
                     Statement::TimerCoil(call) => {
+                        call.run(mem)?;
+                        Flow::Next
+                    }
+                    Statement::Control(call) => {
                         call.run(mem)?;
                         Flow::Next
                     }
@@ -921,6 +927,9 @@ impl<'a> Compiler<'a> {
                 self.block_transfer(call, binding)?,
             ))),
             "OUT_T" | "OUT_C" => Ok(Statement::TimerCoil(Box::new(self.timer_coil(call, binding)?))),
+            "PID" | "PIDINIT" | "PIDCONT" | "S_PIDINIT" | "S_PIDCONT" => {
+                Ok(Statement::Control(Box::new(self.control(call, binding)?)))
+            }
             "DATERD" => Ok(Statement::ClockRead(Box::new(self.clock_read(call, binding)?))),
             _ => self.conversion(call, binding),
         }

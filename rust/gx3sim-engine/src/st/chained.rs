@@ -383,7 +383,7 @@ impl Compiler<'_> {
 }
 
 /// One side of a block transfer.
-enum Block {
+pub(super) enum Block {
     /// A device, a label, or an array element with a constant index.
     Fixed(Arg),
     /// An array element whose index is evaluated when the transfer starts.
@@ -505,7 +505,7 @@ impl Compiler<'_> {
         })
     }
 
-    fn block_operand(&mut self, node: &StNode, saved: &str, target: bool) -> Result<Block> {
+    pub(super) fn block_operand(&mut self, node: &StNode, saved: &str, target: bool) -> Result<Block> {
         if !self.call_stack.is_empty() {
             return Err("ST block transfer in a function is unsupported".into());
         }

@@ -644,3 +644,7 @@ tools/check_file_register_block.mjs
 samples/st-bool-members.gx3
 samples/st-bool-members/expected.json
 tools/check_st_bool_members.mjs
+samples/st-pid.gx3
+samples/st-pid/expected.json
+tools/check_st_pid.mjs
+rust/gx3sim-engine/src/st/control.rs

@@ -261,27 +261,35 @@ pub(super) fn statement(
     let signature = match callee.raw.to_ascii_uppercase().as_str() {
         "OUT_T" | "OUT_C" => return timer_coil(callee, text, entries, bindings, arithmetic),
         "EI" | "DI" => return interrupts(callee, text, entries, bindings, arithmetic),
-        "UDINT2DBL" => (&["A32"][..], "Ar64"),
-        "DBL2FLT" => (&["Ar64"][..], "Ar32"),
-        "INT2FLT" => (&["A16"][..], "Ar32"),
-        "FLT2INT" => (&["Ar32"][..], "A16"),
-        "EMOVP" => (&["Ar32"][..], "Ar32"),
-        "BMOV" | "FMOV" => (&["A16", "A16"][..], "A16"),
-        "PLS" | "SET" | "RST" => (&[][..], "Abl"),
-        "DATERD" => (&[][..], "Awa"),
+        "PIDINIT" | "PIDCONT" | "S_PIDINIT" | "S_PIDCONT" => (&["A16"][..], None),
+        "PID" => (&["A16", "A16", "A16"][..], Some("A16")),
+        "UDINT2DBL" => (&["A32"][..], Some("Ar64")),
+        "DBL2FLT" => (&["Ar64"][..], Some("Ar32")),
+        "INT2FLT" => (&["A16"][..], Some("Ar32")),
+        "FLT2INT" => (&["Ar32"][..], Some("A16")),
+        "EMOVP" => (&["Ar32"][..], Some("Ar32")),
+        "BMOV" | "FMOV" => (&["A16", "A16"][..], Some("A16")),
+        "PLS" | "SET" | "RST" => (&[][..], Some("Abl")),
+        "DATERD" => (&[][..], Some("Awa")),
         _ => return Err(format!("未登録のST手続き {}", callee.raw)),
     };
     text.punctuation("(")?;
     let (enable, enable_result) = expression_argument(text, entries, bindings, arithmetic)?;
-    text.punctuation(",")?;
     let mut inputs = Vec::new();
     for code in signature.0 {
-        let (span, computed) = expression_argument(text, entries, bindings, arithmetic)?;
         text.punctuation(",")?;
+        let (span, computed) = expression_argument(text, entries, bindings, arithmetic)?;
         inputs.push((span, *code, computed));
     }
-    let output = text.operand()?;
-    let output_index = arithmetic.calculated_indexes(&output, entries, bindings)?;
+    let output = match signature.1 {
+        Some(code) => {
+            text.punctuation(",")?;
+            let output = text.operand()?;
+            let index = arithmetic.calculated_indexes(&output, entries, bindings)?;
+            Some((output, code, index))
+        }
+        None => None,
+    };
     text.punctuation(")")?;
     let end = text.offset;
     let first = note(entries, "@FE/FUN_START")?;
@@ -294,9 +302,14 @@ pub(super) fn statement(
         })
         .collect::<Result<Vec<_>>>()?;
     let (position, pou) = external_call(entries, symbols)?;
-    enabled(entries)?;
-    arithmetic.still_hold(&output_index)?;
-    let mov_output = move_entry(entries)?;
+    let output = match output {
+        Some((output, code, index)) => {
+            enabled(entries)?;
+            arithmetic.still_hold(&index)?;
+            Some((output, move_entry(entries)?, out_row, code, None))
+        }
+        None => None,
+    };
     let last = note(entries, "@FE/FUN_END")?;
     let table = mov_enable.1[1]
         .strip_prefix("_lid/")
@@ -315,13 +328,7 @@ pub(super) fn statement(
     for (i, (span, (at, ops, types), row, code, computed)) in
         std::iter::once((enable, mov_enable, -2, "Abl", enable_result))
             .chain(inputs)
-            .chain(std::iter::once((
-                output,
-                mov_output,
-                out_row,
-                signature.1,
-                None,
-            )))
+            .chain(output)
             .enumerate()
     {
         let writes = row == out_row;
