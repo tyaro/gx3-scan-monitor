@@ -93,7 +93,7 @@ ST から呼ぶ `PIDSTOP`・`PIDRUN`・`PIDPRMW` と、その `S_` の形の見�
 
 `ld-transfer-math.gx3` の値は、GX Works3 で、接点をスキャンの終わりに OFF にする回路を足した写しを、1 スキャンだけ動かして取りました。`ld-real-math.gx3` の値は、接点を ON にしたまま読んだもので、`D` だけを比べています。スキャンの回数で値が変わる命令は入っていません。`EMOVP`・`E+P`・`E-P` は、この見本では何度動いても同じ値になります。1 回だけ動くことは、`ld-interrupts.gx3` で確かめています。
 
-`ld-shift.gx3`・`ld-compare.gx3`・`st-exit.gx3`・`st-exit-after-block.gx3`・`st-return.gx3` は、GX Works3 で保存した後に、変換の記録（`ConvertData/Progress.txt`）にあった保存先のパスだけを書き換えています。
+`ld-shift.gx3`・`ld-compare.gx3`・`st-exit.gx3`・`st-exit-after-block.gx3`・`st-return.gx3`・`st-call-order.gx3` は、GX Works3 で保存した後に、変換の記録（`ConvertData/Progress.txt`）にあった保存先のパスだけを書き換えています。
 
 プロセス制御命令の見本 [`samples/ld-process.gx3`](samples/ld-process.gx3)・[`samples/ld-process2.gx3`](samples/ld-process2.gx3)（R08P）は、`S.IN`・`S.PHPL`・`S.2PID`・`S.AT1`・`S.LLAG` など 15 種を動かします。[`tools/check_ld_process.mjs`](tools/check_ld_process.mjs) で、出力と作業域を、GX Works3 の CPU シミュレータの値と単精度の末尾の桁まで比べています。比べたのは、この見本の設定の範囲です。`S.PID` の周期、`S.PHPL2`、`S.AT1` の時間切れ以外の警報は比べていません。
 
@@ -123,7 +123,11 @@ ST の汎用 FUN・汎用 FB の見本 [`samples/st-library-calls.gx3`](samples/
 
 [`samples/st-control.gx3`](samples/st-control.gx3)（同じく R08EN）は、`REPEAT`・`WHILE`・`CASE` と、`BY` にデバイスを書いた `FOR`、負の整数の割り算の見本です。[`tools/check_st_control.mjs`](tools/check_st_control.mjs) で、GX Works3 の CPU シミュレータの値と比べています。`UNTIL` にビットを1つだけ書いた形は、[`samples/st-exit-after-block.gx3`](samples/st-exit-after-block.gx3) で比べています。`WHILE` にビットを1つだけ書いた形は比べていません。
 
-[`samples/st-return.gx3`](samples/st-return.gx3)（同じく R08EN）は、`RETURN` の見本です。`RETURN` は、それを書いた POU（プログラム・FB・ファンクション）だけを終えます。`FOR` の中からでも同じです。[`tools/check_st_return.mjs`](tools/check_st_return.mjs) で、GX Works3 の CPU シミュレータの値と比べています。ラダー・FBD のインライン ST の `RETURN` は未対応で、止めます。
+[`samples/st-return.gx3`](samples/st-return.gx3)（同じく R08EN）は、`RETURN` の見本です。`RETURN` は、それを書いた POU（プログラム・FB・ファンクション）だけを終えます。`FOR` の中からでも同じです。[`tools/check_st_return.mjs`](tools/check_st_return.mjs) で、GX Works3 の CPU シミュレータの値と比べています。ラダー・FBD のインライン ST の `RETURN` と、同じブロックにシートが複数ある ST の `RETURN` は未対応で、止めます。
+
+[`samples/st-call-order.gx3`](samples/st-call-order.gx3)（同じく R08EN）は、式の中のファンクションが、同じ式の読む値を書き換える 75 の形の見本です。`INT` の `ABS` と符号の反転を含む式もあります。[`tools/check_st_call_order.mjs`](tools/check_st_call_order.mjs) で、GX Works3 の CPU シミュレータの値（[`samples/st-call-order.json`](samples/st-call-order.json)）と比べています。
+
+GX3 の ST の符号の反転（`-nA`・`-(nA)`・`-nA * 2`）は、`INT`・`DINT`・`REAL`・`LREAL` に使えます。GX Works3 の CPU シミュレータと同じく、`INT`・`DINT` の最小値はそのまま、`REAL` の `0.0` は符号の無い `0.0` になります。
 
 [`samples/st-case-label.gx3`](samples/st-case-label.gx3)（同じく R08EN）は、`CASE` の値に定数ラベルを書く見本です。定数ラベル、数字との並び（`LAST_POS, 8:`）、範囲（`MINUS_ONE..0:`・`2..FIRST_POS:`）、範囲と 1 つの値の並び、選ぶ値に書いた計算式（`CASE Pos - 1 OF`）を、[`tools/check_st_case_label.mjs`](tools/check_st_case_label.mjs) で同じように確かめています。
 
