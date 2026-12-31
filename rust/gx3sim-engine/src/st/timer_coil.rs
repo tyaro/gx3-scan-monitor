@@ -36,6 +36,8 @@ impl Compiler<'_> {
         // The form of the library with a 32-bit setting.
         let double = value.move_types.as_slice() == ["A32", "A32"];
         let code = if double { "A32" } else { "A16" };
+        // A label is the timer itself; the coil of a label or a device is a bit.
+        let bit = timer.move_types.as_slice() == ["Abl", "Abl"];
         if call.kind != "call"
             || callee.kind != "name"
             || !callee.value.eq_ignore_ascii_case(&binding.callee)
@@ -43,7 +45,7 @@ impl Compiler<'_> {
             || binding.callee_origin != "external"
             || !binding.result_reads.is_empty()
             || !binding.eno_reads.is_empty()
-            || ![(enable, en, -2, "Abl"), (target, timer, 1, "Ast"), (setting, value, 2, code)]
+            || ![(enable, en, -2, "Abl"), (target, timer, 1, if bit { "Abl" } else { "Ast" }), (setting, value, 2, code)]
                 .into_iter()
                 .all(|(syntax, actual, row, code)| {
                     syntax.kind == "argument"
@@ -66,7 +68,8 @@ impl Compiler<'_> {
             return Err("ST timer label differs".into());
         }
         let label = self.bound_label(raw)?;
-        let arg = Arg::for_ld(&label, "Abl", true, self.labels)?;
+        let owner = if bit { Arg::coil_owner(&label, self.labels)? } else { label };
+        let arg = Arg::for_ld(&owner, "Abl", true, self.labels)?;
         let (name, kind) = arg.timer().ok_or_else(|| format!("timer_label_unresolved: {raw}"))?;
         if kind.counter() != binding.callee.eq_ignore_ascii_case("OUT_C") {
             return Err(format!("{} does not take the label {raw}", binding.callee));

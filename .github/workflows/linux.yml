@@ -288,6 +288,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_call_order.mjs rust/target/release/gx3sim
 
+      - name: Verify timer and counter devices in ST
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_st_timer_devices.mjs rust/target/release/gx3sim
+
       - name: Verify global labels and constants of an IEC XML trial
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_globals.mjs rust/target/release/gx3sim

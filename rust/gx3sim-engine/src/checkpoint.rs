@@ -334,6 +334,38 @@ mod tests {
         }
     }
 
+    /// An earlier version looked at the value again at each OUT C, also after a program had written it.
+    #[test]
+    fn a_done_counter_stays_done_after_a_restart_unless_an_earlier_version_saved_it() {
+        let doc = gx3sim_ir::read_ir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
+        )
+        .unwrap();
+        let restart = |cpu: &Engine| Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+        let out = |cpu: &mut Engine, setting| {
+            let memory = &mut cpu.state.memory;
+            memory.timer_coil("C0", TimedDevice::Counter, true, setting, false).unwrap();
+            memory.timing_image("C0")
+        };
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.scan().unwrap();
+        assert_eq!(out(&mut cpu, 1), (1, true, true));
+        assert_eq!(out(&mut restart(&cpu), 30), (1, true, true));
+        let current = crate::memory::Arg::for_ld("C0", "A16", true, &Default::default()).unwrap();
+        cpu.state.memory.write(&current, crate::memory::Scalar::Int(0)).unwrap();
+        assert_eq!(out(&mut restart(&cpu), 5), (0, false, true));
+        // What an earlier version saved: the value, the contact and the coil alone. First after a write of 0, then without.
+        for (saved, first) in [(0, (0, false, true)), (5, (5, true, true))] {
+            let mut cpu = Engine::new(&doc).unwrap();
+            cpu.scan().unwrap();
+            cpu.state.memory.set_timing_image("C0", saved, true, true);
+            let mut cpu = restart(&cpu);
+            assert_eq!(out(&mut cpu, 5), first);
+            // From then on the counter follows the rule of this version, after another restart too.
+            assert_eq!(out(&mut restart(&cpu), 30), first);
+        }
+    }
+
     #[test]
     fn fractional_timer_and_clock_carries_continue_after_end() {
         let doc = gx3sim_ir::read_ir(
