@@ -2281,6 +2281,8 @@ pub(crate) struct Memory {
 
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Timer {
+    /// When the coil of a timer last ran. A counter has no time: Some(0.0) says that it is done, and stays so whatever
+    /// its setting. A state saved by a version without that rule has None, and so has a value written since.
     last_ms: Option<f64>,
     elapsed_ms: f64,
     current: u32,
@@ -3219,13 +3221,13 @@ impl Memory {
             let state = self.timers.entry(raw.to_owned()).or_default();
             // Once the setting is reached, another setting changes neither the value nor the contact. A value that was
             // written since, and a long counter, have not been compared with GX Works3.
-            let reached = state.contact && !state.preset && !kind.long();
+            let reached = state.contact && state.last_ms.is_some();
             if on && !state.counter_on && !reached && state.current < setting {
                 state.current += 1;
             }
             state.counter_on = on;
-            state.preset = false;
             state.contact = reached || state.current >= setting;
+            state.last_ms = (state.contact && !kind.long()).then_some(0.0);
             return Ok((state.current, state.contact));
         }
         if !on && !kind.retained() {
@@ -4082,7 +4084,7 @@ impl Memory {
                                 && (0..=32767).contains(&value) =>
                         {
                             state.current = value as u32;
-                            state.preset = true;
+                            state.last_ms = None;
                         }
                         _ => return Err(format!("timer_write: {raw}")),
                     }
