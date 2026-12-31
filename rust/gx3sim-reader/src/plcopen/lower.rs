@@ -1089,7 +1089,7 @@ impl<'a> Lower<'a> {
                 } else if !order::changed(&left, &later) {
                     Read::BeforeCall
                 } else if matches!(op, Binary::And | Binary::Or) && left.ty()? == Type::Bool {
-                    order::condition(*op, first, &left, right).ok_or_else(|| order::refused("AND・OR"))?
+                    order::condition(*op, first, &left, right, &later).ok_or_else(|| order::refused("AND・OR"))?
                 } else {
                     order::operand(first, &left, &later).ok_or_else(|| order::refused("式"))?
                 };

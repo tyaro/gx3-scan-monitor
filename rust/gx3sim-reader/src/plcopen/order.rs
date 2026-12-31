@@ -139,22 +139,31 @@ fn kept_element(element: &Element, sources: &[Expr], steps: &[Step]) -> bool {
             .all(|(index, source)| matches!(source, Expr::Binary(..)) || !changed(&index.value, steps))
 }
 
+/// Whether all that the steps change in a calculation are labels and devices alone, as in what was compared.
+fn compared(source: &Expr, value: &Value, steps: &[Step]) -> bool {
+    !changed(value, steps)
+        || alone(source, value)
+        || !logical(source)
+            && matches!((source, value), (Expr::Binary(_, left, right), Value::Binary(_, own, other))
+                if compared(left, own, steps) && compared(right, other, steps))
+}
+
 /// An operand of arithmetic or a comparison, or an input of a function, that the steps of a later call change.
 pub(super) fn operand(source: &Expr, value: &Value, steps: &[Step]) -> Option<Read> {
     match (source, value) {
         _ if alone(source, value) => Some(Read::AfterCall),
         (Expr::Element(own), Value::Element(element)) if kept_element(element, &own.indexes, steps) => Some(Read::BeforeCall),
-        (Expr::Binary(..), _) if !logical(source) => Some(Read::BeforeCall),
+        (Expr::Binary(..), _) if compared(source, value, steps) => Some(Read::BeforeCall),
         _ => None,
     }
 }
 
 /// The left operand of a BOOL AND or OR. `right` has the call.
-pub(super) fn condition(op: Binary, source: &Expr, value: &Value, right: &Expr) -> Option<Read> {
+pub(super) fn condition(op: Binary, source: &Expr, value: &Value, right: &Expr, steps: &[Step]) -> Option<Read> {
     if alone(source, value) {
         return Some(Read::AfterCall);
     }
-    let (left, other) = comparison(source)?;
+    let (left, other) = comparison(source).filter(|_| compared(source, value, steps))?;
     let right = match right {
         Expr::Not(inner) => inner,
         _ => right,
