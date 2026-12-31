@@ -157,16 +157,17 @@ impl Statements {
                 continue;
             }
             // One marker. The SM400 contact comes before it only after a block, as in `END_IF; EXIT;`.
-            if text.word("EXIT") {
-                let start = text.keyword("EXIT")?;
+            let jumps = [("EXIT", "StExit", "exit"), ("RETURN", "StReturn", "return")];
+            if let Some((keyword, saved, kind)) = jumps.into_iter().find(|(keyword, ..)| text.word(keyword)) {
+                let start = text.keyword(keyword)?;
                 let end = text.offset;
                 if on_load(entries) {
                     enabled(entries)?;
                     self.on = true;
                 }
-                marker(entries, "StExit")?;
+                marker(entries, saved)?;
                 text.punctuation(";")?;
-                statements.push(node("exit", start, end, "", vec![]));
+                statements.push(node(kind, start, end, "", vec![]));
                 continue;
             }
             if text.word("WHILE") {
@@ -386,9 +387,14 @@ impl Statements {
             let condition = Expr::parse(text, 0)?;
             let literal_on =
                 matches!(&condition, Expr::Leaf(span) if span.raw.eq_ignore_ascii_case("TRUE"));
+            // `IF SM400 THEN` has one SM400 contact, which is the condition itself.
+            let mut only_contact = None;
             if on_load(entries) {
                 if !literal_on {
-                    enabled(entries)?;
+                    let contact = load(entries)?;
+                    if matches!(entries.peek(), Some(MilEntry::Instruction { operation, .. }) if operation == "StThen") {
+                        only_contact = Some(contact);
+                    }
                 }
                 self.on = true;
             }
@@ -401,7 +407,10 @@ impl Statements {
                 Expr::Leaf(span) => {
                     let index = self.arithmetic.calculated_indexes(span, entries, bindings)?;
                     self.arithmetic.still_hold(&index)?;
-                    let (load, saved) = load(entries)?;
+                    let (load, saved) = match only_contact {
+                        Some(contact) => contact,
+                        None => load(entries)?,
+                    };
                     let (value, kind) = span.source(&saved, "Abl", bindings)?;
                     (load, value, kind, 0)
                 }

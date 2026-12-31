@@ -120,6 +120,11 @@ enum BitAction {
     Set(bool),
 }
 
+/// Whether a RETURN is in the statement.
+pub(crate) fn returns(node: &StNode) -> bool {
+    node.kind == "return" || node.children.iter().any(returns)
+}
+
 #[derive(Default)]
 pub(crate) struct StProgram {
     statements: Vec<Statement>,

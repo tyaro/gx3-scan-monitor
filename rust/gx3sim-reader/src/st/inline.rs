@@ -213,6 +213,12 @@ pub(crate) fn inline_worksheets(
     inline_worksheets_scoped(archive, actions, symbols, None)
 }
 
+/// What a RETURN in a box leaves, the box or the whole POU, was not compared with GX Works3.
+fn without_return(entries: &[MilEntry]) -> Result<()> {
+    let found = entries.iter().any(|entry| matches!(entry, MilEntry::Instruction { operation, .. } if operation == "StReturn"));
+    if found { Err("インラインSTの RETURN は未対応です".into()) } else { Ok(()) }
+}
+
 pub(crate) fn inline_worksheets_scoped(
     archive: &Archive,
     actions: &[InlineAction],
@@ -224,7 +230,9 @@ pub(crate) fn inline_worksheets_scoped(
     for action in actions {
         let (source, raw) =
             saved_action(archive, action).map_err(|e| format!("inline ST {}: {e}", action.name))?;
-        if let Some(table) = symbols.program_scope(&mil_entries(&raw)?)? {
+        let entries = mil_entries(&raw)?;
+        without_return(&entries).map_err(|error| format!("inline ST {}: {error}", action.name))?;
+        if let Some(table) = symbols.program_scope(&entries)? {
             if scope.as_ref().is_some_and(|prior| prior != &table) {
                 return Err(
                     "conflicting local label tables in inline actions of one worksheet".into(),
@@ -336,9 +344,16 @@ fn call_temporary_flow(body: &Value, mil: &[MilEntry]) -> Option<Value> {
     Some(json!({"status":"traced","reason":"","values":values.into_values().collect::<Vec<_>>()}))
 }
 
-#[cfg(all(test, gx3sim_private_regressions))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_return_in_an_inline_box_is_refused() {
+        let entries = |operation: &str| mil_entries(&format!("V1:1:{}:{operation}:ms{{el=[mc{{op=m{{op=#}}}}]}}", operation.len())).unwrap();
+        assert!(without_return(&entries("StExit")).is_ok());
+        assert!(without_return(&entries("StReturn")).unwrap_err().contains("RETURN"));
+    }
 
     #[cfg(gx3sim_private_regressions)]
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../private-regressions/gx3sim-reader/st/inline-1.rs"));
