@@ -252,6 +252,13 @@ impl Symbols {
         self.named(name, PouKind::Fb)
     }
 
+    /// The same project with an FB whose labels are in the table.
+    #[cfg(test)]
+    pub fn with_fb(mut self, name: &str, table: &str) -> Self {
+        self.pous.insert(table.into(), Pou { name: name.into(), kind: PouKind::Fb, table: Some(table.into()) });
+        self
+    }
+
     /// A project with one function, whose declarations are the given (row, name, class).
     #[cfg(test)]
     pub fn of_function(name: &str, declarations: &[(i64, &str, &str)]) -> Self {

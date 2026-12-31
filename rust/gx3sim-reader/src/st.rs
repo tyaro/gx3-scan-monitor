@@ -1136,12 +1136,10 @@ mod tests {
         (["_lid/7/1", "_lid/7/2"][row as usize - 1], declaration)
     }
 
-    /// Run a body for two scans, and the words from D`first` have the values after each.
-    fn expect_words(body: serde_json::Value, first: u32, expected: &[u16]) {
-        use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, ScanRunner};
+    fn trial(body: serde_json::Value) -> serde_json::Value {
         use serde_json::json;
         let key = ["P", "ST"];
-        let doc = crate::decode(&json!({
+        json!({
             "format": "gx3reader.trial", "version": 2, "model_versions": [gx3sim_ir::st::BODY_VERSION],
             "source": {"name": "exit", "sha256": "0".repeat(64)},
             "trial": {
@@ -1154,14 +1152,123 @@ mod tests {
                 "not_run": [], "other_languages": {}, "skipped_programs": []},
             "rows": [], "initial_state": {"words": [], "bits": [], "timers": []}, "st": [{"key": key, "body": body}],
             "labels": {"declarations": {}, "fb_tables": [], "member_locations": [], "member_at": []}
-        }))
-        .unwrap();
+        })
+    }
+
+    /// Run a body for two scans, and the words from D`first` have the values after each.
+    fn expect_words(body: serde_json::Value, first: u32, expected: &[u16]) {
+        expect(trial(body), first, expected);
+    }
+
+    fn expect(doc: serde_json::Value, first: u32, expected: &[u16]) {
+        use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, ScanRunner};
+        let doc = crate::decode(&doc).unwrap();
         let mut runner = ScanRunner::new(gx3sim_engine::Engine::new(&doc).unwrap());
         let ranges = [DeviceRange { area: "D".into(), start: first, points: expected.len() as _, unit: AccessUnit::Word }];
         for _ in 0..2 {
             let (_, values) = runner.scan_observed(&ranges).unwrap();
             assert_eq!(values[0], Ok(expected.to_vec()));
         }
+    }
+
+    /// The rows are those GX Works3 saved for the call and for the body of FC_BOOL, of the macro type. tBoolIn is M800 to
+    /// M802 and tBoolOut M803 to M805. Its CPU simulator shows 1 and 1: the body works on the arrays themselves.
+    #[test]
+    fn a_macro_fb_works_on_the_bool_arrays_given_to_it() {
+        use crate::symbols::{Declaration, Symbols};
+        use serde_json::json;
+        let caller = "M800 := FALSE;\nM801 := FALSE;\nM802 := FALSE;\nM803 := FALSE;\nM804 := FALSE;\nM805 := FALSE;\nuCase7(bTbl := tBoolIn, bCopy => tBoolOut, nSee1 => D812, nSee2 => D813);";
+        let called = concat!(
+            "V1:42:1:2:3:2:1:3:2:1:3:2:1:3:2:1:3:2:1:3:2:1:37:3:8:8:8:6:8:1:2:3:8:8:8:3:8:8:1:3:8:8:1:3:A:SM:MOV:SM:M:MOV:SM:M:MOV:SM:M:MOV:SM:M:MOV:SM:M:MOV:SM:M:1:24:_lid/46743817004515773/8:l{id=#}:MOV:_lid/9/1:_lid/7/1:_lid/8/1:FBCALL:_lid/7/1:A:SM:MOV:_lid/7/1:_lid/8/2:_lid/9/2:MOV:_lid/7/1:_lid/8/3:D:MOV:_lid/7/1:_lid/8/4:D:END",
+            ":ms{el=[mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Abl}:as{vt=Abl}]}:as=[d{s=#:a=401:vt=nn}:d{s=#:a=800:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Abl}:as{vt=Abl}]}:as=[d{s=#:a=401:vt=nn}:d{s=#:a=801:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Abl}:as{vt=Abl}]}:as=[d{s=#:a=401:vt=nn}:d{s=#:a=802:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Abl}:as{vt=Abl}]}:as=[d{s=#:a=401:vt=nn}:d{s=#:a=803:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Abl}:as{vt=Abl}]}:as=[d{s=#:a=401:vt=nn}:d{s=#:a=804:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Abl}:as{vt=Abl}]}:as=[d{s=#:a=401:vt=nn}:d{s=#:a=805:vt=nn}]}",
+            ":ma{k=@FE/FB_START:ps=[p{k=NAME:v=#}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Aba}:as{vt=Aba}]}:as=[l{id=#}:I{b=l{id=#}:m=l{id=#}}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=fb}]}:as=[l{id=#}]}",
+            ":mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Aba}:as{vt=Aba}]}:as=[I{b=l{id=#}:m=l{id=#}}:l{id=#}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[I{b=l{id=#}:m=l{id=#}}:d{s=#:a=812:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[I{b=l{id=#}:m=l{id=#}}:d{s=#:a=813:vt=nn}]}",
+            ":ma{k=@FE/FB_END}",
+            ":mc{op=cl{op=#:ct=a}}]}"
+        );
+        let text = "M800 := TRUE;\nIF bTbl[0] THEN nSee1 := 1; ELSE nSee1 := 2; END_IF;\nbCopy[1] := TRUE;\nIF M804 THEN nSee2 := 1; ELSE nSee2 := 2; END_IF;";
+        let body = concat!(
+            "V1:40:1:2:3:2:1:4:1:8:3:6:3:3:8:6:1:2:3:3:8:7:1:2:3:2:8:3:4:1:1:6:3:3:8:6:1:2:3:3:8:7:A:SM:MOV:SM:M:StIf:A:_lid/8/1:K_1:StThen:MOV:K_1:_lid/8/3:StElse:A:SM:MOV:K_1:_lid/8/3:StEndIf:A:SM:MOV:SM:_lid/8/2:K_1:StIf:A:M:StThen:MOV:K_1:_lid/8/4:StElse:A:SM:MOV:K_1:_lid/8/4:StEndIf",
+            ":ms{el=[mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Abl}:as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}:d{s=#:a=800:vt=nn}]}",
+            ":mc{op=m{op=#}}",
+            ":mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[A{a=l{id=#}:i=[c{s=#:v=0:si=s}]}]}",
+            ":mc{op=m{op=#}}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=1:si=s}:l{id=#}]}",
+            ":mc{op=m{op=#}}",
+            ":mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=2:si=s}:l{id=#}]}",
+            ":mc{op=m{op=#}}",
+            ":mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Abl}:as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}:A{a=l{id=#}:i=[c{s=#:v=1:si=s}]}]}",
+            ":mc{op=m{op=#}}",
+            ":mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=804:vt=nn}]}",
+            ":mc{op=m{op=#}}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=1:si=s}:l{id=#}]}",
+            ":mc{op=m{op=#}}",
+            ":mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=2:si=s}:l{id=#}]}",
+            ":mc{op=m{op=#}}]}"
+        );
+        let symbols = |given: i64| {
+            let label = |table: &str, row, name: &str, class: &str, type_id, array| Declaration {
+                table: table.into(), row, name: name.into(), class: class.into(), type_id, type_name: String::new(),
+                target_table: None, array, external: false,
+            };
+            let mut instance = label("7", 1, "uCase7", "VAR", 99, false);
+            (instance.type_name, instance.target_table) = ("FC_BOOL".into(), Some("8".into()));
+            let labels = vec![
+                ("_lid/7/1", instance),
+                ("_lid/8/1", label("8", 1, "bTbl", "VAR_INPUT", 1, true)),
+                ("_lid/8/2", label("8", 2, "bCopy", "VAR_OUTPUT", 1, true)),
+                ("_lid/8/3", label("8", 3, "nSee1", "VAR_OUTPUT", 4, false)),
+                ("_lid/8/4", label("8", 4, "nSee2", "VAR_OUTPUT", 4, false)),
+                ("_lid/9/1", label("9", 1, "tBoolIn", "VAR_GLOBAL", given, true)),
+                ("_lid/9/2", label("9", 2, "tBoolOut", "VAR_GLOBAL", 1, true)),
+            ];
+            let arrays = ["_lid/8/1", "_lid/8/2", "_lid/9/1", "_lid/9/2"].map(|key| (key, vec![(0, 3)])).into();
+            Symbols::for_test(labels, arrays, &["9"]).with_fb("FC_BOOL", "8")
+        };
+        let read = |name: &str, source, saved, table, symbols: &Symbols| {
+            super::worksheet_entries(name, source, crate::mil::mil_entries(saved).unwrap(), table, Some(symbols), None)
+        };
+        let run = |macro_type: bool, expected: &[u16]| {
+            let symbols = symbols(1);
+            let mut fb = read("FC_BOOL", text, body, "8", &symbols).unwrap();
+            fb["macro_type"] = json!(macro_type);
+            let mut doc = trial(read("P", caller, called, "7", &symbols).unwrap());
+            let row = json!([4, [], null]);
+            let array = json!([1, [[0, 3]], null]);
+            let declarations = json!({"_lid/8/1": array, "_lid/8/2": array, "_lid/8/3": row, "_lid/8/4": row, "_lid/9/1": array, "_lid/9/2": array});
+            let mut fbd = crate::fbd::Section::default().finish();
+            fbd["fb_instances"] = json!({"_lid/7/1": "FC_BOOL"});
+            fbd["table_classes"] = json!({"8": [[1, "VAR_INPUT"], [2, "VAR_OUTPUT"], [3, "VAR_OUTPUT"], [4, "VAR_OUTPUT"]]});
+            fbd["aggregates"] = json!({"declarations": declarations, "structures": {}});
+            fbd["st"]["fb_bodies"] = json!({"FC_BOOL": fb});
+            let versions = super::MODELS.iter().copied().chain([crate::fbd::VERSION, gx3sim_ir::st::BODY_VERSION]);
+            fbd["model_versions"] = json!(versions.collect::<std::collections::BTreeSet<_>>());
+            doc["model_versions"] = fbd["model_versions"].clone();
+            doc["fbd"] = fbd;
+            doc["labels"]["declarations"] = json!({"_lid/9/1": [1, [[0, 3]]], "_lid/9/2": [1, [[0, 3]]]});
+            doc["label_device_aliases"] = json!({"_lid/9/1": ["M", 800], "_lid/9/2": ["M", 803]});
+            expect(doc, 812, expected);
+        };
+        run(true, &[1, 1]);
+        // The subroutine type copies the arrays before and after the body.
+        run(false, &[2, 2]);
+        let error = read("P", caller, called, "7", &symbols(4)).unwrap_err();
+        assert!(error.contains("array shape"), "{error}");
     }
 
     /// The converted rows are those GX Works3 saved for this text. Its CPU simulator shows 4 and 3.

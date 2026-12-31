@@ -564,7 +564,7 @@ impl Call {
                 ("Ass", capacity) => Ok(capacity),
                 _ => Ok(None),
             };
-            let direct = if body.macro_type && !matches!(code.as_str(), "Awa" | "Ast" | "Ass") {
+            let direct = if body.macro_type && !matches!(code.as_str(), "Awa" | "Aba" | "Ast" | "Ass") {
                 direct(scope, node, code, port)?
             } else {
                 None
@@ -589,7 +589,7 @@ impl Call {
                     Ok(Statement::Move(actual, Expression::Address(member)))
                 }
             };
-            let (transfer, writeback) = if code == "Awa" {
+            let (transfer, writeback) = if matches!(code.as_str(), "Awa" | "Aba") {
                 if scope.name_binding(node)?.0 != port.actual_operand {
                     return Err("ST nested FB array binding differs".into());
                 }
