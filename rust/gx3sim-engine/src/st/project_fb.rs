@@ -348,6 +348,8 @@ fn ladder_body(name: &str, body: &gx3sim_ir::fbd::LdFbBody) -> Result<StBody> {
 #[derive(Default)]
 struct Direct {
     arrays: Vec<AggregateOperand>,
+    /// The elements of the arrays of STRING.
+    texts: Vec<Arg>,
     structures: Vec<Arc<whole::WholeCells>>,
 }
 
@@ -366,7 +368,7 @@ fn same_value(one: &TransferValue, other: &TransferValue) -> bool {
 
 impl Direct {
     fn is_empty(&self) -> bool {
-        self.arrays.is_empty() && self.structures.is_empty()
+        self.arrays.is_empty() && self.texts.is_empty() && self.structures.is_empty()
     }
 
     fn cells(&self, mem: &mut impl StMemory) -> Result<Vec<Arg>> {
@@ -606,17 +608,19 @@ impl Call {
                             .map(|mov| Statement::Aggregate(Box::new(mov)))
                     }
                 };
-                // The body of the macro type works on the array itself, as on a structure. An array of STRING and
-                // a VAR_IN_OUT have not been compared with GX Works3. The transfer checks the declarations.
-                if body.macro_type && !inout && port.string_capacity.is_none() && port.formal_class != "VAR_OUTPUT_RETAIN" {
-                    transfer(&actual, &member)?;
-                    whole.arrays.push(AggregateOperand::compile(&actual, code, false, shapes)?);
-                    arguments.insert(port.formal_row, actual);
-                    continue;
-                }
                 if inout {
                     let array = &actual;
                     in_outs.arrays.push(if array.contains('{') { array.to_string() } else { format!("l{{id={array}}}") });
+                }
+                // The body of the macro type works on the array itself, as on a structure. The transfer checks the
+                // declarations.
+                if body.macro_type && port.formal_class != "VAR_OUTPUT_RETAIN" {
+                    match transfer(&actual, &member)? {
+                        Statement::TextArray(array) => whole.texts.extend(array.ports.into_iter().map(|(from, _)| from)),
+                        _ => whole.arrays.push(AggregateOperand::compile(&actual, code, false, shapes)?),
+                    }
+                    arguments.insert(port.formal_row, actual);
+                    continue;
                 }
                 let reverse = if output || inout {
                     Some(transfer(&member, &actual)?)
@@ -639,7 +643,7 @@ impl Call {
                 let (inward, outward, cells) = scope.whole_port(&callee, node, port, &body.table)?;
                 let cells = Arc::new(cells);
                 let itself = body.macro_type && port.formal_class != "VAR_OUTPUT_RETAIN";
-                let itself = if itself { scope.structure_key(node, !inout)? } else { None };
+                let itself = if itself { scope.structure_key(node)? } else { None };
                 if itself.is_some() {
                     whole.structures.push(cells.clone());
                 }
@@ -648,7 +652,7 @@ impl Call {
                     structures.insert(whole::root(&port.actual_operand));
                 }
                 // The body of the macro type works on the structure itself, but for a retained output as in
-                // `direct`. An array of structures as a VAR_IN_OUT has not been compared with GX Works3.
+                // `direct`.
                 if let Some(actual) = itself {
                     arguments.insert(port.formal_row, actual);
                     continue;
@@ -839,12 +843,16 @@ impl Call {
         }
         let cells = self.direct.cells(mem)?;
         let read = |mem: &Memory| cells.iter().map(|cell| mem.read_transfer(cell)).collect::<Result<Vec<_>>>();
+        let read_texts = |mem: &Memory| self.direct.texts.iter().map(|cell| mem.read_text(cell)).collect::<Result<Vec<_>>>();
         let kept = read(mem.shared_memory()?)?;
+        let kept_texts = read_texts(mem.shared_memory()?)?;
         self.after.run(outputs, mem, edges, |mem| {
             let mem = mem.shared_memory()?;
             let now = read(mem)?;
             let changed = cells.iter().zip(kept.iter().zip(&now)).find(|(_, (kept, now))| !same_value(kept, now));
-            let Some((cell, _)) = changed else { return Ok(()) };
+            let texts = read_texts(mem)?;
+            let changed_text = self.direct.texts.iter().zip(kept_texts.iter().zip(&texts)).find(|(_, (kept, now))| kept != now);
+            let Some(cell) = changed.map(|(cell, _)| cell).or(changed_text.map(|(cell, _)| cell)) else { return Ok(()) };
             let cell = std::slice::from_ref(cell);
             let name = mem.shared_cell(cell, cell).unwrap_or_default();
             Err(format!("fb_direct_argument_overlap: a macro FB works on {name} itself, and another argument is copied back to it"))

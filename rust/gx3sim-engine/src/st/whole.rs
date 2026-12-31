@@ -277,14 +277,14 @@ impl<'a> Compiler<'a> {
         ))
     }
 
-    /// The operand of a structure for the body of a macro type FB. An array of them has one only where `arrays` says
-    /// so, and only without an index: `STORE[1].SPOTS` has not been compared with GX Works3.
+    /// The operand of a structure for the body of a macro type FB. An array of them has one only
+    /// without an index: `STORE[1].SPOTS` is copied.
     /// The indexes are constant. An element goes by its own key, which differs from the saved text.
-    pub(super) fn structure_key(&mut self, node: &StNode, arrays: bool) -> Result<Option<String>> {
+    pub(super) fn structure_key(&mut self, node: &StNode) -> Result<Option<String>> {
         let (raw, address) = self.whole_operand(node)?;
         let (key, indexed) = self.whole_shape(raw);
         let array = !indexed && self.aggregates()?.declarations.get(key).is_none_or(|(_, dims, _)| !dims.is_empty());
-        if array && (!arrays || address.is_some()) {
+        if array && address.is_some() {
             return Ok(None);
         }
         let Some(address) = address else {
