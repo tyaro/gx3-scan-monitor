@@ -1057,6 +1057,18 @@ impl<'a> Lower<'a> {
                 bit_operands(&[value])?;
                 Value::Not(Box::new(self.value(value, frame, steps)?))
             }
+            Expr::Negate(value) => {
+                if numbers_only(value) {
+                    return Err("- の後のかっこに、数字だけの式は書けません（GX Works3 と未比較です）".into());
+                }
+                let value = self.value(value, frame, steps)?;
+                let ty = value.ty()?;
+                if ty != Type::Int {
+                    return Err(format!("- を付けられるのは INT の値だけです（{ty:?}）。0 - 値 の形で書いてください"));
+                }
+                // -(-32768) is -32768, as in the CPU simulator of GX Works3.
+                Value::Binary(Binary::Subtract, Box::new(Value::Int(0)), Box::new(value))
+            }
             Expr::Binary(op, left, right) => {
                 if matches!(op, Binary::And | Binary::Or | Binary::Xor) {
                     bit_operands(&[left, right])?;
@@ -1859,6 +1871,15 @@ fn reserve(used: &mut Vec<Rows>, rows: Vec<Rows>, target: &str, pin: &str, actua
     Ok(())
 }
 
+fn numbers_only(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number { .. } => true,
+        Expr::Not(value) | Expr::Negate(value) => numbers_only(value),
+        Expr::Binary(_, left, right) => numbers_only(left) && numbers_only(right),
+        _ => false,
+    }
+}
+
 /// Operands of AND, OR, XOR and NOT. GX Works3 does not take `(16#FFFF - 16#00FF)` as a WORD there.
 fn bit_operands(operands: &[&Expr]) -> Result<()> {
     fn calculated(expr: &Expr) -> bool {
@@ -1880,7 +1901,7 @@ fn contains_call(expr: &Expr) -> bool {
         Expr::Element(element) => element.indexes.iter().any(contains_call),
         Expr::Call(..) => true,
         Expr::Binary(_, left, right) => contains_call(left) || contains_call(right),
-        Expr::Not(inner) | Expr::Convert(_, _, inner) => contains_call(inner),
+        Expr::Not(inner) | Expr::Negate(inner) | Expr::Convert(_, _, inner) => contains_call(inner),
         _ => false,
     }
 }
