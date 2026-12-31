@@ -667,3 +667,5 @@ samples/macro-fb-arrays/build.mjs
 tools/check_label_initial.mjs
 samples/st-exit/build.mjs
 tools/check_st_exit.mjs
+samples/st-exit.gx3
+samples/st-exit-after-block.gx3

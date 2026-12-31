@@ -93,7 +93,7 @@ ST から呼ぶ `PIDSTOP`・`PIDRUN`・`PIDPRMW` と、その `S_` の形の見�
 
 `ld-transfer-math.gx3` の値は、GX Works3 で、接点をスキャンの終わりに OFF にする回路を足した写しを、1 スキャンだけ動かして取りました。`ld-real-math.gx3` の値は、接点を ON にしたまま読んだもので、`D` だけを比べています。スキャンの回数で値が変わる命令は入っていません。`EMOVP`・`E+P`・`E-P` は、この見本では何度動いても同じ値になります。1 回だけ動くことは、`ld-interrupts.gx3` で確かめています。
 
-`ld-shift.gx3` と `ld-compare.gx3` は、GX Works3 で保存した後に、変換の記録（`ConvertData/Progress.txt`）にあった保存先のパスだけを書き換えています。
+`ld-shift.gx3`・`ld-compare.gx3`・`st-exit.gx3`・`st-exit-after-block.gx3` は、GX Works3 で保存した後に、変換の記録（`ConvertData/Progress.txt`）にあった保存先のパスだけを書き換えています。
 
 プロセス制御命令の見本 [`samples/ld-process.gx3`](samples/ld-process.gx3)・[`samples/ld-process2.gx3`](samples/ld-process2.gx3)（R08P）は、`S.IN`・`S.PHPL`・`S.2PID`・`S.AT1`・`S.LLAG` など 15 種を動かします。[`tools/check_ld_process.mjs`](tools/check_ld_process.mjs) で、出力と作業域を、GX Works3 の CPU シミュレータの値と単精度の末尾の桁まで比べています。比べたのは、この見本の設定の範囲です。`S.PID` の周期、`S.PHPL2`、`S.AT1` の時間切れ以外の警報は比べていません。
 
@@ -121,7 +121,7 @@ ST の汎用 FUN・汎用 FB の見本 [`samples/st-library-calls.gx3`](samples/
 
 [`samples/st-for-limit.gx3`](samples/st-for-limit.gx3)（同じく R08EN）は、`FOR` の終わりの値に配列の要素・構造体のメンバー・デバイスを書く見本です。`List[Pos + 1]` や `List[List[1] + 1]` のような添字も含め、[`tools/check_st_for_limit.mjs`](tools/check_st_for_limit.mjs) で同じように確かめています。終わりの値は回るたびに読むので、本文がその要素や添字を変えると、次の回から効きます。`BOOL_TO_INT(Bits.0) + 2 * BOOL_TO_INT(Bits.1)` のように、ビットを数に直した値をそのまま計算に使う形も、この見本で確かめています。`BY` にラベルを書いた `FOR` の終わりの値に、計算した添字の要素（`List[Pos + 1]` など）を書いた形は確かめていません。
 
-[`samples/st-control.gx3`](samples/st-control.gx3)（同じく R08EN）は、`REPEAT`・`WHILE`・`CASE` と、`BY` にデバイスを書いた `FOR`、負の整数の割り算の見本です。[`tools/check_st_control.mjs`](tools/check_st_control.mjs) で、GX Works3 の CPU シミュレータの値と比べています。`UNTIL` に比較を書いた形だけを比べていて、ビットを直に書いた形は比べていません。
+[`samples/st-control.gx3`](samples/st-control.gx3)（同じく R08EN）は、`REPEAT`・`WHILE`・`CASE` と、`BY` にデバイスを書いた `FOR`、負の整数の割り算の見本です。[`tools/check_st_control.mjs`](tools/check_st_control.mjs) で、GX Works3 の CPU シミュレータの値と比べています。`UNTIL` にビットを1つだけ書いた形は、[`samples/st-exit-after-block.gx3`](samples/st-exit-after-block.gx3) で比べています。`WHILE` にビットを1つだけ書いた形は比べていません。
 
 [`samples/st-case-label.gx3`](samples/st-case-label.gx3)（同じく R08EN）は、`CASE` の値に定数ラベルを書く見本です。定数ラベル、数字との並び（`LAST_POS, 8:`）、範囲（`MINUS_ONE..0:`・`2..FIRST_POS:`）、範囲と 1 つの値の並び、選ぶ値に書いた計算式（`CASE Pos - 1 OF`）を、[`tools/check_st_case_label.mjs`](tools/check_st_case_label.mjs) で同じように確かめています。
 
@@ -223,8 +223,8 @@ STでは、`IF` のほかに `FOR`・`CASE` を使えます。
 - `CASE` の値は整数の定数と範囲（`2..5:`）です。
 - 添字が宣言の範囲を外れると `index_out_of_range` で、1つの `FOR` が10万回、入れ子の `FOR` が合計100万回を超えてまわると `loop_limit` で止まります。
 - FBの出力と `VAR_IN_OUT` に書いた要素の添字は、計算なら呼ぶ前の値、変数だけなら呼んだ後の値を使います。入れ子の添字（`Table[Order[No]]`）は、FBの出力と `VAR_IN_OUT` では未対応です。構造体・配列を `VAR_IN_OUT` に渡すときの添字は定数だけです。同じ配列の要素を2つの `VAR_IN_OUT` に渡すとき、片方でも変数の添字なら止めます。
-- `EXIT` は、いちばん内側の `FOR` を抜けます。制御変数は、抜けた回の値のままです。`IF` の中の `EXIT` で1つの `FOR` を抜ける形は、GX3の試走も含めて、GX Works3のCPUシミュレータの値と比べました（[`tools/check_st_exit.mjs`](tools/check_st_exit.mjs)）。入れ子の `FOR`・`CASE` の中の `EXIT` と、GX3の `WHILE`・`REPEAT` を抜ける形は比べていません。
-- `RETURN`・`WHILE`・`REPEAT` は未対応です。
+- `EXIT` は、いちばん内側の `FOR` を抜けます。制御変数は、抜けた回の値のままです。入れ子の `FOR`・`CASE` の中・`ELSE` の中・`END_IF` などのすぐ後の `EXIT` も、GX3の試走では、GX Works3のCPUシミュレータの値と比べています。GX3では、`WHILE`・`REPEAT` を抜ける形も同じです（[`tools/check_st_exit.mjs`](tools/check_st_exit.mjs)、[`samples/st-exit.gx3`](samples/st-exit.gx3)・[`samples/st-exit-after-block.gx3`](samples/st-exit-after-block.gx3)）。
+- `RETURN`・`WHILE`・`REPEAT` は、IEC XMLの試走では未対応です。
 - これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
 [`tools/check_iec_st_control.mjs`](tools/check_iec_st_control.mjs) は、GX Works3のCPUシミュレータで値を確かめたGX3の見本（`st-for-range`・`st-case-label`・`st-nested-index`・`st-fb-index`）のSTを、読める形に直したXML（[`samples/iec-st-control/build.mjs`](samples/iec-st-control/build.mjs)）で試走し、同じ値になることを確かめます。直したのは、グローバルラベルをローカルラベルやデバイスに、定数ラベルを数字に、WORDをINTにした所などです。同じXMLをGX Works3に取り込んで全変換した [`samples/iec-st-control.gx3`](samples/iec-st-control.gx3)（R08EN）も、同じ期待値で試走します。直した後の見本は、GX Works3のCPUシミュレータでは動かしていません。

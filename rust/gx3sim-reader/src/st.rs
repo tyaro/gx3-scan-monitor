@@ -1120,12 +1120,54 @@ mod tests {
         assert!(error.contains("array shape"), "{error}");
     }
 
+    /// A local of table 7, by its row, name and type number.
+    fn saved_local(row: i64, name: &str, type_id: i64) -> (&'static str, crate::symbols::Declaration) {
+        let declaration = crate::symbols::Declaration {
+            table: "7".into(),
+            row,
+            name: name.into(),
+            class: "VAR".into(),
+            type_id,
+            type_name: String::new(),
+            target_table: None,
+            array: false,
+            external: false,
+        };
+        (["_lid/7/1", "_lid/7/2"][row as usize - 1], declaration)
+    }
+
+    /// Run a body for two scans, and the words from D2050 have the values after each.
+    fn expect_words(body: serde_json::Value, expected: &[u16]) {
+        use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, ScanRunner};
+        use serde_json::json;
+        let key = ["P", "ST"];
+        let doc = crate::decode(&json!({
+            "format": "gx3reader.trial", "version": 2, "model_versions": [gx3sim_ir::st::BODY_VERSION],
+            "source": {"name": "exit", "sha256": "0".repeat(64)},
+            "trial": {
+                "initial": "zero", "control_system": false, "clock": [2026, 11, 26, 12, 0, 0, 4],
+                "indeterminate": "stop", "operation_error": "stop", "scans": 1, "scan_ms": 10,
+                "inputs": [], "timed_inputs": []
+            },
+            "plan": {"sheets": [{"program_position": 1, "program_name": "P", "block_position": 0,
+                "block_name": "P", "key": key, "language": "ST"}],
+                "not_run": [], "other_languages": {}, "skipped_programs": []},
+            "rows": [], "initial_state": {"words": [], "bits": [], "timers": []}, "st": [{"key": key, "body": body}],
+            "labels": {"declarations": {}, "fb_tables": [], "member_locations": [], "member_at": []}
+        }))
+        .unwrap();
+        let mut runner = ScanRunner::new(gx3sim_engine::Engine::new(&doc).unwrap());
+        let ranges = [DeviceRange { area: "D".into(), start: 2050, points: expected.len() as _, unit: AccessUnit::Word }];
+        for _ in 0..2 {
+            let (_, values) = runner.scan_observed(&ranges).unwrap();
+            assert_eq!(values[0], Ok(expected.to_vec()));
+        }
+    }
+
     /// The converted rows are those GX Works3 saved for this text. Its CPU simulator shows 4 and 3.
     #[test]
     fn a_for_left_by_exit_runs_from_the_saved_rows() {
-        use crate::symbols::{Declaration, Symbols};
-        use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, ScanRunner};
-        use serde_json::json;
+        use crate::symbols::Symbols;
         let source = "nCnt := 0;\nFOR nIx := 0 TO 9 BY 1 DO nCnt := nCnt + 1; IF nIx = 3 THEN EXIT; END_IF; END_FOR;\nD2050 := nCnt; D2051 := nIx;";
         let saved = concat!(
             "V1:50:1:4:2:1:2:3:3:8:5:3:3:8:7:7:8:3:8:7:6:8:3:6:1:6:7:7:8:3:8:4:6:8:3:6:1:6:6:6:7:8:1:2:3:8:1:3",
@@ -1147,50 +1189,49 @@ mod tests {
             ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[l{id=#}:d{s=#:a=2051:vt=nn}]}:ma{k=@BE/FREE_TEMP:ps=[p{k=ID:v=#}]}",
             ":mc{op=cl{op=#:ct=a}}]}"
         );
-        let local = |row, name: &str| Declaration {
-            table: "7".into(),
-            row,
-            name: name.into(),
-            class: "VAR".into(),
-            type_id: 4,
-            type_name: String::new(),
-            target_table: None,
-            array: false,
-            external: false,
-        };
-        let symbols = Symbols::for_test(vec![("_lid/7/1", local(1, "nIx")), ("_lid/7/2", local(2, "nCnt"))], vec![], &[]);
+        let locals = vec![saved_local(1, "nIx", 4), saved_local(2, "nCnt", 4)];
+        let symbols = Symbols::for_test(locals, vec![], &[]);
         let read = |source: &str, saved: &str| {
             let entries = crate::mil::mil_entries(saved).unwrap();
             super::worksheet_entries("P", source, entries, "7", Some(&symbols), None)
         };
-        let body = read(source, saved).unwrap();
-        let key = ["P", "ST"];
-        let doc = crate::decode(&json!({
-            "format": "gx3reader.trial", "version": 2, "model_versions": [gx3sim_ir::st::BODY_VERSION],
-            "source": {"name": "exit", "sha256": "0".repeat(64)},
-            "trial": {
-                "initial": "zero", "control_system": false, "clock": [2026, 11, 26, 12, 0, 0, 4],
-                "indeterminate": "stop", "operation_error": "stop", "scans": 1, "scan_ms": 10,
-                "inputs": [], "timed_inputs": []
-            },
-            "plan": {"sheets": [{"program_position": 1, "program_name": "P", "block_position": 0,
-                "block_name": "P", "key": key, "language": "ST"}],
-                "not_run": [], "other_languages": {}, "skipped_programs": []},
-            "rows": [], "initial_state": {"words": [], "bits": [], "timers": []}, "st": [{"key": key, "body": body}],
-            "labels": {"declarations": {}, "fb_tables": [], "member_locations": [], "member_at": []}
-        }))
-        .unwrap();
-        let mut runner = ScanRunner::new(gx3sim_engine::Engine::new(&doc).unwrap());
-        let ranges = [DeviceRange { area: "D".into(), start: 2050, points: 2, unit: AccessUnit::Word }];
-        for _ in 0..2 {
-            let (_, values) = runner.scan_observed(&ranges).unwrap();
-            assert_eq!(values[0], Ok(vec![4, 3]));
-        }
+        expect_words(read(source, saved).unwrap(), &[4, 3]);
         // The text and the saved rows must both have the EXIT.
         let error = read(&source.replace("EXIT;", ";"), saved).unwrap_err();
         assert!(error.contains("StEndIf"), "{error}");
         let error = read(source, &saved.replace("StExit", "StElse")).unwrap_err();
         assert!(error.contains("StExit"), "{error}");
+    }
+
+    /// The rows are put together from those GX Works3 saves for `WHILE` and for a single bit after `UNTIL`; this text was
+    /// not converted by GX Works3.
+    #[test]
+    fn a_while_runs_with_a_single_bit_as_its_condition() {
+        use crate::symbols::Symbols;
+        let source = "bRun := TRUE; nCnt := 0;\nWHILE bRun DO nCnt := nCnt + 1; IF nCnt = 3 THEN bRun := FALSE; END_IF; END_WHILE;\nD2050 := nCnt;";
+        let saved = concat!(
+            "V1:41:1:4:2:1:2:3:2:8:3:3:8:7:1:2:1:8:9:7:8:3:8:4:6:8:3:6:1:6:6:3:2:8:7:10:1:2:3:8:1:1:3:1:BOOL:NO:A:SM:MOV:SM:_lid/7/1:MOV:K_1:_lid/7/2",
+            ":StWhile:A:SM:A:_lid/7/1:StWhileDo:StAddOp:_lid/7/2:K_1:_lid/7/2:StIf:StEqOp:_lid/7/2:K_1:_iid/1:A:_iid/1",
+            ":StThen:MOV:SM:_lid/7/1:StEndIf:StEndWhile:A:SM:MOV:_lid/7/2:D:1:END",
+            ":ms{el=[ma{k=@BE/DEF_TEMP:ps=[p{k=ID:v=#}:p{k=TYPE:v=#}:p{k=ALLLOC:v=#}]}",
+            ":mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Abl}:as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}:l{id=#}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=0:si=s}:l{id=#}]}:mc{op=m{op=#}}",
+            ":mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[l{id=#}]}:mc{op=m{op=#}}",
+            ":mc{op=m{op=#:as=[as{vt=A16s}:as{vt=A16s}:as{vt=A16s}]}:as=[l{id=#}:c{s=#:v=1:si=s}:l{id=#}]}",
+            ":mc{op=m{op=#}}",
+            ":mc{op=m{op=#:as=[as{vt=A16s}:as{vt=A16s}:as{vt=Abl}]}:as=[l{id=#}:c{s=#:v=3:si=s}:tl{id=#}]}",
+            ":mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[tl{id=#}]}:mc{op=m{op=#}}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Abl}:as{vt=Abl}]}:as=[d{s=#:a=401:vt=nn}:l{id=#}]}:mc{op=m{op=#}}",
+            ":mc{op=m{op=#}}:mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[l{id=#}:d{s=#:a=2050:vt=nn}]}",
+            ":ma{k=@BE/FREE_TEMP:ps=[p{k=ID:v=#}]}:mc{op=cl{op=#:ct=a}}]}"
+        );
+        let locals = vec![saved_local(1, "bRun", 1), saved_local(2, "nCnt", 4)];
+        let symbols = Symbols::for_test(locals, vec![], &[]);
+        let entries = crate::mil::mil_entries(saved).unwrap();
+        expect_words(super::worksheet_entries("P", source, entries, "7", Some(&symbols), None).unwrap(), &[3]);
     }
 
     /// Parentheses around an argument do not change where its value is written. The body read from the source and the
