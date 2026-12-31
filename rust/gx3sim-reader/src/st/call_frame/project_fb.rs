@@ -235,7 +235,7 @@ pub(super) fn bind(
         };
         let mut source = json!([]);
         let mut capacity = None;
-        let value = if code == "Awa" {
+        let value = if matches!(code.as_str(), "Awa" | "Aba") {
             let declaration = symbols
                 .declaration(actual)
                 .ok_or("ST FB array actual is not a label")?;
@@ -243,6 +243,7 @@ pub(super) fn bind(
             if !formal.array
                 || !declaration.array
                 || declaration.type_id != formal.type_id
+                || (code == "Aba") != (formal.type_id == 1)
                 || symbols.array_dimensions(actual).is_none()
                 || symbols.array_dimensions(actual) != symbols.array_dimensions(&formal_id)
                 || computed.is_some()
