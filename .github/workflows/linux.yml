@@ -320,6 +320,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_word.mjs rust/target/release/gx3sim
 
+      - name: Check when the ST of IEC XML reads what a function writes
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_iec_call_order.mjs rust/target/release/gx3sim
+
       - name: Check word bits in PLCopen XML trials
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_word_bits.mjs rust/target/release/gx3sim

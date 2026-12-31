@@ -669,3 +669,8 @@ samples/st-exit/build.mjs
 tools/check_st_exit.mjs
 samples/st-exit.gx3
 samples/st-exit-after-block.gx3
+rust/gx3sim-reader/src/plcopen/order.rs
+samples/iec-call-order/build.mjs
+samples/iec-call-order/cases.mjs
+tools/check_iec_call_order.mjs
+rust/gx3sim-reader/src/plcopen/structs/tests/order.rs
