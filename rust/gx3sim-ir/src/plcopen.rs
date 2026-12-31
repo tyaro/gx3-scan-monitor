@@ -39,7 +39,7 @@ pub struct Index {
     pub stride: i64,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Binary {
     Add,
     Subtract,
