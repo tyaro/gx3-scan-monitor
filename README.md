@@ -132,6 +132,8 @@ ST の汎用 FUN・汎用 FB の見本 [`samples/st-library-calls.gx3`](samples/
 
 GX3 の ST の符号の反転（`-nA`・`-(nA)`・`-nA * 2`）は、`INT`・`DINT`・`REAL`・`LREAL` に使えます。GX Works3 の CPU シミュレータと同じく、`INT`・`DINT` の最小値はそのまま、`REAL` の `0.0` は符号の無い `0.0` になります。
 
+GX3 の ST の `ADD`・`MUL` は、`INT` の 2 つの値を渡す形だけに対応しています（`ADD(D100, nA)`）。`DINT`・`REAL` の値、3 つ以上の引数、`ADD_E` は未対応で、止めます。
+
 [`samples/st-case-label.gx3`](samples/st-case-label.gx3)（同じく R08EN）は、`CASE` の値に定数ラベルを書く見本です。定数ラベル、数字との並び（`LAST_POS, 8:`）、範囲（`MINUS_ONE..0:`・`2..FIRST_POS:`）、範囲と 1 つの値の並び、選ぶ値に書いた計算式（`CASE Pos - 1 OF`）を、[`tools/check_st_case_label.mjs`](tools/check_st_case_label.mjs) で同じように確かめています。
 
 [`samples/st-fb-index.gx3`](samples/st-fb-index.gx3)（同じく R08EN）は、FB と計算した添字の見本です。FB の本文の `配列[Pos + 1 + Cnt]`・`STORE[No + 1].COUNT`・`STORE[No].SLOT[3 - Cnt]` と、FB の呼出しの入力・出力・入出力（`VAR_IN_OUT`）の引数に書いた `配列[Base + 1]`・`STORE[Base + 1].ID`、文字列の配列の要素へ出す引数を、[`tools/check_st_index.mjs`](tools/check_st_index.mjs) で確かめています。出力と入出力の引数の計算した添字は、保存された回路のとおり、FB を呼ぶ前の値を使います。計算の無い添字（`配列[Base]`）は、FB の本文で変わると、書戻しの先も変わります。1 回の呼出しで、計算した添字の入出力引数とほかの入出力引数が同じ要素を指すと、GX Works3 の CPU シミュレータと値が合わないため、`fb_in_out_overlap` を出して止まります。計算の無い書き方どうし（ただのラベルや定数の添字）では止まらず、値が違うことがあります。

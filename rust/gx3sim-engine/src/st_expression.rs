@@ -144,6 +144,7 @@ pub(crate) enum Unsigned {
 }
 
 pub(crate) enum WordFun {
+    Add,
     And,
     Or,
     Xor,
@@ -321,6 +322,7 @@ impl BinaryOp {
                             WordFun::Xor => a ^ b,
                             WordFun::Max => a.max(b),
                             WordFun::Min => a.min(b),
+                            WordFun::Add => a.wrapping_add(b),
                             WordFun::Multiply => a.wrapping_mul(b),
                             WordFun::Mod if b != 0 => a.wrapping_rem(b),
                             WordFun::Mod => return Err("division_by_zero: StModOp".into()),
@@ -2180,7 +2182,7 @@ fn accepts(name: &str, code: &str, dest: &str) -> bool {
         || dest == "A32" && code == "A32s"
         || matches!(
             (name, code),
-            ("DINT_TO_INT" | "WORD_TO_INT" | "BOOL_TO_INT" | "REAL_TO_INT" | "ABS", "A16s") | ("INT_TO_WORD" | "BOOL_TO_WORD", "A16u")
+            ("DINT_TO_INT" | "WORD_TO_INT" | "BOOL_TO_INT" | "REAL_TO_INT" | "ABS" | "ADD" | "MUL", "A16s") | ("INT_TO_WORD" | "BOOL_TO_WORD", "A16u")
         )
 }
 
@@ -2415,6 +2417,17 @@ fn signature(
                 if comp { "Abl" } else { "A16" },
                 &["IN1", "IN2"],
             )
+        }
+        // INT alone: ADD_E and the forms of DINT and REAL have not been compared with GX Works3.
+        "ADD" | "MUL" if !enabled && matches!(code, "A16" | "A16s") => {
+            binary = Some(match (base, code) {
+                // For an operation that reads the result as a signed word.
+                ("ADD", "A16s") => BinaryOp::IntAdd,
+                ("MUL", "A16s") => BinaryOp::IntMultiply,
+                ("ADD", _) => BinaryOp::WordFun(WordFun::Add),
+                _ => BinaryOp::WordFun(WordFun::Multiply),
+            });
+            (None, "A16", "A16", &["IN1", "IN2"])
         }
         "NOT" if enabled => (Some(UnaryCall::NotWord), "A16", "A16", &["IN"]),
         "SEL" => (None, "A16", "A16", &["G", "IN0", "IN1"]),
@@ -2726,6 +2739,30 @@ mod tests {
         for (value, signed, expected) in [(-7, true, 7), (7, true, 7), (-32768, true, -32768), (-32768, false, 32768)] {
             assert_eq!(UnaryCall::AbsWord(signed).evaluate(Scalar::Int(value)).unwrap(), Scalar::Int(expected));
         }
+    }
+
+    #[test]
+    fn add_and_mul_take_two_ints() {
+        let value = |name: &str, code: &str, a, b| {
+            let found = signature(name, code, false, "call_result", false, false).unwrap().unwrap();
+            assert_eq!((found.src, found.dest, found.formals), ("A16", "A16", &["IN1", "IN2"][..]));
+            assert!(accepts(name, code, found.dest));
+            found.binary.unwrap().evaluate(Scalar::Int(a), Scalar::Int(b)).unwrap()
+        };
+        // The CPU simulator of GX Works3 shows these two for ADD(D100, F) and MUL(D100, F).
+        assert_eq!(value("ADD", "A16", 11, 11), Scalar::Int(22));
+        assert_eq!(value("MUL", "A16", 11, 11), Scalar::Int(121));
+        // A word is kept without a sign, and an operation of INT reads the result with it.
+        assert_eq!(value("ADD", "A16", 0xFFFE, 1), Scalar::Int(0xFFFF));
+        assert_eq!(value("ADD", "A16s", 0xFFFE, 1), Scalar::Int(-1));
+        assert_eq!(value("MUL", "A16", 0xFFFE, 3), Scalar::Int(0xFFFA));
+        assert_eq!(value("MUL", "A16s", 0xFFFE, 3), Scalar::Int(-6));
+        for name in ["ADD", "MUL"] {
+            for code in ["A32", "A32s", "Ar32", "Ar64", "A16u"] {
+                assert!(signature(name, code, false, "call_result", false, false).unwrap().is_none(), "{name} as {code}");
+            }
+        }
+        assert!(signature("ADD", "A16", true, "call_result", false, false).unwrap().is_none());
     }
 
     #[test]
