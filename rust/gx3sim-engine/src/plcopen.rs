@@ -211,6 +211,7 @@ enum Operation {
     AssignElementBit(Element, u8, Expr),
     For(Box<Loop>),
     Case(Expr, Vec<(Vec<(i16, i16)>, Program)>, Program),
+    Exit,
     Interrupts(Expr, bool),
     ReadClock(Expr, Box<[Arg; 7]>),
 }
@@ -242,7 +243,9 @@ impl Loop {
             *passes = passes
                 .checked_sub(1)
                 .ok_or_else(|| format!("loop_limit: 入れ子の FOR 合計 {NEST_LIMIT}"))?;
-            self.body.run_nested(memory, Some(passes))?;
+            if self.body.run_nested(memory, Some(passes))? == Flow::Exit {
+                return Ok(());
+            }
             let control = memory.read(&self.control)?.integer()? as i16;
             let step = if self.step_kept { compared } else { self.step.read(memory)? };
             let step = step.integer()? as i16;
@@ -250,6 +253,13 @@ impl Loop {
         }
         Err(format!("loop_limit: FOR {LOOP_LIMIT}"))
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Flow {
+    Next,
+    /// An EXIT ran, and the innermost loop has not ended yet.
+    Exit,
 }
 
 pub(crate) struct Program(Vec<Operation>);
@@ -301,6 +311,7 @@ impl Program {
                             body: Self::compile(body)?,
                         }))
                     }
+                    Step::Exit => Operation::Exit,
                     Step::Case { selector, arms, otherwise } if selector.ty()? == Type::Int => {
                         Operation::Case(
                             Expr::compile(selector)?,
@@ -329,28 +340,34 @@ impl Program {
     }
 
     pub fn run(&self, memory: &mut Memory) -> Result<()> {
-        self.run_nested(memory, None)
+        match self.run_nested(memory, None)? {
+            Flow::Next => Ok(()),
+            Flow::Exit => Err("PLCopen XML: FOR の外に EXIT があります".into()),
+        }
     }
 
     /// `passes`: what is left for the loop this program is in.
-    fn run_nested(&self, memory: &mut Memory, mut passes: Option<&mut usize>) -> Result<()> {
+    fn run_nested(&self, memory: &mut Memory, mut passes: Option<&mut usize>) -> Result<Flow> {
         for (index, operation) in self.0.iter().enumerate() {
             let result = match operation {
                 Operation::Assign(target, value) => value
                     .read(memory)
-                    .and_then(|value| memory.write(target, value)),
+                    .and_then(|value| memory.write(target, value))
+                    .map(|()| Flow::Next),
                 Operation::AssignElement(target, value) => value.read(memory).and_then(|value| {
                     let target = target.resolve(memory, true)?;
-                    memory.write(&target, value)
+                    memory.write(&target, value).map(|()| Flow::Next)
                 }),
                 Operation::AssignElementBit(target, bit, value) => value.read(memory).and_then(|value| {
                     let target = target.resolve(memory, true)?.word_bit(*bit);
-                    memory.write(&target, value)
+                    memory.write(&target, value).map(|()| Flow::Next)
                 }),
                 Operation::For(source) => match passes.as_deref_mut() {
                     Some(passes) => source.run(memory, passes),
                     None => source.run(memory, &mut { NEST_LIMIT }),
-                },
+                }
+                .map(|()| Flow::Next),
+                Operation::Exit => Ok(Flow::Exit),
                 Operation::Case(selector, arms, otherwise) => {
                     match selector.read(memory).and_then(Scalar::integer) {
                         Ok(word) => arms
@@ -367,12 +384,14 @@ impl Program {
                     condition.read(memory).and_then(Scalar::bit).and_then(|on| {
                         if on { memory.clock_transfer(true, words) } else { Ok(()) }
                     })
+                    .map(|()| Flow::Next)
                 }
                 Operation::Interrupts(condition, enable) => {
                     condition.read(memory).and_then(Scalar::bit).map(|on| {
                         if on {
                             memory.interrupts_enabled = *enable;
                         }
+                        Flow::Next
                     })
                 }
                 Operation::If(condition, yes, no) => {
@@ -383,15 +402,19 @@ impl Program {
                     }
                 }
             };
-            if let Err(error) = result {
-                if !memory.skip_operation_error(&error, || {
-                    format!("PLCopen XML 文{}: {error}", index + 1)
-                }) {
-                    return Err(error);
+            match result {
+                Ok(Flow::Next) => {}
+                Ok(Flow::Exit) => return Ok(Flow::Exit),
+                Err(error) => {
+                    if !memory.skip_operation_error(&error, || {
+                        format!("PLCopen XML 文{}: {error}", index + 1)
+                    }) {
+                        return Err(error);
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(Flow::Next)
     }
 }
 
@@ -456,6 +479,39 @@ mod tests {
             assert_eq!(result.is_ok(), enough, "{result:?}");
             assert_eq!(passes, 0);
         }
+    }
+
+    #[test]
+    fn an_exit_leaves_the_innermost_loop_and_keeps_its_control_variable() {
+        let place = |row: i32| Place { name: format!("_lid/1/{row}"), ty: Type::Int };
+        let read = |row| Box::new(Value::Read(place(row)));
+        let count = |row| Step::Assign { target: place(row), value: Value::Binary(Binary::Add, read(row), Box::new(Value::Int(1))) };
+        let exit_at = |row, value| Step::If {
+            condition: Value::Binary(Binary::Equal, read(row), Box::new(Value::Int(value))),
+            yes: vec![Step::Exit, count(9)],
+            no: vec![],
+        };
+        let each = |row, last, body| Step::For {
+            control: place(row),
+            first: Value::Int(0),
+            last: Value::Int(last),
+            step: Value::Int(1),
+            step_kept: false,
+            body,
+        };
+        // The inner loop is left at 1 in all of the 3 outer passes, and the outer one runs to its end.
+        let inner = each(2, 5, vec![count(3), exit_at(2, 1), count(4)]);
+        let program = Program::compile(&[each(1, 2, vec![inner, count(5)]), count(6)]).unwrap();
+        let mut memory = Memory::default();
+        for row in 1..=9 {
+            memory.write(&operand(&place(row), true).unwrap(), Scalar::Int(0)).unwrap();
+        }
+        program.run(&mut memory).unwrap();
+        for (row, value) in [(1, 3), (2, 1), (3, 6), (4, 3), (5, 3), (6, 1), (9, 0)] {
+            assert_eq!(memory.read(&operand(&place(row), false).unwrap()), Ok(Scalar::Int(value)), "{row}");
+        }
+        let error = Program::compile(&[Step::Exit]).unwrap().run(&mut memory).unwrap_err();
+        assert!(error.contains("EXIT"), "{error}");
     }
 
     #[test]

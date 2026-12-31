@@ -152,6 +152,8 @@ pub enum Step {
         step_kept: bool,
         body: Vec<Step>,
     },
+    /// Leaves the innermost `For`. Its control variable keeps the value of this pass.
+    Exit,
     /// The first arm with a range that holds the selector runs. Both ends are included.
     Case {
         selector: Value,
@@ -180,7 +182,9 @@ impl Step {
             Self::Case { arms, otherwise, .. } => {
                 arms.iter().any(|(_, body)| Self::enables_interrupts(body)) || Self::enables_interrupts(otherwise)
             }
-            Self::Assign { .. } | Self::AssignElement { .. } | Self::AssignBit { .. } | Self::ReadClock { .. } => false,
+            Self::Assign { .. } | Self::AssignElement { .. } | Self::AssignBit { .. } | Self::ReadClock { .. } | Self::Exit => {
+                false
+            }
         })
     }
 }

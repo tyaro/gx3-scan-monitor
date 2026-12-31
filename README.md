@@ -223,7 +223,8 @@ STでは、`IF` のほかに `FOR`・`CASE` を使えます。
 - `CASE` の値は整数の定数と範囲（`2..5:`）です。
 - 添字が宣言の範囲を外れると `index_out_of_range` で、1つの `FOR` が10万回、入れ子の `FOR` が合計100万回を超えてまわると `loop_limit` で止まります。
 - FBの出力と `VAR_IN_OUT` に書いた要素の添字は、計算なら呼ぶ前の値、変数だけなら呼んだ後の値を使います。入れ子の添字（`Table[Order[No]]`）は、FBの出力と `VAR_IN_OUT` では未対応です。構造体・配列を `VAR_IN_OUT` に渡すときの添字は定数だけです。同じ配列の要素を2つの `VAR_IN_OUT` に渡すとき、片方でも変数の添字なら止めます。
-- `EXIT`・`RETURN`・`WHILE`・`REPEAT` は未対応です。
+- `EXIT` は、いちばん内側の `FOR` を抜けます。制御変数は、抜けた回の値のままです。`IF` の中の `EXIT` で1つの `FOR` を抜ける形は、GX3の試走も含めて、GX Works3のCPUシミュレータの値と比べました（[`tools/check_st_exit.mjs`](tools/check_st_exit.mjs)）。入れ子の `FOR`・`CASE` の中の `EXIT` と、GX3の `WHILE`・`REPEAT` を抜ける形は比べていません。
+- `RETURN`・`WHILE`・`REPEAT` は未対応です。
 - これらを含むXMLは、GX3への書込みと `--compare-plcopen` でも未対応として止めます。
 
 [`tools/check_iec_st_control.mjs`](tools/check_iec_st_control.mjs) は、GX Works3のCPUシミュレータで値を確かめたGX3の見本（`st-for-range`・`st-case-label`・`st-nested-index`・`st-fb-index`）のSTを、読める形に直したXML（[`samples/iec-st-control/build.mjs`](samples/iec-st-control/build.mjs)）で試走し、同じ値になることを確かめます。直したのは、グローバルラベルをローカルラベルやデバイスに、定数ラベルを数字に、WORDをINTにした所などです。同じXMLをGX Works3に取り込んで全変換した [`samples/iec-st-control.gx3`](samples/iec-st-control.gx3)（R08EN）も、同じ期待値で試走します。直した後の見本は、GX Works3のCPUシミュレータでは動かしていません。

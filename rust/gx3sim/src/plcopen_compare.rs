@@ -405,7 +405,8 @@ fn writers(source: &TrialIr, point: &Point) -> Vec<String> {
             Step::AssignElement { .. }
             | Step::AssignBit { .. }
             | Step::Interrupts { .. }
-            | Step::ReadClock { .. } => false,
+            | Step::ReadClock { .. }
+            | Step::Exit => false,
             Step::For { body, .. } => writes(body, point),
             Step::Case { arms, otherwise, .. } => {
                 arms.iter().any(|(_, body)| writes(body, point)) || writes(otherwise, point)
