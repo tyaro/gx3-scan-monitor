@@ -156,6 +156,15 @@ impl Statements {
                 statements.push(node("empty", start, text.offset, "", vec![]));
                 continue;
             }
+            // One marker, without the SM400 contact that other statements start with.
+            if text.word("EXIT") {
+                let start = text.keyword("EXIT")?;
+                let end = text.offset;
+                marker(entries, "StExit")?;
+                text.punctuation(";")?;
+                statements.push(node("exit", start, end, "", vec![]));
+                continue;
+            }
             if text.word("WHILE") {
                 statements.push(self.while_loop(text, entries, bindings)?);
                 continue;

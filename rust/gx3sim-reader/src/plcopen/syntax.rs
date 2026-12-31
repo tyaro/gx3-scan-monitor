@@ -53,6 +53,7 @@ pub(super) enum Statement {
     AssignElement(Element, Expr),
     For { control: String, first: Expr, last: Expr, step: Expr, body: Vec<Statement> },
     Case(Expr, Vec<Arm>, Vec<Statement>),
+    Exit,
 }
 
 /// The label ranges of a CASE branch, both ends included, and its body.
@@ -95,7 +96,7 @@ fn beyond(body: &[Statement], gx3: bool) -> bool {
         })
     }
     body.iter().any(|statement| match statement {
-        Statement::AssignElement(..) | Statement::For { .. } | Statement::Case(..) => true,
+        Statement::AssignElement(..) | Statement::For { .. } | Statement::Case(..) | Statement::Exit => true,
         Statement::Assign(_, value) | Statement::DiagramSource(_, value) | Statement::DiagramSink(_, value) => {
             element(value, gx3)
         }
@@ -175,6 +176,8 @@ struct Parser<'a> {
     constants: &'a Constants,
     at: usize,
     depth: usize,
+    /// How many FOR loops the statement is in.
+    loops: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -225,6 +228,7 @@ impl<'a> Parser<'a> {
             constants,
             at: 0,
             depth: 0,
+            loops: 0,
         })
     }
 
@@ -446,7 +450,9 @@ impl<'a> Parser<'a> {
         let last = self.expr(0)?;
         let step = if self.take("BY") { self.expr(0)? } else { Expr::Number { value: 1, hex: false } };
         self.expect("DO")?;
+        self.loops += 1;
         let body = self.statements(&["END_FOR"])?;
+        self.loops -= 1;
         self.expect("END_FOR")?;
         Ok(Statement::For { control, first, last, step, body })
     }
@@ -529,6 +535,11 @@ impl<'a> Parser<'a> {
                     parser.for_loop()?
                 } else if parser.take("CASE") {
                     parser.case()?
+                } else if parser.take("EXIT") {
+                    if parser.loops == 0 {
+                        return Err("ST: EXIT は FOR の中だけに書けます".into());
+                    }
+                    Statement::Exit
                 } else {
                     let name = parser.written()?;
                     if parser.take("(") {
@@ -697,7 +708,7 @@ pub(super) fn named<'s>(body: &'s [Statement], found: &mut Named<'s>) {
                 found.calls.insert(target);
                 arguments(args, found);
             }
-            Statement::BlockType(..) => {}
+            Statement::BlockType(..) | Statement::Exit => {}
         }
     }
 }

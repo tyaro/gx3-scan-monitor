@@ -434,6 +434,7 @@ impl<'a> Lower<'a> {
                     self.statements(body, frame, &mut inner)?;
                     steps.push(Step::For { control: target, first, last, step, step_kept, body: inner });
                 }
+                Statement::Exit => steps.push(Step::Exit),
                 Statement::Case(selector, arms, otherwise) => {
                     let selector = self.value(selector, frame, steps)?;
                     if selector.ty()? != Type::Int {

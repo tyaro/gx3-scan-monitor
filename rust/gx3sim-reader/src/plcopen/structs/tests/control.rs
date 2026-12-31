@@ -41,6 +41,17 @@ fn case_labels_and_nested_blocks_end_where_they_should() {
 }
 
 #[test]
+fn an_exit_can_stand_in_any_block_of_a_loop() {
+    let st = "FOR Count := 0 TO 3 DO CASE Count OF 1: exit; ELSE IF Flag THEN EXIT; END_IF; END_CASE; END_FOR;";
+    let steps = steps(TYPES, LISTS, st).unwrap();
+    let [Step::For { body, .. }] = steps.as_slice() else { panic!("{steps:?}") };
+    let [Step::Case { arms, otherwise, .. }] = body.as_slice() else { panic!("{body:?}") };
+    assert!(matches!(arms[0].1.as_slice(), [Step::Exit]));
+    let [Step::If { yes, .. }] = otherwise.as_slice() else { panic!("{otherwise:?}") };
+    assert!(matches!(yes.as_slice(), [Step::Exit]));
+}
+
+#[test]
 fn unsupported_loops_cases_and_indexes_are_refused() {
     for (st, part) in [
         ("FOR Long := 0 TO 3 DO END_FOR;", "制御変数"),
@@ -50,6 +61,9 @@ fn unsupported_loops_cases_and_indexes_are_refused() {
         ("FOR Count := 0 TO 3 BY List[Count] DO END_FOR;", "BY"),
         ("FOR Count := 0 TO 3 BY Lanes[0].ID DO END_FOR;", "BY"),
         ("FOR Count := 0 TO 3 DO Count := 1;", "END_FOR"),
+        ("EXIT;", "FOR の中だけ"),
+        ("IF Flag THEN EXIT; END_IF;", "FOR の中だけ"),
+        ("FOR Count := 0 TO 3 DO END_FOR; EXIT;", "FOR の中だけ"),
         ("CASE Long OF 1: Count := 1; END_CASE;", "INT が必要"),
         ("CASE Count OF 3..1: Count := 1; END_CASE;", "逆"),
         ("CASE Count OF Count: Count := 1; END_CASE;", "整数定数"),
@@ -104,6 +118,7 @@ fn the_gx3_side_refuses_what_only_the_trial_reads() {
     refuse("Count := List[1];").unwrap();
     for st in [
         "FOR Count := 0 TO 3 DO END_FOR;",
+        "FOR Count := 0 TO 3 DO EXIT; END_FOR;",
         "CASE Count OF 1: Count := 2; END_CASE;",
         "List[Count] := 1;",
         "IF Count = 1 THEN Count := 1 + List[Count]; END_IF;",

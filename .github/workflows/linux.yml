@@ -276,6 +276,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_st_control.mjs rust/target/release/gx3sim
 
+      - name: Verify EXIT in the FOR loops of ST
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_st_exit.mjs rust/target/release/gx3sim
+
       - name: Verify global labels and constants of an IEC XML trial
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_globals.mjs rust/target/release/gx3sim
