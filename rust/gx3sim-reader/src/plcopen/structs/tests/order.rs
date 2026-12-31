@@ -24,6 +24,23 @@ fn an_operand_alone_is_read_after_the_call_and_a_calculated_one_before_it() {
     assert!(!device(last("Count := (D100 + 1) + Bump(1);")));
 }
 
+/// D100 may be no index of `List` until the call has changed it.
+#[test]
+fn an_input_that_is_read_after_the_call_is_not_read_before_it() {
+    let found = steps("Unit(A := List[D100], B := Bump(1));").unwrap();
+    let at = |wanted: &dyn Fn(&Step) -> bool| {
+        found.iter().enumerate().filter(|(_, step)| wanted(step)).map(|(at, _)| at).collect::<Vec<_>>()
+    };
+    let read = at(&|step| matches!(step, Step::Assign { value: Value::Element(_), .. }));
+    let written = at(&|step| matches!(step, Step::Assign { target, .. } if target.name == "D100"));
+    let ([read], [written]) = (read.as_slice(), written.as_slice()) else { panic!("{read:?} {written:?}") };
+    assert!(read > written);
+    // The later input is still the one that it was.
+    let found = steps("Unit(A := List[D100], B := Bump(1) + D101);").unwrap();
+    assert!(found.iter().any(|step| matches!(step, Step::Assign { value: Value::Binary(_, _, right), .. }
+        if matches!(&**right, Value::Read(place) if place.name == "D101"))));
+}
+
 #[test]
 fn an_order_that_was_not_compared_is_refused_only_if_the_call_changes_the_operand() {
     for st in [

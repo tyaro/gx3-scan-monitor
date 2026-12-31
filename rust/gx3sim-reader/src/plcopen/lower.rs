@@ -1550,10 +1550,15 @@ impl<'a> Lower<'a> {
             let site = if pou.kind == Kind::Function { Site::FunctionInput } else { Site::FbInput };
             let read = order::operand(site, source, &value, args.iter().map(argument_value), &steps[first..]);
             if read.ok_or_else(|| order::refused(target))? == Read::AfterCall {
-                read_late.push((at, value));
+                read_late.push((at, value, first - 1));
             }
         }
-        for (at, value) in read_late {
+        // `capture` read these before the call, where an index may be out of range. From the last, so that the places
+        // of the others stay.
+        for (_, _, captured) in read_late.iter().rev() {
+            steps.remove(*captured);
+        }
+        for (at, value, _) in read_late {
             input_values[at].1 = self.capture(value, steps)?;
         }
         for (name, value) in input_values {
