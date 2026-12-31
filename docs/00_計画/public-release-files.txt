@@ -664,3 +664,4 @@ samples/iec-diagram-reads/build.mjs
 tools/check_iec_diagram_reads.mjs
 samples/macro-fb-arrays.gx3
 samples/macro-fb-arrays/build.mjs
+tools/check_label_initial.mjs

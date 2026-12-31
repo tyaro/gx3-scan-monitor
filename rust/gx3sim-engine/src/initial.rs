@@ -69,9 +69,7 @@ impl PreparedLabels {
         if self.constants.is_empty() {
             return None;
         }
-        // LD and ST name a scalar label without the `l{id=}` around it.
-        let leaf = label_path(raw)
-            .or_else(|| label_key(raw))
+        let leaf = scalar_label(raw)
             .or_else(|| instance_member(raw).map(|(_, leaf)| leaf))?;
         let text = lookup(&self.constants, leaf)?;
         if code == Code::Real32 {
@@ -99,7 +97,7 @@ impl PreparedLabels {
                 (owner, labels.last()?)
             }
         } else {
-            let key = label_key(raw)?;
+            let key = scalar_label(raw)?;
             (key, key)
         };
         let value = lookup(&self.tables, leaf)?;
@@ -115,6 +113,11 @@ pub(crate) fn instance_member(raw: &str) -> Option<(KeyRef<'_>, KeyRef<'_>)> {
     let inner = raw.strip_prefix("I{b=")?.strip_suffix('}')?;
     let (owner, leaf) = inner.split_once(":m=")?;
     Some((label_key(owner)?, label_key(leaf)?))
+}
+
+/// LD and ST name a scalar label without the `l{id=}` around it.
+fn scalar_label(raw: &str) -> Option<KeyRef<'_>> {
+    label_path(raw).or_else(|| label_key(raw))
 }
 
 fn label_key(raw: &str) -> Option<KeyRef<'_>> {
@@ -287,13 +290,13 @@ mod tests {
             ("6", Some(70)),
             ("7", None),
         ] {
-            assert_eq!(
-                labels.resolve(&format!("l{{id=_lid/01/{row}}}"), Code::Word),
-                value.map(Scalar::Int)
-            );
+            for raw in [format!("l{{id=_lid/01/{row}}}"), format!("_lid/01/{row}")] {
+                assert_eq!(labels.resolve(&raw, Code::Word), value.map(Scalar::Int), "{raw}");
+            }
         }
         for raw in [
-            "_lid/01/1",
+            "_lid/1/1",
+            "_lid/01/+1",
             "l{id=_lid/1/1}",
             "l{id=_lid/01/+1}",
             "A{a=l{id=_lid/01/1}:i=[0]}",

@@ -427,4 +427,38 @@ mod tests {
             assert_eq!(restored.end_digest(), cpu.end_digest());
         }
     }
+
+    #[test]
+    fn a_label_that_no_scan_wrote_takes_its_declared_value_after_a_restart() {
+        use crate::memory::{Arg, Scalar};
+        let label = |row: i64| format!("_lid/7/{row}");
+        let arg = |row: i64| Arg::parse(&label(row), "A16", true).unwrap();
+        let mut doc = gx3sim_ir::read_ir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
+        ).unwrap();
+        doc.version = 2;
+        doc.initial_state = Some(gx3sim_ir::InitialState { words: vec![], bits: vec![], labels: None, timers: vec![] });
+        // Without the declared values, as versions up to v0.3.0 read labels of ST and LD in every mode.
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.scan().unwrap();
+        assert_eq!(cpu.state.memory.read(&arg(1)), Ok(Scalar::Int(0)));
+        for (row, value) in [(2, 0), (3, 9)] {
+            cpu.state.memory.write(&arg(row), Scalar::Int(value)).unwrap();
+        }
+        let state = cpu.export_end().unwrap();
+        for (mode, unwritten) in [("zero", 0), ("dm", 0), ("latch", 0), ("dm+labels", 77), ("latch+labels", 77)] {
+            doc.trial.initial = mode.into();
+            doc.initial_state.as_mut().unwrap().labels = mode.ends_with("+labels").then(|| gx3sim_ir::InitialLabels {
+                declarations: (1..=3).map(|row| (("7".into(), row), "77".into())).collect(),
+                individual: vec![],
+                ambiguous: vec![],
+                device_assigned: vec![],
+            });
+            let restored = Engine::import_end(&doc, &state).unwrap();
+            // A written value stays, also when it is 0.
+            for (row, value) in [(1, unwritten), (2, 0), (3, 9)] {
+                assert_eq!(restored.state.memory.read(&arg(row)), Ok(Scalar::Int(value)), "{mode} {row}");
+            }
+        }
+    }
 }
