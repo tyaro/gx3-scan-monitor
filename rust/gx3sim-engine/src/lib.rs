@@ -376,6 +376,11 @@ impl Engine {
                     let prepared = st_sheets
                         .get(&sheet.key)
                         .ok_or_else(|| format!("missing ST sheet {:?}", sheet.key))?;
+                    // Only the sheets of an FBD block are known to be skipped after a RETURN.
+                    let shared = doc.plan.sheets.iter().filter(|s| (s.program_position, s.block_position) == block).count() > 1;
+                    if shared && prepared.body.iter().flat_map(|body| &body.statements).any(st::returns) {
+                        return Err(format!("{:?}: return_destination_unresolved", sheet.key));
+                    }
                     let program = st::StProgram::compile(
                         prepared,
                         &doc.labels,

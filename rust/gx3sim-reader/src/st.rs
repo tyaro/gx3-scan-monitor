@@ -858,7 +858,7 @@ fn worksheet_body(
     let complex = has_temporaries
         || entries.iter().any(|entry| {
             matches!(entry,
-        MilEntry::Instruction{operation,..} if matches!(operation.as_str(),"StIf"|"StWhile"|"StCase"|"StFor"|"FBCALL"|"FUNCALL"|"OUT"|"StNotOp"
+        MilEntry::Instruction{operation,..} if matches!(operation.as_str(),"StIf"|"StWhile"|"StCase"|"StFor"|"StReturn"|"FBCALL"|"FUNCALL"|"OUT"|"StNotOp"
             |"StEqOp"|"StNeOp"|"StLtOp"|"StLeOp"|"StGtOp"|"StGeOp"))
         });
     let conditional_count=entries.iter().filter(|e|matches!(e,MilEntry::Instruction{kind,condition,operation,..} if kind=="cl" && condition=="a" && operation!="END")).count();
@@ -1422,6 +1422,55 @@ mod tests {
         assert!(error.contains("StEndIf"), "{error}");
         let error = read(source, &saved.replace("StExit", "StElse")).unwrap_err();
         assert!(error.contains("StExit"), "{error}");
+    }
+
+    /// The converted rows are those GX Works3 saved for this text. Its CPU simulator shows 1 and 1.
+    #[test]
+    fn a_return_under_sm400_leaves_the_pou_from_the_saved_rows() {
+        let source = "D3600 := 1; D3601 := 1;\nIF SM400 THEN\nRETURN;\nEND_IF;\nD3601 := 2;";
+        let saved = concat!(
+            "V1:20:1:2:3:3:1:3:3:1:4:1:2:6:8:7:1:2:3:3:1:3:A:SM:MOV:K_1:D:MOV:K_1:D:StIf:A:SM:StThen:StReturn:StEndIf:A:SM:MOV:K_1:D:END",
+            ":ms{el=[mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=1:si=s}:d{s=#:a=3600:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=1:si=s}:d{s=#:a=3601:vt=nn}]}:mc{op=m{op=#}}",
+            ":mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}:mc{op=m{op=#}}:mc{op=m{op=#}}:mc{op=m{op=#}}",
+            ":mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=2:si=s}:d{s=#:a=3601:vt=nn}]}:mc{op=cl{op=#:ct=a}}]}"
+        );
+        let read = |source: &str, saved: &str| {
+            super::worksheet_entries("P", source, crate::mil::mil_entries(saved).unwrap(), "7", None, None)
+        };
+        let body = read(source, saved).unwrap();
+        expect_words(body.clone(), 3600, &[1, 1]);
+        // The text and the saved rows must have the same condition and the same RETURN.
+        for (from, to) in [("SM400", "SM401"), ("SM400", "M400"), ("RETURN;", "EXIT;"), ("RETURN;", ";")] {
+            assert!(read(&source.replace(from, to), saved).is_err(), "{to}");
+        }
+        assert!(read(source, &saved.replace("StReturn", "StRepeat")).unwrap_err().contains("StReturn"));
+        // Whether the other sheets of the block run after a RETURN is not known for ST.
+        let mut doc = trial(body);
+        let other = serde_json::json!(["P", "ST2"]);
+        for list in ["/plan/sheets", "/st"] {
+            let list = doc.pointer_mut(list).unwrap().as_array_mut().unwrap();
+            let mut sheet = list[0].clone();
+            sheet["key"] = other.clone();
+            list.push(sheet);
+        }
+        let error = gx3sim_engine::Engine::new(&crate::decode(&doc).unwrap()).err().unwrap();
+        assert!(error.contains("return_destination_unresolved"), "{error}");
+    }
+
+    /// The rows are put together from those GX Works3 saves for a RETURN in an IF; this text was not converted by GX Works3.
+    #[test]
+    fn a_return_without_a_block_leaves_the_pou() {
+        let source = "D10 := 1; RETURN; D10 := 2;";
+        let saved = concat!(
+            "V1:10:1:2:3:3:1:8:3:3:1:3:A:SM:MOV:K_1:D:StReturn:MOV:K_1:D:END:ms{el=[mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=1:si=s}:d{s=#:a=10:vt=nn}]}:mc{op=m{op=#}}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=2:si=s}:d{s=#:a=10:vt=nn}]}:mc{op=cl{op=#:ct=a}}]}"
+        );
+        let entries = crate::mil::mil_entries(saved).unwrap();
+        expect_words(super::worksheet_entries("P", source, entries, "7", None, None).unwrap(), 10, &[1]);
     }
 
     /// The three rows are those GX Works3 saved for this text. Its CPU simulator shows -32768 twice.

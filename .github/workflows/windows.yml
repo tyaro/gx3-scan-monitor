@@ -360,6 +360,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_exit.mjs rust/target/release/gx3sim.exe
 
+      - name: Verify RETURN in ST
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_st_return.mjs rust/target/release/gx3sim.exe
+
       - name: Verify global labels and constants of an IEC XML trial
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_globals.mjs rust/target/release/gx3sim.exe
