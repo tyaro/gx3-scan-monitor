@@ -843,7 +843,7 @@ impl Call {
         }
         let cells = self.direct.cells(mem)?;
         let read = |mem: &Memory| cells.iter().map(|cell| mem.read_transfer(cell)).collect::<Result<Vec<_>>>();
-        let read_texts = |mem: &Memory| self.direct.texts.iter().map(|cell| mem.read_text(cell)).collect::<Result<Vec<_>>>();
+        let read_texts = |mem: &Memory| self.direct.texts.iter().map(|cell| mem.text_storage(cell)).collect::<Result<Vec<_>>>();
         let kept = read(mem.shared_memory()?)?;
         let kept_texts = read_texts(mem.shared_memory()?)?;
         self.after.run(outputs, mem, edges, |mem| {

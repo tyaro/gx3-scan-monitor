@@ -363,6 +363,7 @@ mod tests {
     /// what the body has in `gPlainIn` when `gPlainOut` (D283 to D285) is there too.
     #[test]
     fn a_retained_array_must_not_undo_what_a_macro_fb_has_in_an_array_in_out() {
+        use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, ScanRunner};
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/macro-fb-arrays.gx3");
         let (sample, _) = convert(&path, Options::default()).unwrap();
         let scan = |retained: bool, same: bool, first: u32| {
@@ -405,14 +406,18 @@ mod tests {
             *one = json!("2");
             assert_eq!(doc["label_device_aliases"][&own], json!(["D", 280]));
             doc["label_device_aliases"][&own] = json!(["D", first]);
-            gx3sim_engine::Engine::new(&gx3sim_reader::decode(&doc).unwrap()).unwrap().scan()
+            let engine = gx3sim_engine::Engine::new(&gx3sim_reader::decode(&doc).unwrap()).unwrap();
+            // `gPlainOut` after each of the two calls.
+            let ranges = [460, 470].map(|start| DeviceRange { area: "D".into(), start, points: 3, unit: AccessUnit::Word });
+            let (_, values) = ScanRunner::new(engine).scan_observed(&ranges)?;
+            values.into_iter().collect::<Result<Vec<_>, String>>()
         };
         // D280 to D282 end just before the other array.
         scan(true, false, 280).unwrap();
         // The same array, and one that shares only D283 and D284 with it.
-        for (same, first) in [(true, 280), (false, 282)] {
-            scan(false, same, first).unwrap();
-        }
+        // The body writes `nTbl[0] + 2` in D284, from D283 (11, then 61) or from D282 (3, then 53).
+        assert_eq!(scan(false, true, 280).unwrap(), [[11, 13, 13], [61, 63, 63]]);
+        assert_eq!(scan(false, false, 282).unwrap(), [[11, 5, 13], [61, 55, 63]]);
         for error in [scan(true, true, 280), scan(true, false, 282)] {
             let error = error.unwrap_err();
             assert!(error.contains("fb_direct_argument_overlap"), "{error}");
