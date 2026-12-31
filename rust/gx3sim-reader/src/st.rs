@@ -32,6 +32,13 @@ fn digit_group(name: &str) -> Option<(u8, crate::device::Device<'_>)> {
     Some((digits, crate::device::parse(&rest[1..]).filter(|device| device.bit)?))
 }
 
+/// `TS100`, `TC100` and `TN100` of the timer T100, and `CS0`, `CC0` and `CN0` of the counter C0, as they are saved.
+fn timer_device(name: &str) -> Option<(&str, String)> {
+    let area = name.get(..2).filter(|area| matches!(*area, "TS" | "TC" | "TN" | "CS" | "CC" | "CN"))?;
+    let number = Some(&name[2..]).filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))?;
+    Some((area, format!("d{{s={area}:a={}:vt=nn}}", number.parse::<u32>().ok()?)))
+}
+
 struct Source<'a> {
     rest: &'a str,
     offset: usize,
@@ -390,6 +397,19 @@ impl Span<'_> {
         if let Some((digits, device)) = digit_group(&name).filter(|_| suffix.is_none()) {
             let expected = format!("M{{b=d{{s={}:a={}:vt=nn}}:m=c{{s=Ks:v={digits}}}}}", device.area, device.address);
             if !matches!(code, "A16" | "A16s" | "A16u") || saved != expected {
+                return Err(format!("STデバイス {} とMIL {saved} ({code}) が不一致", self.raw));
+            }
+            bindings.devices.insert((self.start, self.end(), expected));
+            return Ok(node("name", self.start, self.end(), self.raw, vec![]));
+        }
+        if let Some((area, expected)) = timer_device(&name).filter(|_| suffix.is_none()) {
+            // The coil is only the target of OUT_T and OUT_C, which do not come here.
+            let typed = match area {
+                "TS" | "CS" => code == "Abl",
+                "TN" | "CN" => matches!(code, "A16" | "A16s" | "A16u"),
+                _ => return Err(format!("STの直接デバイスが未対応 {}", self.raw)),
+            };
+            if !typed || saved != expected {
                 return Err(format!("STデバイス {} とMIL {saved} ({code}) が不一致", self.raw));
             }
             bindings.devices.insert((self.start, self.end(), expected));
@@ -1552,6 +1572,28 @@ mod tests {
             let entries = crate::mil::mil_entries(&saved).unwrap();
             let body = super::worksheet_entries("P", &source, entries, "7", Some(&symbols), None).unwrap();
             expect_words(body, 10, &expected);
+        }
+    }
+
+    /// The row is one GX Works3 saves for the current value of a timer, with another target.
+    #[test]
+    fn the_value_of_a_timer_device_is_read_from_the_saved_row() {
+        let read = |source: &str, saved: &str| {
+            let saved = format!(
+                "V1:4:1:2:3:3:A:SM:MOV:END:ms{{el=[mc{{op=lct{{op=#:lt=l:ct=a:as=[as{{vt=Abl}}]}}:as=[d{{s=#:a=400:vt=nn}}]}}\
+                 :mc{{op=cl{{op=#:ct=a:as=[as{{vt=A16}}:as{{vt=A16}}]}}:as=[{saved}:d{{s=D:a=10:vt=nn}}]}}:mc{{op=cl{{op=#:ct=a}}}}]}}"
+            );
+            super::worksheet_entries("P", source, crate::mil::mil_entries(&saved).unwrap(), "7", None, None)
+        };
+        expect_words(read("D10 := TN100;", "d{s=TN:a=100:vt=nn}").unwrap(), 10, &[0]);
+        expect_words(read("D10 := CN0;", "d{s=CN:a=0:vt=nn}").unwrap(), 10, &[0]);
+        for (source, saved) in [
+            ("D10 := TN101;", "d{s=TN:a=100:vt=nn}"),
+            ("D10 := CN100;", "d{s=TN:a=100:vt=nn}"),
+            ("D10 := TS100;", "d{s=TS:a=100:vt=nn}"),
+            ("D10 := TC100;", "d{s=TC:a=100:vt=nn}"),
+        ] {
+            assert!(read(source, saved).is_err(), "{source}");
         }
     }
 

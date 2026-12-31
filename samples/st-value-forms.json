@@ -1,0 +1,12 @@
+[
+  {"what": "NEG INT: -min+1, -min/2, nA:=-nA(min), -(nA)*2 (nA=5), -nA-nB, --nA相当, -max, FN(-nA)", "first": 3300, "values": [-32767, -16384, -32768, -10, -12, 5, -32767, 0]},
+  {"what": "NEG DINT(2語): -5, -min, -dA+1, dA:=-dA ; REAL(2語): -1.5, -0.0, -rB*2", "first": 3308, "values": [-5, -1, 0, -32768, -4, -1, -5, -1, 0, -16448, 0, 0, 0, -16320]},
+  {"what": "NEG FB の引数: FB(-nA, -(nB)); 定数ラベル -cK; IF -nA = -5; -nA < 0", "first": 3322, "values": [-507, -9, 1, 1]},
+  {"what": "NEG LREAL(4語): -2.5", "first": 3326, "values": [0, 0, 0, -16380]},
+  {"what": "ARG M: BOOL VAR_IN_OUT see1,2, M+0..3 / SPOT VAR_IN_OUT see1,2, 4語 / STRING see1,2, 12語 / BOOL 入出力 see1,2, 出力3点と前後", "first": 3330, "values": [1, 1, 1, 1, 1, 1, 99, 5, 99, 2, 3, 5, 2, 22872, 16961, 0, 0, 66, 0, 0, 67, 0, 0, 22872, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0]},
+  {"what": "ARG S: BOOL VAR_IN_OUT see1,2, M+0..3 / SPOT VAR_IN_OUT see1,2, 4語 / STRING see1,2, 12語 / BOOL 入出力 see1,2, 出力3点と前後", "first": 3364, "values": [2, 2, 2, 1, 1, 1, 1, 4, 1, 2, 3, 5, 1, 68, 16961, 0, 0, 66, 0, 0, 0, 0, 0, 22872, 0, 0, 2, 2, 1, 2, 1, 2, 1, 0]},
+  {"what": "停電保持の出力 BOOL 配列 see1,2, M900-902 / STORE[1].SPOTS→マクロ see1,2, gsS.SPOTS[0].PX,[1].PY / サブ 同 / 添字 3→4→3 see1,2, gaT[3],gaT[4],gnI / FB 初期値 サブ2, マクロ2", "first": 3398, "values": [2, 3, 2, 1, 2, 11, 14, 77, 5, 11, 14, 0, 5, 33, 133, 133, 44, 3, 55, 25, 56, 1, 0, 0]},
+  {"what": "WHILE bRun; WHILE NOT bEnd; UNTIL (bEnd); IF の後の UNTIL SM400; UNTIL TRUE; WHILE M.. AND", "first": 3422, "values": [4, 5, 6, 1, 1, 7]},
+  {"what": "タイマ T0: 段1 設定10で達した TN,TS / 段2 設定5に下げる / 段3 設定30に上げた直後 / 段4 その2秒後 / 段5 条件OFF。カウンタ C0 も同じ段(CN,CS) 各4語", "first": 3428, "values": [10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 0, 2, 10, 1, 0, 2, 10, 1]},
+  {"what": "0 除算（D199=1 で実行）: 結果。D190・D191 は前後の数", "first": 3452, "values": [0]}
+]

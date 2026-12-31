@@ -89,7 +89,7 @@ fn computed_input(
 }
 
 /// `OUT_T(EN, timer, setting);` and `OUT_C(EN, counter, setting);`: the timer or counter label is
-/// an input, and there is no output.
+/// an input, and there is no output. The coil of a label, `tHold.C`, and of a device, `TC100`, are bits.
 fn timer_coil(
     callee: Span<'_>,
     text: &mut Source<'_>,
@@ -127,7 +127,7 @@ fn timer_coil(
     let double = moves[2].2[0] == "A32";
     let ports = [
         (enable, enable_result, -2, "Abl", 0),
-        (timer, None, 1, "Ast", 201),
+        (timer, None, 1, if moves[1].2[0] == "Abl" { "Abl" } else { "Ast" }, 201),
         (setting, setting_result, 2, if double { "A32" } else { "A16" }, 212),
     ];
     for (i, ((span, computed, row, code, type_id), (at, ops, types))) in
@@ -149,6 +149,28 @@ fn timer_coil(
         }
         let (value, source) = if let Some(result) = computed {
             computed_input(&span, result, actual, code, at, arithmetic)?
+        } else if row == 1 && code == "Abl" {
+            let refused = || format!("{} に書けるのはタイマ・カウンタだけ: {}", header.name, span.raw);
+            let name = span.raw.to_ascii_uppercase();
+            let value = if let Some((area, expected)) = super::timer_device(&name) {
+                if !matches!(area, "TC" | "CC") || *actual != expected {
+                    return Err(refused());
+                }
+                bindings.devices.insert((span.start, span.end(), expected));
+                node("name", span.start, span.end(), span.raw, vec![])
+            } else {
+                // The members of a timer label are S, C and N. Only a plain label, not an element or a member.
+                let owner = actual
+                    .strip_prefix("I{b=l{id=")
+                    .and_then(|path| path.strip_suffix("/2}}"))
+                    .and_then(|path| path.split_once("}:m=pl{id="))
+                    .and_then(|(owner, _)| symbols.declaration(owner));
+                if !name.ends_with(".C") || !owner.is_some_and(|label| !label.array && matches!(label.type_id, 12..=17)) {
+                    return Err(refused());
+                }
+                span.source(actual, code, bindings)?.0
+            };
+            (value, json!([]))
         } else if row == 1 {
             // Only a plain timer or counter label, not a device or an element.
             if !symbols.declaration(actual).is_some_and(|label| {
