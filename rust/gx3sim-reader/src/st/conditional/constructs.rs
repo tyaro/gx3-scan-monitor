@@ -55,14 +55,7 @@ impl Statements {
         let (begin, finish) = expr.range();
         let direct = matches!(entries.peek(),Some(MilEntry::Instruction{kind,..}) if kind=="lct");
         let (value, writer, load, gate, kind) = if direct {
-            let (position, node, _) = self.contacts(&expr, entries, bindings)?;
-            (
-                node,
-                position,
-                position,
-                marker(entries, "StWhileDo")?,
-                "condition",
-            )
+            self.contact_condition(&expr, entries, bindings, "StWhileDo")?
         } else {
             let value = self
                 .arithmetic
@@ -93,12 +86,16 @@ impl Statements {
         let (block, _) = self.block(text, entries, bindings)?;
         text.keyword("UNTIL")?;
         marker(entries, "StUntil")?;
+        // After a block, such as `END_IF; UNTIL`, the condition starts with the SM400 contact.
+        if !self.on && on_load(entries) {
+            enabled(entries)?;
+            self.on = true;
+        }
         let expr = Expr::parse(text, 0)?;
         let (begin, finish) = expr.range();
         let direct = matches!(entries.peek(),Some(MilEntry::Instruction{kind,..}) if kind=="lct");
         let (value, writer, load, gate, kind) = if direct {
-            let (position, node, _) = self.contacts(&expr, entries, bindings)?;
-            (node, position, position, marker(entries, "StEndRepeat")?, "condition")
+            self.contact_condition(&expr, entries, bindings, "StEndRepeat")?
         } else {
             let value = self.arithmetic.bind(&expr, entries, bindings, "temporary")?;
             let (load, gate) = self.condition_marker(entries, &value.operand, "StEndRepeat")?;
@@ -110,6 +107,20 @@ impl Statements {
         self.on = false;
         self.conditions.push(json!({"statement_start":start,"statement_end":end,"role":"repeat","start":begin,"end":finish,"status":"bound","reason":"","marker":gate,"load":load,"source_kind":kind,"writer":writer,"operand_type":"Abl"}));
         Ok(node("repeat", start, end, "", vec![block, value]))
+    }
+
+    /// The value, its writer, the contact, the marker and the kind. A single bit has no operator
+    /// that writes a result.
+    fn contact_condition(
+        &mut self,
+        expr: &Expr<'_>,
+        entries: &mut Entries,
+        bindings: &mut Bindings<'_>,
+        marker_name: &str,
+    ) -> Result<(Value, usize, usize, usize, &'static str)> {
+        let (position, value, kind) = self.contacts(expr, entries, bindings)?;
+        let writer = if matches!(expr, Expr::Leaf(_)) { 0 } else { position };
+        Ok((value, writer, position, marker(entries, marker_name)?, kind))
     }
 
     fn condition_marker(

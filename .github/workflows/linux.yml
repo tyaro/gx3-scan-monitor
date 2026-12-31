@@ -276,7 +276,7 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_st_control.mjs rust/target/release/gx3sim
 
-      - name: Verify EXIT in the FOR loops of ST
+      - name: Verify EXIT in the loops of ST
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_exit.mjs rust/target/release/gx3sim
 

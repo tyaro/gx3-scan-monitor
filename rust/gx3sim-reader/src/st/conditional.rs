@@ -156,10 +156,14 @@ impl Statements {
                 statements.push(node("empty", start, text.offset, "", vec![]));
                 continue;
             }
-            // One marker, without the SM400 contact that other statements start with.
+            // One marker. The SM400 contact comes before it only after a block, as in `END_IF; EXIT;`.
             if text.word("EXIT") {
                 let start = text.keyword("EXIT")?;
                 let end = text.offset;
+                if on_load(entries) {
+                    enabled(entries)?;
+                    self.on = true;
+                }
                 marker(entries, "StExit")?;
                 text.punctuation(";")?;
                 statements.push(node("exit", start, end, "", vec![]));

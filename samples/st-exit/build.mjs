@@ -1,6 +1,6 @@
 // ST の FOR を EXIT で抜ける形の IEC 61131-10 XML を作る。gx3sim でそのまま試走できる。
 // 使い方: node samples/st-exit/build.mjs 出力.xml [プログラム名...]
-// EXIT_IF は、GX Works3 の CPU シミュレータで値を確かめた本文と同じ。EXIT_NEST の値は確かめていない。
+// どちらも、GX Works3 の CPU シミュレータで値を確かめた本文と同じ（EXIT_NEST は、結果のデバイスの番地だけが違う）。
 import { writeProject } from '../st-import-xml.mjs';
 
 const programs = {
