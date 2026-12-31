@@ -669,3 +669,5 @@ samples/st-exit/build.mjs
 tools/check_st_exit.mjs
 samples/st-exit.gx3
 samples/st-exit-after-block.gx3
+samples/iec-negate/build.mjs
+tools/check_iec_negate.mjs

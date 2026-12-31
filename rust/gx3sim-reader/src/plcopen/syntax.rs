@@ -18,6 +18,8 @@ pub(super) enum Expr {
     Not(Box<Expr>),
     Binary(Binary, Box<Expr>, Box<Expr>),
     Call(String, Vec<Argument>),
+    /// `-value`, but not `-5`, which is a number.
+    Negate(Box<Expr>),
     /// `WORD_TO_INT(value)`: from, to.
     Convert(Type, Type, Box<Expr>),
 }
@@ -85,7 +87,7 @@ fn beyond(body: &[Statement], gx3: bool) -> bool {
                 !known || element(left, gx3) || element(right, gx3)
             }
             Expr::Call(_, args) => arguments(args, gx3),
-            Expr::Convert(..) | Expr::Word(_) | Expr::Real(_) => true,
+            Expr::Negate(_) | Expr::Convert(..) | Expr::Word(_) | Expr::Real(_) => true,
             Expr::Number { value, hex } => *hex || i16::try_from(*value).is_err(),
             Expr::Bool(_) | Expr::Int(_) | Expr::Dint(_) | Expr::Name(_) => false,
         }
@@ -356,6 +358,12 @@ impl<'a> Parser<'a> {
             return self.nested(Self::atom).map(|arg| Expr::Not(Box::new(arg)));
         }
         let negative = self.take("-");
+        if negative && self.peek().is_some_and(|token| token == "(" || token.starts_with(|c| name_char(c) && !c.is_ascii_digit())) {
+            if self.peek().is_some_and(|token| token.eq_ignore_ascii_case("NOT")) {
+                return Err("ST: -NOT は未対応です".into());
+            }
+            return self.nested(Self::atom).map(|arg| Expr::Negate(Box::new(arg)));
+        }
         let token = self.next()?;
         if negative || token.as_bytes()[0].is_ascii_digit() {
             if token.contains('.') && token != "." {
@@ -668,7 +676,7 @@ pub(super) fn named<'s>(body: &'s [Statement], found: &mut Named<'s>) {
             Expr::Bool(_) | Expr::Number { .. } | Expr::Int(_) | Expr::Word(_) | Expr::Dint(_) | Expr::Real(_) => {}
             Expr::Name(path) => name(path, found),
             Expr::Element(own) => element(own, found),
-            Expr::Not(value) | Expr::Convert(_, _, value) => expr(value, found),
+            Expr::Not(value) | Expr::Negate(value) | Expr::Convert(_, _, value) => expr(value, found),
             Expr::Binary(_, left, right) => {
                 expr(left, found);
                 expr(right, found);

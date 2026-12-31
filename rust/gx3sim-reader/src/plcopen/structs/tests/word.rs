@@ -1,6 +1,6 @@
 use super::{steps, variables};
 use crate::plcopen::{lower::Lower, parse_project, structs::parse_pous_for_gx3, xml};
-use gx3sim_ir::plcopen::{Step, Type, Value};
+use gx3sim_ir::plcopen::{Binary, Step, Type, Value};
 
 const TYPES: &str = "Spot: PX WORD";
 const VARS: &str = "Count INT, Mark WORD, Long DINT, Rate REAL, Flag BOOL, Marks ARRAY[0..3] OF WORD";
@@ -84,6 +84,36 @@ fn other_mixtures_of_types_are_refused() {
 }
 
 #[test]
+fn a_minus_before_a_name_or_parentheses_subtracts_an_int_from_zero() {
+    for st in ["Count := -Count;", "Count := -(Count);", "Count := -D0;", "Count := -WORD_TO_INT(Mark);"] {
+        let Value::Binary(Binary::Subtract, zero, _) = value(st) else { panic!("{st}") };
+        assert!(matches!(*zero, Value::Int(0)), "{st}");
+    }
+    // A sign belongs to the operand: (-Count) + 1. A number keeps taking the type it is used with.
+    let Value::Binary(Binary::Add, left, _) = value("Count := -Count + 1;") else { panic!() };
+    assert!(matches!(*left, Value::Binary(Binary::Subtract, ..)));
+    assert!(matches!(value("Long := -5;"), Value::Dint(-5)));
+    assert!(matches!(value("Count := Count-Count;"), Value::Binary(Binary::Subtract, left, _) if matches!(*left, Value::Read(_))));
+    for (st, part) in [
+        ("Long := -Long;", "INT の値だけ"),
+        ("Mark := -Mark;", "INT の値だけ"),
+        ("Rate := -Rate;", "INT の値だけ"),
+        ("Flag := -Flag;", "INT の値だけ"),
+        ("Count := -Count.0;", "INT の値だけ"),
+        ("Mark := -D0;", "型が一致しません"),
+        ("Count := -(1 + 2);", "数字だけの式"),
+        ("Count := -(-(5));", "数字だけの式"),
+        ("Count := --Count;", "不正な整数の定数"),
+        ("Count := -NOT Count;", "-NOT"),
+        ("FOR Count := 3 TO 0 BY -Count DO Flag := TRUE; END_FOR;", "BY"),
+        ("CASE Count OF -Count: Flag := TRUE; END_CASE;", "整数定数"),
+    ] {
+        let error = steps(TYPES, VARS, st).err().unwrap_or_else(|| panic!("accepted {st}"));
+        assert!(error.contains(part), "{st}: {error}");
+    }
+}
+
+#[test]
 fn a_constant_keeps_its_own_type() {
     let constants = r#"<Vars constant="true"><Variable name="LIMIT_NO"><Type><TypeName>INT</TypeName></Type><InitialValue><SimpleValue value="5"/></InitialValue></Variable><Variable name="MASK"><Type><TypeName>WORD</TypeName></Type><InitialValue><SimpleValue value="16#8001"/></InitialValue></Variable></Vars><MainBody>"#;
     let run = |st: &str| {
@@ -138,6 +168,8 @@ fn the_gx3_side_refuses_words_and_the_new_operators() {
             .replace("One.PX := Two.PY;", "One := Two;");
         parse_pous_for_gx3(&xml(source.as_bytes()).unwrap(), true).map(|_| ())
     };
+    let error = read("Count INT, Flag BOOL", "Count := -Count;").unwrap_err();
+    assert!(error.contains("名前やかっこに付けた -"), "{error}");
     for st in [
         "Flag := Count = 1;",
         "Flag := Count <> 1;",
