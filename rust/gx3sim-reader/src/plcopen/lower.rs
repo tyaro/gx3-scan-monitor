@@ -1,7 +1,7 @@
 use super::{
     cells::{any_overlap, operand_bit, overlap, whole_rows, Cells, Rows},
     globals::{points, Assigned, Globals},
-    order::{self, Read},
+    order::{self, Read, Site},
     structs::Shape,
     syntax::{self, Argument, Expr, Statement},
     Class, Decl, DeclType, Kind, Pou,
@@ -1025,6 +1025,14 @@ impl<'a> Lower<'a> {
         Ok(Value::Read(target))
     }
 
+    fn capture_indexes(&mut self, value: Value, steps: &mut Vec<Step>) -> Result<Value> {
+        let Value::Element(mut element) = value else { return Ok(value) };
+        for index in &mut element.indexes {
+            index.value = self.capture(index.value.clone(), steps)?;
+        }
+        Ok(Value::Element(element))
+    }
+
     fn value(&mut self, source: &Expr, frame: &mut Scope, steps: &mut Vec<Step>) -> Result<Value> {
         self.tick()?;
         Ok(match source {
@@ -1091,9 +1099,19 @@ impl<'a> Lower<'a> {
                 } else if matches!(op, Binary::And | Binary::Or) && left.ty()? == Type::Bool {
                     order::condition(*op, first, &left, right, &later).ok_or_else(|| order::refused("AND・OR"))?
                 } else {
-                    order::operand(first, &left, &later).ok_or_else(|| order::refused("式"))?
+                    let site = match op {
+                        Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide | Binary::Remainder => Site::Arithmetic,
+                        _ => Site::Comparison,
+                    };
+                    order::operand(site, first, &left, [&**right], &later).ok_or_else(|| order::refused("式"))?
                 };
-                let left = if read == Read::BeforeCall { self.capture(left, steps)? } else { left };
+                let left = if read == Read::BeforeCall {
+                    self.capture(left, steps)?
+                } else if contains_call(right) && order::early_index(first) {
+                    self.capture_indexes(left, steps)?
+                } else {
+                    left
+                };
                 steps.append(&mut later);
                 Value::Binary(*op, Box::new(left), Box::new(after))
             }
@@ -1529,8 +1547,8 @@ impl<'a> Lower<'a> {
             if !order::changed(&value, &steps[first..]) {
                 continue;
             }
-            // Only the inputs of functions have been compared.
-            let read = order::operand(source, &value, &steps[first..]).filter(|_| pou.kind == Kind::Function);
+            let site = if pou.kind == Kind::Function { Site::FunctionInput } else { Site::FbInput };
+            let read = order::operand(site, source, &value, args.iter().map(argument_value), &steps[first..]);
             if read.ok_or_else(|| order::refused(target))? == Read::AfterCall {
                 read_late.push((at, value));
             }
@@ -1934,10 +1952,12 @@ fn bit_operands(operands: &[&Expr]) -> Result<()> {
 
 /// Whether an argument after `arg` has a call.
 fn contains_later_call(args: &[Argument], arg: &Argument) -> bool {
-    args.iter().skip_while(|own| !std::ptr::eq(*own, arg)).skip(1).any(|own| {
-        let (Argument::Input(_, value) | Argument::InOut(_, value) | Argument::Output(_, value)) = own;
-        contains_call(value)
-    })
+    args.iter().skip_while(|own| !std::ptr::eq(*own, arg)).skip(1).any(|own| contains_call(argument_value(own)))
+}
+
+fn argument_value(arg: &Argument) -> &Expr {
+    let (Argument::Input(_, value) | Argument::InOut(_, value) | Argument::Output(_, value)) = arg;
+    value
 }
 
 fn contains_call(expr: &Expr) -> bool {

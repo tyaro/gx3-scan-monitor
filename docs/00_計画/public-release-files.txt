@@ -678,3 +678,4 @@ tools/check_iec_call_order.mjs
 rust/gx3sim-reader/src/plcopen/structs/tests/order.rs
 rust/gx3sim-engine/tests/macro_arrays.rs
 rust/gx3sim-engine/tests/fixtures/macro-array-ports.json.gz
+samples/iec-call-order/operands.json

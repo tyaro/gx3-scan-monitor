@@ -2,13 +2,15 @@
 //!
 //! GX Works3 reads a variable or a device that is an operand itself where the operation is, which is after the
 //! call, and keeps what is calculated before the call: `D100 + BUMP(1)` and `(D100 + 1) + BUMP(1)`. These were
-//! compared with its CPU simulator (samples/st-function-forms.gx3). What was not compared is refused.
+//! compared with its CPU simulator (samples/st-function-forms.gx3 and samples/iec-call-order). What was not compared
+//! is refused.
 use super::{
     cells::{any_overlap, bit_rows, overlap, whole_rows, Rows},
     lower::{element_rows, place_rows},
     syntax::{Argument, Expr},
 };
-use gx3sim_ir::plcopen::{Binary, Element, Place, Step, Value};
+use crate::device;
+use gx3sim_ir::plcopen::{Binary, Element, Place, Step, Type, Value};
 
 /// How an operand is read when a call after it writes what it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,22 +141,139 @@ fn kept_element(element: &Element, sources: &[Expr], steps: &[Step]) -> bool {
             .all(|(index, source)| matches!(source, Expr::Binary(..)) || !changed(&index.value, steps))
 }
 
-/// Whether all that the steps change in a calculation are labels and devices alone, as in what was compared.
-fn compared(source: &Expr, value: &Value, steps: &[Step]) -> bool {
-    !changed(value, steps)
-        || alone(source, value)
-        || !logical(source)
-            && matches!((source, value), (Expr::Binary(_, left, right), Value::Binary(_, own, other))
-                if compared(left, own, steps) && compared(right, other, steps))
+/// Whether all that the steps change in a calculation is of a form that was compared. `simple` is a call of a
+/// function without outputs: with one that has them, only labels and devices alone were compared.
+fn compared(source: &Expr, value: &Value, steps: &[Step], simple: bool) -> bool {
+    if !changed(value, steps) || alone(source, value) {
+        return true;
+    }
+    match (source, value) {
+        (Expr::Binary(_, left, right), Value::Binary(_, own, other)) => {
+            !logical(source) && compared(left, own, steps, simple) && compared(right, other, steps, simple)
+        }
+        (Expr::Negate(inner), Value::Binary(Binary::Subtract, _, own))
+        | (Expr::Convert(_, _, inner), Value::Convert(_, own)) => {
+            simple && own.ty() != Ok(Type::Bool) && compared(inner, own, steps, simple)
+        }
+        _ => simple && (fixed(source, value) || moving(source, value)),
+    }
 }
 
-/// An operand of arithmetic or a comparison, or an input of a function, that the steps of a later call change.
-pub(super) fn operand(source: &Expr, value: &Value, steps: &[Step]) -> Option<Read> {
+/// `LIST[1]`, `SPOT.PX` or `D90Z1`: one operand of the CPU.
+fn fixed(source: &Expr, value: &Value) -> bool {
+    matches!((source, value), (Expr::Name(name), Value::Read(place))
+        if indexed(place).is_some() || name.contains(['[', '.']) && !place.name.starts_with("M{"))
+}
+
+/// `LIST[I]` or `LIST[I + 1]`.
+fn moving(source: &Expr, value: &Value) -> bool {
+    let (Expr::Element(source), Value::Element(element)) = (source, value) else { return false };
+    let ([index], [own]) = (source.indexes.as_slice(), element.indexes.as_slice()) else { return false };
+    !source.path.contains('.') && (alone(index, &own.value) || calculated(index))
+}
+
+fn calculated(source: &Expr) -> bool {
+    matches!(source, Expr::Binary(..) | Expr::Negate(_) | Expr::Convert(..))
+}
+
+/// What GX Works3 calculates before the call for an operand that it reads after it: the index in `LIST[I + 1]`.
+pub(super) fn early_index(source: &Expr) -> bool {
+    matches!(source, Expr::Element(element) if element.indexes.iter().any(calculated))
+}
+
+/// Where an operand is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Site {
+    Arithmetic,
+    /// A comparison or an XOR.
+    Comparison,
+    FunctionInput,
+    FbInput,
+}
+
+/// An operand of a calculation, or an input of a call, that the steps of a later call change. `later` has the call.
+pub(super) fn operand<'e>(
+    site: Site,
+    source: &Expr,
+    value: &Value,
+    later: impl IntoIterator<Item = &'e Expr>,
+    steps: &[Step],
+) -> Option<Read> {
+    let simple = !later.into_iter().any(has_outputs);
+    if site == Site::FbInput {
+        return match source {
+            _ if !simple => None,
+            _ if alone(source, value) || fixed(source, value) => Some(Read::AfterCall),
+            _ if moving(source, value) && !early_index(source) => Some(Read::AfterCall),
+            _ if calculated(source) && value.ty() != Ok(Type::Bool) && compared(source, value, steps, true) => {
+                Some(Read::BeforeCall)
+            }
+            _ => None,
+        };
+    }
     match (source, value) {
         _ if alone(source, value) => Some(Read::AfterCall),
         (Expr::Element(own), Value::Element(element)) if kept_element(element, &own.indexes, steps) => Some(Read::BeforeCall),
-        (Expr::Binary(..), _) if compared(source, value, steps) => Some(Read::BeforeCall),
+        _ if simple && site == Site::Arithmetic && (fixed(source, value) || moving(source, value)) => Some(Read::AfterCall),
+        _ if calculated(source) && compared(source, value, steps, simple && site != Site::Comparison) => Some(Read::BeforeCall),
         _ => None,
+    }
+}
+
+/// Whether a call in the expression names a variable for an output.
+fn has_outputs(source: &Expr) -> bool {
+    match source {
+        Expr::Call(_, args) => args.iter().any(|arg| match arg {
+            Argument::Input(_, value) => has_outputs(value),
+            Argument::Output(..) | Argument::InOut(..) => true,
+        }),
+        Expr::Element(element) => element.indexes.iter().any(has_outputs),
+        Expr::Binary(_, left, right) => has_outputs(left) || has_outputs(right),
+        Expr::Not(inner) | Expr::Negate(inner) | Expr::Convert(_, _, inner) => has_outputs(inner),
+        _ => false,
+    }
+}
+
+/// `BUMP(1)`, `BUMP(1) = 11` or `BUMP(1) + 1 = 12`. The first and the last were compared for functions without outputs.
+fn condition_call(right: &Expr, simple: bool) -> bool {
+    let right = match right {
+        Expr::Not(inner) => inner,
+        _ => right,
+    };
+    let call = |side: &Expr| match side {
+        Expr::Call(..) => true,
+        Expr::Binary(_, left, right) => simple && matches!((&**left, &**right), (Expr::Call(..), Expr::Number { .. })),
+        _ => false,
+    };
+    match comparison(right) {
+        Some((left, Expr::Number { .. })) => call(left),
+        _ => simple && matches!(right, Expr::Call(..)),
+    }
+}
+
+/// A contact of the condition: a BOOL alone, a bit of a device, or a comparison of what the CPU can read itself.
+fn contact(source: &Expr, value: &Value) -> bool {
+    let plain = |side: &Expr, own: &Value| matches!(side, Expr::Number { .. }) || alone(side, own) || fixed(side, own);
+    match (source, value) {
+        _ if alone(source, value) => true,
+        (Expr::Name(name), Value::Bit(word, _)) => {
+            matches!(&**word, Value::Read(word) if indexed(word).is_none())
+                && name.split_once('.').is_some_and(|(word, _)| device::parse(word).is_some())
+        }
+        (_, Value::Binary(_, own, other)) => {
+            comparison(source).is_some_and(|(left, right)| plain(left, own) && plain(right, other))
+        }
+        _ => false,
+    }
+}
+
+/// Contacts that are all joined by `op`.
+fn contacts(op: Binary, source: &Expr, value: &Value) -> bool {
+    match (source, value) {
+        (Expr::Binary(joined, left, right), Value::Binary(_, own, other)) if *joined == op => {
+            contacts(op, left, own) && contacts(op, right, other)
+        }
+        _ => contact(source, value),
     }
 }
 
@@ -163,22 +282,30 @@ pub(super) fn condition(op: Binary, source: &Expr, value: &Value, right: &Expr, 
     if alone(source, value) {
         return Some(Read::AfterCall);
     }
-    let (left, other) = comparison(source).filter(|_| compared(source, value, steps))?;
-    let right = match right {
-        Expr::Not(inner) => inner,
-        _ => right,
-    };
-    let args = match comparison(right)? {
-        (Expr::Call(_, args), Expr::Number { .. }) => args,
-        _ => return None,
-    };
-    let outputs = args.iter().any(|arg| matches!(arg, Argument::Output(..)));
-    let plain = |side: &Expr| matches!(side, Expr::Number { .. }) || matches!(side, Expr::Name(name) if !name.contains(['[', '.']));
-    match op {
-        // A function with outputs is called at its place.
-        _ if outputs => Some(Read::BeforeCall),
-        // The call of one without goes before the whole condition.
-        Binary::And if plain(left) && plain(other) => Some(Read::AfterCall),
-        _ => None,
+    let simple = !has_outputs(right);
+    if !condition_call(right, simple) {
+        return None;
     }
+    // A function with outputs is called at its place.
+    if !simple {
+        let kept = match (source, value) {
+            (Expr::Not(inner), Value::Not(own)) => alone(inner, own),
+            _ => comparison(source).is_some() && compared(source, value, steps, false),
+        };
+        return kept.then_some(Read::BeforeCall);
+    }
+    // The call of one without goes before the contacts of the condition, but not before what is calculated for them.
+    match (source, value) {
+        (Expr::Not(inner), Value::Not(own)) if contact(inner, own) => return Some(Read::AfterCall),
+        _ if contacts(op, source, value) => return Some(Read::AfterCall),
+        (Expr::Binary(Binary::Or, ..), _) if op == Binary::And => {
+            return contacts(Binary::Or, source, value).then_some(Read::BeforeCall);
+        }
+        _ => {}
+    }
+    let ((left, right), Value::Binary(_, own, other)) = (comparison(source)?, value) else { return None };
+    let early = |side: &Expr, own: &Value| {
+        !changed(own, steps) || moving(side, own) || calculated(side) && compared(side, own, steps, true)
+    };
+    (early(left, own) && early(right, other)).then_some(Read::BeforeCall)
 }
