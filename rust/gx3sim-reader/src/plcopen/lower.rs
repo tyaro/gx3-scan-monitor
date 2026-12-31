@@ -1,6 +1,7 @@
 use super::{
     cells::{any_overlap, operand_bit, overlap, whole_rows, Cells, Rows},
     globals::{points, Assigned, Globals},
+    order::{self, Read},
     structs::Shape,
     syntax::{self, Argument, Expr, Statement},
     Class, Decl, DeclType, Kind, Pou,
@@ -1073,7 +1074,7 @@ impl<'a> Lower<'a> {
                 if matches!(op, Binary::And | Binary::Or | Binary::Xor) {
                     bit_operands(&[left, right])?;
                 }
-                let mut later = Vec::new();
+                let (first, mut later) = (left.as_ref(), Vec::new());
                 let (left, after) = if Self::loose(frame, left) && !Self::loose(frame, right) {
                     let after = self.value(right, frame, &mut later)?;
                     (self.typed(left, after.ty()?, frame, steps)?, after)
@@ -1082,8 +1083,17 @@ impl<'a> Lower<'a> {
                     let after = self.typed(right, left.ty()?, frame, &mut later)?;
                     (left, after)
                 };
-                // A function in the right operand can change the left operand's device.
-                let left = if contains_call(right) { self.capture(left, steps)? } else { left };
+                // A function in the right operand can change what the left operand reads.
+                let read = if !contains_call(right) {
+                    Read::AfterCall
+                } else if !order::changed(&left, &later) {
+                    Read::BeforeCall
+                } else if matches!(op, Binary::And | Binary::Or) && left.ty()? == Type::Bool {
+                    order::condition(*op, first, &left, right, &later).ok_or_else(|| order::refused("AND・OR"))?
+                } else {
+                    order::operand(first, &left, &later).ok_or_else(|| order::refused("式"))?
+                };
+                let left = if read == Read::BeforeCall { self.capture(left, steps)? } else { left };
                 steps.append(&mut later);
                 Value::Binary(*op, Box::new(left), Box::new(after))
             }
@@ -1192,6 +1202,8 @@ impl<'a> Lower<'a> {
         let mut fed = BTreeSet::new();
         let mut outputs = BTreeMap::new();
         let mut input_values = Vec::new();
+        // The inputs with a function in an argument after them, and the steps before that.
+        let mut read_early = Vec::new();
         let mut aggregate_ports = Vec::new();
         let (mut structure_inputs, mut structure_outputs) = (Vec::new(), Vec::new());
         let (mut fed_outputs, mut structure_rows) = (BTreeSet::new(), Vec::new());
@@ -1276,7 +1288,8 @@ impl<'a> Lower<'a> {
                 }
             }
             match arg {
-                Argument::Input(pin, value) | Argument::InOut(pin, value) => {
+                Argument::Input(pin, source) | Argument::InOut(pin, source) => {
+                    let value = source;
                     let decl = if let Some(pin) = pin {
                         inputs.iter().find(|decl| &decl.name == pin).copied()
                     } else {
@@ -1406,8 +1419,11 @@ impl<'a> Lower<'a> {
                             _ => {}
                         }
                     }
-                    let value = self.capture(value, steps)?;
-                    input_values.push((&decl.name, value));
+                    let kept = self.capture(value.clone(), steps)?;
+                    if contains_later_call(args, arg) {
+                        read_early.push((input_values.len(), source, value, steps.len()));
+                    }
+                    input_values.push((&decl.name, kept));
                 }
                 Argument::Output(pin, actual) => {
                     let pin = pin.as_str();
@@ -1507,6 +1523,20 @@ impl<'a> Lower<'a> {
                     element.name
                 ));
             }
+        }
+        let mut read_late = Vec::new();
+        for (at, source, value, first) in read_early {
+            if !order::changed(&value, &steps[first..]) {
+                continue;
+            }
+            // Only the inputs of functions have been compared.
+            let read = order::operand(source, &value, &steps[first..]).filter(|_| pou.kind == Kind::Function);
+            if read.ok_or_else(|| order::refused(target))? == Read::AfterCall {
+                read_late.push((at, value));
+            }
+        }
+        for (at, value) in read_late {
+            input_values[at].1 = self.capture(value, steps)?;
         }
         for (name, value) in input_values {
             self.store(&mut callee, name, value, steps)?;
@@ -1672,7 +1702,7 @@ impl<'a> Lower<'a> {
         } else {
             &["IN"]
         };
-        let mut values = BTreeMap::new();
+        let (mut values, mut read_early) = (BTreeMap::new(), Vec::new());
         let mut output = None;
         let mut next = 0;
         for arg in args {
@@ -1687,6 +1717,9 @@ impl<'a> Lower<'a> {
                     }
                     .ok_or_else(|| format!("{name}: 未定義の入力ピン {pin:?}"))?;
                     let value = self.value(value, frame, steps)?;
+                    if contains_later_call(args, arg) {
+                        read_early.push((value.clone(), steps.len()));
+                    }
                     let value = self.capture(value, steps)?;
                     if values.insert(pin, value).is_some() {
                         return Err(format!("{name}: 入力ピン {pin} が重複しています"));
@@ -1700,6 +1733,9 @@ impl<'a> Lower<'a> {
                 Argument::Output(pin, _) => return Err(format!("{name}: 未定義の出力ピン {pin}")),
                 Argument::InOut(..) => return Err(format!("{name}: VAR_IN_OUT端子がありません")),
             }
+        }
+        if read_early.iter().any(|(value, first)| order::changed(value, &steps[*first..])) {
+            return Err(order::refused(name));
         }
         let mut take = |pin| {
             values
@@ -1840,7 +1876,7 @@ fn retain(rows: &mut Vec<gx3sim_ir::LabelKey>, id: usize, declarations: &[Decl],
     Ok(())
 }
 
-fn place_rows(place: &Place) -> Rows {
+pub(super) fn place_rows(place: &Place) -> Rows {
     if let Some(device) = device::parse(&place.name) {
         let first = i64::from(device.address);
         return whole_rows(device.area, first, points(place.ty));
@@ -1853,7 +1889,7 @@ fn place_rows(place: &Place) -> Rows {
 }
 
 /// Every row the indexes of an element can reach.
-fn element_rows(element: &Element) -> Rows {
+pub(super) fn element_rows(element: &Element) -> Rows {
     let last: i64 = element.indexes.iter().map(|index| (i64::from(index.count) - 1) * index.stride).sum();
     if element.bits {
         return (element.table.clone(), element.first_row..element.first_row + last + 1);
@@ -1894,6 +1930,14 @@ fn bit_operands(operands: &[&Expr]) -> Result<()> {
         return Err("AND・OR・XOR・NOT に、数字だけの四則は書けません（GX Works3 も変換エラーにします）".into());
     }
     Ok(())
+}
+
+/// Whether an argument after `arg` has a call.
+fn contains_later_call(args: &[Argument], arg: &Argument) -> bool {
+    args.iter().skip_while(|own| !std::ptr::eq(*own, arg)).skip(1).any(|own| {
+        let (Argument::Input(_, value) | Argument::InOut(_, value) | Argument::Output(_, value)) = own;
+        contains_call(value)
+    })
 }
 
 fn contains_call(expr: &Expr) -> bool {

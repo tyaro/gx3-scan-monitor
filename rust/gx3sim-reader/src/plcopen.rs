@@ -7,6 +7,7 @@ mod gx3_names;
 pub mod guide;
 mod skeleton;
 mod lower;
+mod order;
 mod syntax;
 mod st_diagrams;
 mod structs;

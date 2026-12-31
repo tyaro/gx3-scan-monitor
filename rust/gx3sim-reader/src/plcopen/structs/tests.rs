@@ -5,6 +5,7 @@ mod bits;
 mod control;
 mod indexed;
 mod names;
+mod order;
 mod word;
 
 const TYPES: &str = "Spot: PX INT, PY INT; Lane: ID INT, READY BOOL, TOTAL DINT, SPOT Spot, TRACK ARRAY[1..2] OF Spot; Other: PX INT, PY INT";
