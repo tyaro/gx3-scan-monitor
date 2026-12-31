@@ -74,9 +74,20 @@ impl<'a> Source<'a> {
         Ok(())
     }
 
+    /// The length of a `-(5)`, which GX Works3 saves as the constant -5.
+    fn negative_in_parentheses(&self) -> Option<usize> {
+        let digits = self.rest.strip_prefix("-(")?.split_once(')')?.0;
+        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits.len() + 3)
+    }
+
     fn operand(&mut self) -> Result<Span<'a>> {
         self.spaces()?;
         let start = self.offset;
+        if let Some(length) = self.negative_in_parentheses() {
+            let raw = &self.rest[..length];
+            self.skip(length);
+            return Ok(Span::new(start, raw));
+        }
         if let Some(quote @ ('\'' | '"')) = self.rest.chars().next() {
             let content = &self.rest[1..];
             let mut escaped = false;
@@ -483,7 +494,10 @@ impl Span<'_> {
             }
             return Ok(node("wide_string", self.start, self.end(), text, vec![]));
         }
-        let canonical = ordinary.to_ascii_uppercase();
+        let canonical = match ordinary.strip_prefix("-(").and_then(|rest| rest.strip_suffix(')')) {
+            Some(digits) => format!("-{digits}"),
+            None => ordinary.to_ascii_uppercase(),
+        };
         let typed = canonical.split_once('#').filter(|(ty, _)| {
             matches!((*ty, code), ("INT", "A16" | "A16s") | ("DINT", "A32" | "A32s")
                 | ("WORD", "A16" | "A16u") | ("DWORD", "A32" | "A32u") | ("REAL", "Ar32") | ("LREAL", "Ar64")
@@ -567,7 +581,7 @@ impl Span<'_> {
         if !agrees {
             return Err(format!("ST定数 {ordinary} とMIL {saved} が不一致"));
         }
-        Ok(node(kind, self.start, self.end(), if typed.is_some() { value } else { ordinary }, vec![]))
+        Ok(node(kind, self.start, self.end(), if typed.is_some() || ordinary.starts_with("-(") { value } else { ordinary }, vec![]))
     }
 
     fn source(
@@ -1494,6 +1508,51 @@ mod tests {
         expect_words(read(saved).unwrap(), 2028, &[0x8000, 0x8000]);
         let five = saved.replace("v=-32768", "v=5");
         assert!(read(&five).is_err());
+    }
+
+    /// The row is the one GX Works3 saved for this text. Its CPU simulator shows -5.
+    #[test]
+    fn a_minus_before_a_constant_in_parentheses_is_saved_as_the_constant() {
+        let saved = concat!(
+            "V1:6:1:2:3:3:1:3:A:SM:MOV:K_1:D:END:ms{el=[mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=-5:si=s}:d{s=#:a=3808:vt=nn}]}:mc{op=cl{op=#:ct=a}}]}"
+        );
+        let read = |source: &str| {
+            super::worksheet_entries("P", source, crate::mil::mil_entries(saved).unwrap(), "7", None, None)
+        };
+        expect_words(read("D3808 := -(5);").unwrap(), 3808, &[0xFFFB]);
+        for other in ["D3808 := -(6);", "D3808 := (5);", "D3808 := -();", "D3808 := -(5;"] {
+            assert!(read(other).is_err(), "{other}");
+        }
+    }
+
+    /// The rows are put together from those GX Works3 saves for a negated label, with devices for the arrays there.
+    /// Its CPU simulator shows -2147483648 for the DINT, and a zero without a sign for the REAL.
+    #[test]
+    fn a_negated_dint_or_real_is_written_to_the_target() {
+        use crate::symbols::Symbols;
+        for (type_id, value, constant, code, signed, (text, view), expected) in [
+            (5, "5", "K_2:v=5", "A32", "A32s", ("D10:D", "d"), vec![0xFFFB, 0xFFFF]),
+            (5, "-2147483648", "K_2:v=-2147483648", "A32", "A32s", ("D10:D", "d"), vec![0, 0x8000]),
+            (6, "1.5", "E_2n:v=3FC00000", "Ar32", "Ar32", ("D10:E", "r"), vec![0, 0xBFC0]),
+            (6, "0.0", "E_2n:v=0", "Ar32", "Ar32", ("D10:E", "r"), vec![0, 0]),
+            (7, "2.5", "E_4n:v=4004000000000000", "Ar64", "Ar64", ("D10:ED", "lr"), vec![0, 0, 0, 0xC004]),
+        ] {
+            let (kind, number) = constant.split_once(':').unwrap();
+            let names = ["A", "SM", "MOV", kind, "_lid/7/1", "StNotOp", "_lid/7/1", "D", "END"];
+            let lengths = names.map(|name| name.len().to_string()).join(":");
+            let saved = format!(
+                "V1:9:{lengths}:{}:ms{{el=[mc{{op=lct{{op=#:lt=l:ct=a:as=[as{{vt=Abl}}]}}:as=[d{{s=#:a=400:vt=nn}}]}}\
+                 :mc{{op=cl{{op=#:ct=a:as=[as{{vt={code}}}:as{{vt={code}}}]}}:as=[c{{s=#:{number}:si=s}}:l{{id=#}}]}}\
+                 :mc{{op=m{{op=#:as=[as{{vt={signed}}}:as{{vt={signed}}}]}}:as=[l{{id=#}}:d{{s=#:a=10:vt={view}}}]}}:mc{{op=cl{{op=#:ct=a}}}}]}}",
+                names.join(":")
+            );
+            let symbols = Symbols::for_test(vec![saved_local(1, "xA", type_id)], vec![], &[]);
+            let source = format!("xA := {value}; {text} := -xA;");
+            let entries = crate::mil::mil_entries(&saved).unwrap();
+            let body = super::worksheet_entries("P", &source, entries, "7", Some(&symbols), None).unwrap();
+            expect_words(body, 10, &expected);
+        }
     }
 
     /// The rows are put together from those GX Works3 saves for `WHILE` and for a single bit after `UNTIL`; this text was

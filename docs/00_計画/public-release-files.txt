@@ -681,3 +681,6 @@ rust/gx3sim-engine/tests/fixtures/macro-array-ports.json.gz
 samples/iec-call-order/operands.json
 samples/st-return.gx3
 tools/check_st_return.mjs
+samples/st-call-order.gx3
+samples/st-call-order.json
+tools/check_st_call_order.mjs

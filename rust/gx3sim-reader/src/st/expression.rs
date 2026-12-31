@@ -165,6 +165,7 @@ impl<'a> Expr<'a> {
             }
         } else if text.rest.starts_with('-')
             && !text.rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+            && text.negative_in_parentheses().is_none()
         {
             text.skip(1);
             let value = Self::parse(text, 7)?;
@@ -981,7 +982,7 @@ impl Arithmetic {
         let out = match (*op, ty) {
             ("+" | "-" | "*" | "/", "Ar32" | "Ar64" | "A16s" | "A16u" | "A32s" | "A32u")
             | ("**" | "negate", "Ar32")
-            | ("negate", "A16s")
+            | ("negate", "A16s" | "A32s" | "Ar64")
             | ("AND" | "&" | "OR" | "XOR" | "NOT", "Abl" | "A16u" | "A32u")
             | ("MOD", "A16s" | "A16u" | "A32s" | "A32u") => ty,
             ("=", "Ar32" | "A16s" | "A16u" | "A32s" | "A32u" | "Abl" | "Ass")

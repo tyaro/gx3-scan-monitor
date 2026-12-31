@@ -474,7 +474,9 @@ impl BinaryOp {
 
 pub(crate) enum UnaryCall {
     NegateReal,
+    NegateLongReal,
     NegateWord,
+    NegateDouble,
     NotBool,
     BoolToInteger,
     IntegerToBool,
@@ -495,7 +497,8 @@ pub(crate) enum UnaryCall {
     NotDouble,
     /// A 32-bit result of a call, as an operand of a signed or an unsigned operation.
     AsDouble(Code),
-    AbsWord,
+    /// Whether the result is an operand of a signed operation.
+    AbsWord(bool),
     AbsLongReal,
     SignedToLreal(Code),
     RealToInteger { wide: bool, result: Code },
@@ -568,11 +571,14 @@ fn checked_real_operand(value: f64, wide: bool) -> Result<()> {
 impl UnaryCall {
     pub(crate) fn evaluate(&self, source: Scalar) -> Result<Scalar> {
         Ok(match self {
-            Self::NegateReal => Scalar::Float(Real32::new(-source.real()?.as_f64())?),
+            // -(0.0) is 0.0 without a sign, as the CPU simulator of GX Works3 shows for a REAL.
+            Self::NegateReal => Scalar::Float(Real32::new(0.0 - source.real()?.as_f64())?),
+            Self::NegateLongReal => Scalar::LongReal(0.0 - source.long_real()?),
             Self::NegateWord => {
                 // -(-32768) stays -32768, as the CPU simulator of GX Works3 shows.
                 Scalar::Int(i64::from((source.integer()? as i16).wrapping_neg()))
             }
+            Self::NegateDouble => Scalar::Int(i64::from((source.integer()? as i32).wrapping_neg())),
             Self::NotBool => Scalar::Bool(!source.bit()?),
             Self::BoolToInteger => Scalar::Int(i64::from(source.bit()?)),
             Self::IntegerToBool => Scalar::Bool(source.integer()? != 0),
@@ -656,7 +662,10 @@ impl UnaryCall {
             Self::NotWord => Scalar::Int(i64::from(!(source.integer()? as u16))),
             Self::AsDouble(code) => code.normalize(source)?,
             Self::NotDouble => Scalar::Int(i64::from(!(source.integer()? as u32))),
-            Self::AbsWord => Scalar::Int(i64::from((source.integer()? as i16).unsigned_abs())),
+            Self::AbsWord(signed_result) => {
+                let word = (source.integer()? as i16).wrapping_abs();
+                Scalar::Int(if *signed_result { i64::from(word) } else { i64::from(word as u16) })
+            }
             Self::AbsLongReal => Scalar::LongReal(source.long_real()?.abs()),
             Self::DintToInt(signed_result) => {
                 let signed = source.integer()? as i32;
@@ -830,7 +839,7 @@ impl Expression {
                 _ => Err("invalid folded ST literal type".into()),
             };
         }
-        // A MOV to an FB input or a function argument does not tell that the value is unsigned.
+        // A MOV to an FB input or a function argument does not tell whether the value is signed.
         let code = match bindings.get(&(node.start, node.end)).and_then(|b| b.operand_types.last()) {
             Some(ty) if node.kind == "unary" && node.value.eq_ignore_ascii_case("NOT") => {
                 match (code, ty.as_str()) {
@@ -839,10 +848,17 @@ impl Expression {
                     _ => code,
                 }
             }
+            Some(ty) if node.kind == "unary" && node.value == "-" => match (code, ty.as_str()) {
+                ("A16", "A16s") => "A16s",
+                ("A32", "A32s") => "A32s",
+                _ => code,
+            },
             _ => code,
         };
         let unary = match (node.kind.as_str(), node.value.as_str(), code, source_kind) {
-            ("unary", "-", "Ar32", "temporary") => Some(UnaryCall::NegateReal),
+            ("unary", "-", "Ar32", "temporary" | "assignment_target") => Some(UnaryCall::NegateReal),
+            ("unary", "-", "Ar64", "temporary" | "assignment_target") => Some(UnaryCall::NegateLongReal),
+            ("unary", "-", "A32s", "temporary" | "assignment_target") => Some(UnaryCall::NegateDouble),
             ("unary", "-", "A16s", "temporary" | "assignment_target") => Some(UnaryCall::NegateWord),
             ("unary", "NOT", "Abl", "temporary" | "assignment_target" | "condition") => {
                 Some(UnaryCall::NotBool)
@@ -885,7 +901,8 @@ impl Expression {
                 return Err("invalid ST negation operand".into());
             };
             if operand_kind != "label"
-                && !(matches!(unary, UnaryCall::NotBool | UnaryCall::NotWord | UnaryCall::NotDouble | UnaryCall::NegateWord)
+                && !(matches!(unary, UnaryCall::NotBool | UnaryCall::NotWord | UnaryCall::NotDouble | UnaryCall::NegateWord
+                        | UnaryCall::NegateDouble | UnaryCall::NegateReal | UnaryCall::NegateLongReal)
                     && (matches!(operand_kind.as_str(), "device" | "temporary")
                         || source_kind == "condition"))
                 && !(matches!(unary, UnaryCall::NotWord | UnaryCall::NotDouble) && operand_kind == "constant")
@@ -2163,7 +2180,7 @@ fn accepts(name: &str, code: &str, dest: &str) -> bool {
         || dest == "A32" && code == "A32s"
         || matches!(
             (name, code),
-            ("DINT_TO_INT" | "WORD_TO_INT" | "BOOL_TO_INT" | "REAL_TO_INT", "A16s") | ("INT_TO_WORD" | "BOOL_TO_WORD", "A16u")
+            ("DINT_TO_INT" | "WORD_TO_INT" | "BOOL_TO_INT" | "REAL_TO_INT" | "ABS", "A16s") | ("INT_TO_WORD" | "BOOL_TO_WORD", "A16u")
         )
 }
 
@@ -2411,7 +2428,7 @@ fn signature(
             (None, "A16", "A16", &["IN1", "IN2"])
         }
         "ABS" if code == "Ar64" => (Some(UnaryCall::AbsLongReal), "Ar64", "Ar64", &["IN"]),
-        "ABS" => (Some(UnaryCall::AbsWord), "A16", "A16", &["IN"]),
+        "ABS" => (Some(UnaryCall::AbsWord(code == "A16s")), "A16", "A16", &["IN"]),
         "MOVE" => (Some(UnaryCall::Identity), "A16", "A16", &["IN"]),
         name @ ("SHL" | "SHR" | "ROR" | "ROL")
             if matches!(code, "A16" | "A32") && (name != "ROL" || enabled) =>
@@ -2688,6 +2705,26 @@ mod tests {
     fn an_int_is_negated_as_a_signed_word() {
         for (value, expected) in [(5, -5), (0xffff, 1), (0, 0), (0x8000, -0x8000)] {
             assert_eq!(UnaryCall::NegateWord.evaluate(Scalar::Int(value)).unwrap(), Scalar::Int(expected));
+        }
+    }
+
+    #[test]
+    fn a_negated_dint_wraps_and_a_negated_zero_has_no_sign() {
+        for (value, expected) in [(5, -5), (-5, 5), (-2147483648, -2147483648)] {
+            assert_eq!(UnaryCall::NegateDouble.evaluate(Scalar::Int(value)).unwrap(), Scalar::Int(expected));
+        }
+        for (value, expected) in [(1.5, -1.5), (0.0, 0.0)] {
+            let real = UnaryCall::NegateReal.evaluate(Scalar::Float(Real32::new(value).unwrap())).unwrap();
+            assert_eq!(real.real().unwrap().as_f64().to_bits(), f64::to_bits(expected));
+            let long = UnaryCall::NegateLongReal.evaluate(Scalar::LongReal(value)).unwrap();
+            assert_eq!(long.long_real().unwrap().to_bits(), f64::to_bits(expected));
+        }
+    }
+
+    #[test]
+    fn the_absolute_value_of_an_int_is_signed_for_a_signed_operation() {
+        for (value, signed, expected) in [(-7, true, 7), (7, true, 7), (-32768, true, -32768), (-32768, false, 32768)] {
+            assert_eq!(UnaryCall::AbsWord(signed).evaluate(Scalar::Int(value)).unwrap(), Scalar::Int(expected));
         }
     }
 
