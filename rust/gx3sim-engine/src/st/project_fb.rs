@@ -639,7 +639,7 @@ impl Call {
                 let (inward, outward, cells) = scope.whole_port(&callee, node, port, &body.table)?;
                 let cells = Arc::new(cells);
                 let itself = body.macro_type && port.formal_class != "VAR_OUTPUT_RETAIN";
-                let itself = if itself { scope.structure_key(node)? } else { None };
+                let itself = if itself { scope.structure_key(node, !inout)? } else { None };
                 if itself.is_some() {
                     whole.structures.push(cells.clone());
                 }
@@ -648,7 +648,7 @@ impl Call {
                     structures.insert(whole::root(&port.actual_operand));
                 }
                 // The body of the macro type works on the structure itself, but for a retained output as in
-                // `direct`. An array of structures has not been compared with GX Works3.
+                // `direct`. An array of structures as a VAR_IN_OUT has not been compared with GX Works3.
                 if let Some(actual) = itself {
                     arguments.insert(port.formal_row, actual);
                     continue;

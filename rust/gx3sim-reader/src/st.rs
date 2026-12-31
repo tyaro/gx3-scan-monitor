@@ -1171,11 +1171,144 @@ mod tests {
         }
     }
 
+    fn fb_label(table: &str, row: i64, name: &str, class: &str, type_id: i64, array: bool) -> crate::symbols::Declaration {
+        crate::symbols::Declaration {
+            table: table.into(), row, name: name.into(), class: class.into(), type_id, type_name: String::new(),
+            target_table: None, array, external: false,
+        }
+    }
+
+    /// Row 1 of table 7: an instance of the FB whose labels are in table 8.
+    fn fb_instance(name: &str, fb: &str) -> crate::symbols::Declaration {
+        let mut instance = fb_label("7", 1, name, "VAR", 99, false);
+        (instance.type_name, instance.target_table) = (fb.into(), Some("8".into()));
+        instance
+    }
+
+    /// A program that calls one FB with an input, an output and two more outputs. Each text comes with its saved rows.
+    fn fb_trial(
+        symbols: &crate::symbols::Symbols,
+        (caller, called): (&str, &str),
+        (fb_name, text, body): (&str, &str, &str),
+        aggregates: serde_json::Value,
+        macro_type: bool,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let read = |name: &str, source, saved, table| {
+            super::worksheet_entries(name, source, crate::mil::mil_entries(saved).unwrap(), table, Some(symbols), None)
+        };
+        let mut fb = read(fb_name, text, body, "8")?;
+        fb["macro_type"] = json!(macro_type);
+        let mut doc = trial(read("P", caller, called, "7")?);
+        let mut fbd = crate::fbd::Section::default().finish();
+        fbd["fb_instances"] = json!({"_lid/7/1": fb_name});
+        fbd["table_classes"] = json!({"8": [[1, "VAR_INPUT"], [2, "VAR_OUTPUT"], [3, "VAR_OUTPUT"], [4, "VAR_OUTPUT"], [5, "VAR"]]});
+        fbd["aggregates"] = aggregates;
+        fbd["st"]["fb_bodies"] = json!({fb_name: fb});
+        let versions = super::MODELS.iter().copied().chain([crate::fbd::VERSION, gx3sim_ir::st::BODY_VERSION]);
+        fbd["model_versions"] = json!(versions.collect::<std::collections::BTreeSet<_>>());
+        doc["model_versions"] = fbd["model_versions"].clone();
+        doc["fbd"] = fbd;
+        Ok(doc)
+    }
+
+    /// The rows are those GX Works3 saved for the call and for the body of FC_SPOT, of the macro type. tSpotIn is D680 to
+    /// D683 and tSpotOut D684 to D687. Its CPU simulator shows 99 and 5: the body works on the arrays themselves.
+    #[test]
+    fn a_macro_fb_works_on_the_structure_arrays_given_to_it() {
+        use crate::symbols::Symbols;
+        use serde_json::json;
+        let caller = "D680 := 1;\nD681 := 2;\nD682 := 3;\nD683 := 4;\nD684 := 11;\nD685 := 12;\nD686 := 13;\nD687 := 14;\nuCase10(sTbl := tSpotIn, sCopy => tSpotOut, nSee1 => D818, nSee2 => D819);";
+        let called = concat!(
+            "V1:48:1:2:3:3:1:3:3:1:3:3:1:3:3:1:3:3:1:3:3:1:3:3:1:3:3:1:38:3:8:8:8:6:8:1:2:3:8:8:8:3:8:8:1:3:8:8:1:3:A:SM:MOV:K_1:D:MOV:K_1:D:MOV:K_1:D:MOV:K_1:D:MOV:K_1:D:MOV:K_1:D:MOV:K_1:D:MOV:K_1:D:1:25:_lid/46743817004515773/11:l{id=#}:MOV:_lid/9/1:_lid/7/1:_lid/8/1:FBCALL:_lid/7/1:A:SM:MOV:_lid/7/1:_lid/8/2:_lid/9/2:MOV:_lid/7/1:_lid/8/3:D:MOV:_lid/7/1:_lid/8/4:D:END",
+            ":ms{el=[mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=1:si=s}:d{s=#:a=680:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=2:si=s}:d{s=#:a=681:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=3:si=s}:d{s=#:a=682:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=4:si=s}:d{s=#:a=683:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=11:si=s}:d{s=#:a=684:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=12:si=s}:d{s=#:a=685:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=13:si=s}:d{s=#:a=686:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=14:si=s}:d{s=#:a=687:vt=nn}]}",
+            ":ma{k=@FE/FB_START:ps=[p{k=NAME:v=#}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Ast}:as{vt=Ast}]}:as=[l{id=#}:I{b=l{id=#}:m=l{id=#}}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=fb}]}:as=[l{id=#}]}",
+            ":mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=Ast}:as{vt=Ast}]}:as=[I{b=l{id=#}:m=l{id=#}}:l{id=#}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[I{b=l{id=#}:m=l{id=#}}:d{s=#:a=818:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[I{b=l{id=#}:m=l{id=#}}:d{s=#:a=819:vt=nn}]}",
+            ":ma{k=@FE/FB_END}",
+            ":mc{op=cl{op=#:ct=a}}]}"
+        );
+        let text = "D680 := 99;\nnSee1 := sTbl[0].PX;\nsCopy[1].PY := 5;\nnSee2 := D687;";
+        let body = concat!(
+            "V1:18:1:2:3:3:1:3:8:3:8:8:3:3:8:3:8:3:1:8:A:SM:MOV:K_1:D:MOV:_lid/8/1:K_1:_lid/3/1:_lid/8/3:MOV:K_1:_lid/8/2:K_1:_lid/3/2:MOV:D:_lid/8/4",
+            ":ms{el=[mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=99:si=s}:d{s=#:a=680:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[I{b=A{a=l{id=#}:i=[c{s=#:v=0:si=s}]}:m=pl{id=#}}:l{id=#}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=5:si=s}:I{b=A{a=l{id=#}:i=[c{s=#:v=1:si=s}]}:m=pl{id=#}}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[d{s=#:a=687:vt=nn}:l{id=#}]}]}"
+        );
+        // Not saved by GX Works3: the same with nIdx, which is 0, as the index of the first read.
+        let moving = concat!(
+            "V1:18:1:2:3:3:1:3:8:8:8:8:3:3:8:3:8:3:1:8:A:SM:MOV:K_1:D:MOV:_lid/8/1:_lid/8/5:_lid/3/1:_lid/8/3:MOV:K_1:_lid/8/2:K_1:_lid/3/2:MOV:D:_lid/8/4",
+            ":ms{el=[mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=99:si=s}:d{s=#:a=680:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[I{b=A{a=l{id=#}:i=[l{id=#}]}:m=pl{id=#}}:l{id=#}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=5:si=s}:I{b=A{a=l{id=#}:i=[c{s=#:v=1:si=s}]}:m=pl{id=#}}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[d{s=#:a=687:vt=nn}:l{id=#}]}]}"
+        );
+        let array = |table: &str, row, name: &str, class: &str| {
+            let mut label = fb_label(table, row, name, class, 99, true);
+            (label.type_name, label.target_table) = ("SPOT".into(), Some("3".into()));
+            label
+        };
+        let labels = vec![
+            ("_lid/3/1", fb_label("3", 1, "PX", "", 4, false)),
+            ("_lid/3/2", fb_label("3", 2, "PY", "", 4, false)),
+            ("_lid/7/1", fb_instance("uCase10", "FC_SPOT")),
+            ("_lid/8/1", array("8", 1, "sTbl", "VAR_INPUT")),
+            ("_lid/8/2", array("8", 2, "sCopy", "VAR_OUTPUT")),
+            ("_lid/8/3", fb_label("8", 3, "nSee1", "VAR_OUTPUT", 4, false)),
+            ("_lid/8/4", fb_label("8", 4, "nSee2", "VAR_OUTPUT", 4, false)),
+            ("_lid/8/5", fb_label("8", 5, "nIdx", "VAR", 4, false)),
+            ("_lid/9/1", array("9", 1, "tSpotIn", "VAR_GLOBAL")),
+            ("_lid/9/2", array("9", 2, "tSpotOut", "VAR_GLOBAL")),
+        ];
+        let arrays = ["_lid/8/1", "_lid/8/2", "_lid/9/1", "_lid/9/2"].map(|key| (key, vec![(0, 2)])).into();
+        let symbols = Symbols::for_test(labels, arrays, &["9"]).with_fb("FC_SPOT", "8");
+        let run = |text: &str, body, macro_type: bool, expected: &[u16]| {
+            let row = json!([4, [], null]);
+            let array = json!([99, [[0, 2]], "3"]);
+            let aggregates = json!({"structures": {"3": [1, 2]}, "declarations": {
+                "_lid/3/1": row, "_lid/3/2": row, "_lid/8/1": array, "_lid/8/2": array, "_lid/8/3": row, "_lid/8/4": row,
+                "_lid/8/5": row, "_lid/9/1": array, "_lid/9/2": array}});
+            let mut doc = fb_trial(&symbols, (caller, called), ("FC_SPOT", text, body), aggregates, macro_type).unwrap();
+            doc["labels"]["declarations"] = json!({
+                "_lid/3/1": [4, []], "_lid/3/2": [4, []], "_lid/8/1": [99, [[0, 2]]], "_lid/8/2": [99, [[0, 2]]],
+                "_lid/9/1": [99, [[0, 2]]], "_lid/9/2": [99, [[0, 2]]]});
+            let cells = [(1, 0, 1), (1, 0, 2), (1, 1, 1), (1, 1, 2), (2, 0, 1), (2, 0, 2), (2, 1, 1), (2, 1, 2)];
+            let aliases = cells.into_iter().zip(680..).map(|((label, index, member), address)| {
+                let element = format!("A{{a=l{{id=_lid/9/{label}}}:i=[c{{s=K_1:v={index}:t={index}:si=s}}]}}");
+                (format!("I{{b={element}:m=pl{{id=_lid/3/{member}}}}}"), json!(["D", address]))
+            });
+            doc["label_device_aliases"] = aliases.collect::<serde_json::Map<_, _>>().into();
+            // D680 to D687, then the two the program gives.
+            let (arrays, seen) = expected.split_at(8);
+            expect(doc.clone(), 680, arrays);
+            expect(doc, 818, seen);
+        };
+        run(text, body, true, &[99, 2, 3, 4, 11, 12, 13, 5, 99, 5]);
+        run(&text.replace("sTbl[0]", "sTbl[nIdx]"), moving, true, &[99, 2, 3, 4, 11, 12, 13, 5, 99, 5]);
+        // The subroutine type copies the arrays before and after the body. What it does not write is 0.
+        run(text, body, false, &[99, 2, 3, 4, 0, 0, 0, 5, 1, 14]);
+    }
+
     /// The rows are those GX Works3 saved for the call and for the body of FC_BOOL, of the macro type. tBoolIn is M800 to
     /// M802 and tBoolOut M803 to M805. Its CPU simulator shows 1 and 1: the body works on the arrays themselves.
     #[test]
     fn a_macro_fb_works_on_the_bool_arrays_given_to_it() {
-        use crate::symbols::{Declaration, Symbols};
+        use crate::symbols::Symbols;
         use serde_json::json;
         let caller = "M800 := FALSE;\nM801 := FALSE;\nM802 := FALSE;\nM803 := FALSE;\nM804 := FALSE;\nM805 := FALSE;\nuCase7(bTbl := tBoolIn, bCopy => tBoolOut, nSee1 => D812, nSee2 => D813);";
         let called = concat!(
@@ -1222,44 +1355,25 @@ mod tests {
             ":mc{op=m{op=#}}]}"
         );
         let symbols = |given: i64| {
-            let label = |table: &str, row, name: &str, class: &str, type_id, array| Declaration {
-                table: table.into(), row, name: name.into(), class: class.into(), type_id, type_name: String::new(),
-                target_table: None, array, external: false,
-            };
-            let mut instance = label("7", 1, "uCase7", "VAR", 99, false);
-            (instance.type_name, instance.target_table) = ("FC_BOOL".into(), Some("8".into()));
+            let instance = fb_instance("uCase7", "FC_BOOL");
             let labels = vec![
                 ("_lid/7/1", instance),
-                ("_lid/8/1", label("8", 1, "bTbl", "VAR_INPUT", 1, true)),
-                ("_lid/8/2", label("8", 2, "bCopy", "VAR_OUTPUT", 1, true)),
-                ("_lid/8/3", label("8", 3, "nSee1", "VAR_OUTPUT", 4, false)),
-                ("_lid/8/4", label("8", 4, "nSee2", "VAR_OUTPUT", 4, false)),
-                ("_lid/9/1", label("9", 1, "tBoolIn", "VAR_GLOBAL", given, true)),
-                ("_lid/9/2", label("9", 2, "tBoolOut", "VAR_GLOBAL", 1, true)),
+                ("_lid/8/1", fb_label("8", 1, "bTbl", "VAR_INPUT", 1, true)),
+                ("_lid/8/2", fb_label("8", 2, "bCopy", "VAR_OUTPUT", 1, true)),
+                ("_lid/8/3", fb_label("8", 3, "nSee1", "VAR_OUTPUT", 4, false)),
+                ("_lid/8/4", fb_label("8", 4, "nSee2", "VAR_OUTPUT", 4, false)),
+                ("_lid/9/1", fb_label("9", 1, "tBoolIn", "VAR_GLOBAL", given, true)),
+                ("_lid/9/2", fb_label("9", 2, "tBoolOut", "VAR_GLOBAL", 1, true)),
             ];
             let arrays = ["_lid/8/1", "_lid/8/2", "_lid/9/1", "_lid/9/2"].map(|key| (key, vec![(0, 3)])).into();
             Symbols::for_test(labels, arrays, &["9"]).with_fb("FC_BOOL", "8")
         };
-        let read = |name: &str, source, saved, table, symbols: &Symbols| {
-            super::worksheet_entries(name, source, crate::mil::mil_entries(saved).unwrap(), table, Some(symbols), None)
-        };
         let run = |macro_type: bool, expected: &[u16]| {
-            let symbols = symbols(1);
-            let mut fb = read("FC_BOOL", text, body, "8", &symbols).unwrap();
-            fb["macro_type"] = json!(macro_type);
-            let mut doc = trial(read("P", caller, called, "7", &symbols).unwrap());
             let row = json!([4, [], null]);
             let array = json!([1, [[0, 3]], null]);
-            let declarations = json!({"_lid/8/1": array, "_lid/8/2": array, "_lid/8/3": row, "_lid/8/4": row, "_lid/9/1": array, "_lid/9/2": array});
-            let mut fbd = crate::fbd::Section::default().finish();
-            fbd["fb_instances"] = json!({"_lid/7/1": "FC_BOOL"});
-            fbd["table_classes"] = json!({"8": [[1, "VAR_INPUT"], [2, "VAR_OUTPUT"], [3, "VAR_OUTPUT"], [4, "VAR_OUTPUT"]]});
-            fbd["aggregates"] = json!({"declarations": declarations, "structures": {}});
-            fbd["st"]["fb_bodies"] = json!({"FC_BOOL": fb});
-            let versions = super::MODELS.iter().copied().chain([crate::fbd::VERSION, gx3sim_ir::st::BODY_VERSION]);
-            fbd["model_versions"] = json!(versions.collect::<std::collections::BTreeSet<_>>());
-            doc["model_versions"] = fbd["model_versions"].clone();
-            doc["fbd"] = fbd;
+            let aggregates = json!({"structures": {}, "declarations": {
+                "_lid/8/1": array, "_lid/8/2": array, "_lid/8/3": row, "_lid/8/4": row, "_lid/9/1": array, "_lid/9/2": array}});
+            let mut doc = fb_trial(&symbols(1), (caller, called), ("FC_BOOL", text, body), aggregates, macro_type).unwrap();
             doc["labels"]["declarations"] = json!({"_lid/9/1": [1, [[0, 3]]], "_lid/9/2": [1, [[0, 3]]]});
             doc["label_device_aliases"] = json!({"_lid/9/1": ["M", 800], "_lid/9/2": ["M", 803]});
             expect(doc, 812, expected);
@@ -1267,7 +1381,7 @@ mod tests {
         run(true, &[1, 1]);
         // The subroutine type copies the arrays before and after the body.
         run(false, &[2, 2]);
-        let error = read("P", caller, called, "7", &symbols(4)).unwrap_err();
+        let error = fb_trial(&symbols(4), (caller, called), ("FC_BOOL", text, body), json!(null), true).unwrap_err();
         assert!(error.contains("array shape"), "{error}");
     }
 
