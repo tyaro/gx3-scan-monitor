@@ -262,7 +262,7 @@ pub(super) fn parse_pous_for_gx3(root: &Node, parse_body: bool) -> Result<BTreeM
         }
         if syntax::not_for_gx3(&pou.body) {
             return Err(format!(
-                "{}: FOR・CASE・変数の添字・EI・DI・DATERD・型変換と、MOD・XOR、INTの範囲を超える定数・16進の定数・実数の定数を含むPLCopen XMLは、GX3への書込みと照合に未対応です",
+                "{}: FOR・CASE・変数の添字・EI・DI・DATERD・型変換と、MOD・XOR・名前やかっこに付けた -、INTの範囲を超える定数・16進の定数・実数の定数を含むPLCopen XMLは、GX3への書込みと照合に未対応です",
                 pou.name
             ));
         }

@@ -344,6 +344,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_real.mjs rust/target/release/gx3sim
 
+      - name: Check negated names in the ST of IEC XML
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_iec_negate.mjs rust/target/release/gx3sim
+
       - name: Check whole arrays given to the ports of an FB in PLCopen XML trials
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_array_ports.mjs rust/target/release/gx3sim

@@ -38,8 +38,7 @@ export const cases = measured
   .filter(({ statements }) => !unsupported.test(statements) && !refused.some((part) => statements.includes(part)))
   .map(({ statements, values }, i) => ({
     source: statements,
-    // 名前の前の - も、ここでは引き算にする
-    text: named(statements).replace(':= -FN_BUMP', ':= 0 - FN_BUMP'),
+    text: named(statements),
     first: 300 + 4 * i,
     values,
   }));
