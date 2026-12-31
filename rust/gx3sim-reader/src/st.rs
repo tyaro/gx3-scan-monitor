@@ -1136,8 +1136,8 @@ mod tests {
         (["_lid/7/1", "_lid/7/2"][row as usize - 1], declaration)
     }
 
-    /// Run a body for two scans, and the words from D2050 have the values after each.
-    fn expect_words(body: serde_json::Value, expected: &[u16]) {
+    /// Run a body for two scans, and the words from D`first` have the values after each.
+    fn expect_words(body: serde_json::Value, first: u32, expected: &[u16]) {
         use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, ScanRunner};
         use serde_json::json;
         let key = ["P", "ST"];
@@ -1157,7 +1157,7 @@ mod tests {
         }))
         .unwrap();
         let mut runner = ScanRunner::new(gx3sim_engine::Engine::new(&doc).unwrap());
-        let ranges = [DeviceRange { area: "D".into(), start: 2050, points: expected.len() as _, unit: AccessUnit::Word }];
+        let ranges = [DeviceRange { area: "D".into(), start: first, points: expected.len() as _, unit: AccessUnit::Word }];
         for _ in 0..2 {
             let (_, values) = runner.scan_observed(&ranges).unwrap();
             assert_eq!(values[0], Ok(expected.to_vec()));
@@ -1195,12 +1195,35 @@ mod tests {
             let entries = crate::mil::mil_entries(saved).unwrap();
             super::worksheet_entries("P", source, entries, "7", Some(&symbols), None)
         };
-        expect_words(read(source, saved).unwrap(), &[4, 3]);
+        expect_words(read(source, saved).unwrap(), 2050, &[4, 3]);
         // The text and the saved rows must both have the EXIT.
         let error = read(&source.replace("EXIT;", ";"), saved).unwrap_err();
         assert!(error.contains("StEndIf"), "{error}");
         let error = read(source, &saved.replace("StExit", "StElse")).unwrap_err();
         assert!(error.contains("StExit"), "{error}");
+    }
+
+    /// The three rows are those GX Works3 saved for this text. Its CPU simulator shows -32768 twice.
+    #[test]
+    fn a_negated_int_is_written_to_the_target_from_the_saved_rows() {
+        use crate::symbols::Symbols;
+        let source = "nMin := -32768; D2028 := -nMin; D2029 := -(nMin);";
+        let saved = concat!(
+            "V1:12:1:2:3:3:8:7:8:1:7:8:1:3:A:SM:MOV:K_1:_lid/7/1:StNotOp:_lid/7/1:D:StNotOp:_lid/7/1:D:END",
+            ":ms{el=[mc{op=lct{op=#:lt=l:ct=a:as=[as{vt=Abl}]}:as=[d{s=#:a=400:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=-32768:si=s}:l{id=#}]}",
+            ":mc{op=m{op=#:as=[as{vt=A16s}:as{vt=A16s}]}:as=[l{id=#}:d{s=#:a=2028:vt=nn}]}",
+            ":mc{op=m{op=#:as=[as{vt=A16s}:as{vt=A16s}]}:as=[l{id=#}:d{s=#:a=2029:vt=nn}]}",
+            ":mc{op=cl{op=#:ct=a}}]}"
+        );
+        let symbols = Symbols::for_test(vec![saved_local(1, "nMin", 4)], vec![], &[]);
+        let read = |saved: &str| {
+            let entries = crate::mil::mil_entries(saved).unwrap();
+            super::worksheet_entries("P", source, entries, "7", Some(&symbols), None)
+        };
+        expect_words(read(saved).unwrap(), 2028, &[0x8000, 0x8000]);
+        let five = saved.replace("v=-32768", "v=5");
+        assert!(read(&five).is_err());
     }
 
     /// The rows are put together from those GX Works3 saves for `WHILE` and for a single bit after `UNTIL`; this text was
@@ -1231,7 +1254,7 @@ mod tests {
         let locals = vec![saved_local(1, "bRun", 1), saved_local(2, "nCnt", 4)];
         let symbols = Symbols::for_test(locals, vec![], &[]);
         let entries = crate::mil::mil_entries(saved).unwrap();
-        expect_words(super::worksheet_entries("P", source, entries, "7", Some(&symbols), None).unwrap(), &[3]);
+        expect_words(super::worksheet_entries("P", source, entries, "7", Some(&symbols), None).unwrap(), 2050, &[3]);
     }
 
     /// Parentheses around an argument do not change where its value is written. The body read from the source and the

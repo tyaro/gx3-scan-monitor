@@ -570,10 +570,8 @@ impl UnaryCall {
         Ok(match self {
             Self::NegateReal => Scalar::Float(Real32::new(-source.real()?.as_f64())?),
             Self::NegateWord => {
-                let value = source.integer()? as i16;
-                // What the CPU gives for -(-32768) has not been compared.
-                let value = value.checked_neg().ok_or_else(|| format!("negate_overflow: -({value})"))?;
-                Scalar::Int(i64::from(value))
+                // -(-32768) stays -32768, as the CPU simulator of GX Works3 shows.
+                Scalar::Int(i64::from((source.integer()? as i16).wrapping_neg()))
             }
             Self::NotBool => Scalar::Bool(!source.bit()?),
             Self::BoolToInteger => Scalar::Int(i64::from(source.bit()?)),
@@ -845,7 +843,7 @@ impl Expression {
         };
         let unary = match (node.kind.as_str(), node.value.as_str(), code, source_kind) {
             ("unary", "-", "Ar32", "temporary") => Some(UnaryCall::NegateReal),
-            ("unary", "-", "A16s", "temporary") => Some(UnaryCall::NegateWord),
+            ("unary", "-", "A16s", "temporary" | "assignment_target") => Some(UnaryCall::NegateWord),
             ("unary", "NOT", "Abl", "temporary" | "assignment_target" | "condition") => {
                 Some(UnaryCall::NotBool)
             }
@@ -2688,10 +2686,9 @@ mod tests {
 
     #[test]
     fn an_int_is_negated_as_a_signed_word() {
-        for (value, expected) in [(5, -5), (0xffff, 1), (0, 0)] {
+        for (value, expected) in [(5, -5), (0xffff, 1), (0, 0), (0x8000, -0x8000)] {
             assert_eq!(UnaryCall::NegateWord.evaluate(Scalar::Int(value)).unwrap(), Scalar::Int(expected));
         }
-        assert!(UnaryCall::NegateWord.evaluate(Scalar::Int(0x8000)).unwrap_err().contains("negate_overflow"));
     }
 
     #[test]
