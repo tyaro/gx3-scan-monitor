@@ -358,13 +358,15 @@ mod tests {
         }
     }
 
-    /// `uP(nTbl := gPlainIn, nCopy => gPlainOut)` of `samples/macro-fb-arrays.gx3` with the input made a VAR_IN_OUT,
-    /// whose array is copied in and back. The body writes `nCopy[1]` in `gPlainOut` (D283 to D285) itself.
+    /// `uP(nTbl := gPlainIn, nCopy => gPlainOut)` of `samples/macro-fb-arrays.gx3` with the input made a VAR_IN_OUT.
+    /// The body works on both arrays themselves, so they may be one. A retained output is copied after the body, over
+    /// what the body has in `gPlainIn` when `gPlainOut` (D283 to D285) is there too.
     #[test]
-    fn a_whole_array_in_out_must_not_undo_what_a_macro_fb_wrote_in_an_array() {
+    fn a_retained_array_must_not_undo_what_a_macro_fb_has_in_an_array_in_out() {
+        use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, ScanRunner};
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/macro-fb-arrays.gx3");
         let (sample, _) = convert(&path, Options::default()).unwrap();
-        let scan = |same: bool, first: u32| {
+        let scan = |retained: bool, same: bool, first: u32| {
             let mut doc = sample.clone();
             let sheets = doc["st"].as_array_mut().unwrap();
             let body = &mut sheets.iter_mut().find(|sheet| sheet["body"]["name"] == "P_PLAIN").unwrap()["body"];
@@ -374,6 +376,10 @@ mod tests {
                 let call = &mut body["calls"]["calls"][at];
                 assert_eq!(call["fb_type"], "FB_PLAIN");
                 let after = call["funcall_position"].as_i64().unwrap() + 1;
+                if retained {
+                    assert_eq!(call["arguments"][1]["formal_row"], json!(2));
+                    call["arguments"][1]["formal_class"] = json!("VAR_OUTPUT_RETAIN");
+                }
                 let output = call["arguments"][1]["actual_operand"].clone();
                 let input = &mut call["arguments"][0];
                 assert_eq!((&input["formal_name"], &input["formal_row"]), (&json!("nTbl"), &json!(1)));
@@ -391,18 +397,28 @@ mod tests {
             let table = body["calls"]["calls"][0]["callee_table"].as_str().unwrap().to_owned();
             let classes = doc["fbd"]["table_classes"][&table].as_array_mut().unwrap();
             classes.iter_mut().find(|class| class[0] == 1).unwrap()[1] = json!("VAR_IN_OUT");
+            if retained {
+                classes.iter_mut().find(|class| class[0] == 2).unwrap()[1] = json!("VAR_OUTPUT_RETAIN");
+            }
             // `nTbl[0] + 1` would be the value that `nCopy[1]` already has when both name one array.
             let one = &mut doc["fbd"]["st"]["fb_bodies"]["FB_PLAIN"]["statements"][0]["children"][1]["children"][1]["value"];
             assert_eq!(*one, "1");
             *one = json!("2");
             assert_eq!(doc["label_device_aliases"][&own], json!(["D", 280]));
             doc["label_device_aliases"][&own] = json!(["D", first]);
-            gx3sim_engine::Engine::new(&gx3sim_reader::decode(&doc).unwrap()).unwrap().scan()
+            let engine = gx3sim_engine::Engine::new(&gx3sim_reader::decode(&doc).unwrap()).unwrap();
+            // `gPlainOut` after each of the two calls.
+            let ranges = [460, 470].map(|start| DeviceRange { area: "D".into(), start, points: 3, unit: AccessUnit::Word });
+            let (_, values) = ScanRunner::new(engine).scan_observed(&ranges)?;
+            values.into_iter().collect::<Result<Vec<_>, String>>()
         };
         // D280 to D282 end just before the other array.
-        scan(false, 280).unwrap();
+        scan(true, false, 280).unwrap();
         // The same array, and one that shares only D283 and D284 with it.
-        for error in [scan(true, 280), scan(false, 282)] {
+        // The body writes `nTbl[0] + 2` in D284, from D283 (11, then 61) or from D282 (3, then 53).
+        assert_eq!(scan(false, true, 280).unwrap(), [[11, 13, 13], [61, 63, 63]]);
+        assert_eq!(scan(false, false, 282).unwrap(), [[11, 5, 13], [61, 55, 63]]);
+        for error in [scan(true, true, 280), scan(true, false, 282)] {
             let error = error.unwrap_err();
             assert!(error.contains("fb_direct_argument_overlap"), "{error}");
         }

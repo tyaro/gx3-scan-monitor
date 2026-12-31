@@ -676,3 +676,5 @@ samples/iec-call-order/build.mjs
 samples/iec-call-order/cases.mjs
 tools/check_iec_call_order.mjs
 rust/gx3sim-reader/src/plcopen/structs/tests/order.rs
+rust/gx3sim-engine/tests/macro_arrays.rs
+rust/gx3sim-engine/tests/fixtures/macro-array-ports.json.gz

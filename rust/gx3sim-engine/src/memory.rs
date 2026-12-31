@@ -2079,7 +2079,7 @@ fn fields(text: &str) -> Option<BTreeMap<&str, &str>> {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-enum LabelValue {
+pub(crate) enum LabelValue {
     Bytes(Vec<u8>),
     Scalar(Scalar),
     Address(#[serde(with = "crate::checkpoint::addresses")] AddressRef),
@@ -2110,6 +2110,13 @@ impl UnwrittenValue {
             bits: 0,
         }
     }
+}
+
+/// The words of a STRING label that is assigned to a device, or the value of one that is not.
+#[derive(Debug, PartialEq)]
+pub(crate) enum TextStorage {
+    Words(Vec<TransferValue>),
+    Label(LabelValue),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4071,6 +4078,23 @@ impl Memory {
         };
         let size = gx3sim_ir::alias::assigned(&self.assigned_string_sizes, key).ok_or("size of an assigned STRING is unknown")?;
         Ok(Some(*size as usize))
+    }
+
+    /// What a STRING label holds, to tell whether it changes. Its words need not be a text, and a value that is not
+    /// known is no error.
+    pub(crate) fn text_storage(&self, arg: &Arg) -> Result<TextStorage> {
+        if let Some(size) = self.assigned_string_size(arg)? {
+            let words = (0..=size / 2).map(|offset| {
+                let word = self.text_word(arg, offset)?.ok_or("STRING label required")?;
+                self.read_transfer(&word)
+            });
+            return Ok(TextStorage::Words(words.collect::<Result<_>>()?));
+        }
+        let Place::Label(key) = &arg.place else {
+            return Err("STRING label required".into());
+        };
+        let value = self.labels.get(key).map(|(value, _)| value.clone());
+        Ok(TextStorage::Label(value.unwrap_or(LabelValue::Bytes(Vec::new()))))
     }
 
     pub fn read_text(&self, arg: &Arg) -> Result<Vec<u8>> {
