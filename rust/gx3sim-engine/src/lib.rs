@@ -168,6 +168,7 @@ impl Engine {
         memory.load_member_layout(&doc.labels);
         memory.label_device_aliases = doc.label_device_aliases.clone();
         memory.assigned_string_sizes = doc.assigned_string_sizes.clone();
+        memory.short_strings = doc.short_strings.clone();
         memory.label_bit_aliases =
             doc.label_bit_aliases.iter().map(|(key, (area, word, bit))| (key.clone(), ((area.clone(), *word), *bit))).collect();
         if let Some(limits) = &doc.timer_limits {

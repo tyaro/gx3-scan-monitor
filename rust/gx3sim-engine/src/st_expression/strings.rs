@@ -668,3 +668,27 @@ fn a_number_is_read_by_the_places_of_its_digits() {
     assert!(signed_digits(&text_head(b"12", None), false).unwrap_err().starts_with("indeterminate_value_used"));
     assert_eq!(signed_digits(&text_head(b" 1234", None), false), Ok(12340));
 }
+
+/// The digest of a state shows the texts only, as that of the Python version does. The checkpoint still holds what
+/// lies behind them, and the next conversion reads it.
+#[cfg(test)]
+#[test]
+fn a_restored_state_gives_the_same_number() {
+    use crate::{memory::Arg, Engine};
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json");
+    let doc = gx3sim_ir::read_ir(fixture).unwrap();
+    let text = Arg::parse("l{id=_lid/91/1}", "Ass", true).unwrap();
+    let states = [(&["12"][..], 20000), (&["   555", "12"], 20055)].map(|(writes, number)| {
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.scan().unwrap();
+        for value in writes {
+            cpu.state.memory.write_text_with_limit(&text, (*value).into(), 32).unwrap();
+        }
+        let restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+        for cpu in [&cpu, &restored] {
+            assert_eq!(signed_digits(&cpu.state.memory.read_text_head(&text).unwrap(), false), Ok(number));
+        }
+        cpu.state.memory.digest()
+    });
+    assert_eq!(states[0], states[1]);
+}
