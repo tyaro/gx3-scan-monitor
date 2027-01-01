@@ -689,3 +689,5 @@ samples/st-timer-devices.json
 samples/st-value-forms.gx3
 samples/st-value-forms.json
 tools/check_st_timer_devices.mjs
+samples/st-call-values.gx3
+samples/st-call-values.json
