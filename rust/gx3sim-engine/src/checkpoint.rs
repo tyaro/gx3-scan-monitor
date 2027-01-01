@@ -404,6 +404,15 @@ mod tests {
         let done = ((1, true, true), (0, true, true));
         assert_eq!(run(&mut cpu, 1), done);
         assert_eq!(run(&mut restart(&cpu), 30), done);
+        // An earlier version saved no mark for a long counter: it is compared with the setting once, and then stays.
+        for (setting, first) in [(5, (5, true, true)), (8, (5, false, true))] {
+            let mut cpu = Engine::new(&doc).unwrap();
+            cpu.scan().unwrap();
+            cpu.state.memory.set_timing_image("LC0", 5, true, true);
+            let mut cpu = restart(&cpu);
+            assert_eq!(run(&mut cpu, setting).0, first);
+            assert_eq!(run(&mut restart(&cpu), 30).0, first);
+        }
     }
 
     #[test]
