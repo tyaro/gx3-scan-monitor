@@ -43,6 +43,12 @@ struct Counter {
     last: f64,
 }
 
+/// How many inputs a function has besides the enable input.
+fn inputs(frame: &FunctionFrame) -> usize {
+    let rows = frame.model.iter().flat_map(|model| &model.inputs);
+    rows.filter(|(at, _)| *at > 0).count()
+}
+
 fn named(frame: &FunctionFrame) -> Option<&str> {
     frame.model.as_ref().map(|model| model.name.as_str())
 }
@@ -174,7 +180,8 @@ impl Trace {
                 let target = frame.targets.first();
                 target.map(|(_, operand, _)| Held::Next(world.cell(operand, "")))
             }
-            Some("ADD" | "ADD_E") => match (input(self, 1), input(self, 2)) {
+            // With more inputs the step is not one.
+            Some("ADD" | "ADD_E") if inputs(frame) == 2 => match (input(self, 1), input(self, 2)) {
                 (Some(Held::Constant(one)), Some(Held::Same(of)))
                 | (Some(Held::Same(of)), Some(Held::Constant(one)))
                     if one == 1.0 =>
@@ -714,8 +721,8 @@ mod tests {
             "model": {
                 "name": name, "kind": "", "version": "", "enable": true, "bound": false,
                 "edge": null,
-                "inputs": ports(if name == "FOR" { &[1] } else { &[] }),
-                "outputs": ports(if name == "INC" { &[1] } else { &[] }),
+                "inputs": ports(match name { "FOR" => &[1], "ADD" => &[1, 2, 3], _ => &[] }),
+                "outputs": ports(match name { "INC" => &[1], "ADD" => &[-1], _ => &[] }),
             },
         }))
         .unwrap()
@@ -778,6 +785,55 @@ mod tests {
         assert_eq!(circuit.passing["_lid/95/-1"], one);
         let eno = Some(Range::new(0.0, 1.0));
         assert_eq!(circuit.passing["_lid/95/-3"], eno);
+    }
+
+    /// `N := 0; FOR 10; BUF[N] := 1; N := ADD(N, 1, third); NEXT`, or `ADD(N, 1)`: the indexes that leave the array, and
+    /// the counters that were found.
+    fn added(third: Option<&str>) -> (usize, usize) {
+        let mut ir = crate::cause_table::tests::program("LD M0, MOV D9 D8");
+        let labels = &mut ir.labels.declarations;
+        labels.insert("_lid/1/1".into(), (Some(4), vec![(0, 10)]));
+        labels.insert("_lid/1/2".into(), (Some(4), vec![]));
+        let zero = "c{s=K_1:v=0:t=0:si=s}";
+        let one = "c{s=K_1:v=1:t=1:si=s}";
+        let ten = "c{s=K_1:v=10:t=10:si=s}";
+        let mut row = vec![
+            mil(1, "l", "A", &["d{s=SM:a=400:t=TRUE:vt=nn}"]),
+            mil(2, "", "MOV", &[zero, "_lid/1/2"]),
+            mil(3, "", "MOV", &[ten, "_lid/94/1"]),
+            mil(4, "", "FUNCALL", &["e{id=_pouid/1}"]),
+            mil(5, "", "MOV", &[one, "A{a=l{id=_lid/1/1}:i=[l{id=_lid/1/2}]}"]),
+            mil(6, "", "MOV", &["_lid/1/2", "_lid/99/1"]),
+            mil(7, "", "MOV", &[one, "_lid/99/2"]),
+            mil(9, "", "FUNCALL", &["e{id=_pouid/2}"]),
+            mil(10, "", "MOV", &["_lid/99/-1", "_lid/1/2"]),
+            mil(11, "", "FUNCALL", &["e{id=_pouid/3}"]),
+        ];
+        let mut frames = [frame(4, "FOR", &[]), frame(9, "ADD", &[]), frame(11, "NEXT", &[])];
+        match third {
+            Some(third) => row.insert(7, mil(8, "", "MOV", &[third, "_lid/99/3"])),
+            None => frames[1].model.as_mut().unwrap().inputs.truncate(2),
+        }
+        let mut world = World::new(&ir);
+        world.shared.extend(["94", "99", "911"].map(str::to_owned));
+        let mut found = 0;
+        for pass in 0..30 {
+            world.learning = pass == 0;
+            world.reporting = pass == 29;
+            let mut circuit = Circuit::default();
+            circuit.find_loops(&world, &row, &frames);
+            found = circuit.loops.len();
+            entries(&mut world, &mut circuit, &row, &frames);
+        }
+        assert_eq!(world.checked.len(), 1);
+        (world.hits.len(), found)
+    }
+
+    #[test]
+    fn index_range_does_not_take_three_inputs_for_a_step_of_one() {
+        assert_eq!(added(None), (0, 1));
+        assert_eq!(added(Some("c{s=K_1:v=1:t=1:si=s}")), (1, 0));
+        assert_eq!(added(Some("D9")), (1, 0));
     }
 
     #[test]
