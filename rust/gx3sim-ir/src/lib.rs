@@ -132,9 +132,9 @@ pub struct TrialIr {
     #[serde(default)]
     pub assigned_string_sizes: BTreeMap<String, u32>,
     /// The declared bytes of each label and member of STRING (an array by its element) that is shorter than
-    /// `SHORT_STRING`. A conversion to a number reads beyond the end of such a label.
-    #[serde(default)]
-    pub short_strings: BTreeMap<String, u32>,
+    /// `SHORT_STRING`. A conversion to a number reads beyond the end of such a label. An earlier version did not
+    /// write this: then the size of no STRING is known.
+    pub short_strings: Option<BTreeMap<String, u32>>,
     /// BOOL labels and members assigned to a bit of a word (`D10.5`).
     #[serde(default)]
     pub label_bit_aliases: BTreeMap<String, (String, u32, u8)>,

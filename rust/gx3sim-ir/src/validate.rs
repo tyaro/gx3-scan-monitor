@@ -214,7 +214,7 @@ impl TrialIr {
         if let Some(key) = self.assigned_string_sizes.keys().find(|key| !self.label_device_aliases.contains_key(*key)) {
             return Err(format!("size of a STRING without a device: {key}"));
         }
-        if let Some((key, _)) = self.short_strings.iter().find(|(_, size)| !(1..crate::SHORT_STRING).contains(*size)) {
+        if let Some((key, _)) = self.short_strings.iter().flatten().find(|(_, size)| !(1..crate::SHORT_STRING).contains(*size)) {
             return Err(format!("invalid size of a short STRING: {key}"));
         }
         for (key, (area, _, bit)) in &self.label_bit_aliases {

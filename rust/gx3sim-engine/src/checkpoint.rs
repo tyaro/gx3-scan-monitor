@@ -241,9 +241,10 @@ mod tests {
 
     #[test]
     fn what_lies_behind_a_short_text_survives_a_checkpoint() {
-        let doc = gx3sim_ir::read_ir(
+        let mut doc = gx3sim_ir::read_ir(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
         ).unwrap();
+        doc.short_strings = Some(BTreeMap::new());
         let mut cpu = Engine::new(&doc).unwrap();
         cpu.scan().unwrap();
         let text = crate::memory::Arg::parse("l{id=_lid/91/1}", "Ass", true).unwrap();

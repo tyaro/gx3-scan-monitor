@@ -676,7 +676,8 @@ fn a_number_is_read_by_the_places_of_its_digits() {
 fn a_restored_state_gives_the_same_number() {
     use crate::{memory::Arg, Engine};
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json");
-    let doc = gx3sim_ir::read_ir(fixture).unwrap();
+    let mut doc = gx3sim_ir::read_ir(fixture).unwrap();
+    doc.short_strings = Some(Default::default());
     let text = Arg::parse("l{id=_lid/91/1}", "Ass", true).unwrap();
     let states = [(&["12"][..], 20000), (&["   555", "12"], 20055)].map(|(writes, number)| {
         let mut cpu = Engine::new(&doc).unwrap();
