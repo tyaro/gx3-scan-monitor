@@ -292,6 +292,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_st_timer_devices.mjs rust/target/release/gx3sim
 
+      - name: Verify counter values written by ladders against GX Works3 values
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_ld_counter_writes.mjs rust/target/release/gx3sim
+
       - name: Verify global labels and constants of an IEC XML trial
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_globals.mjs rust/target/release/gx3sim

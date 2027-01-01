@@ -3250,13 +3250,14 @@ impl Memory {
             let setting = setting.max(1) as u32;
             let state = self.timers.entry(raw.to_owned()).or_default();
             // Once the setting is reached, the contact stays ON and nothing is counted until a reset, whatever the
-            // setting is and whatever a program writes to the value. A value from before a restart is compared first.
-            let reached = state.contact && !state.preset;
-            if on && !state.counter_on && !reached && state.current < setting {
-                state.current += 1;
+            // setting is and whatever a program writes to the value. Before that, only a pulse compares: a value written at
+            // or over the setting counts once more first. A value from before a restart is compared at once.
+            state.contact = if state.preset { state.current >= setting } else { state.contact };
+            if on && !state.counter_on && !state.contact {
+                state.current = state.current.saturating_add(1).min(if kind.long() { u32::MAX } else { 32767 });
+                state.contact = state.current >= setting;
             }
             state.counter_on = on;
-            state.contact = reached || state.current >= setting;
             state.preset = false;
             return Ok((state.current, state.contact));
         }
@@ -5616,7 +5617,7 @@ mod tests {
     }
 
     /// The CPU simulator of GX Works3 shows 2 and ON after CN20 := 2 on a counter that is done at 5, and the same after one
-    /// more pulse. A value of 0 has not been compared.
+    /// more pulse. A value of 0 does the same. tools/check_ld_counter_writes.mjs compares whole runs.
     #[test]
     fn a_done_counter_stays_done_when_its_value_is_written() {
         let current = Arg::parse("d{s=CN:a=20:vt=nn}", "A16", true).unwrap();
@@ -5668,7 +5669,7 @@ mod tests {
     }
 
     #[test]
-    fn counter_reset_preserves_coil_and_word_set_recomputes_on_out() {
+    fn counter_reset_preserves_coil_and_a_written_value_is_compared_on_the_next_pulse() {
         let kind = TimedDevice::Counter;
         let current = Arg {
             place: Place::Timer("C0".into(), kind),
@@ -5688,7 +5689,9 @@ mod tests {
         memory.write(&current, Scalar::Int(2)).unwrap();
         assert_eq!(memory.read(&contact).unwrap(), Scalar::Bool(false));
         memory.timer_coil("C0", kind, false, 2, false).unwrap();
-        assert_eq!(memory.read(&contact).unwrap(), Scalar::Bool(true));
+        assert_eq!(memory.read(&contact).unwrap(), Scalar::Bool(false));
+        memory.timer_coil("C0", kind, true, 2, false).unwrap();
+        assert_eq!(memory.timing_image("C0"), (3, true, true));
     }
 
     #[test]
