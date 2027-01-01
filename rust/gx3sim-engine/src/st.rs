@@ -1692,10 +1692,7 @@ mod tests {
         }
         let (node, call) = library_call("MUL", "A16", 3);
         assert_eq!(library_value(&node, &call, "A16s", &[5, 0xFFF9, 3]), Ok(Scalar::Int(-105)));
-        // Two REAL inputs are known, and MAX has two.
-        for (name, code) in [("ADD", "Ar32"), ("MAX", "A16")] {
-            assert!(value(name, code, &[1, 2, 3]).unwrap_err().starts_with("invalid ST expression call signature"), "{name}");
-        }
+        assert!(value("MAX", "A16", &[1, 2, 3]).unwrap_err().starts_with("invalid ST expression call signature"));
         assert!(value("ADD", "A16", &[1]).is_err());
         let (node, mut call) = library_call("ADD", "A16", 3);
         call.arguments[2].formal_name = "IN4".into();

@@ -694,3 +694,5 @@ samples/st-call-values.json
 samples/ld-counter-writes.gx3
 samples/ld-counter-writes.json
 tools/check_ld_counter_writes.mjs
+samples/st-call-types.gx3
+samples/st-call-types.json

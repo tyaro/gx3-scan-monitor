@@ -32,6 +32,19 @@ impl Real32 {
         Ok(Self(rounded))
     }
 
+    /// A halfway value goes away from zero, as the CPU simulator of GX Works3 shows for the sum, the difference and the
+    /// product of two REAL values in ST and in ladders.
+    pub fn half_away(value: f64) -> Result<Self> {
+        let even = Self::new(value)?;
+        let other = if value.abs() > even.as_f64().abs() {
+            f32::from_bits(even.bits() + 1)
+        } else {
+            return Ok(even);
+        };
+        let halfway = (f64::from(other) - value).abs() == (value - even.as_f64()).abs();
+        if halfway { Self::new(f64::from(other)) } else { Ok(even) }
+    }
+
     pub fn from_bits(bits: u32) -> Result<Self> {
         Self::new(f64::from(f32::from_bits(bits)))
     }
@@ -67,14 +80,14 @@ impl Real32 {
     pub fn binary(self, mil: &str, right: Self) -> Result<Self> {
         let a = self.as_f64();
         let b = right.as_f64();
-        Self::new(match mil {
-            "AddOpe" => a + b,
-            "SubOpe" => a - b,
-            "MulOpe" => a * b,
-            "DivOpe" if b == 0.0 => return Err("division_by_zero: Ar32".into()),
-            "DivOpe" => a / b,
-            _ => return Err(format!("unsupported REAL operation: {mil}")),
-        })
+        match mil {
+            "AddOpe" => Self::half_away(a + b),
+            "SubOpe" => Self::half_away(a - b),
+            "MulOpe" => Self::half_away(a * b),
+            "DivOpe" if b == 0.0 => Err("division_by_zero: Ar32".into()),
+            "DivOpe" => Self::new(a / b),
+            _ => Err(format!("unsupported REAL operation: {mil}")),
+        }
     }
 
     /// FBD POW rejects negative zero and subnormal operands, and flushes an
@@ -141,7 +154,13 @@ mod tests {
     fn arithmetic_rounds_once_and_reports_operation_errors() {
         let a = Real32::new(16_777_216.0).unwrap();
         let one = Real32::new(1.0).unwrap();
-        assert_eq!(a.binary("AddOpe", one).unwrap(), a);
+        // The CPU simulator of GX Works3 shows these five.
+        let real = |value| Real32::new(value).unwrap();
+        assert_eq!(a.binary("AddOpe", one).unwrap(), real(16_777_218.0));
+        assert_eq!(real(-16_777_216.0).binary("AddOpe", real(-1.0)).unwrap(), real(-16_777_218.0));
+        assert_eq!(real(16_777_218.0).binary("SubOpe", one).unwrap(), real(16_777_218.0));
+        assert_eq!(real(4097.0).binary("MulOpe", real(4097.0)).unwrap(), real(16_785_410.0));
+        assert_eq!(a.binary("AddOpe", real(0.5)).unwrap(), a);
         assert_eq!(a.binary("SubOpe", one).unwrap().as_f64(), 16_777_215.0);
         assert_eq!(Real32::new(0.1).unwrap().as_f64(), 0.10000000149011612);
         assert_eq!(

@@ -672,8 +672,8 @@ impl UnaryCall {
                 Scalar::Int(if *signed_result { i64::from(word) } else { i64::from(word as u16) })
             }
             Self::AbsDouble(signed_result) => {
-                // What GX Works3 gives for the smallest DINT has not been read.
-                let double = (source.integer()? as i32).checked_abs().ok_or("abs_unverified: -2147483648")?;
+                // The smallest DINT stays as it is, as the CPU simulator of GX Works3 shows.
+                let double = (source.integer()? as i32).wrapping_abs();
                 Scalar::Int(if *signed_result { i64::from(double) } else { i64::from(double as u32) })
             }
             Self::AbsReal => Scalar::Float(Real32::new(source.real()?.as_f64().abs())?),
@@ -1062,6 +1062,7 @@ impl Expression {
                 };
                 let raw = raw.replace('_', "");
                 let value = raw.parse().map_err(|_| format!("invalid ST real literal {}", node.value))?;
+                let value = if code == "Ar64" { gx3sim_ir::long_real_constant(&raw).unwrap_or(value) } else { value };
                 Ok(Self::Literal(if code == "Ar32" {
                     Real32::new(value)?;
                     let value = gx3sim_ir::real_constant(&raw)
@@ -1343,7 +1344,7 @@ impl Expression {
         if call.callee_origin != "external"
             || !accepts(&call.callee, code, dest)
             || result_types.as_slice() != [dest, dest]
-            || count != formals.len() && !(count > formals.len() && takes_more(base, dest, enable.is_some()))
+            || count != formals.len() && !(count > formals.len() && takes_more(base, dest))
         {
             return Err(format!("invalid ST expression call signature: {} ({code}, result {result_types:?}, {} arguments)", call.callee, arguments.len()));
         }
@@ -2203,10 +2204,10 @@ fn accepts(name: &str, code: &str, dest: &str) -> bool {
         )
 }
 
-/// Whether a function takes more inputs than its formal names say. REAL is left out: whether GX Works3
-/// rounds after each input is not known, and integers give the same bits either way.
-fn takes_more(base: &str, dest: &str, enabled: bool) -> bool {
-    matches!(base, "ADD" | "MUL") && matches!(dest, "A16" | "A32") && !enabled
+/// Whether a function takes more inputs than its formal names say. They are added or multiplied from the left, and the
+/// CPU simulator of GX Works3 shows a REAL rounded after each.
+fn takes_more(base: &str, dest: &str) -> bool {
+    matches!(base, "ADD" | "MUL") && matches!(dest, "A16" | "A32" | "Ar32" | "Ar64")
 }
 
 fn input_type(base: &str, src: &'static str, index: usize) -> &'static str {
@@ -2413,7 +2414,7 @@ fn signature(
                 &["IN"],
             )
         }
-        name @ ("AND" | "OR" | "XOR" | "MAX" | "MIN" | "MUL" | "MOD" | "GT" | "GE" | "LT"
+        name @ ("AND" | "OR" | "XOR" | "MAX" | "MIN" | "MOD" | "GT" | "GE" | "LT"
         | "LE" | "EQ" | "NE")
             if enabled =>
         {
@@ -2424,7 +2425,6 @@ fn signature(
                 "XOR" => WordFun::Xor,
                 "MAX" => WordFun::Max,
                 "MIN" => WordFun::Min,
-                "MUL" => WordFun::Multiply,
                 "MOD" => WordFun::Mod,
                 "GT" => WordFun::Gt,
                 "GE" => WordFun::Ge,
@@ -2441,8 +2441,10 @@ fn signature(
                 &["IN1", "IN2"],
             )
         }
-        // LREAL has not been compared with GX Works3. With EN only INT has, and its result only when stored.
-        "ADD" | "MUL" if code == "A16" || !enabled && matches!(code, "A16s" | "A32" | "A32s" | "Ar32") => {
+        // With EN only a result that is stored has been compared with GX Works3, and not with LREAL.
+        "ADD" | "MUL"
+            if matches!(code, "A16" | "A32" | "Ar32") || !enabled && matches!(code, "A16s" | "A32s" | "Ar64") =>
+        {
             let add = base == "ADD";
             let (op, code) = match code {
                 // The codes with a sign are for an operation that reads the result with it.
@@ -2450,6 +2452,7 @@ fn signature(
                 "A32s" => (if add { BinaryOp::DintAdd } else { BinaryOp::DintMultiply }, "A32"),
                 "A32" => (BinaryOp::UnsignedDouble(if add { Unsigned::Add } else { Unsigned::Multiply }), "A32"),
                 "Ar32" => (if add { BinaryOp::RealAdd } else { BinaryOp::RealMultiply }, "Ar32"),
+                "Ar64" => (if add { BinaryOp::Add } else { BinaryOp::Multiply }, "Ar64"),
                 _ => (BinaryOp::WordFun(if add { WordFun::Add } else { WordFun::Multiply }), "A16"),
             };
             binary = Some(op);
@@ -2467,10 +2470,10 @@ fn signature(
             (None, "A16", "A16", &["IN1", "IN2"])
         }
         "ABS" if code == "Ar64" => (Some(UnaryCall::AbsLongReal), "Ar64", "Ar64", &["IN"]),
-        "ABS" if !enabled && matches!(code, "A32" | "A32s") => {
+        "ABS" if code == "A32" || !enabled && code == "A32s" => {
             (Some(UnaryCall::AbsDouble(code == "A32s")), "A32", "A32", &["IN"])
         }
-        "ABS" if !enabled && code == "Ar32" => (Some(UnaryCall::AbsReal), "Ar32", "Ar32", &["IN"]),
+        "ABS" if code == "Ar32" => (Some(UnaryCall::AbsReal), "Ar32", "Ar32", &["IN"]),
         "ABS" => (Some(UnaryCall::AbsWord(code == "A16s")), "A16", "A16", &["IN"]),
         "MOVE" => (Some(UnaryCall::Identity), "A16", "A16", &["IN"]),
         name @ ("SHL" | "SHR" | "ROR" | "ROL")
@@ -2780,7 +2783,8 @@ mod tests {
         };
         for code in ["A32", "A32s"] {
             assert_eq!(apply(code, Scalar::Int(0xFFFF_FFF9)), Ok(Scalar::Int(7)));
-            assert_eq!(apply(code, Scalar::Int(0x8000_0000)), Err("abs_unverified: -2147483648".into()));
+            let smallest = if code == "A32" { 0x8000_0000 } else { -0x8000_0000 };
+            assert_eq!(apply(code, Scalar::Int(0x8000_0000)), Ok(Scalar::Int(smallest)));
         }
         let real = |x| Scalar::Float(Real32::new(x).unwrap());
         assert_eq!(apply("Ar32", real(-2.25)), Ok(real(2.25)));
@@ -2813,16 +2817,15 @@ mod tests {
         assert_eq!(apply("ADD", "Ar32", real(1.5), real(-2.25)), real(-0.75));
         assert_eq!(apply("MUL", "Ar32", real(1.5), real(-2.25)), real(-3.375));
         for name in ["ADD", "MUL"] {
-            for code in ["Ar64", "A16u"] {
-                assert!(signature(name, code, false, "call_result", false, false).unwrap().is_none(), "{name} as {code}");
+            assert!(signature(name, "A16u", false, "call_result", false, false).unwrap().is_none(), "{name} as A16u");
+            assert!(["A16", "A32", "Ar32", "Ar64"].iter().all(|code| takes_more(name, code)));
+            for (code, known) in [("A16", true), ("A32", true), ("Ar32", true), ("A16s", false), ("A32s", false), ("Ar64", false)] {
+                let found = signature(name, code, true, "call_result", false, false).unwrap();
+                assert_eq!(found.is_some(), known, "{name}_E as {code}");
             }
-            assert!(takes_more(name, "A16", false) && takes_more(name, "A32", false));
-            assert!(!takes_more(name, "Ar32", false) && !takes_more(name, "A16", true));
         }
-        assert!(signature("ADD", "A16", true, "call_result", false, false).unwrap().is_some());
-        for code in ["A16s", "A32", "Ar32"] {
-            assert!(signature("ADD", code, true, "call_result", false, false).unwrap().is_none(), "ADD_E as {code}");
-        }
+        assert_eq!(apply("ADD", "Ar64", Scalar::LongReal(1.5), Scalar::LongReal(-2.25)), Scalar::LongReal(-0.75));
+        assert_eq!(apply("MUL", "Ar64", Scalar::LongReal(1.5), Scalar::LongReal(-2.25)), Scalar::LongReal(-3.375));
     }
 
     #[test]

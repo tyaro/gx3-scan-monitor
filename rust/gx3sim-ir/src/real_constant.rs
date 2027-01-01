@@ -21,9 +21,41 @@ pub fn real_constant(text: &str) -> Option<f32> {
     value.is_normal().then_some(value.copysign(nearest))
 }
 
+/// The LREAL that GX Works3 makes of a constant: the nearest LREAL, rounded half up to fifteen significant digits.
+pub fn long_real_constant(text: &str) -> Option<f64> {
+    let nearest: f64 = text.parse().ok()?;
+    if nearest == 0.0 || !nearest.is_finite() {
+        return nearest.is_finite().then_some(nearest);
+    }
+    // An LREAL has at most 767 significant digits, so nothing is rounded here.
+    let exact = format!("{:.766e}", nearest.abs());
+    let (digits, power) = exact.split_once('e')?;
+    let digits = digits.replace('.', "");
+    let up = u64::from(digits.as_bytes()[15] >= b'5');
+    let fifteen = digits[..15].parse::<u64>().ok()? + up;
+    let value: f64 = format!("{fifteen}e{}", power.parse::<i32>().ok()? - 14).parse().ok()?;
+    value.is_finite().then_some(value.copysign(nearest))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::real_constant;
+    use super::{long_real_constant, real_constant};
+
+    #[test]
+    fn a_long_constant_keeps_fifteen_digits() {
+        // The CPU simulator of GX Works3 shows the first two.
+        for (text, value) in [
+            ("9007199254740992.0", 9_007_199_254_740_990.0),
+            ("0.1", 0.1),
+            ("-2.25", -2.25),
+            ("0.0", 0.0),
+            ("1.0E300", 1.0e300),
+            ("3.14159265358979", 3.14159265358979),
+        ] {
+            assert_eq!(long_real_constant(text), Some(value), "{text}");
+        }
+        assert_eq!(long_real_constant("1.0E999"), None);
+    }
 
     #[test]
     fn a_constant_is_the_value_that_gx_works3_saves() {

@@ -96,7 +96,11 @@ impl RealInstruction {
             return Err(format!("cpu_real_result_overflow: {result}"));
         }
         if self.dest_type == "Ar32" {
-            result = (result as f32) as f64;
+            result = if matches!(op, "AddOpe" | "SubOpe" | "MulOpe") {
+                crate::real::Real32::half_away(result)?.as_f64()
+            } else {
+                f64::from(result as f32)
+            };
         }
         if result.abs()
             < if self.dest_type == "Ar32" {

@@ -132,7 +132,9 @@ ST の汎用 FUN・汎用 FB の見本 [`samples/st-library-calls.gx3`](samples/
 
 GX3 の ST の符号の反転（`-nA`・`-(nA)`・`-nA * 2`）は、`INT`・`DINT`・`REAL`・`LREAL` に使えます。GX Works3 の CPU シミュレータと同じく、`INT`・`DINT` の最小値はそのまま、`REAL` の `0.0` は符号の無い `0.0` になります。
 
-GX3 の ST の `ADD`・`MUL` は、`INT`・`DINT`・`REAL` に使えます。`INT`・`DINT` は 3 つ以上の値も渡せます（`ADD(D100, nA, 3)`）。範囲を超えた結果は、GX Works3 の CPU シミュレータと同じく下位の 16（32）ビットになります。`ADD_E`・`MUL_E` は、`INT` の 2 つの値の結果をそのまま代入する形だけです（`EN` が `FALSE` の間は代入先を書き換えません。`EN` を切り替えたときの値は、GX Works3 の CPU シミュレータと同じです）。`REAL` の 3 つ以上の値、`LREAL`、`DINT`・`REAL` の `ADD_E`・`MUL_E` は未対応で、止めます。`ABS` は `INT`・`DINT`・`REAL`・`LREAL` に使えます。`DINT` の最小値（-2147483648）の `ABS` は未対応で、`abs_unverified` を出して止まります（GX Works3 の CPU シミュレータでは -2147483648 のままです）。
+GX3 の ST の `ADD`・`MUL` は、`INT`・`DINT`・`REAL`・`LREAL` に使え、3 つ以上の値も渡せます（`ADD(D100, nA, 3)`。左から 1 つずつ計算します）。`INT`・`DINT` の範囲を超えた結果は、GX Works3 の CPU シミュレータと同じく下位の 16（32）ビットになります。`ADD_E`・`MUL_E` は `INT`・`DINT`・`REAL` に使え、`EN` が `FALSE` の間は代入先を書き換えません。使えるのは、結果をそのまま代入する形だけです。`LREAL` の `ADD_E`・`MUL_E` は未対応で、止めます。`ABS` は `INT`・`DINT`・`REAL`・`LREAL` に使えます（最小値の `ABS` は最小値のままです）。
+
+`REAL` の和・差・積は、CPU シミュレータと同じく、ちょうど半分のときに 0 から遠い側へ丸めます（16777216 に 1 を足すと 16777218）。ラダーの `E+`・`E-`・`E*` も同じです。`LREAL` の定数は 15 桁に丸めます。`DINT_TO_REAL`・`LREAL_TO_REAL` に変数を渡したときのちょうど半分の値は、GX Works3 と比べていません。見本 [`samples/st-call-types.gx3`](samples/st-call-types.gx3)（R08EN）を [`tools/check_st_timer_devices.mjs`](tools/check_st_timer_devices.mjs) で試走し、`EN` を切り替えたときの毎スキャンの値と、丸めが値に出る数を、GX Works3 の CPU シミュレータの値と比べています。
 
 [`samples/st-case-label.gx3`](samples/st-case-label.gx3)（同じく R08EN）は、`CASE` の値に定数ラベルを書く見本です。定数ラベル、数字との並び（`LAST_POS, 8:`）、範囲（`MINUS_ONE..0:`・`2..FIRST_POS:`）、範囲と 1 つの値の並び、選ぶ値に書いた計算式（`CASE Pos - 1 OF`）を、[`tools/check_st_case_label.mjs`](tools/check_st_case_label.mjs) で同じように確かめています。
 
