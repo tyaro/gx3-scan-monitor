@@ -37,8 +37,10 @@ impl TextArrayMove {
         if values.iter().any(|bytes| bytes.len() > self.capacity) {
             return Err("ST FB STRING array element exceeds capacity".into());
         }
-        for ((_, target), bytes) in self.ports.iter().zip(values) {
+        let words = self.ports.iter().map(|(from, _)| memory.text_words(from, self.capacity)).collect::<Result<Vec<_>>>()?;
+        for (((_, target), bytes), words) in self.ports.iter().zip(values).zip(words) {
             memory.write_text_with_limit(target, bytes, self.capacity)?;
+            memory.settle_behind_text(target, &words)?;
         }
         Ok(())
     }

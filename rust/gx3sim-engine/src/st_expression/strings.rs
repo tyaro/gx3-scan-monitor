@@ -1,5 +1,6 @@
 //! Byte-oriented IEC string operations over saved ST call frames.
 use super::*;
+use crate::memory::{text_head, TextHead};
 
 pub(super) fn literal(raw: &str) -> Result<Vec<u8>> {
     let mut rest = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
@@ -208,6 +209,9 @@ impl Op {
     }
 
     pub(super) fn number(&self, args: &[Expression], mem: &mut impl StMemory) -> Result<Scalar> {
+        if let Self::Parse(kind @ (ParseAs::Int | ParseAs::Dint)) = self {
+            return Ok(Scalar::Int(signed_digits(&args[0].text_head(mem)?, matches!(kind, ParseAs::Dint))?));
+        }
         let data = args[0].text(mem)?;
         if let Self::Parse(kind) = self {
             return kind.convert(&data);
@@ -359,6 +363,21 @@ impl Expression {
             mem.write_text(target, value, capacity)
         }
     }
+    /// The memory that a STRING input starts with.
+    fn text_head(&self, mem: &mut impl StMemory) -> Result<TextHead> {
+        match self {
+            // The CPU reads 0 behind a constant, whatever the call before it read.
+            Self::StringLiteral(bytes) => Ok(text_head(bytes, Some(0))),
+            Self::Ordered(steps, value) => {
+                crate::st::order::run(steps, mem)?;
+                value.text_head(mem)
+            }
+            Self::Address(address) => mem.load_text_head(address),
+            // The result of a call lies in a temporary of the program.
+            _ => Ok(text_head(&self.text(mem)?, None)),
+        }
+    }
+
     pub(crate) fn text(&self, mem: &mut impl StMemory) -> Result<Vec<u8>> {
         match self {
             Self::StringLiteral(bytes) => Ok(bytes.clone()),
@@ -494,6 +513,27 @@ fn decimal_parts(s: &str) -> Option<(bool, String, usize, Option<&str>)> {
     Some((negative, digits, before.len(), exponent))
 }
 
+/// STRING_TO_INT and STRING_TO_DINT. The CPU goes by the place and not by the end of the text: the first byte is the
+/// sign, and each of the next 5 or 10 is a digit, where a space and NUL are 0. So '12' is 20000, and what lies behind
+/// the NUL counts too. It stops with 3401H at another byte in the place of a digit, and at a value out of range.
+fn signed_digits(head: &TextHead, wide: bool) -> Result<i64> {
+    let digits = &head[1..if wide { 11 } else { 6 }];
+    if digits.iter().flatten().any(|byte| !matches!(byte, 0 | b' ' | b'0'..=b'9')) {
+        return Err(format!("numeric_string_invalid: {:?}", head.map(|byte| byte.unwrap_or(0))));
+    }
+    let n = digits.iter().try_fold(0, |n, byte| Some(n * 10 + i64::from((*byte)?.saturating_sub(b'0'))));
+    let (Some(n), Some(sign)) = (n, head[0]) else {
+        return Err("indeterminate_value_used: the bytes behind the NUL of a short STRING".into());
+    };
+    let n = if sign == b'-' { -n } else { n };
+    let result = if wide {
+        i32::try_from(n).map(|n| i64::from(n as u32))
+    } else {
+        i16::try_from(n).map(|n| i64::from(n as u16))
+    };
+    result.map_err(|_| format!("conversion_out_of_range: {n}"))
+}
+
 impl ParseAs {
     fn convert(&self, bytes: &[u8]) -> Result<Scalar> {
         let invalid = || format!("numeric_string_invalid: {bytes:?}");
@@ -577,52 +617,79 @@ impl ParseAs {
                     .filter(|&b| b != b' ')
                     .fold(0, |n, b| (n << 4) + i64::from(b - b'0'))
             }
-            Self::Time | Self::Int | Self::Dint => {
-                let max = if matches!(self, Self::Int) { 6 } else { 11 };
-                let digits = if matches!(self, Self::Time) {
-                    s.replace(' ', "")
-                } else {
-                    // Spaces may stand between the sign and the digits: '-   45'.
-                    let text = s.trim_matches(' ');
-                    match text.strip_prefix('-') {
-                        Some(rest) => format!("-{}", rest.trim_start_matches(' ')),
-                        None => text.to_string(),
-                    }
-                };
+            Self::Int | Self::Dint => return Err("STRING_TO_INT and STRING_TO_DINT read the memory of the text".into()),
+            Self::Time => {
+                let digits = s.replace(' ', "");
                 let unsigned = digits.strip_prefix('-').unwrap_or(&digits);
-                // The CPU stops with 3401H at '123': INT needs all its six characters. DINT was not tried.
-                if s.len() > max || matches!(self, Self::Int) && s.len() != max
+                if s.len() > 11
                     || unsigned.is_empty()
                     || !unsigned.bytes().all(|b| b.is_ascii_digit())
                 {
                     return Err(invalid());
                 }
                 let n = digits.parse::<i64>().map_err(|_| invalid())?;
-                if (matches!(self, Self::Int) && i16::try_from(n).is_err())
-                    || i32::try_from(n).is_err()
-                {
-                    return Err(format!("conversion_out_of_range: {n}"));
-                }
-                if matches!(self, Self::Int) {
-                    i64::from(n as u16)
-                } else {
-                    i64::from(n as u32)
-                }
+                i32::try_from(n).map(|n| i64::from(n as u32)).map_err(|_| format!("conversion_out_of_range: {n}"))?
             }
         };
         Ok(Scalar::Int(integer))
     }
 }
 
-/// The values are those of the CPU simulator of GX Works3. It stops with 3401H at '123'.
+/// The values are those of the CPU simulator of GX Works3.
 #[cfg(test)]
 #[test]
 fn string_conversions_keep_the_widths_of_the_cpu() {
     assert_eq!(FormatAs::Word.convert(Scalar::Int(0xAF)).unwrap(), b"00AF");
     assert_eq!(FormatAs::Dword.convert(Scalar::Int(0x12_ABCD)).unwrap(), b"0012ABCD");
-    assert_eq!(ParseAs::Int.convert(b"   123"), Ok(Scalar::Int(123)));
-    assert_eq!(ParseAs::Int.convert(b"-   45"), Ok(Scalar::Int(0xFFD3)));
-    for refused in [&b"123"[..], b"- 4 5 ", b"     -"] {
-        assert!(ParseAs::Int.convert(refused).is_err());
+}
+
+/// The values are those of the CPU simulator of GX Works3 1.130.
+#[cfg(test)]
+#[test]
+fn a_number_is_read_by_the_places_of_its_digits() {
+    let int = |text: &str| signed_digits(&text_head(text.as_bytes(), Some(0)), false).map(|n| n as u16 as i16);
+    for (text, value) in [
+        ("   123", 123), ("-   45", -45), ("12", 20000), ("-3", -30000), ("1", 0), ("123", 23000), ("1234", 23400),
+        ("12345", 23450), ("", 0), ("123456", 23456), ("+00012", 12), ("12 456", 20456), ("   1 2", 102),
+        ("-  1 2", -102), (" 32767", 32767), ("-32768", -32768), (" 1234567", 12345), ("A00012", 12),
+    ] {
+        assert_eq!(int(text), Ok(value), "{text:?}");
     }
+    for refused in ["   12A", "     -"] {
+        assert!(int(refused).unwrap_err().starts_with("numeric_string_invalid"), "{refused:?}");
+    }
+    assert_eq!(int(" 32768"), Err("conversion_out_of_range: 32768".into()));
+    let dint = |text: &str| signed_digits(&text_head(text.as_bytes(), Some(0)), true);
+    assert_eq!(dint("12"), Ok(2_000_000_000));
+    assert_eq!(dint("         -5").map_err(|e| e.starts_with("numeric_string_invalid")), Err(true));
+    assert_eq!(dint("-         5"), Ok(i64::from(-5i32 as u32)));
+    assert!(dint("123").unwrap_err().starts_with("conversion_out_of_range"));
+    // Without the bytes behind the NUL there is no value, unless the CPU does not read them.
+    assert!(signed_digits(&text_head(b"12", None), false).unwrap_err().starts_with("indeterminate_value_used"));
+    assert_eq!(signed_digits(&text_head(b" 1234", None), false), Ok(12340));
+}
+
+/// The digest of a state shows the texts only, as that of the Python version does. The checkpoint still holds what
+/// lies behind them, and the next conversion reads it.
+#[cfg(test)]
+#[test]
+fn a_restored_state_gives_the_same_number() {
+    use crate::{memory::Arg, Engine};
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json");
+    let mut doc = gx3sim_ir::read_ir(fixture).unwrap();
+    doc.short_strings = Some(Default::default());
+    let text = Arg::parse("l{id=_lid/91/1}", "Ass", true).unwrap();
+    let states = [(&["12"][..], 20000), (&["   555", "12"], 20055)].map(|(writes, number)| {
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.scan().unwrap();
+        for value in writes {
+            cpu.state.memory.write_text_with_limit(&text, (*value).into(), 32).unwrap();
+        }
+        let restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+        for cpu in [&cpu, &restored] {
+            assert_eq!(signed_digits(&cpu.state.memory.read_text_head(&text).unwrap(), false), Ok(number));
+        }
+        cpu.state.memory.digest()
+    });
+    assert_eq!(states[0], states[1]);
 }

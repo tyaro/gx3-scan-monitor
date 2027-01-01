@@ -2142,11 +2142,30 @@ impl UnwrittenValue {
     }
 }
 
-/// The words of a STRING label that is assigned to a device, or the value of one that is not.
+/// The first bytes in the memory of a STRING, those behind its text too. `None` is a byte that the trial does not
+/// know. STRING_TO_DINT reads the most of them, 11.
+pub(crate) type TextHead = [Option<u8>; 12];
+
+/// The bytes that a text takes in the memory. NUL takes a word of its own after an even number of bytes.
+fn closed_length(size: usize) -> usize {
+    (size / 2 + 1) * 2
+}
+
+/// A text with its NUL, and `rest` in each byte behind them.
+pub(crate) fn text_head(text: &[u8], rest: Option<u8>) -> TextHead {
+    std::array::from_fn(|at| match text.get(at) {
+        Some(byte) => Some(*byte),
+        None if at < closed_length(text.len()) => Some(0),
+        None => rest,
+    })
+}
+
+/// The words of a STRING label that is assigned to a device, or the value of one that is not and what its memory
+/// starts with.
 #[derive(Debug, PartialEq)]
 pub(crate) enum TextStorage {
     Words(Vec<TransferValue>),
-    Label(LabelValue),
+    Label(LabelValue, TextHead),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2199,11 +2218,21 @@ pub(crate) struct Memory {
     pub sort_runtime: crate::ld::sort::Runtime,
     bits: DeviceBank<BitCell>,
     labels: LabelBank,
+    /// What the memory of a STRING label without a device holds, where the bytes behind its text are not all 0. They
+    /// are at the end of a checkpoint.
+    #[serde(skip)]
+    text_heads: BTreeMap<String, TextHead>,
     #[serde(skip)]
     pub(crate) label_device_aliases: BTreeMap<String, Device>,
     /// The declared bytes of the assigned labels of STRING.
     #[serde(skip)]
     pub(crate) assigned_string_sizes: BTreeMap<String, u32>,
+    /// The declared bytes of the labels of STRING that end before the last byte of a `TextHead`.
+    #[serde(skip)]
+    pub(crate) short_strings: BTreeMap<String, u32>,
+    /// The IR of an earlier version does not have `short_strings`.
+    #[serde(skip)]
+    pub(crate) string_sizes_unknown: bool,
     #[serde(skip)]
     pub(crate) label_bit_aliases: BTreeMap<String, (Device, u8)>,
     #[serde(skip)]
@@ -2335,6 +2364,8 @@ impl Memory {
 
     pub(crate) fn restore_layout(&mut self, initial: Self) {
         self.assigned_string_sizes = initial.assigned_string_sizes;
+        self.short_strings = initial.short_strings;
+        self.string_sizes_unknown = initial.string_sizes_unknown;
         self.skip_zero_only = initial.skip_zero_only;
         self.install_label_slots(initial.labels.into_slots());
         self.label_device_aliases = initial.label_device_aliases;
@@ -3369,6 +3400,10 @@ impl Memory {
             // An instance itself has no such class: its members carry it, at any depth.
             if label_ids(name).any(|id| retained.contains(&id)) {
                 self.labels.insert(&name.as_str().into(), cell.clone());
+                match previous.text_heads.get(name) {
+                    Some(head) => self.text_heads.insert(name.clone(), *head),
+                    None => self.text_heads.remove(name),
+                };
             }
         }
         for (name, state) in &previous.timers {
@@ -3824,6 +3859,16 @@ impl Memory {
     }
 
     pub fn write_transfer(&mut self, arg: &Arg, value: TransferValue) -> Result<()> {
+        if let (Code::Text, TransferValue::Unknown(unknown)) = (arg.code, &value) {
+            // Each word of it: a later short text leaves those behind its NUL as they are.
+            if let Some(size) = self.assigned_string_size(arg)? {
+                for offset in 0..=size / 2 {
+                    let word = self.text_word(arg, offset)?.ok_or("STRING label required")?;
+                    self.write_transfer(&word, TransferValue::Unknown(unknown.clone()))?;
+                }
+                return Ok(());
+            }
+        }
         if let Some(device) = self.device_alias(arg)? {
             return self.write_transfer(&device, value);
         }
@@ -4132,8 +4177,9 @@ impl Memory {
         let Place::Label(key) = &arg.place else {
             return Err("STRING label required".into());
         };
-        let value = self.labels.get(key).map(|(value, _)| value.clone());
-        Ok(TextStorage::Label(value.unwrap_or(LabelValue::Bytes(Vec::new()))))
+        let value = self.labels.get(key).map_or(LabelValue::Bytes(Vec::new()), |(value, _)| value.clone());
+        let head = if matches!(value, LabelValue::Bytes(_)) { self.stored_text_head(arg)?.1 } else { TextHead::default() };
+        Ok(TextStorage::Label(value, head))
     }
 
     pub fn read_text(&self, arg: &Arg) -> Result<Vec<u8>> {
@@ -4164,6 +4210,108 @@ impl Memory {
             None => Ok(Vec::new()),
             _ => Err(format!("type_mismatch: {key} as Ass")),
         }
+    }
+
+    /// The memory that a STRING label starts with, whatever its text leaves of it. Behind its declared size lies
+    /// another label, which is not known here.
+    pub(crate) fn read_text_head(&self, arg: &Arg) -> Result<TextHead> {
+        if let Some(size) = self.assigned_string_size(arg)? {
+            let mut head = TextHead::default();
+            for (offset, bytes) in head.chunks_exact_mut(2).enumerate().take(size / 2 + 1) {
+                let word = self.text_word(arg, offset)?.ok_or("STRING label required")?;
+                if let Ok(value) = self.read(&word).and_then(|value| value.integer()) {
+                    bytes.copy_from_slice(&(value as u16).to_le_bytes().map(Some));
+                }
+            }
+            return Ok(head);
+        }
+        let Place::Label(key) = &arg.place else {
+            return Err("STRING label required".into());
+        };
+        let (text, mut head) = self.stored_text_head(arg)?;
+        if self.string_sizes_unknown {
+            return Ok(text_head(&text, None));
+        }
+        let short = || self.short_strings.get(&label_ids(key.name()).last().map(|(table, row)| format!("_lid/{table}/{row}"))?);
+        if let Some(size) = (!self.short_strings.is_empty()).then(short).flatten() {
+            head.iter_mut().skip(closed_length(*size as usize)).for_each(|byte| *byte = None);
+        }
+        Ok(head)
+    }
+
+    /// The text of a STRING label without a device and what is kept of its memory, as if it were long enough.
+    fn stored_text_head(&self, arg: &Arg) -> Result<(Vec<u8>, TextHead)> {
+        let text = self.read_text(arg)?;
+        let kept = match &arg.place {
+            Place::Label(key) => self.text_heads.get(key.name()).copied(),
+            _ => None,
+        };
+        let head = kept.unwrap_or_else(|| text_head(&text, Some(0)));
+        Ok((text, head))
+    }
+
+    /// The words that a STRING label of this size takes, as far as the trial knows them.
+    pub(crate) fn text_words(&self, arg: &Arg, capacity: usize) -> Result<Vec<Option<u16>>> {
+        let mut words = vec![None; capacity / 2 + 1];
+        if self.assigned_string_size(arg)?.is_some() {
+            for (offset, known) in words.iter_mut().enumerate() {
+                let word = self.text_word(arg, offset)?.ok_or("STRING label required")?;
+                *known = self.read(&word).and_then(|value| value.integer()).ok().map(|value| value as u16);
+            }
+        } else {
+            for (known, bytes) in words.iter_mut().zip(self.stored_text_head(arg)?.1.chunks_exact(2)) {
+                *known = bytes[0].zip(bytes[1]).map(|(low, high)| u16::from_le_bytes([low, high]));
+            }
+        }
+        Ok(words)
+    }
+
+    /// The saved program copied the label from one with these words, in a way that need not stop at NUL. Behind the
+    /// NUL only what both had alike is known then. In a device that is the whole word, with the NUL if it is there.
+    pub(crate) fn settle_behind_text(&mut self, arg: &Arg, source: &[Option<u16>]) -> Result<()> {
+        let text = self.read_text(arg)?;
+        let now = self.text_words(arg, 2 * source.len().saturating_sub(1))?;
+        let differs = |at: &usize| now[*at].is_none() || now[*at] != source[*at];
+        if self.assigned_string_size(arg)?.is_some() {
+            for offset in (text.len() / 2..source.len()).filter(differs) {
+                let word = self.text_word(arg, offset)?.ok_or("STRING label required")?;
+                self.write_transfer(&word, TransferValue::Unknown(UnwrittenValue::whole("behind the NUL of a copied STRING")))?;
+            }
+        } else if let Place::Label(key) = &arg.place {
+            let mut head = self.stored_text_head(arg)?.1;
+            for at in text.len() + 1..head.len().min(2 * source.len()) {
+                if differs(&(at / 2)) {
+                    head[at] = None;
+                }
+            }
+            self.keep_text_head(key.name().to_owned(), head);
+        }
+        Ok(())
+    }
+
+    fn keep_text_head(&mut self, key: String, head: TextHead) {
+        let behind = head.iter().skip_while(|byte| !matches!(byte, Some(0)));
+        if behind.clone().all(|byte| *byte == Some(0)) {
+            self.text_heads.remove(&key);
+        } else {
+            self.text_heads.insert(key, head);
+        }
+    }
+
+    /// For a checkpoint, if there is a text that a later version could not tell from one of an earlier version.
+    pub(crate) fn saved_text_heads(&self) -> Option<&BTreeMap<String, TextHead>> {
+        self.labels.ordered().any(|(_, (value, _))| matches!(value, LabelValue::Bytes(_))).then_some(&self.text_heads)
+    }
+
+    /// An earlier version did not save what lies behind a text.
+    pub(crate) fn restore_text_heads(&mut self, saved: Option<BTreeMap<String, TextHead>>) {
+        self.text_heads = saved.unwrap_or_else(|| {
+            let texts = self.labels.ordered().filter_map(|(key, (value, _))| match value {
+                LabelValue::Bytes(text) => Some((key.clone(), text_head(text, None))),
+                _ => None,
+            });
+            texts.collect()
+        });
     }
 
     pub fn copy_text_with_limit(&mut self, from: &Arg, to: &Arg, capacity: usize) -> Result<()> {
@@ -4199,6 +4347,18 @@ impl Memory {
             }
             return Ok(());
         }
+        let before = match self.labels.get(key) {
+            None => [Some(0); 12],
+            Some((LabelValue::Bytes(text), _)) => {
+                self.text_heads.get(key.name()).copied().unwrap_or_else(|| text_head(text, Some(0)))
+            }
+            Some(_) => TextHead::default(),
+        };
+        // Up to the word with NUL, as above.
+        let mut head = text_head(&bytes, None);
+        let closed = closed_length(bytes.len()).min(head.len());
+        head[closed..].copy_from_slice(&before[closed..]);
+        self.keep_text_head(key.name().to_owned(), head);
         self.labels
             .insert(key, (LabelValue::Bytes(bytes), Some(Code::Text)));
         Ok(())
@@ -4254,6 +4414,161 @@ mod tests {
         memory.label_device_aliases.insert("_lid/1/1".into(), ("D".into(), u32::MAX - 2));
         memory.write_text_with_limit(&assigned, b"AbCdE".to_vec(), 255).unwrap();
         assert_eq!(memory.read_text(&assigned).unwrap(), b"AbCdE");
+    }
+
+    /// GX Works3: after '   555' the memory of '12' is '12', two NUL and '55'.
+    #[test]
+    fn a_short_text_leaves_what_an_earlier_one_wrote_behind_it() {
+        let mut memory = Memory::default();
+        let [text, small, fresh] = ["l{id=_lid/1/1}", "l{id=_lid/1/2}", "l{id=_lid/1/3}"].map(|raw| Arg::parse(raw, "Ass", true).unwrap());
+        let head = |memory: &Memory, arg: &Arg| memory.read_text_head(arg).unwrap();
+        let known = |bytes: &[u8]| -> TextHead { std::array::from_fn(|at| Some(bytes.get(at).copied().unwrap_or(0))) };
+        assert_eq!(head(&memory, &fresh), known(b""));
+        for (value, expected) in [(&b"   555"[..], &b"   555"[..]), (b"12", b"12\0\x0055"), (b"123", b"123\x0055"), (b"", b"\0\x003\x0055")] {
+            memory.write_text_with_limit(&text, value.to_vec(), 32).unwrap();
+            assert_eq!(head(&memory, &text), known(expected), "{value:?}");
+            assert_eq!(memory.read_text(&text).unwrap(), value);
+        }
+        // Another label lies behind the words of STRING[2], before the first write too, and whatever limit the writer has.
+        memory.short_strings.insert("_lid/1/2".into(), 2);
+        let element = Arg::parse(&element_key("_lid/1/2", 3), "Ass", true).unwrap();
+        for label in [&small, &element] {
+            assert_eq!(head(&memory, label)[..5], [Some(0), Some(0), Some(0), Some(0), None]);
+            for limit in [2, 255] {
+                memory.write_text_with_limit(label, b"12".to_vec(), limit).unwrap();
+                assert_eq!(head(&memory, label), text_head(b"12", None));
+            }
+        }
+        // What a value that is not known leaves is not known.
+        memory.write_transfer(&text, TransferValue::Unknown(UnwrittenValue::whole("EN"))).unwrap();
+        memory.write_text_with_limit(&text, b"12".to_vec(), 32).unwrap();
+        assert_eq!(head(&memory, &text), text_head(b"12", None));
+        memory.write_text_with_limit(&text, b"            ".to_vec(), 32).unwrap();
+        memory.write_text_with_limit(&text, b"12".to_vec(), 32).unwrap();
+        assert_eq!(head(&memory, &text), known(b"12\0\0        "));
+        // With a device the words are the memory.
+        memory.label_device_aliases.insert("_lid/1/3".into(), ("D".into(), 250));
+        memory.assigned_string_sizes.insert("_lid/1/3".into(), 8);
+        memory.write_text_with_limit(&fresh, b"   555".to_vec(), 8).unwrap();
+        memory.write_text_with_limit(&fresh, b"12".to_vec(), 8).unwrap();
+        assert_eq!(head(&memory, &fresh)[..10], known(b"12\0\x0055")[..10]);
+        assert_eq!(head(&memory, &fresh)[10..], [None, None]);
+        // The words in front are read without the NUL, and without one that is not known.
+        let word = |n: u32| Arg::parse(&format!("D{n}"), "A16u", true).unwrap();
+        (250..255).for_each(|n| memory.write(&word(n), Scalar::Int(0x3131)).unwrap());
+        memory.write_transfer(&word(253), TransferValue::Unknown(UnwrittenValue::whole("EN"))).unwrap();
+        assert!(memory.read_text(&fresh).is_err());
+        let one = Some(b'1');
+        assert_eq!(head(&memory, &fresh), [one, one, one, one, one, one, None, None, one, one, None, None]);
+        // A state of an earlier version does not say what lies behind a text.
+        let saved = memory.saved_text_heads().cloned();
+        assert!(saved.is_some());
+        memory.restore_text_heads(saved);
+        assert_eq!(head(&memory, &text), known(b"12\0\0        "));
+        memory.restore_text_heads(None);
+        assert_eq!(head(&memory, &text), text_head(b"12", None));
+    }
+
+    /// After a value that is not known, a short text has nothing known behind it, with a device too.
+    #[test]
+    fn an_unknown_string_is_unknown_in_all_its_words() {
+        let mut memory = Memory::default();
+        memory.label_device_aliases.insert("_lid/1/1".into(), ("D".into(), 100));
+        memory.assigned_string_sizes.insert("_lid/1/1".into(), 10);
+        let text = Arg::parse("l{id=_lid/1/1}", "Ass", true).unwrap();
+        let behind = Arg::parse("D106", "A16u", true).unwrap();
+        memory.write(&behind, Scalar::Int(7)).unwrap();
+        memory.write_text_with_limit(&text, b"   5555555".to_vec(), 10).unwrap();
+        memory.write_transfer(&text, TransferValue::Unknown(UnwrittenValue::whole("EN"))).unwrap();
+        assert_eq!(memory.read_text(&text), Err("indeterminate_value_used: EN".into()));
+        assert_eq!(memory.read_text_head(&text).unwrap(), TextHead::default());
+        assert_eq!(memory.read(&behind).unwrap(), Scalar::Int(7));
+        memory.write_text_with_limit(&text, b"12".to_vec(), 10).unwrap();
+        assert_eq!(memory.read_text(&text).unwrap(), b"12");
+        assert_eq!(memory.read_text_head(&text).unwrap(), text_head(b"12", None));
+    }
+
+    /// The program can write a byte into the word of the NUL.
+    #[test]
+    fn a_copied_array_takes_the_byte_beside_the_nul_as_unknown() {
+        for beside in [0, 0x35] {
+            let mut memory = Memory::default();
+            for (label, device) in [("_lid/1/1", 100), ("_lid/1/2", 200)] {
+                memory.label_device_aliases.insert(label.into(), ("D".into(), device));
+                memory.assigned_string_sizes.insert(label.into(), 10);
+            }
+            let [source, assigned, plain] = ["l{id=_lid/1/1}", "l{id=_lid/1/2}", "l{id=_lid/1/3}"].map(|raw| Arg::parse(raw, "Ass", true).unwrap());
+            for (n, value) in [(100, 0x3231), (101, beside << 8)].into_iter().chain((102..106).chain(200..206).map(|n| (n, 0))) {
+                memory.write(&Arg::parse(&format!("D{n}"), "A16u", true).unwrap(), Scalar::Int(value)).unwrap();
+            }
+            let words = memory.text_words(&source, 10).unwrap();
+            for target in [&assigned, &plain] {
+                memory.write_text_with_limit(target, b"12".to_vec(), 10).unwrap();
+                memory.settle_behind_text(target, &words).unwrap();
+            }
+            let known = (beside == 0).then_some(0);
+            assert_eq!(memory.read_text_head(&plain).unwrap(), std::array::from_fn(|at| if at == 3 { known } else { text_head(b"12", Some(0))[at] }));
+            assert_eq!(memory.read_text(&plain).unwrap(), b"12");
+            assert_eq!(memory.read_text_head(&assigned).unwrap()[..6], [Some(b'1'), Some(b'2'), known, known, Some(0), Some(0)]);
+            assert_eq!(memory.read_text(&assigned).is_ok(), beside == 0);
+        }
+    }
+
+    /// The IR of an earlier version does not say which STRING is short, so nothing behind a text is known.
+    #[test]
+    fn an_earlier_ir_gives_no_bytes_behind_a_text() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json");
+        let mut doc = gx3sim_ir::read_ir(fixture).unwrap();
+        assert!(doc.short_strings.is_none());
+        let text = Arg::parse("l{id=_lid/91/1}", "Ass", true).unwrap();
+        for (short, rest) in [(None, None), (Some(BTreeMap::new()), Some(0)), (Some([("_lid/91/1".to_owned(), 2)].into()), None)] {
+            doc.short_strings = short;
+            let mut cpu = crate::Engine::new(&doc).unwrap();
+            cpu.scan().unwrap();
+            // A restored state follows the IR as well.
+            let mut restored = crate::Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+            for memory in [&mut cpu.state.memory, &mut restored.state.memory] {
+                let head = |memory: &Memory| memory.read_text_head(&text).unwrap();
+                // Of an empty text the NUL has one word, and '12' has another for it.
+                assert_eq!((head(memory)[1], head(memory)[4]), (Some(0), rest));
+                for (value, limit) in [(&b"12"[..], 2), (b"12", 255)] {
+                    memory.write_text_with_limit(&text, value.to_vec(), limit).unwrap();
+                    assert_eq!(head(memory), text_head(b"12", rest));
+                }
+            }
+        }
+    }
+
+    /// An array of STRING is copied whole or up to each NUL: only what both had alike is known behind the text.
+    #[test]
+    fn a_copied_array_leaves_only_common_words_behind_its_texts() {
+        for assigned in [false, true] {
+            let mut memory = Memory::default();
+            let [source, target] = ["l{id=_lid/1/1}", "l{id=_lid/1/2}"].map(|raw| Arg::parse(raw, "Ass", true).unwrap());
+            if assigned {
+                memory.label_device_aliases.insert("_lid/1/2".into(), ("D".into(), 100));
+                memory.assigned_string_sizes.insert("_lid/1/2".into(), 10);
+            }
+            let write = |memory: &mut Memory, arg: &Arg, text: &[u8]| memory.write_text_with_limit(arg, text.to_vec(), 10).unwrap();
+            if assigned {
+                write(&mut memory, &target, b"          ");
+            }
+            for (earlier, rest) in [(&b"   666"[..], [None, None]), (b"   555", [Some(b'5'); 2])] {
+                for (arg, text) in [(&source, &b"   555"[..]), (&source, b"12"), (&target, earlier)] {
+                    write(&mut memory, arg, text);
+                }
+                let words = memory.text_words(&source, 10).unwrap();
+                write(&mut memory, &target, b"12");
+                let before = memory.text_storage(&target).unwrap();
+                memory.settle_behind_text(&target, &words).unwrap();
+                assert_eq!(memory.read_text(&target).unwrap(), b"12");
+                assert_eq!(memory.read_text_head(&target).unwrap()[4..6], rest, "{assigned}");
+                // Another argument of the call would see the difference.
+                if rest[0].is_none() {
+                    assert_ne!(memory.text_storage(&target).unwrap(), before);
+                }
+            }
+        }
     }
 
     #[test]

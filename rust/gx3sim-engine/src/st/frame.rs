@@ -3,7 +3,7 @@
 use super::chained::Held;
 use super::{Compiler, Result, StProgram};
 use crate::fc_trace::{self, Reading};
-use crate::memory::{Arg, Code, Memory, Scalar, TransferValue, UnwrittenValue};
+use crate::memory::{text_head, Arg, Code, Memory, Scalar, TextHead, TransferValue, UnwrittenValue};
 use crate::st_expression::Expression;
 use gx3sim_ir::fbd::StContext;
 use gx3sim_ir::LabelShapes;
@@ -132,6 +132,12 @@ pub(crate) trait StMemory {
         let memory = self.shared_memory()?;
         let arg = addr.shared(memory)?;
         memory.read_text(&arg)
+    }
+
+    fn load_text_head(&mut self, addr: &Address) -> Result<TextHead> {
+        let memory = self.shared_memory()?;
+        let arg = addr.shared(memory)?;
+        memory.read_text_head(&arg)
     }
 
     fn write_text(&mut self, addr: &Address, bytes: Vec<u8>, capacity: usize) -> Result<()> {
@@ -275,6 +281,11 @@ impl StMemory for Frame<'_> {
             if *row == -1 { "function_result_unset".into() }
             else { format!("function_local_unset: row {row}") }
         })
+    }
+
+    /// What an earlier call left behind the text is not known.
+    fn load_text_head(&mut self, addr: &Address) -> Result<TextHead> {
+        Ok(text_head(&self.load_text(addr)?, None))
     }
 
     fn write_text(&mut self, addr: &Address, bytes: Vec<u8>, capacity: usize) -> Result<()> {

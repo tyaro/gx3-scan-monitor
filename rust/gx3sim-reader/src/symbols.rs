@@ -301,6 +301,16 @@ impl Symbols {
             .map(|(key, row)| (key.as_str(), row))
     }
 
+    /// The declared bytes of the labels and members of STRING that are shorter than `SHORT_STRING`.
+    pub fn short_strings(&self) -> BTreeMap<&str, usize> {
+        self.declarations()
+            // Row -1 is the result of a function.
+            .filter(|(_, declaration)| declaration.type_id == 9 && declaration.row >= 0)
+            .filter_map(|(key, declaration)| Some((key, self.scalar_string_capacity(key, declaration)?)))
+            .filter(|(_, size)| *size < gx3sim_ir::SHORT_STRING as usize)
+            .collect()
+    }
+
     pub fn structure(&self, table: &str) -> bool {
         self.kinds.get(table) == Some(&5123)
     }
@@ -647,6 +657,21 @@ impl Symbols {
         }
         Ok(tables.into_iter().next())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_strings_that_end_before_the_digits_of_a_number_are_short() {
+    let label = |row: i64, type_id: i64, size: &str| Declaration {
+        table: "1".into(), row, name: format!("L{row}"), class: String::new(), type_id, type_name: size.into(),
+        target_table: None, array: row == 2, external: false,
+    };
+    let labels = vec![
+        ("_lid/1/-1", label(-1, 9, "4")), ("_lid/1/1", label(1, 9, "2")), ("_lid/1/2", label(2, 9, "9")),
+        ("_lid/1/3", label(3, 9, "10")), ("_lid/1/4", label(4, 9, "")), ("_lid/1/5", label(5, 4, "2")),
+    ];
+    let symbols = Symbols::for_test(labels, vec![], &[]);
+    assert_eq!(symbols.short_strings(), [("_lid/1/1", 2), ("_lid/1/2", 9)].into());
 }
 
 #[cfg(all(test, gx3sim_private_regressions))]

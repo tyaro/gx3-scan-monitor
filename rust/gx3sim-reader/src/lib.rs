@@ -595,6 +595,8 @@ fn convert_schedule(
     if !assigned_string_sizes.is_empty() {
         doc["assigned_string_sizes"] = json!(assigned_string_sizes);
     }
+    // Without it the IR is one of an earlier version, which does not say where a STRING ends.
+    doc["short_strings"] = json!(symbols.short_strings());
     if !label_bit_aliases.is_empty() {
         doc["label_bit_aliases"] = json!(label_bit_aliases);
     }
