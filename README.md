@@ -93,7 +93,7 @@ ST から呼ぶ `PIDSTOP`・`PIDRUN`・`PIDPRMW` と、その `S_` の形の見�
 
 `ld-transfer-math.gx3` の値は、GX Works3 で、接点をスキャンの終わりに OFF にする回路を足した写しを、1 スキャンだけ動かして取りました。`ld-real-math.gx3` の値は、接点を ON にしたまま読んだもので、`D` だけを比べています。スキャンの回数で値が変わる命令は入っていません。`EMOVP`・`E+P`・`E-P` は、この見本では何度動いても同じ値になります。1 回だけ動くことは、`ld-interrupts.gx3` で確かめています。
 
-`ld-shift.gx3`・`ld-compare.gx3`・`st-exit.gx3`・`st-exit-after-block.gx3`・`st-return.gx3`・`st-call-order.gx3`・`st-value-forms.gx3`・`st-timer-devices.gx3` は、GX Works3 で保存した後に、変換の記録（`ConvertData/Progress.txt`）にあった保存先のパスだけを書き換えています。
+`ld-shift.gx3`・`ld-compare.gx3`・`st-exit.gx3`・`st-exit-after-block.gx3`・`st-return.gx3`・`st-call-order.gx3`・`st-value-forms.gx3`・`st-timer-devices.gx3`・`st-call-values.gx3` は、GX Works3 で保存した後に、変換の記録（`ConvertData/Progress.txt`）にあった保存先のパスだけを書き換えています。
 
 プロセス制御命令の見本 [`samples/ld-process.gx3`](samples/ld-process.gx3)・[`samples/ld-process2.gx3`](samples/ld-process2.gx3)（R08P）は、`S.IN`・`S.PHPL`・`S.2PID`・`S.AT1`・`S.LLAG` など 15 種を動かします。[`tools/check_ld_process.mjs`](tools/check_ld_process.mjs) で、出力と作業域を、GX Works3 の CPU シミュレータの値と単精度の末尾の桁まで比べています。比べたのは、この見本の設定の範囲です。`S.PID` の周期、`S.PHPL2`、`S.AT1` の時間切れ以外の警報は比べていません。
 
@@ -105,10 +105,10 @@ ST の汎用 FUN・汎用 FB の見本 [`samples/st-library-calls.gx3`](samples/
 
 - コイルが入っているスキャンごとに、前のスキャンから進んだ刻みを足します。入った最初のスキャンでも足すので、時間は設定より 1 刻みほど短くなることがあります。
 - `CJ` などで `OUT T` を飛ばしたスキャンの刻みは失われます。
-- 設定に達した後で設定値を変えても（上げても下げても）、コイルが切れるまで（積算のものはリセットするまで）、現在値は変わらず、接点も入ったままです。カウンタも、リセットするか現在値を書き換えるまで同じです。ロングタイマ・ロングカウンタも、リセットするまで（積算でないロングタイマはコイルが切れるまで）同じです。プログラムからロングタイマ・ロングカウンタの現在値へ代入する書き方は未対応で、止めます。GX Works3 と比べたのは、ST に書いた `OUT_T`・`OUT_C` だけです（積算のロングタイマは比べていません）。
+- 設定に達した後で設定値を変えても（上げても下げても）、コイルが切れるまで（積算のものはリセットするまで）、現在値は変わらず、接点も入ったままです。カウンタも、リセットするまで同じです。設定に達したカウンタの現在値をプログラムで書き換えると、現在値は書いた値になりますが、接点は入ったままで、リセットするまで次のパルスも数えません。GX Works3 と比べたのは、ST で `2` を書いた形だけです。`0` を書く形（`MOV K0 C0`・`FMOV` など）も同じ動きにしていますが、CPU の値はまだ確かめていません。ロングタイマ・ロングカウンタも、リセットするまで（積算でないロングタイマはコイルが切れるまで）同じです。プログラムからロングタイマ・ロングカウンタの現在値へ代入する書き方は未対応で、止めます。GX Works3 と比べたのは、ST に書いた `OUT_T`・`OUT_C` だけです（積算のロングタイマは比べていません）。
 - 同じタイマのコイルを 1 スキャンに 2 回実行すると、刻みも 2 回足すので、2 倍の速さで進みます（ロングタイマを除きます。GX Works3 と比べたのは ST の `OUT_T` だけです）。
 
-前の版（v0.3.0 まで）で保存した状態を開くと、設定に達していたカウンタは、次に `OUT C` を実行したときに一度だけ、現在値と設定を比べ直します。保存したときに計っていたタイマ（ロングタイマを除く）は、前の版の数え方で数えた現在値から続きます。そのため、コイルが入ったスキャンの刻みの分（スキャンが長いと複数）だけ少ないことや、`CJ` で飛ばした間の刻みの分だけ多いことがあります。このずれは、コイルが切れるか現在値をリセットするまで残ります。積算のもの（`ST`・`TIMER_CONT`・`TIMER_CONTH` など）は、コイルが切れても、現在値をリセットするまで残ります。
+前の版（v0.3.0 まで）で保存した状態を開くと、設定に達していたカウンタは、上の決まりのとおり達したままになります。保存したときに計っていたタイマ（ロングタイマを除く）は、前の版の数え方で数えた現在値から続きます。そのため、コイルが入ったスキャンの刻みの分（スキャンが長いと複数）だけ少ないことや、`CJ` で飛ばした間の刻みの分だけ多いことがあります。このずれは、コイルが切れるか現在値をリセットするまで残ります。積算のもの（`ST`・`TIMER_CONT`・`TIMER_CONTH` など）は、コイルが切れても、現在値をリセットするまで残ります。
 
 見本 [`samples/timer-ticks.gx3`](samples/timer-ticks.gx3)（R08EN。ラダーの CSV は [`samples/timer-ticks/program.csv`](samples/timer-ticks/program.csv)）を [`tools/check_timer_ticks.mjs`](tools/check_timer_ticks.mjs) で試走し、GX Works3 の CPU シミュレータの 238 スキャンの値と同じ規則で動くことを確かめます。ラダーの `OUT ST` は、GX Works3 の値と比べていません（積算は ST の `RETENTIVETIMER` で確かめました）。`TIMER_…_FB_M` で、設定に達した後に設定値を上げる形も比べていません。ロングタイマ（`LT`・`LST`）は、コイルが入ったスキャンから計ります。
 
@@ -128,7 +128,7 @@ ST の汎用 FUN・汎用 FB の見本 [`samples/st-library-calls.gx3`](samples/
 
 [`samples/st-call-order.gx3`](samples/st-call-order.gx3)（同じく R08EN）は、式の中のファンクションが、同じ式の読む値を書き換える 75 の形の見本です。`INT` の `ABS` と符号の反転を含む式もあります。[`tools/check_st_call_order.mjs`](tools/check_st_call_order.mjs) で、GX Works3 の CPU シミュレータの値（[`samples/st-call-order.json`](samples/st-call-order.json)）と比べています。値は、同じ本文と番地をほかの形と一緒に入れた別の GX3 で読んだものです。
 
-[`samples/st-timer-devices.gx3`](samples/st-timer-devices.gx3)（同じく R08EN）は、ST の `OUT_T`・`OUT_C` にデバイスを書く形、1 スキャンに 2 回のコイル、実行しないコイル、ロングタイマの見本です。[`samples/st-value-forms.gx3`](samples/st-value-forms.gx3)（同じく R08EN）は、設定に達した後で設定を変える形のほか、符号の反転や、配列・構造体を FB に渡す形をまとめています。[`tools/check_st_timer_devices.mjs`](tools/check_st_timer_devices.mjs) で、この 2 つを GX Works3 の CPU シミュレータで動かして読んだ値と比べています。
+[`samples/st-timer-devices.gx3`](samples/st-timer-devices.gx3)（同じく R08EN）は、ST の `OUT_T`・`OUT_C` にデバイスを書く形、1 スキャンに 2 回のコイル、実行しないコイル、ロングタイマの見本です。[`samples/st-value-forms.gx3`](samples/st-value-forms.gx3)（同じく R08EN）は、設定に達した後で設定を変える形のほか、符号の反転や、配列・構造体を FB に渡す形をまとめています。[`samples/st-call-values.gx3`](samples/st-call-values.gx3)（同じく R08EN）は、`ADD`・`MUL`・`ABS`、符号の反転、`RETURN`、ロングタイマ・ロングカウンタ、カウンタの現在値への代入、`STRING_TO_INT`・`STRING_TO_DINT`（止まる形の手前までの 23 形）の見本です。[`tools/check_st_timer_devices.mjs`](tools/check_st_timer_devices.mjs) で、この 3 つを GX Works3 の CPU シミュレータで動かして読んだ値と比べています。
 
 GX3 の ST の符号の反転（`-nA`・`-(nA)`・`-nA * 2`）は、`INT`・`DINT`・`REAL`・`LREAL` に使えます。GX Works3 の CPU シミュレータと同じく、`INT`・`DINT` の最小値はそのまま、`REAL` の `0.0` は符号の無い `0.0` になります。
 
@@ -150,7 +150,7 @@ GX3のラダーでは、FBのインスタンスの1次元配列の要素を、`M
 
 CPU再起動では、ラッチ範囲のデバイス、ラッチリレー `L`、停電保持のラベルの値が残ります。時計も初めの日時に戻らず、続きから進みます（[PLCの時計](#plcの時計をplcの回路で合わせる)）。停電保持のラベルは、グローバル（`VAR_GLOBAL_RETAIN`）、プログラムと FB のローカル（`VAR_RETAIN`）、FB の出力（`VAR_OUTPUT_RETAIN`）と公開変数（`VAR_PUBLIC_RETAIN`）で、構造体・配列と、FB の中の FB のものを含みます。タイマ・カウンタのラベルは、現在値・接点・コイルの状態が残ります。タイマは残った現在値から続きを数え、カウンタは入力が ON のままなら数え直しません。GX Works3 の CPU シミュレータで STOP → RESET した後の値に合わせています。ラッチ範囲を設定していない（既定のままの）GX3 でも使えます。`VAR_OUTPUT_RETAIN` の出力を呼出しの引数に書けるのは、ST と LD から呼ぶ FB だけで、FBD の配線に使う呼出しは未対応です。
 
-ST の `OUT_T`・`OUT_C` は、タイマ・カウンタのラベル、そのコイル（`tHold.C`）、デバイスのコイル（`TC100`・`CC0`）を書いたものに対応しています（配列の要素、`ST`・`LT` などのデバイス、ファンクションの中では未対応）。デバイスの接点 `TS100`・`CS0` と現在値 `TN100`・`CN0` は、ST の式で読めます。書込みと、コイル `TC100`・`CC0` の読出しは未対応です。ラベルの現在値 `.N` と接点 `.S` は読めます。コイル `.C` も読めます（GX Works3 と比べたのは ST に書いたものだけです）。`.N`・`.S`・`.C` への書込みは、LD・FBD でも未対応です。未対応の書き方は、理由を出して止まります。実行条件を OFF にしたときの値、LD・FBD に書いた `.N`・`.S` の読出し、桁の多い実数の定数、`STRING` と配列を渡すマクロ型の FB の呼出し（ST・LD・FBD）を、[`samples/call-forms.gx3`](samples/call-forms.gx3)（R08EN）と [`tools/check_call_forms.mjs`](tools/check_call_forms.mjs) で GX Works3 の CPU シミュレータの値と比べています。タイマ・カウンタのラベルを途中まで進めて再起動したとき、停電保持のラベルは止まった値から続き、ほかのラベルは 0 から始まることは、[`samples/timer-restart.gx3`](samples/timer-restart.gx3) と [`tools/check_timer_restart.mjs`](tools/check_timer_restart.mjs) で確かめています（スキャンの時間が違うので、値ではなく動き方を比べます）。
+ST の `OUT_T`・`OUT_C` は、タイマ・カウンタのラベル、そのコイル（`tHold.C`）、デバイスのコイル（`TC100`・`CC0`）を書いたものに対応しています（配列の要素、`ST`・`LT` などのデバイス、ファンクションの中では未対応）。デバイスの接点 `TS100`・`CS0` と現在値 `TN100`・`CN0` は、ST の式で読めます。カウンタの現在値は、ST で代入もできます（`CN0 := 2;`）。ほかの書込みと、コイル `TC100`・`CC0` の読出しは未対応です。ラベルの現在値 `.N` と接点 `.S` は読めます。コイル `.C` も読めます（GX Works3 と比べたのは ST に書いたものだけです）。`.N`・`.S`・`.C` への書込みは、LD・FBD でも未対応です。未対応の書き方は、理由を出して止まります。実行条件を OFF にしたときの値、LD・FBD に書いた `.N`・`.S` の読出し、桁の多い実数の定数、`STRING` と配列を渡すマクロ型の FB の呼出し（ST・LD・FBD）を、[`samples/call-forms.gx3`](samples/call-forms.gx3)（R08EN）と [`tools/check_call_forms.mjs`](tools/check_call_forms.mjs) で GX Works3 の CPU シミュレータの値と比べています。タイマ・カウンタのラベルを途中まで進めて再起動したとき、停電保持のラベルは止まった値から続き、ほかのラベルは 0 から始まることは、[`samples/timer-restart.gx3`](samples/timer-restart.gx3) と [`tools/check_timer_restart.mjs`](tools/check_timer_restart.mjs) で確かめています（スキャンの時間が違うので、値ではなく動き方を比べます）。
 
 FBD・LD からも呼ばれるファンクションへの構造体・配列の引数と文字列の出力引数、ファンクションの構造体・配列の出力引数、ファンクションのローカルラベル（構造体のメンバーを除く）のビット指定（`Word1.3`）、文字列の入出力引数（`VAR_IN_OUT`）には未対応です。これらを使う回路は、ブロックか FB の名前・行・理由を出して止まります。
 

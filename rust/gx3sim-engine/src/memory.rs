@@ -1521,10 +1521,10 @@ impl Arg {
         let code = Code::parse(type_code)?;
         let invalid = || format!("unsupported operand: {raw} as {type_code}");
         if let Some((area, number)) = timer_device(raw) {
-            // A write has not been compared with GX Works3.
+            // A write of anything but CN has not been compared with GX Works3.
             let word = matches!(code, Code::Word | Code::Unsigned16 | Code::Signed16);
             let kind = if area.starts_with('T') { TimedDevice::Timer } else { TimedDevice::Counter };
-            if target || !(area.ends_with('S') && code == Code::Bool || area.ends_with('N') && word) {
+            if target && area != "CN" || !(area.ends_with('S') && code == Code::Bool || area.ends_with('N') && word) {
                 return Err(invalid());
             }
             return Ok(Self { place: Place::Timer(format!("{}{number}", &area[..1]), kind), code });
@@ -2310,8 +2310,7 @@ pub(crate) struct Memory {
 
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Timer {
-    /// When the coil of a timer last ran. A counter has no time: Some(0.0) says that it is done, and stays so whatever
-    /// its setting. A state saved by a version without that rule has None, and so has a value written since.
+    /// When the coil of a timer last ran. A counter has no time.
     last_ms: Option<f64>,
     elapsed_ms: f64,
     current: u32,
@@ -3250,15 +3249,15 @@ impl Memory {
         if kind.counter() {
             let setting = setting.max(1) as u32;
             let state = self.timers.entry(raw.to_owned()).or_default();
-            // Once the setting is reached, another setting changes neither the value nor the contact. A value that was
-            // written since is compared with the setting again.
-            let reached = state.contact && state.last_ms.is_some();
+            // Once the setting is reached, the contact stays ON and nothing is counted until a reset, whatever the
+            // setting is and whatever a program writes to the value. A value from before a restart is compared first.
+            let reached = state.contact && !state.preset;
             if on && !state.counter_on && !reached && state.current < setting {
                 state.current += 1;
             }
             state.counter_on = on;
             state.contact = reached || state.current >= setting;
-            state.last_ms = state.contact.then_some(0.0);
+            state.preset = false;
             return Ok((state.current, state.contact));
         }
         if !on && !kind.retained() {
@@ -4129,7 +4128,6 @@ impl Memory {
                                 && (0..=32767).contains(&value) =>
                         {
                             state.current = value as u32;
-                            state.last_ms = None;
                         }
                         _ => return Err(format!("timer_write: {raw}")),
                     }
@@ -5615,17 +5613,37 @@ mod tests {
             let kept = !matches!(kind, Timer | LongTimer);
             assert_eq!(memory.timing_image(name), (if kept { 10 } else { 0 }, kept, false), "{name}");
         }
-        // A value that is written after that is compared with the setting again.
-        let mut memory = Memory::default();
-        memory.timer_coil("C0", TimedDevice::Counter, true, 1, false).unwrap();
-        let current = Arg { place: Place::Timer("C0".into(), TimedDevice::Counter), code: Code::Word };
-        memory.write(&current, Scalar::Int(0)).unwrap();
-        memory.timer_coil("C0", TimedDevice::Counter, true, 5, false).unwrap();
-        assert_eq!(memory.timing_image("C0"), (0, false, true));
+    }
+
+    /// The CPU simulator of GX Works3 shows 2 and ON after CN20 := 2 on a counter that is done at 5, and the same after one
+    /// more pulse. A value of 0 has not been compared.
+    #[test]
+    fn a_done_counter_stays_done_when_its_value_is_written() {
+        let current = Arg::parse("d{s=CN:a=20:vt=nn}", "A16", true).unwrap();
+        for value in [2, 0] {
+            let mut memory = Memory::default();
+            let pulse = |memory: &mut Memory| {
+                for on in [true, false] {
+                    memory.timer_coil("C20", TimedDevice::Counter, on, 5, false).unwrap();
+                }
+                memory.timing_image("C20")
+            };
+            // Before the end the written value counts on.
+            memory.write(&current, Scalar::Int(3)).unwrap();
+            assert_eq!(pulse(&mut memory), (4, false, false));
+            assert_eq!(pulse(&mut memory), (5, true, false));
+            memory.write(&current, Scalar::Int(value)).unwrap();
+            for _ in 0..2 {
+                assert_eq!(pulse(&mut memory), (value as u32, true, false));
+            }
+            let contact = Arg { place: Place::Timer("C20".into(), TimedDevice::Counter), code: Code::Bool };
+            memory.write(&contact, Scalar::Bool(false)).unwrap();
+            assert_eq!(pulse(&mut memory), (1, false, false));
+        }
     }
 
     #[test]
-    fn devices_of_timers_and_counters_are_read_but_not_written() {
+    fn devices_of_timers_and_counters_are_read_and_only_cn_is_written() {
         let mut memory = Memory::default();
         memory.set_timing_image("T100", 7, true, true);
         memory.set_timing_image("C0", 3, false, true);
@@ -5638,6 +5656,8 @@ mod tests {
         for (area, code) in [("TS", "A16"), ("TN", "Abl"), ("TN", "A32"), ("TC", "Abl"), ("CC", "Abl"), ("STN", "A16")] {
             assert!(read(&device(area, 0), code).is_err(), "{area} as {code}");
         }
+        assert!(Arg::parse(&device("CN", 0), "A16", true).is_ok());
+        assert!(Arg::parse(&device("CN", 0), "A32", true).is_err());
         assert!(Arg::parse(&device("TN", 0), "A16", true).is_err());
         assert!(Arg::parse(&device("TS", 0), "Abl", true).is_err());
         let labels = gx3sim_ir::LabelShapes::default();

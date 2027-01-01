@@ -363,7 +363,7 @@ mod tests {
 
     /// An earlier version looked at the value again at each OUT C, also after a program had written it.
     #[test]
-    fn a_done_counter_stays_done_after_a_restart_unless_an_earlier_version_saved_it() {
+    fn a_done_timer_or_counter_stays_done_after_a_restart() {
         let doc = gx3sim_ir::read_ir(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
         )
@@ -380,18 +380,8 @@ mod tests {
         assert_eq!(out(&mut restart(&cpu), 30), (1, true, true));
         let current = crate::memory::Arg::for_ld("C0", "A16", true, &Default::default()).unwrap();
         cpu.state.memory.write(&current, crate::memory::Scalar::Int(0)).unwrap();
-        assert_eq!(out(&mut restart(&cpu), 5), (0, false, true));
-        // What an earlier version saved: the value, the contact and the coil alone. First after a write of 0, then without.
-        for (saved, first) in [(0, (0, false, true)), (5, (5, true, true))] {
-            let mut cpu = Engine::new(&doc).unwrap();
-            cpu.scan().unwrap();
-            cpu.state.memory.set_timing_image("C0", saved, true, true);
-            let mut cpu = restart(&cpu);
-            assert_eq!(out(&mut cpu, 5), first);
-            // From then on the counter follows the rule of this version, after another restart too.
-            assert_eq!(out(&mut restart(&cpu), 30), first);
-        }
-        // A long counter and a long timer stay done too. The earlier version saved the same for the timer.
+        assert_eq!(out(&mut restart(&cpu), 5), (0, true, true));
+        // A long counter and a long timer stay done too.
         let mut cpu = Engine::new(&doc).unwrap();
         cpu.scan().unwrap();
         let run = |cpu: &mut Engine, setting| {
@@ -404,15 +394,6 @@ mod tests {
         let done = ((1, true, true), (0, true, true));
         assert_eq!(run(&mut cpu, 1), done);
         assert_eq!(run(&mut restart(&cpu), 30), done);
-        // An earlier version saved no mark for a long counter: it is compared with the setting once, and then stays.
-        for (setting, first) in [(5, (5, true, true)), (8, (5, false, true))] {
-            let mut cpu = Engine::new(&doc).unwrap();
-            cpu.scan().unwrap();
-            cpu.state.memory.set_timing_image("LC0", 5, true, true);
-            let mut cpu = restart(&cpu);
-            assert_eq!(run(&mut cpu, setting).0, first);
-            assert_eq!(run(&mut restart(&cpu), 30).0, first);
-        }
     }
 
     #[test]
