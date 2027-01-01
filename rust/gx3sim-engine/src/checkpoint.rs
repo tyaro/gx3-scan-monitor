@@ -391,6 +391,28 @@ mod tests {
             // From then on the counter follows the rule of this version, after another restart too.
             assert_eq!(out(&mut restart(&cpu), 30), first);
         }
+        // A long counter and a long timer stay done too. The earlier version saved the same for the timer.
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.scan().unwrap();
+        let run = |cpu: &mut Engine, setting| {
+            let memory = &mut cpu.state.memory;
+            memory.long_timer_unit_ms = Some(1.0);
+            memory.timer_coil("LC0", TimedDevice::LongCounter, true, setting, false).unwrap();
+            memory.timer_coil("LT0", TimedDevice::LongTimer, true, setting - 1, false).unwrap();
+            (memory.timing_image("LC0"), memory.timing_image("LT0"))
+        };
+        let done = ((1, true, true), (0, true, true));
+        assert_eq!(run(&mut cpu, 1), done);
+        assert_eq!(run(&mut restart(&cpu), 30), done);
+        // An earlier version saved no mark for a long counter: it is compared with the setting once, and then stays.
+        for (setting, first) in [(5, (5, true, true)), (8, (5, false, true))] {
+            let mut cpu = Engine::new(&doc).unwrap();
+            cpu.scan().unwrap();
+            cpu.state.memory.set_timing_image("LC0", 5, true, true);
+            let mut cpu = restart(&cpu);
+            assert_eq!(run(&mut cpu, setting).0, first);
+            assert_eq!(run(&mut restart(&cpu), 30).0, first);
+        }
     }
 
     #[test]

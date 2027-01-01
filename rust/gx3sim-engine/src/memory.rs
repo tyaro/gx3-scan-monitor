@@ -3251,14 +3251,14 @@ impl Memory {
             let setting = setting.max(1) as u32;
             let state = self.timers.entry(raw.to_owned()).or_default();
             // Once the setting is reached, another setting changes neither the value nor the contact. A value that was
-            // written since, and a long counter, have not been compared with GX Works3.
+            // written since is compared with the setting again.
             let reached = state.contact && state.last_ms.is_some();
             if on && !state.counter_on && !reached && state.current < setting {
                 state.current += 1;
             }
             state.counter_on = on;
             state.contact = reached || state.current >= setting;
-            state.last_ms = (state.contact && !kind.long()).then_some(0.0);
+            state.last_ms = state.contact.then_some(0.0);
             return Ok((state.current, state.contact));
         }
         if !on && !kind.retained() {
@@ -3292,7 +3292,7 @@ impl Memory {
             } else if !kind.retained() || state.last_ms.is_none() {
                 state.elapsed_ms = 0.0;
             }
-            (whole(state.elapsed_ms), false)
+            (whole(state.elapsed_ms), state.contact && !state.preset)
         } else {
             if state.last_ms.is_none() && !state.preset {
                 state.current = initial.max(0) as u32;
@@ -5586,25 +5586,33 @@ mod tests {
         }
     }
 
-    /// The CPU simulator of GX Works3 shows the same after the setting goes from 10 to 5 and to 30.
+    /// The CPU simulator of GX Works3 shows the same after the setting of a done timer or counter goes down and up, except
+    /// for LST0, which has not been compared.
     #[test]
     fn another_setting_changes_nothing_once_a_timer_or_counter_is_done() {
-        for (name, kind) in [("T0", TimedDevice::Timer), ("ST0", TimedDevice::Retentive), ("C0", TimedDevice::Counter)] {
-            let mut memory = Memory { timer_units_ms: Some((100.0, 10.0)), ..Memory::default() };
+        use TimedDevice::*;
+        for (name, kind) in [
+            ("T0", Timer), ("ST0", Retentive), ("C0", Counter), ("LT0", LongTimer), ("LST0", LongRetentive), ("LC0", LongCounter),
+        ] {
+            let mut memory =
+                Memory { timer_units_ms: Some((100.0, 10.0)), long_timer_unit_ms: Some(100.0), ..Memory::default() };
             for scan in 0..40 {
                 memory.previous_scan_ms = memory.now_ms;
                 memory.now_ms += 100.0;
-                let setting = [10, 5, 30, 30][scan / 10 % 4];
+                // A long timer counts from the scan that turned its coil on.
+                let first = usize::from(!kind.long() || kind.counter());
+                let count = scan + first;
+                let setting = [10, 5, 30, 30][count.saturating_sub(1) / 10];
                 // A counter counts each scan here.
                 if kind.counter() {
                     memory.timer_coil(name, kind, false, setting, false).unwrap();
                 }
                 memory.timer_coil(name, kind, true, setting, false).unwrap();
-                let expected = (scan as u32 + 1).min(10);
+                let expected = count.min(10) as u32;
                 assert_eq!(memory.timing_image(name), (expected, expected == 10, true), "{name}, scan {scan}");
             }
             memory.timer_coil(name, kind, false, 30, false).unwrap();
-            let kept = kind != TimedDevice::Timer;
+            let kept = !matches!(kind, Timer | LongTimer);
             assert_eq!(memory.timing_image(name), (if kept { 10 } else { 0 }, kept, false), "{name}");
         }
         // A value that is written after that is compared with the setting again.
