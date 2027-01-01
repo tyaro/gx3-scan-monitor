@@ -501,6 +501,9 @@ pub(crate) enum UnaryCall {
     AsDouble(Code),
     /// Whether the result is an operand of a signed operation.
     AbsWord(bool),
+    /// The same for a DINT.
+    AbsDouble(bool),
+    AbsReal,
     AbsLongReal,
     SignedToLreal(Code),
     RealToInteger { wide: bool, result: Code },
@@ -668,6 +671,12 @@ impl UnaryCall {
                 let word = (source.integer()? as i16).wrapping_abs();
                 Scalar::Int(if *signed_result { i64::from(word) } else { i64::from(word as u16) })
             }
+            Self::AbsDouble(signed_result) => {
+                // What GX Works3 gives for the smallest DINT has not been read.
+                let double = (source.integer()? as i32).checked_abs().ok_or("abs_unverified: -2147483648")?;
+                Scalar::Int(if *signed_result { i64::from(double) } else { i64::from(double as u32) })
+            }
+            Self::AbsReal => Scalar::Float(Real32::new(source.real()?.as_f64().abs())?),
             Self::AbsLongReal => Scalar::LongReal(source.long_real()?.abs()),
             Self::DintToInt(signed_result) => {
                 let signed = source.integer()? as i32;
@@ -2458,6 +2467,10 @@ fn signature(
             (None, "A16", "A16", &["IN1", "IN2"])
         }
         "ABS" if code == "Ar64" => (Some(UnaryCall::AbsLongReal), "Ar64", "Ar64", &["IN"]),
+        "ABS" if !enabled && matches!(code, "A32" | "A32s") => {
+            (Some(UnaryCall::AbsDouble(code == "A32s")), "A32", "A32", &["IN"])
+        }
+        "ABS" if !enabled && code == "Ar32" => (Some(UnaryCall::AbsReal), "Ar32", "Ar32", &["IN"]),
         "ABS" => (Some(UnaryCall::AbsWord(code == "A16s")), "A16", "A16", &["IN"]),
         "MOVE" => (Some(UnaryCall::Identity), "A16", "A16", &["IN"]),
         name @ ("SHL" | "SHR" | "ROR" | "ROL")
@@ -2756,6 +2769,21 @@ mod tests {
         for (value, signed, expected) in [(-7, true, 7), (7, true, 7), (-32768, true, -32768), (-32768, false, 32768)] {
             assert_eq!(UnaryCall::AbsWord(signed).evaluate(Scalar::Int(value)).unwrap(), Scalar::Int(expected));
         }
+    }
+
+    #[test]
+    fn the_absolute_value_of_a_dint_and_of_a_real() {
+        let apply = |code: &str, value| {
+            let found = signature("ABS", code, false, "call_result", false, false).unwrap().unwrap();
+            assert!(accepts("ABS", code, found.dest));
+            found.conversion.unwrap().evaluate(value)
+        };
+        for code in ["A32", "A32s"] {
+            assert_eq!(apply(code, Scalar::Int(0xFFFF_FFF9)), Ok(Scalar::Int(7)));
+            assert_eq!(apply(code, Scalar::Int(0x8000_0000)), Err("abs_unverified: -2147483648".into()));
+        }
+        let real = |x| Scalar::Float(Real32::new(x).unwrap());
+        assert_eq!(apply("Ar32", real(-2.25)), Ok(real(2.25)));
     }
 
     #[test]

@@ -1615,6 +1615,81 @@ mod tests {
         }
     }
 
+    /// `name(D10, D12, ..)` as GX Works3 saves it, with `count` inputs of `code`.
+    fn library_call(name: &str, code: &str, count: i64) -> (StNode, StCallBinding) {
+        let end = 4 + 4 * count;
+        let mut children = vec![node("name", 0, 3, name, vec![])];
+        let mut arguments = Vec::new();
+        for index in 0..count {
+            let (at, device) = (4 + 4 * index, format!("D{}", 10 + 2 * index));
+            children.push(node("argument", at, at + 3, "", vec![node("name", at, at + 3, &device, vec![])]));
+            arguments.push(serde_json::json!({"index": index, "kind": "argument", "formal_name_written": "",
+                "start": at, "end": at + 3, "direction": "input", "formal_row": index + 1,
+                "formal_name": format!("IN{}", index + 1), "formal_class": "VAR_INPUT", "move_position": 3 + index,
+                "actual_operand": device, "actual_source": [], "move_types": [code, code]}));
+        }
+        let call = serde_json::from_value(serde_json::json!({"start": 0, "end": end, "callee": name,
+            "status": "bound", "reason": "", "callee_table": "F", "frame_start": 2, "funcall_position": 20,
+            "frame_end": 22, "arguments": arguments, "result_reads": [[21, "_lid/F/-1"]],
+            "formal_rows": (1..=count).collect::<Vec<_>>(), "result_uses": [], "result_types": [[code, code]],
+            "callee_pou": "", "callee_origin": "external", "eno_reads": [], "eno_types": []}));
+        (node("call", 0, end, "", children), call.unwrap())
+    }
+
+    fn library_value(node: &StNode, call: &StCallBinding, code: &str, values: &[i64]) -> Result<Scalar> {
+        let names: Vec<_> = call.arguments.iter().map(|arg| ((arg.start, arg.end), (arg.actual_operand.as_str(), "device"))).collect();
+        let shapes = LabelShapes::default();
+        let scope = Compiler {
+            functions: &Functions::default(),
+            call_stack: &[],
+            fb_depth: 0,
+            names: names.into_iter().collect(),
+            moves: HashMap::new(),
+            conditions: HashMap::new(),
+            operators: HashMap::new(),
+            calls: HashMap::new(),
+            transfers: HashMap::new(),
+            constructs: HashMap::new(),
+            instance: None,
+            arguments: BTreeMap::new(),
+            next_edge: None,
+            failed: None,
+            order: Default::default(),
+            labels: &shapes,
+            arrays: &shapes.declarations,
+            string32_labels: &[],
+            string_limits: &BTreeMap::new(),
+        };
+        let mut calls = HashMap::from([((call.start, call.end), call)]);
+        let value = Expression::compile(node, code, "call_result", None, &mut HashMap::new(), &mut calls, &scope)?;
+        let mut memory = Memory::default();
+        for (arg, value) in call.arguments.iter().zip(values) {
+            memory.write(&Arg::parse(&arg.actual_operand, code, true)?, Scalar::Int(*value))?;
+        }
+        value.read(&mut memory)
+    }
+
+    #[test]
+    fn add_and_mul_take_more_than_two_integers() {
+        let value = |name, code, values: &[i64]| {
+            let (node, call) = library_call(name, code, values.len() as i64);
+            library_value(&node, &call, code, values)
+        };
+        // The CPU simulator of GX Works3 shows 1 and -105 for 5, -7 and 3.
+        assert_eq!(value("ADD", "A16", &[5, 0xFFF9, 3]), Ok(Scalar::Int(1)));
+        assert_eq!(value("MUL", "A16", &[5, 0xFFF9, 3]), Ok(Scalar::Int(0xFF97)));
+        assert_eq!(value("ADD", "A32", &[100_000, 0xFFFF_FFF9, 3]), Ok(Scalar::Int(99_996)));
+        assert_eq!(value("MUL", "A32", &[2, 3, 5, 7]), Ok(Scalar::Int(210)));
+        // Two REAL inputs are known, and MAX has two.
+        for (name, code) in [("ADD", "Ar32"), ("MAX", "A16")] {
+            assert!(value(name, code, &[1, 2, 3]).unwrap_err().starts_with("invalid ST expression call signature"), "{name}");
+        }
+        assert!(value("ADD", "A16", &[1]).is_err());
+        let (node, mut call) = library_call("ADD", "A16", 3);
+        call.arguments[2].formal_name = "IN4".into();
+        assert_eq!(library_value(&node, &call, "A16", &[1, 2, 3]), Err("invalid ST expression argument binding".into()));
+    }
+
     #[test]
     fn zero_division_skips_only_the_failed_st_assignment() {
         let target = Arg::parse("D0", "Ar32", true).unwrap();
