@@ -1,6 +1,8 @@
 //! Byte-oriented IEC string operations over saved ST call frames.
 use super::*;
 use crate::memory::{text_head, TextHead};
+#[cfg(test)]
+use crate::memory::{LabelValue, Memory};
 
 pub(super) fn literal(raw: &str) -> Result<Vec<u8>> {
     let mut rest = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
@@ -163,7 +165,7 @@ impl Op {
         let out = if out == "Awa" && code == "Ass" { "Ass" } else { out };
         if call.callee_origin != "external"
             || !(code == out || out == "A32" && code == "A32s"
-                || out == "A16" && code == "A16s" && matches!(self, Self::Len | Self::Find))
+                || out == "A16" && code == "A16s" && (matches!(self, Self::Len | Self::Find) || call.callee == "STRING_TO_INT"))
             || call.result_types[0] != [out, out]
             || args.len() != formals.len()
         {
@@ -205,7 +207,7 @@ impl Op {
                 input, ty, arg, bindings, calls, scope,
             )?);
         }
-        Ok(Expression::StringCall(self, inputs))
+        Ok(Expression::StringCall(self, inputs).with_sign(code))
     }
 
     pub(super) fn number(&self, args: &[Expression], mem: &mut impl StMemory) -> Result<Scalar> {
@@ -692,4 +694,103 @@ fn a_restored_state_gives_the_same_number() {
         cpu.state.memory.digest()
     });
     assert_eq!(states[0], states[1]);
+}
+
+/// `D0 := <callee>(In1, In2) <operator> <number>;` as the reader makes it, or `M0 := ...` for a comparison. The inputs are
+/// of STRING or TIME.
+#[cfg(test)]
+fn calculated(callee: &str, inputs: &[LabelValue], (operator, operation): (&str, &str), number: &str) -> Result<i64> {
+    use crate::{memory::Arg, st::StProgram};
+    use serde_json::json;
+    let (stored, signed) = if callee == "STRING_TO_INT" { ("A16", "A16s") } else { ("A32", "A32s") };
+    let (target, result) = if matches!(operator, "<" | ">=") { ("M0", "Abl") } else { ("D0", signed) };
+    let (ty, declared) = if matches!(inputs[0], LabelValue::Bytes(_)) { ("Ass", 9) } else { ("A32", 5) };
+    let names = (1..=inputs.len()).map(|row| format!("In{row}")).collect::<Vec<_>>();
+    let source = format!("{target} := {callee}({}) {operator} {number};", names.join(", "));
+    let (open, end) = (6 + callee.len(), source.len() - 1);
+    let (close, constant) = (open + 5 * names.len(), end - number.len());
+    // Each name has 3 characters, and ", " or ")" follows it.
+    let places = (0..names.len()).map(|index| (open + 1 + 5 * index, open + 4 + 5 * index)).collect::<Vec<_>>();
+    let node = |kind: &str, start: usize, end: usize, value: &str, children: serde_json::Value| {
+        json!({"kind": kind, "start": start, "end": end, "value": value, "children": children})
+    };
+    let mut children = vec![node("name", 6, open, callee, json!([]))];
+    children.extend(names.iter().zip(&places).map(|(name, &(start, end))| {
+        node("argument", start, end, "", json!([node("name", start, end, name, json!([]))]))
+    }));
+    let call = node("call", 6, close, "", json!(children));
+    let value = node("binary", 6, end, operator, json!([call, node("number", constant, end, number, json!([]))]));
+    let operators = json!({"status": "bound", "construct_operations": [], "constructs": [],
+        "assignments": [{"start": 0, "end": end, "condition_load": false, "operand_types": [signed, signed, result],
+            "operation": operation, "position": 9, "reason": "", "source_kind": "", "status": "fused"}],
+        "operators": [{"arity": 2, "start": 6, "end": end, "operand_kinds": ["temporary", "constant"],
+            "operand_types": [signed, signed, result], "operation": operation, "operator": operator,
+            "position": 9, "reason": "", "result": "assignment_target", "status": "bound"}],
+        "control": {"accumulator": {"conditional": [], "end_instructions": 1, "instructions": 10, "status": "on"},
+            "conditions": [], "status": "bound", "transfers": []}});
+    let arguments = places.iter().enumerate().map(|(index, (start, end))| {
+        json!({"index": index, "kind": "argument", "formal_name_written": "", "start": start, "end": end,
+            "direction": "input", "formal_row": index + 1, "formal_class": "VAR_INPUT",
+            "formal_name": if inputs.len() == 1 { "IN".into() } else { format!("IN{}", index + 1) },
+            "move_position": 4 + index, "actual_operand": format!("_lid/G/{}", index + 1), "actual_source": [],
+            "move_types": [ty, ty]})
+    }).collect::<Vec<_>>();
+    let calls = json!({"status": "bound", "implicit_calls": [], "implicit_frames": [], "temporaries": null, "calls": [{
+        "start": 6, "end": close, "callee": callee, "status": "bound", "reason": "", "callee_table": "F",
+        "frame_start": 3, "funcall_position": 6, "frame_end": 8, "result_reads": [[7, "tl{id=_iid/1}"]],
+        "formal_rows": (1..=inputs.len()).collect::<Vec<_>>(), "result_uses": [[9, operation, 6, end]], "result_types": [[stored, stored]],
+        "callee_pou": "77", "callee_origin": "external", "eno_reads": [], "eno_types": [],
+        "arguments": arguments}]});
+    let labels = places.iter().enumerate().map(|(index, (start, end))| json!([start, end, format!("_lid/G/{}", index + 1)]))
+        .collect::<Vec<_>>();
+    let body = json!({
+        "name": "text", "table": "P", "version": gx3sim_ir::st::BODY_VERSION,
+        "models": {"call": "st-calls-provisional-1", "constant": "st-constants-provisional-1",
+            "control": "st-control-provisional-1", "empty": "st-empty-provisional-1",
+            "function": "st-user-functions-provisional-1", "operator": "st-operators-provisional-1"},
+        "statements": [node("assign", 0, end, ":=", json!([node("name", 0, 2, target, json!([])), value]))],
+        "operators": operators, "calls": calls,
+        "labels": labels, "members": [], "devices": [[0, 2, target]], "shapes": {},
+        "string_limits": {"_lid/G/1": 32}, "lines": [0], "source": source
+    });
+    let labels = serde_json::from_value(json!({"declarations": {"_lid/G/1": [declared, []], "_lid/G/2": [declared, []]}, "fb_tables": [], "member_locations": [], "member_at": []})).unwrap();
+    let program = StProgram::compile_function(&serde_json::from_value(body).unwrap(), &labels, &[], &[], None)?;
+    let mut memory = Memory::default();
+    for (index, input) in inputs.iter().enumerate() {
+        let label = Arg::parse(&format!("_lid/G/{}", index + 1), ty, true).unwrap();
+        match input {
+            LabelValue::Bytes(text) => memory.write_text_with_limit(&label, text.clone(), 32)?,
+            LabelValue::Scalar(number) => memory.write(&label, *number)?,
+            _ => unreachable!(),
+        }
+    }
+    program.run(&mut memory, &mut [])?;
+    Ok(match memory.read(&Arg::parse(target, result, true).unwrap())? {
+        Scalar::Bool(on) => i64::from(on),
+        number => number.integer()?,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn an_operation_reads_the_number_with_its_sign() {
+    let (add, modulo) = (("+", "StAddOp"), ("MOD", "StModOp"));
+    let (less, not_less) = (("<", "StLtOp"), (">=", "StGeOp"));
+    let text = |text: &str| [LabelValue::Bytes(text.into())];
+    let (int, dint) = (text("-    5"), text("-         5"));
+    assert_eq!(calculated("STRING_TO_INT", &int, add, "1"), Ok(-4));
+    assert_eq!(calculated("STRING_TO_INT", &int, modulo, "3"), Ok(-2));
+    assert_eq!(calculated("STRING_TO_INT", &int, less, "0"), Ok(1));
+    assert_eq!(calculated("STRING_TO_DINT", &dint, add, "1"), Ok(-4));
+    assert_eq!(calculated("STRING_TO_DINT", &dint, modulo, "3"), Ok(-2));
+    assert_eq!(calculated("STRING_TO_DINT", &dint, not_less, "0"), Ok(0));
+    // The CPU simulator of GX Works3 shows -25536 for the double of 20000.
+    assert_eq!(calculated("STRING_TO_INT", &text(" 20000"), ("*", "StMulOp"), "2"), Ok(-25536));
+    // T#-5ms, and T#5ms - T#10ms.
+    let time = |ms: i32| LabelValue::Scalar(Scalar::Int(i64::from(ms as u32)));
+    assert_eq!(calculated("TIME_TO_DINT", &[time(-5)], add, "1"), Ok(-4));
+    assert_eq!(calculated("TIME_TO_DINT", &[time(-5)], modulo, "3"), Ok(-2));
+    assert_eq!(calculated("TIME_TO_DINT", &[time(-5)], less, "0"), Ok(1));
+    assert_eq!(calculated("SUB_TIME", &[time(5), time(10)], modulo, "3"), Ok(-2));
+    assert_eq!(calculated("SUB_TIME", &[time(5), time(10)], less, "0"), Ok(1));
 }
