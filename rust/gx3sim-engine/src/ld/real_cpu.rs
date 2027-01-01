@@ -96,7 +96,13 @@ impl RealInstruction {
             return Err(format!("cpu_real_result_overflow: {result}"));
         }
         if self.dest_type == "Ar32" {
-            result = (result as f32) as f64;
+            result = if matches!(op, "AddOpe" | "SubOpe" | "MulOpe") {
+                crate::real::Real32::half_away(result)
+                    .map_err(|_| format!("cpu_real_result_overflow: {result}"))?
+                    .as_f64()
+            } else {
+                f64::from(result as f32)
+            };
         }
         if result.abs()
             < if self.dest_type == "Ar32" {
@@ -120,4 +126,40 @@ pub(super) fn integer_to_single(value: i64) -> f64 {
     }
     let magnitude = ((magnitude + (1 << (shift - 1))) >> shift) << shift;
     (magnitude as f64).copysign(value as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{Arg, Scalar};
+    use crate::real::Real32;
+
+    #[test]
+    fn a_result_past_the_largest_real_is_an_operation_error() {
+        let single = |name: &str, target| NumericOperand::Single(Arg::parse(name, "Ar32", target).unwrap());
+        let real = |value| Scalar::Float(Real32::new(value).unwrap());
+        let (first, other, dest) =
+            (Arg::parse("D0", "Ar32", true).unwrap(), Arg::parse("D2", "Ar32", true).unwrap(), Arg::parse("D4", "Ar32", true).unwrap());
+        let largest = f64::from(f32::MAX);
+        for (op, a, b) in [("AddOpe", largest, largest), ("SubOpe", -largest, largest), ("MulOpe", largest, 2.0), ("DivOpe", largest, 0.5)] {
+            let instruction = RealInstruction {
+                op: op.into(),
+                first: single("D0", false),
+                other: Some(single("D2", false)),
+                inplace: false,
+                dest: single("D4", true),
+                dest_type: "Ar32".into(),
+            };
+            let mut memory = Memory::default();
+            memory.skip_operation_errors = true;
+            memory.write(&first, real(a)).unwrap();
+            memory.write(&other, real(b)).unwrap();
+            memory.write(&dest, real(12.0)).unwrap();
+            let error = instruction.run(&mut memory).unwrap_err();
+            assert!(error.starts_with("cpu_real_result_overflow:"), "{op}: {error}");
+            // The run goes on with 3403H in SD0 when operation errors are skipped.
+            assert!(memory.skip_operation_error(&error, String::new), "{op}");
+            assert_eq!(memory.read(&dest).unwrap(), real(12.0), "{op}");
+        }
+    }
 }
