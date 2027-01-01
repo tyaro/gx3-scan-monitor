@@ -34,7 +34,8 @@ async function stop(child, exited, ms) {
 }
 
 /**
- * Runs `check({ command, read, sheet, project })` on the paused sample, then shuts gx3sim down.
+ * Runs `check({ command, read, sheet, project, first })` on the paused sample, then shuts gx3sim down. `first` is the
+ * run as it was paused, before any command.
  * `executable` is a path, or a path followed by arguments that come before those of gx3sim.
  * `limits.start` covers everything from the start of the process until the sample is paused.
  */
@@ -90,7 +91,7 @@ export async function withMonitor(executable, sample, args, check, limits = {}) 
         names.map((name) => ({ name, kind })));
       return points.map(({ value, reason }) => value ?? reason);
     };
-    await check({ command, read, sheet, project });
+    await check({ command, read, sheet, project, first: run });
     assert.equal(await request('/api/v1/shutdown', {}), null);
     const ending = await within(shutdown, 'gx3sim shutdown timed out', () => exited);
     if (ending !== 0) throw new Error(`gx3sim ended with ${ending}`);
