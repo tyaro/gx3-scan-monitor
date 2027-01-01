@@ -116,6 +116,8 @@ enum Transfer {
 }
 
 enum BitAction {
+    /// RST of a number.
+    Zero,
     Pulse(usize),
     Set(bool),
 }
@@ -450,7 +452,8 @@ impl StProgram {
                             BitAction::Set(on) if current => {
                                 mem.store(target, Scalar::Bool(*on))?
                             }
-                            BitAction::Set(_) => {}
+                            BitAction::Zero if current => mem.store(target, Scalar::Int(0))?,
+                            BitAction::Set(_) | BitAction::Zero => {}
                         }
                         Flow::Next
                     }
@@ -1003,15 +1006,19 @@ impl<'a> Compiler<'a> {
             return Err("invalid ST bit output arguments".into());
         };
         let source = self.enable(call, callee, input, binding, input_binding)?;
+        let (code, action) = match (output_binding.move_types.first().map(String::as_str), action) {
+            (Some(code @ ("A16" | "A32")), BitAction::Set(false)) => (code, BitAction::Zero),
+            (_, action) => ("Abl", action),
+        };
         if (output_binding.start, output_binding.end) != (output.start, output.end)
             || output_binding.formal_row != 1
             || output_binding.direction != "output"
-            || output_binding.move_types.as_slice() != ["Abl", "Abl"]
+            || output_binding.move_types.iter().ne([code, code])
             || output_binding.actual_operand != self.name_binding(target)?.0
         {
             return Err("ST bit output argument binding differs".into());
         }
-        let (dest, _) = self.address(target, "Abl", true, None)?;
+        let (dest, _) = self.address(target, code, true, None)?;
         Ok(Statement::BitOutput {
             source,
             target: dest,
