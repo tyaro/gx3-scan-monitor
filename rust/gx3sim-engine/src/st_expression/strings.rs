@@ -1,6 +1,8 @@
 //! Byte-oriented IEC string operations over saved ST call frames.
 use super::*;
 use crate::memory::{text_head, TextHead};
+#[cfg(test)]
+use crate::memory::{LabelValue, Memory};
 
 pub(super) fn literal(raw: &str) -> Result<Vec<u8>> {
     let mut rest = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
@@ -163,7 +165,7 @@ impl Op {
         let out = if out == "Awa" && code == "Ass" { "Ass" } else { out };
         if call.callee_origin != "external"
             || !(code == out || out == "A32" && code == "A32s"
-                || out == "A16" && code == "A16s" && matches!(self, Self::Len | Self::Find))
+                || out == "A16" && code == "A16s" && (matches!(self, Self::Len | Self::Find) || call.callee == "STRING_TO_INT"))
             || call.result_types[0] != [out, out]
             || args.len() != formals.len()
         {
@@ -205,7 +207,7 @@ impl Op {
                 input, ty, arg, bindings, calls, scope,
             )?);
         }
-        Ok(Expression::StringCall(self, inputs))
+        Ok(Expression::StringCall(self, inputs).with_sign(code))
     }
 
     pub(super) fn number(&self, args: &[Expression], mem: &mut impl StMemory) -> Result<Scalar> {
@@ -692,4 +694,77 @@ fn a_restored_state_gives_the_same_number() {
         cpu.state.memory.digest()
     });
     assert_eq!(states[0], states[1]);
+}
+
+/// `D0 := <callee>(Text) <operator> <number>;` as the reader makes it, where `Text` is of STRING or TIME.
+#[cfg(test)]
+fn calculated(callee: &str, input: LabelValue, (operator, operation): (&str, &str), number: &str) -> Result<i64> {
+    use crate::{memory::Arg, st::StProgram};
+    use serde_json::json;
+    let (stored, signed) = if callee == "STRING_TO_INT" { ("A16", "A16s") } else { ("A32", "A32s") };
+    let (ty, declared) = if matches!(input, LabelValue::Bytes(_)) { ("Ass", 9) } else { ("A32", 5) };
+    let source = format!("D0 := {callee}(Text) {operator} {number};");
+    let (open, end) = (6 + callee.len(), source.len() - 1);
+    let (close, constant) = (open + 6, end - number.len());
+    let node = |kind: &str, start: usize, end: usize, value: &str, children: serde_json::Value| {
+        json!({"kind": kind, "start": start, "end": end, "value": value, "children": children})
+    };
+    let argument = node("argument", open + 1, close - 1, "", json!([node("name", open + 1, close - 1, "Text", json!([]))]));
+    let call = node("call", 6, close, "", json!([node("name", 6, open, callee, json!([])), argument]));
+    let value = node("binary", 6, end, operator, json!([call, node("number", constant, end, number, json!([]))]));
+    let operators = json!({"status": "bound", "construct_operations": [], "constructs": [],
+        "assignments": [{"start": 0, "end": end, "condition_load": false, "operand_types": [signed, signed, signed],
+            "operation": operation, "position": 9, "reason": "", "source_kind": "", "status": "fused"}],
+        "operators": [{"arity": 2, "start": 6, "end": end, "operand_kinds": ["temporary", "constant"],
+            "operand_types": [signed, signed, signed], "operation": operation, "operator": operator,
+            "position": 9, "reason": "", "result": "assignment_target", "status": "bound"}],
+        "control": {"accumulator": {"conditional": [], "end_instructions": 1, "instructions": 10, "status": "on"},
+            "conditions": [], "status": "bound", "transfers": []}});
+    let calls = json!({"status": "bound", "implicit_calls": [], "implicit_frames": [], "temporaries": null, "calls": [{
+        "start": 6, "end": close, "callee": callee, "status": "bound", "reason": "", "callee_table": "F",
+        "frame_start": 3, "funcall_position": 5, "frame_end": 8, "result_reads": [[7, "tl{id=_iid/1}"]],
+        "formal_rows": [1], "result_uses": [[9, operation, 6, end]], "result_types": [[stored, stored]],
+        "callee_pou": "77", "callee_origin": "external", "eno_reads": [], "eno_types": [],
+        "arguments": [{"index": 0, "kind": "argument", "formal_name_written": "", "start": open + 1,
+            "end": close - 1, "direction": "input", "formal_row": 1, "formal_name": "IN",
+            "formal_class": "VAR_INPUT", "move_position": 4, "actual_operand": "_lid/G/3", "actual_source": [],
+            "move_types": [ty, ty]}]}]});
+    let body = json!({
+        "name": "text", "table": "P", "version": gx3sim_ir::st::BODY_VERSION,
+        "models": {"call": "st-calls-provisional-1", "constant": "st-constants-provisional-1",
+            "control": "st-control-provisional-1", "empty": "st-empty-provisional-1",
+            "function": "st-user-functions-provisional-1", "operator": "st-operators-provisional-1"},
+        "statements": [node("assign", 0, end, ":=", json!([node("name", 0, 2, "D0", json!([])), value]))],
+        "operators": operators, "calls": calls,
+        "labels": [[open + 1, close - 1, "_lid/G/3"]], "members": [], "devices": [[0, 2, "D0"]], "shapes": {},
+        "string_limits": {"_lid/G/3": 32}, "lines": [0], "source": source
+    });
+    let labels = serde_json::from_value(json!({"declarations": {"_lid/G/3": [declared, []]}, "fb_tables": [], "member_locations": [], "member_at": []})).unwrap();
+    let program = StProgram::compile_function(&serde_json::from_value(body).unwrap(), &labels, &[], &[], None)?;
+    let mut memory = Memory::default();
+    let label = Arg::parse("_lid/G/3", ty, true).unwrap();
+    match input {
+        LabelValue::Bytes(text) => memory.write_text_with_limit(&label, text, 32)?,
+        LabelValue::Scalar(number) => memory.write(&label, number)?,
+        _ => unreachable!(),
+    }
+    program.run(&mut memory, &mut [])?;
+    memory.read(&Arg::parse("D0", signed, true).unwrap())?.integer()
+}
+
+#[cfg(test)]
+#[test]
+fn an_operation_reads_the_number_with_its_sign() {
+    let (add, modulo) = (("+", "StAddOp"), ("MOD", "StModOp"));
+    let text = |text: &str| LabelValue::Bytes(text.into());
+    assert_eq!(calculated("STRING_TO_INT", text("-    5"), add, "1"), Ok(-4));
+    assert_eq!(calculated("STRING_TO_INT", text("-    5"), modulo, "3"), Ok(-2));
+    assert_eq!(calculated("STRING_TO_DINT", text("-         5"), add, "1"), Ok(-4));
+    assert_eq!(calculated("STRING_TO_DINT", text("-         5"), modulo, "3"), Ok(-2));
+    // The CPU simulator of GX Works3 shows -25536 for the double of 20000.
+    assert_eq!(calculated("STRING_TO_INT", text(" 20000"), ("*", "StMulOp"), "2"), Ok(-25536));
+    // T#-5ms.
+    let time = || LabelValue::Scalar(Scalar::Int(0xFFFF_FFFB));
+    assert_eq!(calculated("TIME_TO_DINT", time(), add, "1"), Ok(-4));
+    assert_eq!(calculated("TIME_TO_DINT", time(), modulo, "3"), Ok(-2));
 }

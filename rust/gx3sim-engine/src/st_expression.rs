@@ -1449,7 +1449,17 @@ impl Expression {
                 Self::Limit(inputs)
             }
         };
-        Ok(Self::with_enable(expression, name, enable, gated))
+        Ok(Self::with_enable(expression.with_sign(code), name, enable, gated))
+    }
+
+    /// An operation of INT or DINT reads the result of a function with its sign.
+    fn with_sign(self, code: &str) -> Self {
+        let sign = match code {
+            "A16s" => UnaryCall::SignedLowWord,
+            "A32s" => UnaryCall::AsDouble(Code::Signed32),
+            _ => return self,
+        };
+        Self::Unary(sign, Box::new(self))
     }
 
     fn eno_call(
