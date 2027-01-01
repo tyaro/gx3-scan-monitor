@@ -1062,13 +1062,15 @@ impl Expression {
                 };
                 let raw = raw.replace('_', "");
                 let value = raw.parse().map_err(|_| format!("invalid ST real literal {}", node.value))?;
-                let value = if code == "Ar64" { gx3sim_ir::long_real_constant(&raw).unwrap_or(value) } else { value };
                 Ok(Self::Literal(if code == "Ar32" {
                     Real32::new(value)?;
                     let value = gx3sim_ir::real_constant(&raw)
                         .ok_or_else(|| format!("ST real literal {} is out of range", node.value))?;
                     Scalar::Float(Real32::new(f64::from(value))?)
                 } else {
+                    finite(value)?;
+                    let value = gx3sim_ir::long_real_constant(&raw)
+                        .ok_or_else(|| format!("ST long real literal {} is out of range", node.value))?;
                     finite(value)?
                 }))
             }

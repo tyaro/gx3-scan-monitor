@@ -21,7 +21,8 @@ pub fn real_constant(text: &str) -> Option<f32> {
     value.is_normal().then_some(value.copysign(nearest))
 }
 
-/// The LREAL that GX Works3 makes of a constant: the nearest LREAL, rounded half up to fifteen significant digits.
+/// The LREAL that GX Works3 makes of a constant: the nearest LREAL, rounded half up to fifteen significant digits. None
+/// when that is past the largest LREAL; what GX Works3 makes of such a constant is not known.
 pub fn long_real_constant(text: &str) -> Option<f64> {
     let nearest: f64 = text.parse().ok()?;
     if nearest == 0.0 || !nearest.is_finite() {
@@ -54,7 +55,10 @@ mod tests {
         ] {
             assert_eq!(long_real_constant(text), Some(value), "{text}");
         }
-        assert_eq!(long_real_constant("1.0E999"), None);
+        for text in ["1.0E999", "1.7976931348623157E308", "-1.7976931348623157E308"] {
+            assert_eq!(long_real_constant(text), None, "{text}");
+        }
+        assert_eq!(long_real_constant("1.79769313486231E308"), Some(1.797_693_134_862_31e308));
     }
 
     #[test]
