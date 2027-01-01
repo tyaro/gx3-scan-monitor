@@ -881,6 +881,48 @@ mod file_register_tests {
 }
 
 #[cfg(test)]
+mod st_call_tests {
+    use super::*;
+    use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, ScanRunner};
+    use gx3sim_ir::st::StNode;
+
+    fn rename(node: &mut StNode, from: &str, to: &str) {
+        if node.kind == "name" && node.value == from {
+            node.value = to.into();
+        }
+        node.children.iter_mut().for_each(|child| rename(child, from, to));
+    }
+
+    /// The sample calls FN_THREE of the project, as FN_THREE(FN_BUMP(1), D100 + 1, FN_BUMP(1)) and as
+    /// FN_THREE(D100, FN_BUMP(1), D100), where FN_BUMP adds to D100. GX Works3 reads 11, 12, 12 and 11, 11, 11 there.
+    /// A call of ADD is saved in the same way, and its CPU simulator shows 33 for ADD(D100, FN_BUMP(1), D100).
+    #[test]
+    fn add_reads_three_inputs_in_the_order_of_a_function_of_the_project() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/st-function-forms.gx3");
+        let (_, mut ir) = convert(&path, &Options::default()).unwrap();
+        let mut found = 0;
+        for body in ir.st.iter_mut().flatten().filter_map(|sheet| sheet.body.as_mut()) {
+            body.statements.iter_mut().for_each(|node| rename(node, "FN_THREE", "ADD"));
+            for call in body.calls.iter_mut().flat_map(|calls| &mut calls.calls).filter(|call| call.callee == "FN_THREE") {
+                call.callee = "ADD".into();
+                call.callee_origin = "external".into();
+                for (index, argument) in call.arguments.iter_mut().enumerate() {
+                    argument.formal_name = format!("IN{}", index + 1);
+                }
+                found += 1;
+            }
+        }
+        assert_eq!(found, 2);
+        let mut runner = ScanRunner::new(gx3sim_engine::Engine::new(&ir).unwrap());
+        runner.scan().unwrap();
+        let range = DeviceRange { area: "D".into(), start: 340, points: 8, unit: AccessUnit::Word };
+        let values = runner.io().read(&[range]).unwrap();
+        // The sum, two words that stay 0, and D100.
+        assert_eq!(values[0], [35, 0, 0, 12, 33, 0, 0, 11]);
+    }
+}
+
+#[cfg(test)]
 mod trigger_tests {
     use super::*;
 

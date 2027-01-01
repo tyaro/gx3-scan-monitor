@@ -1664,7 +1664,7 @@ mod tests {
         let value = Expression::compile(node, code, "call_result", None, &mut HashMap::new(), &mut calls, &scope)?;
         let mut memory = Memory::default();
         for (arg, value) in call.arguments.iter().zip(values) {
-            memory.write(&Arg::parse(&arg.actual_operand, code, true)?, Scalar::Int(*value))?;
+            memory.write(&Arg::parse(&arg.actual_operand, &arg.move_types[0], true)?, Scalar::Int(*value))?;
         }
         value.read(&mut memory)
     }
@@ -1680,6 +1680,18 @@ mod tests {
         assert_eq!(value("MUL", "A16", &[5, 0xFFF9, 3]), Ok(Scalar::Int(0xFF97)));
         assert_eq!(value("ADD", "A32", &[100_000, 0xFFFF_FFF9, 3]), Ok(Scalar::Int(99_996)));
         assert_eq!(value("MUL", "A32", &[2, 3, 5, 7]), Ok(Scalar::Int(210)));
+        // An operation around the call reads the result with its sign, also where the sum goes past the largest value.
+        for (code, saved, values, expected) in [
+            ("A16s", "A16", [32767, 1, 0], -32768),
+            ("A16s", "A16", [32767, 1, 0xFFFF], 32767),
+            ("A32s", "A32", [0x7FFF_FFFF, 1, 0], -2_147_483_648),
+            ("A32s", "A32", [0x7FFF_FFFF, 1, 0xFFFF_FFFF], 2_147_483_647),
+        ] {
+            let (node, call) = library_call("ADD", saved, 3);
+            assert_eq!(library_value(&node, &call, code, &values), Ok(Scalar::Int(expected)), "{values:?}");
+        }
+        let (node, call) = library_call("MUL", "A16", 3);
+        assert_eq!(library_value(&node, &call, "A16s", &[5, 0xFFF9, 3]), Ok(Scalar::Int(-105)));
         // Two REAL inputs are known, and MAX has two.
         for (name, code) in [("ADD", "Ar32"), ("MAX", "A16")] {
             assert!(value(name, code, &[1, 2, 3]).unwrap_err().starts_with("invalid ST expression call signature"), "{name}");
