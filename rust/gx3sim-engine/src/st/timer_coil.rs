@@ -77,3 +77,73 @@ impl Compiler<'_> {
         Ok(TimerCoil { enable, timer: name.to_owned(), kind, setting, double })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::StProgram;
+    use crate::memory::Memory;
+    use serde_json::{json, Value};
+
+    /// `<callee>(SM400, CC9, 5);` as the reader makes it, with a change.
+    fn run(callee: &str, change: impl FnOnce(&mut Value)) -> Result<(u32, bool, bool), String> {
+        let argument = |start: usize, end: usize, kind: &str, value: &str| {
+            json!({"kind": "argument", "start": start, "end": end, "value": "", "children": [
+                {"kind": kind, "start": start, "end": end, "value": value, "children": []}]})
+        };
+        let bound = |index: usize, start: usize, end: usize, row: i64, name: &str, operand: &str, code: &str| {
+            json!({"index": index, "kind": "argument", "formal_name_written": "", "start": start, "end": end,
+                "direction": "input", "formal_row": row, "formal_name": name, "formal_class": "", "actual_source": [],
+                "move_position": 3 + index, "actual_operand": operand, "move_types": [code, code]})
+        };
+        let call = json!({"start": 0, "end": 20, "callee": callee, "status": "bound", "reason": "", "callee_table": "F",
+            "frame_start": 2, "funcall_position": 6, "frame_end": 7, "result_reads": [], "formal_rows": [-2, 1, 2],
+            "result_uses": [], "result_types": [], "callee_pou": "77", "callee_origin": "external", "eno_reads": [],
+            "eno_types": [], "arguments": [bound(0, 6, 11, -2, "EN", "SM400", "Abl"),
+                bound(1, 13, 16, 1, "Coil", "d{s=CC:a=9:vt=nn}", "Abl"),
+                bound(2, 18, 19, 2, "Value", "c{s=K_1:v=5:si=s}", "A16")]});
+        let models = json!({"call": "st-calls-provisional-1", "constant": "st-constants-provisional-1",
+            "control": "st-control-provisional-1", "empty": "st-empty-provisional-1",
+            "function": "st-user-functions-provisional-1", "operator": "st-operators-provisional-1"});
+        let control = json!({"accumulator": {"conditional": [], "end_instructions": 0, "instructions": 3, "status": "on"},
+            "conditions": [], "status": "bound", "transfers": []});
+        let mut body = json!({
+            "name": "coil", "table": "P", "version": gx3sim_ir::st::BODY_VERSION, "models": models,
+            "statements": [{"kind": "call_statement", "start": 0, "end": 20, "value": "", "children": [
+                {"kind": "call", "start": 0, "end": 20, "value": "", "children": [
+                    {"kind": "name", "start": 0, "end": 5, "value": callee, "children": []},
+                    argument(6, 11, "name", "SM400"), argument(13, 16, "name", "CC9"), argument(18, 19, "number", "5")]}]}],
+            "operators": {"status": "bound", "operators": [], "construct_operations": [], "constructs": [],
+                "assignments": [], "control": control},
+            "calls": {"status": "bound", "implicit_calls": [], "implicit_frames": [], "temporaries": null, "calls": [call]},
+            "labels": [], "members": [], "devices": [[6, 11, "SM400"], [13, 16, "d{s=CC:a=9:vt=nn}"]], "shapes": {},
+            "lines": [0], "source": format!("{callee}(SM400, CC9, 5);")
+        });
+        change(&mut body);
+        let labels = serde_json::from_value(json!({"declarations": {}, "fb_tables": [], "member_locations": [], "member_at": []}))
+            .unwrap();
+        let program = StProgram::compile_function(&serde_json::from_value(body).unwrap(), &labels, &[], &[], None)?;
+        let mut memory = Memory::default();
+        program.run(&mut memory, &mut [])?;
+        Ok(memory.timing_image("C9"))
+    }
+
+    #[test]
+    fn a_coil_that_differs_from_its_binding_or_its_function_is_refused() {
+        assert_eq!(run("OUT_C", |_| ()), Ok((1, false, true)));
+        let coil = |saved: &'static str| {
+            move |body: &mut Value| body["calls"]["calls"][0]["arguments"][1]["actual_operand"] = saved.into()
+        };
+        // Saved for another counter than the source names.
+        assert!(run("OUT_C", coil("d{s=CC:a=8:vt=nn}")).unwrap_err().contains("ST timer label differs"));
+        // A counter given to OUT_T, and a timer to OUT_C.
+        assert!(run("OUT_T", |_| ()).unwrap_err().contains("OUT_T does not take the label"));
+        let timer = |body: &mut Value| {
+            coil("d{s=TC:a=9:vt=nn}")(body);
+            body["devices"][1][2] = "d{s=TC:a=9:vt=nn}".into();
+        };
+        assert!(run("OUT_C", timer).unwrap_err().contains("OUT_C does not take the label"));
+        // The value of a counter, where the coil has to be.
+        let value = |body: &mut Value| body["calls"]["calls"][0]["arguments"][1]["move_types"] = json!(["A16", "A16"]);
+        assert!(run("OUT_C", value).unwrap_err().contains("ST timer binding differs"));
+    }
+}

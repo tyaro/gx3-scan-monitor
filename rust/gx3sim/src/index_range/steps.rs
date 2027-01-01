@@ -721,8 +721,8 @@ mod tests {
             "model": {
                 "name": name, "kind": "", "version": "", "enable": true, "bound": false,
                 "edge": null,
-                "inputs": ports(match name { "FOR" => &[1], "ADD" => &[1, 2, 3], _ => &[] }),
-                "outputs": ports(match name { "INC" => &[1], "ADD" => &[-1], _ => &[] }),
+                "inputs": ports(match name { "FOR" => &[1], "ADD" => &[1, 2, 3], "ADD_E" => &[-2, 1, 2, 3], _ => &[] }),
+                "outputs": ports(match name { "INC" => &[1], "ADD" | "ADD_E" => &[-1], _ => &[] }),
             },
         }))
         .unwrap()
@@ -788,8 +788,8 @@ mod tests {
     }
 
     /// `N := 0; FOR 10; BUF[N] := 1; N := ADD(N, 1, third); NEXT`, or `ADD(N, 1)`: the indexes that leave the array, and
-    /// the counters that were found.
-    fn added(third: Option<&str>) -> (usize, usize) {
+    /// the counters that were found. ADD_E has EN as an input too.
+    fn added(name: &str, third: Option<&str>) -> (usize, usize) {
         let mut ir = crate::cause_table::tests::program("LD M0, MOV D9 D8");
         let labels = &mut ir.labels.declarations;
         labels.insert("_lid/1/1".into(), (Some(4), vec![(0, 10)]));
@@ -809,10 +809,10 @@ mod tests {
             mil(10, "", "MOV", &["_lid/99/-1", "_lid/1/2"]),
             mil(11, "", "FUNCALL", &["e{id=_pouid/3}"]),
         ];
-        let mut frames = [frame(4, "FOR", &[]), frame(9, "ADD", &[]), frame(11, "NEXT", &[])];
+        let mut frames = [frame(4, "FOR", &[]), frame(9, name, &[]), frame(11, "NEXT", &[])];
         match third {
             Some(third) => row.insert(7, mil(8, "", "MOV", &[third, "_lid/99/3"])),
-            None => frames[1].model.as_mut().unwrap().inputs.truncate(2),
+            None => drop(frames[1].model.as_mut().unwrap().inputs.pop()),
         }
         let mut world = World::new(&ir);
         world.shared.extend(["94", "99", "911"].map(str::to_owned));
@@ -831,9 +831,11 @@ mod tests {
 
     #[test]
     fn index_range_does_not_take_three_inputs_for_a_step_of_one() {
-        assert_eq!(added(None), (0, 1));
-        assert_eq!(added(Some("c{s=K_1:v=1:t=1:si=s}")), (1, 0));
-        assert_eq!(added(Some("D9")), (1, 0));
+        for name in ["ADD", "ADD_E"] {
+            assert_eq!(added(name, None), (0, 1), "{name}");
+            assert_eq!(added(name, Some("c{s=K_1:v=1:t=1:si=s}")), (1, 0), "{name}");
+            assert_eq!(added(name, Some("D9")), (1, 0), "{name}");
+        }
     }
 
     #[test]
