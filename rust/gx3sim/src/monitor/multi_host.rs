@@ -589,12 +589,14 @@ fn prepare(config: &mut Config) -> Result<Prepared, String> {
     let setup = multi::load_monitor(std::mem::take(&mut config.native).into_iter())?;
     let mut names = Vec::with_capacity(setup.stations.len());
     let mut profiles = Vec::with_capacity(setup.stations.len());
+    let mut accepted = Vec::with_capacity(setup.stations.len());
     let mut documents = Vec::with_capacity(setup.stations.len());
     let mut paths = Vec::with_capacity(setup.stations.len());
     let mut watches = Vec::with_capacity(setup.stations.len());
     for station in setup.stations {
         watches.push(config.watches.remove(&station.name).unwrap_or_default());
-        profiles.push((station.name.clone(), station.profile));
+        profiles.push((station.name.clone(), station.profile.current));
+        accepted.push(station.profile);
         names.push(station.name);
         documents.push(station.document);
         paths.push((station.project, station.tree));
@@ -605,7 +607,11 @@ fn prepare(config: &mut Config) -> Result<Prepared, String> {
     let session = if let Some(path) = &config.resume {
         let file = checkpoint::read_file(path)?;
         let (bookmark, bytes) = checkpoint::decode_envelope::<Bookmark>(STATE_MAGIC, &file)?;
-        if bookmark.profile != profiles {
+        let same = bookmark.profile.len() == profiles.len()
+            && bookmark.profile.iter().zip(&profiles).zip(&accepted).all(|(((saved, profile), (name, _)), accepted)| {
+                saved == name && accepted.accepts(profile)
+            });
+        if !same {
             return Err("状態ファイルの局構成、GX3原本または試走設定が一致しません".into());
         }
         let docs = documents.iter().collect::<Vec<_>>();

@@ -1,6 +1,6 @@
 //! Versioned, local single-CPU state at a committed END. Compiled instructions,
 //! label layouts and scheduled writes are reconstructed from the same trial IR.
-use crate::{address_cells::Address, ld::cpu_pid::Bank, memory::{Memory, TextHead}, Engine, Result};
+use crate::{address_cells::Address, ld::cpu_pid::Bank, memory::{Memory, TextHead, BLOCK_WORDS}, Engine, Result};
 use bincode::Options;
 use gx3sim_ir::TrialIr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -134,8 +134,23 @@ fn with_origins<T>(run: impl FnOnce() -> bincode::Result<T>) -> Result<T> {
     run().map_err(|error| format!("engine checkpoint: {error}"))
 }
 
+/// Version 0.3.0 kept an address as it was written, and ran block 0 of the file register only. R2999 is then ZR2999, which
+/// a later RSET does not move. This version saves no address with R: see `Memory::store_address`.
+fn in_file_register(address: Arc<Address>) -> std::result::Result<Arc<Address>, String> {
+    let number = address.base.strip_prefix('R').and_then(|number| number.parse::<u32>().ok());
+    match number {
+        None => Ok(address),
+        Some(number) if number < BLOCK_WORDS => {
+            Ok(Arc::new(Address { base: format!("ZR{number}"), offset: address.offset }))
+        }
+        Some(number) => Err(format!(
+            "a trial saved by version 0.3.0 or earlier has the address of R{number}, outside block 0: start a new trial"
+        )),
+    }
+}
+
 macro_rules! shared_origin {
-    ($module:ident, $value:ty) => {
+    ($module:ident, $value:ty, $restored:expr) => {
         pub(crate) mod $module {
             use super::*;
             pub(crate) fn serialize<S: Serializer>(
@@ -156,6 +171,7 @@ macro_rules! shared_origin {
                 input: D,
             ) -> std::result::Result<Arc<$value>, D::Error> {
                 let (id, value) = <(usize, Arc<$value>)>::deserialize(input)?;
+                let value = $restored(value).map_err(serde::de::Error::custom)?;
                 ORIGINS.with(|table| {
                     let mut table = table.borrow_mut();
                     let origin = table
@@ -171,8 +187,8 @@ macro_rules! shared_origin {
         }
     };
 }
-shared_origin!(addresses, Address);
-shared_origin!(sources, str);
+shared_origin!(addresses, Address, in_file_register);
+shared_origin!(sources, str, Ok::<_, String>);
 
 pub(crate) mod masks {
     use super::*;
@@ -237,6 +253,50 @@ mod tests {
             Engine::import_end(&doc, &cpu.export_end().unwrap()),
             Err(e) if e.contains("conflicting saved states for counter C8")
         ));
+    }
+
+    /// Version 0.3.0 kept the address of R10 by that name.
+    #[test]
+    fn an_old_address_in_the_file_register_stays_in_block_0_after_rset() {
+        use crate::memory::{Arg, Scalar};
+        let doc = gx3sim_ir::read_ir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
+        ).unwrap();
+        let arg = |raw: &str, code: &str| Arg::for_ld(raw, code, true, &Default::default()).unwrap();
+        // A device, and the label of a program, that hold the address.
+        let pointers = [arg("D100", "A32"), Arg::parse("l{id=_lid/91/1}", "A32", true).unwrap()];
+        let saved = |base: &str| {
+            let mut cpu = Engine::new(&doc).unwrap();
+            let memory = &mut cpu.state.memory;
+            memory.qdr = Some(("3:FILEREG".into(), 65536));
+            for (address, value) in [("ZR10", 11), ("ZR32778", 22)] {
+                memory.write(&arg(address, "A16"), Scalar::Int(value)).unwrap();
+            }
+            let address = Arc::new(Address { base: base.into(), offset: 0 });
+            pointers.iter().for_each(|pointer| memory.write_address(pointer, &address).unwrap());
+            cpu.scan().unwrap();
+            cpu.export_end().unwrap()
+        };
+        let mut digests = Vec::new();
+        for base in ["R10", "ZR10"] {
+            let mut cpu = Engine::import_end(&doc, &saved(base)).unwrap();
+            digests.push(cpu.end_digest());
+            let memory = &mut cpu.state.memory;
+            for block in [0, 1] {
+                memory.select_file_register_block(block).unwrap();
+                assert_eq!(memory.read(&arg("R10", "A16")).unwrap(), Scalar::Int([11, 22][block as usize]));
+                for pointer in &pointers {
+                    // Both words of the pointer still come from one address.
+                    let address = memory.read_address(pointer).unwrap().unwrap();
+                    assert_eq!((address.base.as_str(), address.offset), ("ZR10", 0), "{base}");
+                    let target = Arg::through(pointer.clone());
+                    assert_eq!(memory.read(&target).unwrap(), Scalar::Int(11), "{base} in block {block}");
+                }
+            }
+        }
+        assert_eq!(digests[0], digests[1]);
+        let error = Engine::import_end(&doc, &saved("R32768")).err().unwrap();
+        assert!(error.contains("the address of R32768, outside block 0"), "{error}");
     }
 
     #[test]

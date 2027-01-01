@@ -1,5 +1,6 @@
 *.gx3 binary
 *.gxw binary
+*.gx3state binary
 # Preserve the original Windows line endings and log whitespace for the manifest hashes.
 /experiments/windows-2026-12/** -text -whitespace
 

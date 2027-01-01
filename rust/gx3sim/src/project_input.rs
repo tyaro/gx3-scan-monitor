@@ -7,10 +7,63 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
+/// What a saved state has to match: the original, its companion and the settings of the trial.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Profile {
+    /// Written in the states that this version saves. Version 0.3.0 refuses those of a GX3, whose timers it would
+    /// count differently. The IR of an IEC XML trial has gained nothing, so both profiles are the same there.
+    pub(crate) current: [u8; 32],
+    /// The one that version 0.3.0 wrote for the same trial.
+    v0_3_0: [u8; 32],
+}
+
+impl Profile {
+    pub(crate) fn accepts(&self, saved: &[u8; 32]) -> bool {
+        [self.current, self.v0_3_0].contains(saved)
+    }
+}
+
+/// Takes out of the IR what version 0.3.0 did not write. All of it is derived from the same GX3, whose SHA-256 stays.
+/// A new entry of the IR that the trials of that version have too belongs here.
+fn as_v0_3_0(ir: &mut Value) {
+    // Only out of the lists of operators: an FB, which is an entry by its name, may have any of these names.
+    fn strip_read_positions(value: &mut Value) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(strip_read_positions),
+            Value::Object(entries) => {
+                let operators = entries.get_mut("operators").and_then(Value::as_array_mut);
+                for operator in operators.into_iter().flatten().filter_map(Value::as_object_mut) {
+                    operator.remove("read_positions");
+                }
+                entries.values_mut().for_each(strip_read_positions);
+            }
+            _ => {}
+        }
+    }
+    let strip = |bodies: Option<&mut Value>, place: &str, key: &str| {
+        for body in bodies.and_then(Value::as_object_mut).into_iter().flat_map(|bodies| bodies.values_mut()) {
+            if let Some(entries) = body.pointer_mut(place).and_then(Value::as_object_mut) {
+                entries.remove(key);
+            }
+        }
+    };
+    if let Some(root) = ir.as_object_mut() {
+        root.remove("short_strings");
+        root.remove("register_file");
+    }
+    strip(ir.pointer_mut("/fbd/st/functions"), "/definition", "devices");
+    strip(ir.pointer_mut("/fbd/ld_fbs"), "", "macro_type");
+    for part in ["st", "fbd"] {
+        if let Some(part) = ir.get_mut(part) {
+            strip_read_positions(part);
+        }
+    }
+}
+
 pub(crate) fn checkpoint_profile(
     ir: &mut serde_json::Value,
     manual: &[&str],
-) -> Result<[u8; 32], String> {
+) -> Result<Profile, String> {
     struct HashWriter(Sha256);
     impl Write for HashWriter {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -58,9 +111,14 @@ pub(crate) fn checkpoint_profile(
             }
         }
     }
-    let mut hasher = HashWriter(Sha256::new());
-    serde_json::to_writer(&mut hasher, &(ir, manual)).map_err(|error| error.to_string())?;
-    Ok(hasher.0.finalize().into())
+    let hash = |ir: &Value| -> Result<[u8; 32], String> {
+        let mut hasher = HashWriter(Sha256::new());
+        serde_json::to_writer(&mut hasher, &(ir, manual)).map_err(|error| error.to_string())?;
+        Ok(hasher.0.finalize().into())
+    };
+    let current = hash(ir)?;
+    as_v0_3_0(ir);
+    Ok(Profile { current, v0_3_0: hash(ir)? })
 }
 
 pub(crate) fn argument(
@@ -461,6 +519,44 @@ mod tests {
         assert_eq!(checkpoint_profile(&mut with_model, &[]).unwrap(), old);
         with_model["source"]["sha256"] = json!("different");
         assert_ne!(checkpoint_profile(&mut with_model, &[]).unwrap(), old);
+    }
+
+    #[test]
+    fn a_state_of_version_0_3_0_is_accepted_for_the_same_trial_only() {
+        let mut before = json!({"source": {"name": "test.gx3", "sha256": "original"}, "trial": {"scan_ms": 10.0},
+            "st": [{"body": {"operators": {"operators": [{"position": 3}]}}}],
+            "fbd": {"ld_fbs": {"FB": {"rows": []}}, "st": {"functions": {"FN": {"definition": {"name": "FN"}}}}}});
+        for name in ["read_positions", "operators", "devices", "macro_type", "short_strings", "register_file"] {
+            before["fbd"]["ld_fbs"][name] = json!({"rows": [name]});
+            before["fbd"]["st"]["fb_bodies"][name] = json!({"operators": {"operators": [{"position": 5}]}});
+        }
+        let mut after = before.clone();
+        after["short_strings"] = json!({"_lid/1/2": 4});
+        after["register_file"] = json!({"name": "3:FILEREG", "words": 32768});
+        after["st"][0]["body"]["operators"]["operators"][0]["read_positions"] = json!([1, 0]);
+        after["fbd"]["st"]["fb_bodies"]["operators"]["operators"]["operators"][0]["read_positions"] = json!([2, 0]);
+        after["fbd"]["ld_fbs"]["FB"]["macro_type"] = json!(true);
+        after["fbd"]["st"]["functions"]["FN"]["definition"]["devices"] = json!([[1, 3, "d{s=D:a=100}"]]);
+        // Without the new entries both profiles are the one of version 0.3.0.
+        let old = checkpoint_profile(&mut before.clone(), &["M0"]).unwrap();
+        assert!(old.accepts(&old.current));
+        assert_eq!(old.current, old.v0_3_0);
+        let new = checkpoint_profile(&mut after.clone(), &["M0"]).unwrap();
+        assert!(new.accepts(&old.current) && new.accepts(&new.current));
+        // That version has to refuse the states of this one.
+        assert_ne!(new.current, old.current);
+        let refused = |change: &dyn Fn(&mut Value), manual: &[&str]| {
+            let mut other = after.clone();
+            change(&mut other);
+            !checkpoint_profile(&mut other, manual).unwrap().accepts(&old.current)
+        };
+        assert!(refused(&|ir| ir["source"]["sha256"] = json!("different"), &["M0"]));
+        assert!(refused(&|ir| ir["trial"]["scan_ms"] = json!(20.0), &["M0"]));
+        assert!(refused(&|ir| ir["st"][0]["body"]["operators"]["operators"][0]["position"] = json!(4), &["M0"]));
+        for name in ["read_positions", "operators", "devices"] {
+            assert!(refused(&|ir| ir["fbd"]["ld_fbs"][name]["rows"] = json!([]), &["M0"]), "{name}");
+        }
+        assert!(refused(&|_| (), &["M1"]));
     }
 
     #[test]

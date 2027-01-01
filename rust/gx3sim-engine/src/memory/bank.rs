@@ -149,7 +149,7 @@ impl<T> Default for DeviceBank<T> {
 }
 
 /// R names the 32768 words of one block, and ZR numbers the words of all blocks.
-pub(super) const BLOCK_WORDS: u32 = 32768;
+pub(crate) const BLOCK_WORDS: u32 = 32768;
 
 impl<T> DeviceBank<T> {
     /// The cell of a device. R is the ZR of the selected block, so R has no cells of its own.

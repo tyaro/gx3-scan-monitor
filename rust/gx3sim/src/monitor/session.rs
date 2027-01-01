@@ -358,7 +358,7 @@ enum Action {
 pub(crate) type Reply = Result<View, Box<(String, View)>>;
 pub(crate) struct Session {
     doc: TrialIr,
-    profile: [u8; 32],
+    profile: crate::project_input::Profile,
     runner: ScanRunner,
     points: Vec<Point>,
     ranges: Vec<DeviceRange>,
@@ -397,7 +397,7 @@ impl Session {
         points: Vec<Point>,
         manual: Vec<Point>,
         circuits: &Circuits,
-        profile: [u8; 32],
+        profile: crate::project_input::Profile,
         timing: bool,
         end_digests: bool,
     ) -> Result<Self, String> {
@@ -558,7 +558,7 @@ impl Session {
             .filter(|_| self.view.state == "paused")
             .ok_or("確定ENDで一時停止してから保存してください")?;
         let bookmark = checkpoint::Bookmark {
-            profile: self.profile,
+            profile: self.profile.current,
             cursor: frame.cursor,
             end: frame.end,
             virtual_time_ns: frame.virtual_time_ns,
@@ -600,7 +600,7 @@ impl Session {
             return Err("試走を一時停止してから状態を読み込んでください".into());
         }
         let (bookmark, engine) = checkpoint::decode(file)?;
-        if bookmark.profile != self.profile {
+        if !self.profile.accepts(&bookmark.profile) {
             return Err("状態ファイルと原本・補助ツリー・試走設定が一致しません".into());
         }
         let next_generation = generation.checked_add(1).ok_or("世代番号の上限")?;
