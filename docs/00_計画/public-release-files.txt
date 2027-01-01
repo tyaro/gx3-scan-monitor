@@ -700,3 +700,10 @@ samples/st-counter-values.gx3
 samples/st-counter-values.json
 samples/ld-timer-counter-values.gx3
 samples/ld-timer-counter-values.json
+samples/states-v0.3.0/contact-coil.gx3state
+samples/states-v0.3.0/far-index.gx3state
+samples/states-v0.3.0/iec-globals.gx3state
+samples/states-v0.3.0/iec-tank-pump.gx3state
+samples/states-v0.3.0/ld-compare.gx3state
+samples/states-v0.3.0/timer-restart.gx3state
+tools/check_states_v0_3_0.mjs

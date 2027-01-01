@@ -249,7 +249,7 @@ impl Station {
 
 pub(crate) struct MonitorStation {
     pub(crate) name: String,
-    pub(crate) profile: [u8; 32],
+    pub(crate) profile: project_input::Profile,
     pub(crate) document: gx3sim_ir::TrialIr,
     pub(crate) project: PathBuf,
     pub(crate) tree: Option<PathBuf>,

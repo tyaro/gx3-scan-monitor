@@ -296,6 +296,10 @@ jobs:
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_ld_counter_writes.mjs rust/target/release/gx3sim
 
+      - name: Verify that states saved by version 0.3.0 can be resumed
+        working-directory: ${{ env.PUBLIC_SOURCE }}
+        run: node tools/check_states_v0_3_0.mjs rust/target/release/gx3sim
+
       - name: Verify global labels and constants of an IEC XML trial
         working-directory: ${{ env.PUBLIC_SOURCE }}
         run: node tools/check_iec_globals.mjs rust/target/release/gx3sim

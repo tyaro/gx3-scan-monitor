@@ -7,6 +7,7 @@ __pycache__/
 /apps/scan-monitor/src-tauri/target/
 /.pnpm-store/
 *.gx3state
+!/samples/states-v0.3.0/*.gx3state
 
 # 新しい原本は既定で除外し、非公開リポジトリで共有するGX3だけを明示的に追加する。
 /originals/*
