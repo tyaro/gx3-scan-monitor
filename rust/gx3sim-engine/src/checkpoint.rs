@@ -1,10 +1,10 @@
 //! Versioned, local single-CPU state at a committed END. Compiled instructions,
 //! label layouts and scheduled writes are reconstructed from the same trial IR.
-use crate::{address_cells::Address, ld::cpu_pid::Bank, memory::Memory, Engine, Result};
+use crate::{address_cells::Address, ld::cpu_pid::Bank, memory::{Memory, TextHead}, Engine, Result};
 use bincode::Options;
 use gx3sim_ir::TrialIr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{cell::RefCell, collections::{BTreeMap, HashMap}, sync::Arc};
 
 const MAGIC: &[u8] = b"GX3END\x01";
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -40,16 +40,21 @@ impl Engine {
             let pid = &self.state.memory.cpu_pid;
             let with_pid = pid.iter().any(|bank| bank.in_use());
             let block = self.state.memory.file_register_block();
-            if !held.is_empty() || with_pid || block != 0 {
+            let texts = self.state.memory.saved_text_heads();
+            if !held.is_empty() || with_pid || block != 0 || texts.is_some() {
                 codec().serialize_into(&mut bytes, &held)?;
             }
             // Only with PID control in use. The list of held blocks before it may be empty.
-            if with_pid || block != 0 {
+            if with_pid || block != 0 || texts.is_some() {
                 codec().serialize_into(&mut bytes, pid)?;
             }
             // Only in another block of the file register. The PID control before it may be unused.
-            if block != 0 {
+            if block != 0 || texts.is_some() {
                 codec().serialize_into(&mut bytes, &block)?;
+            }
+            // Only with STRING labels. All before it may be unused.
+            if let Some(texts) = texts {
+                codec().serialize_into(&mut bytes, texts)?;
             }
             Ok(())
         })?;
@@ -64,7 +69,7 @@ impl Engine {
             return Err("engine checkpoint exceeds size limit".into());
         }
         let mut engine = Self::new(doc)?;
-        let (number, edges, mut memory, triggers, held, pid, block) = with_origins(|| {
+        let (number, edges, mut memory, triggers, held, pid, block, texts) = with_origins(|| {
             let mut data = data;
             let (number, edges, memory): (usize, Vec<bool>, Memory) = codec().deserialize_from(&mut data)?;
             let triggers = if engine.state.triggers.is_empty() {
@@ -74,8 +79,9 @@ impl Engine {
             };
             let held: Option<Vec<u32>> = if data.is_empty() { None } else { Some(codec().deserialize_from(&mut data)?) };
             let pid: Option<[Bank; 2]> = if data.is_empty() { None } else { Some(codec().deserialize_from(&mut data)?) };
-            let block: Option<u32> = if data.is_empty() { None } else { Some(codec().deserialize(data)?) };
-            Ok((number, edges, memory, triggers, held, pid, block))
+            let block: Option<u32> = if data.is_empty() { None } else { Some(codec().deserialize_from(&mut data)?) };
+            let texts: Option<BTreeMap<String, TextHead>> = if data.is_empty() { None } else { Some(codec().deserialize(data)?) };
+            Ok((number, edges, memory, triggers, held, pid, block, texts))
         })?;
         if number == 0
             || number == usize::MAX
@@ -84,7 +90,7 @@ impl Engine {
             || triggers.len() != engine.state.triggers.len()
             || held.is_some_and(|held| held.is_empty() && pid.is_none() || !memory.sfc.hold(&held))
             || pid.as_ref().is_some_and(|pid| block.is_none() && !pid.iter().any(Bank::in_use))
-            || block == Some(0)
+            || block == Some(0) && texts.is_none()
         {
             return Err("inconsistent engine checkpoint".into());
         }
@@ -93,6 +99,7 @@ impl Engine {
         memory.restore_counter_aliases()?;
         memory.check_assigned_strings(&engine.state.memory)?;
         memory.restore_layout(engine.state.memory);
+        memory.restore_text_heads(texts);
         memory.restore_file_register_block(block.unwrap_or(0))?;
         memory.first_run_scan = engine.program.first_run_scan(memory.scan_number);
         engine.state.memory = memory;
@@ -230,6 +237,25 @@ mod tests {
             Engine::import_end(&doc, &cpu.export_end().unwrap()),
             Err(e) if e.contains("conflicting saved states for counter C8")
         ));
+    }
+
+    #[test]
+    fn what_lies_behind_a_short_text_survives_a_checkpoint() {
+        let doc = gx3sim_ir::read_ir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay.json"),
+        ).unwrap();
+        let mut cpu = Engine::new(&doc).unwrap();
+        cpu.scan().unwrap();
+        let text = crate::memory::Arg::parse("l{id=_lid/91/1}", "Ass", true).unwrap();
+        let without = cpu.export_end().unwrap();
+        for value in ["   555", "12"] {
+            cpu.state.memory.write_text_with_limit(&text, value.into(), 32).unwrap();
+            let restored = Engine::import_end(&doc, &cpu.export_end().unwrap()).unwrap();
+            let heads = [&cpu, &restored].map(|cpu| cpu.state.memory.read_text_head(&text).unwrap());
+            assert_eq!(heads[0], heads[1]);
+            assert_eq!(heads[1][5], Some(b'5'), "{value}");
+        }
+        assert!(Engine::import_end(&doc, &without).is_ok());
     }
 
     #[test]

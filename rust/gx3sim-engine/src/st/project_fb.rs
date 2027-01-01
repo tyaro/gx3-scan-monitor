@@ -39,6 +39,7 @@ impl TextArrayMove {
         }
         for ((_, target), bytes) in self.ports.iter().zip(values) {
             memory.write_text_with_limit(target, bytes, self.capacity)?;
+            memory.forget_behind_text(target)?;
         }
         Ok(())
     }
