@@ -26,11 +26,15 @@ impl Profile {
 /// Takes out of the IR what version 0.3.0 did not write. All of it is derived from the same GX3, whose SHA-256 stays.
 /// A new entry of the IR that the trials of that version have too belongs here.
 fn as_v0_3_0(ir: &mut Value) {
+    // Only out of the lists of operators: an FB, which is an entry by its name, may have any of these names.
     fn strip_read_positions(value: &mut Value) {
         match value {
             Value::Array(items) => items.iter_mut().for_each(strip_read_positions),
             Value::Object(entries) => {
-                entries.remove("read_positions");
+                let operators = entries.get_mut("operators").and_then(Value::as_array_mut);
+                for operator in operators.into_iter().flatten().filter_map(Value::as_object_mut) {
+                    operator.remove("read_positions");
+                }
                 entries.values_mut().for_each(strip_read_positions);
             }
             _ => {}
@@ -519,13 +523,18 @@ mod tests {
 
     #[test]
     fn a_state_of_version_0_3_0_is_accepted_for_the_same_trial_only() {
-        let before = json!({"source": {"name": "test.gx3", "sha256": "original"}, "trial": {"scan_ms": 10.0},
+        let mut before = json!({"source": {"name": "test.gx3", "sha256": "original"}, "trial": {"scan_ms": 10.0},
             "st": [{"body": {"operators": {"operators": [{"position": 3}]}}}],
             "fbd": {"ld_fbs": {"FB": {"rows": []}}, "st": {"functions": {"FN": {"definition": {"name": "FN"}}}}}});
+        for name in ["read_positions", "operators", "devices", "macro_type", "short_strings", "register_file"] {
+            before["fbd"]["ld_fbs"][name] = json!({"rows": [name]});
+            before["fbd"]["st"]["fb_bodies"][name] = json!({"operators": {"operators": [{"position": 5}]}});
+        }
         let mut after = before.clone();
         after["short_strings"] = json!({"_lid/1/2": 4});
         after["register_file"] = json!({"name": "3:FILEREG", "words": 32768});
         after["st"][0]["body"]["operators"]["operators"][0]["read_positions"] = json!([1, 0]);
+        after["fbd"]["st"]["fb_bodies"]["operators"]["operators"]["operators"][0]["read_positions"] = json!([2, 0]);
         after["fbd"]["ld_fbs"]["FB"]["macro_type"] = json!(true);
         after["fbd"]["st"]["functions"]["FN"]["definition"]["devices"] = json!([[1, 3, "d{s=D:a=100}"]]);
         // Without the new entries both profiles are the one of version 0.3.0.
@@ -544,6 +553,9 @@ mod tests {
         assert!(refused(&|ir| ir["source"]["sha256"] = json!("different"), &["M0"]));
         assert!(refused(&|ir| ir["trial"]["scan_ms"] = json!(20.0), &["M0"]));
         assert!(refused(&|ir| ir["st"][0]["body"]["operators"]["operators"][0]["position"] = json!(4), &["M0"]));
+        for name in ["read_positions", "operators", "devices"] {
+            assert!(refused(&|ir| ir["fbd"]["ld_fbs"][name]["rows"] = json!([]), &["M0"]), "{name}");
+        }
         assert!(refused(&|_| (), &["M1"]));
     }
 
