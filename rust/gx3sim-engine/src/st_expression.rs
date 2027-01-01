@@ -501,6 +501,9 @@ pub(crate) enum UnaryCall {
     AsDouble(Code),
     /// Whether the result is an operand of a signed operation.
     AbsWord(bool),
+    /// The same for a DINT.
+    AbsDouble(bool),
+    AbsReal,
     AbsLongReal,
     SignedToLreal(Code),
     RealToInteger { wide: bool, result: Code },
@@ -668,6 +671,12 @@ impl UnaryCall {
                 let word = (source.integer()? as i16).wrapping_abs();
                 Scalar::Int(if *signed_result { i64::from(word) } else { i64::from(word as u16) })
             }
+            Self::AbsDouble(signed_result) => {
+                // What GX Works3 gives for the smallest DINT has not been read.
+                let double = (source.integer()? as i32).checked_abs().ok_or("abs_unverified: -2147483648")?;
+                Scalar::Int(if *signed_result { i64::from(double) } else { i64::from(double as u32) })
+            }
+            Self::AbsReal => Scalar::Float(Real32::new(source.real()?.as_f64().abs())?),
             Self::AbsLongReal => Scalar::LongReal(source.long_real()?.abs()),
             Self::DintToInt(signed_result) => {
                 let signed = source.integer()? as i32;
@@ -1330,10 +1339,11 @@ impl Expression {
             call.arguments[offset..].first().is_some_and(|arg| wide(&arg.move_types)),
         )?
         .ok_or_else(|| format!("unsupported ST expression call {}", call.callee))?;
+        let count = arguments.len() - offset;
         if call.callee_origin != "external"
             || !accepts(&call.callee, code, dest)
             || result_types.as_slice() != [dest, dest]
-            || arguments.len() != formals.len() + offset
+            || count != formals.len() && !(count > formals.len() && takes_more(base, dest, enable.is_some()))
         {
             return Err(format!("invalid ST expression call signature: {} ({code}, result {result_types:?}, {} arguments)", call.callee, arguments.len()));
         }
@@ -1342,7 +1352,7 @@ impl Expression {
         } else {
             call.arguments[0].move_position
         };
-        let mut inputs = Vec::with_capacity(formals.len());
+        let mut inputs = Vec::with_capacity(count);
         for (index, (syntax, arg)) in arguments[offset..]
             .iter()
             .zip(&call.arguments[offset..])
@@ -1371,7 +1381,7 @@ impl Expression {
             if arg.index != (offset + index) as i64
                 || arg.formal_row != row
                 || call.formal_rows[offset + index] != row
-                || arg.formal_name != formals[index]
+                || !formals.get(index).map_or_else(|| arg.formal_name == format!("IN{row}"), |formal| arg.formal_name == *formal)
                 || arg.formal_class != "VAR_INPUT"
                 || arg.direction != "input"
                 || arg.kind != "argument"
@@ -1392,10 +1402,17 @@ impl Expression {
                 BinaryOp::AmbiguousExtreme { max } if signed => BinaryOp::WordFun(if max { WordFun::Max } else { WordFun::Min }),
                 op => op,
             };
-            let [left, right] = inputs
-                .try_into()
-                .map_err(|_| "invalid ST binary call arity")?;
-            Self::Binary(op, Box::new(left), Box::new(right))
+            let mut inputs = inputs.into_iter();
+            let (Some(left), Some(right)) = (inputs.next(), inputs.next()) else {
+                return Err("invalid ST binary call arity".into());
+            };
+            let mut value = Self::Binary(op, Box::new(left), Box::new(right));
+            for next in inputs {
+                // Two operations of one signature are the same.
+                let op = signature(base, code, false, source_kind, false, false)?.and_then(|found| found.binary);
+                value = Self::Binary(op.ok_or("invalid ST binary call arity")?, Box::new(value), Box::new(next));
+            }
+            value
         } else if let Some(op) = conversion {
             let [input] = <[_; 1]>::try_from(inputs).map_err(|_| "invalid ST conversion arity")?;
             if base == "MOVE" {
@@ -2186,6 +2203,12 @@ fn accepts(name: &str, code: &str, dest: &str) -> bool {
         )
 }
 
+/// Whether a function takes more inputs than its formal names say. REAL is left out: whether GX Works3
+/// rounds after each input is not known, and integers give the same bits either way.
+fn takes_more(base: &str, dest: &str, enabled: bool) -> bool {
+    matches!(base, "ADD" | "MUL") && matches!(dest, "A16" | "A32") && !enabled
+}
+
 fn input_type(base: &str, src: &'static str, index: usize) -> &'static str {
     match (base, index) {
         ("EXPT" | "MUL_TIME" | "DIV_TIME", 1) => "A16",
@@ -2418,16 +2441,19 @@ fn signature(
                 &["IN1", "IN2"],
             )
         }
-        // INT alone: ADD_E and the forms of DINT and REAL have not been compared with GX Works3.
-        "ADD" | "MUL" if !enabled && matches!(code, "A16" | "A16s") => {
-            binary = Some(match (base, code) {
-                // For an operation that reads the result as a signed word.
-                ("ADD", "A16s") => BinaryOp::IntAdd,
-                ("MUL", "A16s") => BinaryOp::IntMultiply,
-                ("ADD", _) => BinaryOp::WordFun(WordFun::Add),
-                _ => BinaryOp::WordFun(WordFun::Multiply),
-            });
-            (None, "A16", "A16", &["IN1", "IN2"])
+        // LREAL has not been compared with GX Works3. With EN only INT has, and its result only when stored.
+        "ADD" | "MUL" if code == "A16" || !enabled && matches!(code, "A16s" | "A32" | "A32s" | "Ar32") => {
+            let add = base == "ADD";
+            let (op, code) = match code {
+                // The codes with a sign are for an operation that reads the result with it.
+                "A16s" => (if add { BinaryOp::IntAdd } else { BinaryOp::IntMultiply }, "A16"),
+                "A32s" => (if add { BinaryOp::DintAdd } else { BinaryOp::DintMultiply }, "A32"),
+                "A32" => (BinaryOp::UnsignedDouble(if add { Unsigned::Add } else { Unsigned::Multiply }), "A32"),
+                "Ar32" => (if add { BinaryOp::RealAdd } else { BinaryOp::RealMultiply }, "Ar32"),
+                _ => (BinaryOp::WordFun(if add { WordFun::Add } else { WordFun::Multiply }), "A16"),
+            };
+            binary = Some(op);
+            (None, code, code, &["IN1", "IN2"])
         }
         "NOT" if enabled => (Some(UnaryCall::NotWord), "A16", "A16", &["IN"]),
         "SEL" => (None, "A16", "A16", &["G", "IN0", "IN1"]),
@@ -2441,6 +2467,10 @@ fn signature(
             (None, "A16", "A16", &["IN1", "IN2"])
         }
         "ABS" if code == "Ar64" => (Some(UnaryCall::AbsLongReal), "Ar64", "Ar64", &["IN"]),
+        "ABS" if !enabled && matches!(code, "A32" | "A32s") => {
+            (Some(UnaryCall::AbsDouble(code == "A32s")), "A32", "A32", &["IN"])
+        }
+        "ABS" if !enabled && code == "Ar32" => (Some(UnaryCall::AbsReal), "Ar32", "Ar32", &["IN"]),
         "ABS" => (Some(UnaryCall::AbsWord(code == "A16s")), "A16", "A16", &["IN"]),
         "MOVE" => (Some(UnaryCall::Identity), "A16", "A16", &["IN"]),
         name @ ("SHL" | "SHR" | "ROR" | "ROL")
@@ -2742,13 +2772,30 @@ mod tests {
     }
 
     #[test]
-    fn add_and_mul_take_two_ints() {
-        let value = |name: &str, code: &str, a, b| {
-            let found = signature(name, code, false, "call_result", false, false).unwrap().unwrap();
-            assert_eq!((found.src, found.dest, found.formals), ("A16", "A16", &["IN1", "IN2"][..]));
-            assert!(accepts(name, code, found.dest));
-            found.binary.unwrap().evaluate(Scalar::Int(a), Scalar::Int(b)).unwrap()
+    fn the_absolute_value_of_a_dint_and_of_a_real() {
+        let apply = |code: &str, value| {
+            let found = signature("ABS", code, false, "call_result", false, false).unwrap().unwrap();
+            assert!(accepts("ABS", code, found.dest));
+            found.conversion.unwrap().evaluate(value)
         };
+        for code in ["A32", "A32s"] {
+            assert_eq!(apply(code, Scalar::Int(0xFFFF_FFF9)), Ok(Scalar::Int(7)));
+            assert_eq!(apply(code, Scalar::Int(0x8000_0000)), Err("abs_unverified: -2147483648".into()));
+        }
+        let real = |x| Scalar::Float(Real32::new(x).unwrap());
+        assert_eq!(apply("Ar32", real(-2.25)), Ok(real(2.25)));
+    }
+
+    #[test]
+    fn add_and_mul_take_int_dint_and_real() {
+        let apply = |name: &str, code: &str, a, b| {
+            let found = signature(name, code, false, "call_result", false, false).unwrap().unwrap();
+            let saved = code.trim_end_matches('s');
+            assert_eq!((found.src, found.dest, found.formals), (saved, saved, &["IN1", "IN2"][..]));
+            assert!(accepts(name, code, found.dest));
+            found.binary.unwrap().evaluate(a, b).unwrap()
+        };
+        let value = |name: &str, code: &str, a, b| apply(name, code, Scalar::Int(a), Scalar::Int(b));
         // The CPU simulator of GX Works3 shows these two for ADD(D100, F) and MUL(D100, F).
         assert_eq!(value("ADD", "A16", 11, 11), Scalar::Int(22));
         assert_eq!(value("MUL", "A16", 11, 11), Scalar::Int(121));
@@ -2757,12 +2804,25 @@ mod tests {
         assert_eq!(value("ADD", "A16s", 0xFFFE, 1), Scalar::Int(-1));
         assert_eq!(value("MUL", "A16", 0xFFFE, 3), Scalar::Int(0xFFFA));
         assert_eq!(value("MUL", "A16s", 0xFFFE, 3), Scalar::Int(-6));
+        // The simulator shows 1410065408 for MUL(100000, 100000) of DINT.
+        assert_eq!(value("MUL", "A32", 100_000, 100_000), Scalar::Int(1_410_065_408));
+        assert_eq!(value("ADD", "A32", 0xFFFF_FFFE, 1), Scalar::Int(0xFFFF_FFFF));
+        assert_eq!(value("ADD", "A32s", 0xFFFF_FFFE, 1), Scalar::Int(-1));
+        assert_eq!(value("MUL", "A32s", 0xFFFF_FFFE, 3), Scalar::Int(-6));
+        let real = |x| Scalar::Float(Real32::new(x).unwrap());
+        assert_eq!(apply("ADD", "Ar32", real(1.5), real(-2.25)), real(-0.75));
+        assert_eq!(apply("MUL", "Ar32", real(1.5), real(-2.25)), real(-3.375));
         for name in ["ADD", "MUL"] {
-            for code in ["A32", "A32s", "Ar32", "Ar64", "A16u"] {
+            for code in ["Ar64", "A16u"] {
                 assert!(signature(name, code, false, "call_result", false, false).unwrap().is_none(), "{name} as {code}");
             }
+            assert!(takes_more(name, "A16", false) && takes_more(name, "A32", false));
+            assert!(!takes_more(name, "Ar32", false) && !takes_more(name, "A16", true));
         }
-        assert!(signature("ADD", "A16", true, "call_result", false, false).unwrap().is_none());
+        assert!(signature("ADD", "A16", true, "call_result", false, false).unwrap().is_some());
+        for code in ["A16s", "A32", "Ar32"] {
+            assert!(signature("ADD", code, true, "call_result", false, false).unwrap().is_none(), "ADD_E as {code}");
+        }
     }
 
     #[test]
