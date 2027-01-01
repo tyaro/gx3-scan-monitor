@@ -391,6 +391,11 @@ pub(super) fn statement(
             (f.name.as_str(), f.class.as_str())
         };
         let actual = &ops[usize::from(writes)];
+        // RST of a number writes 0 to it.
+        let code = match types[0].as_str() {
+            number @ ("A16" | "A32") if writes && header.name.eq_ignore_ascii_case("RST") => number,
+            _ => code,
+        };
         if ops[usize::from(!writes)] != formal || types[0] != code {
             return Err("ST procedure port MOV mismatch".into());
         }

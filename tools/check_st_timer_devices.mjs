@@ -2,7 +2,9 @@
 // new setting does after a timer or a counter is done, the same coil twice in a scan, and a coil that is not run.
 // samples/st-value-forms.gx3 also has negations and arrays given to FBs, and samples/st-call-values.gx3 has ADD, MUL, ABS,
 // RETURN, long timers, a counter whose value is written, and STRING_TO_INT. samples/st-call-types.gx3 has ADD_E, MUL_E and
-// ABS_E while EN changes, and the rounding of REAL and LREAL. The values in the .json files were read from
+// ABS_E while EN changes, and the rounding of REAL and LREAL.
+// samples/st-counter-values.gx3 writes the values of counter labels, and has COUNTER_FB_M and REAL values halfway
+// between two others. The values in the .json files were read from
 // the CPU simulator of GX Works3 1.130 (R08EN) running these projects.
 // Usage: node tools/check_st_timer_devices.mjs <gx3sim>
 import assert from 'node:assert/strict';
@@ -36,6 +38,7 @@ const counts = await Promise.all([
   compare('st-timer-devices', 1200, []),
   compare('st-call-values', 1200, [], (row) => !string(row)),
   compare('st-call-types', 12, []),
+  compare('st-counter-values', 60, []),
   compare('st-call-values', 23, numbers, string),
 ]);
 console.log(`ST timer devices passed: ${counts.join(' + ')} rows match the CPU simulator of GX Works3.`);

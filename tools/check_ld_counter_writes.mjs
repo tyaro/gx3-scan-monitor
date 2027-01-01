@@ -1,6 +1,8 @@
 // A ladder program that writes the values of counters set to 5 (MOV and FMOV), before and after they are done: the value
 // and the contact in each of the first 50 scans. The values in the .json file were read from the CPU simulator of
-// GX Works3 1.130 (R08EN) running this project. The run ends before T31 (1 s), where the program writes values of timers.
+// GX Works3 1.130 (R08EN) running this project.
+// T30, T32 and T33 are done after 0.3 s. At 1 s the program writes 0, 2 and 9 to them, and at 2 s it keeps the values and
+// the contacts in D950 to D955.
 // Usage: node tools/check_ld_counter_writes.mjs <gx3sim>
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -21,6 +23,9 @@ await withMonitor(executable, 'samples/ld-counter-writes.gx3', ['--scan-ms', '10
       if (actual.join() !== expected[part].join()) wrong.push(`${device} ${what} ${part}: ${actual}, expected ${expected[part]}`);
     }
   }
+  for (let scan = 60; scan < 215; scan += 1) await command('step');
+  const timers = (await read([0, 1, 2, 3, 4, 5].map((n) => `D${950 + n}`), 'signed_word')).map(Number);
+  if (timers.join() !== '0,1,2,1,9,1') wrong.push(`timers: ${timers}, expected 0,1,2,1,9,1`);
   assert.deepEqual(wrong, []);
 });
-console.log(`Ladder counter writes passed: ${rows.length} counters match the CPU simulator of GX Works3.`);
+console.log(`Ladder counter writes passed: ${rows.length} counters and 3 timers match the CPU simulator of GX Works3.`);

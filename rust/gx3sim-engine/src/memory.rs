@@ -112,6 +112,11 @@ impl Code {
             Self::Real64 => "Ar64",
         }
     }
+    /// A 16-bit integer.
+    fn single_word(self) -> bool {
+        matches!(self, Code::Word | Code::Unsigned16 | Code::Signed16)
+    }
+
     fn double(self) -> bool {
         matches!(
             self,
@@ -1331,8 +1336,8 @@ impl Arg {
 
     /// `Label.S` (contact), `Label.C` (coil) and `Label.N` (current value) of a timer or counter
     /// label. GX Works3 saves them as members of a structure, whose rows are S, C and N. Other paths through such
-    /// a label have no cell here, so they are refused instead of being read as 0. A write is refused
-    /// too: it has not been compared with GX Works3, and it is not the reset of the timer itself.
+    /// a label have no cell here, so they are refused instead of being read as 0. Only
+    /// the current value of a counter can be written: the other writes have not been compared with GX Works3.
     pub(crate) fn timer_member(
         raw: &str,
         code: &str,
@@ -1354,10 +1359,7 @@ impl Arg {
         if !label_ids(raw).any(|(table, row)| kind(&format!("_lid/{table}/{row}")).is_some()) {
             return Ok(None);
         }
-        if target {
-            return Err(format!("unsupported write to a timer or counter member: {raw}"));
-        }
-        let unsupported = || format!("unsupported timer or counter member: {raw}");
+        let unsupported = || format!("unsupported {}timer or counter member: {raw}", if target { "write to a " } else { "" });
         let (owner, member) = raw
             .strip_prefix("I{b=l{id=")
             .and_then(|path| path.strip_suffix("}}"))
@@ -1368,7 +1370,11 @@ impl Arg {
             .filter(|_| labels.declarations[leaf].1.is_empty())
             .ok_or_else(unsupported)?;
         let code = Code::parse(code)?;
-        match (member.rsplit_once('/').map(|(_, row)| row), code) {
+        let row = member.rsplit_once('/').map(|(_, row)| row);
+        if target && !(kind.counter() && row == Some("3")) {
+            return Err(unsupported());
+        }
+        match (row, code) {
             (Some("1"), Code::Bool) => {}
             (Some("2"), Code::Bool) => {
                 return Ok(Some(Self { place: Place::TimerCoil(owner.into()), code }))
@@ -3254,8 +3260,10 @@ impl Memory {
             // or over the setting counts once more first. A value from before a restart is compared at once.
             state.contact = if state.preset { state.current >= setting } else { state.contact };
             if on && !state.counter_on && !state.contact {
-                state.current = state.current.saturating_add(1).min(if kind.long() { u32::MAX } else { 32767 });
-                state.contact = state.current >= setting;
+                // The value of a counter has 16 bits without a sign: 65535 (written as -1) counts to 0, with the contact ON.
+                let counted = state.current.saturating_add(1);
+                state.contact = counted >= setting;
+                state.current = if kind.long() { counted } else { counted & 0xFFFF };
             }
             state.counter_on = on;
             state.preset = false;
@@ -4120,20 +4128,20 @@ impl Memory {
                                 ..Timer::default()
                             };
                         }
-                        Scalar::Int(value)
-                            if *kind == TimedDevice::Counter
-                                && matches!(
-                                    arg.code,
-                                    Code::Word | Code::Unsigned16 | Code::Signed16
-                                )
-                                && (0..=32767).contains(&value) =>
-                        {
-                            state.current = value as u32;
-                        }
+                        Scalar::Int(value) if !kind.long() && arg.code.single_word() => state.current = value as u16 as u32,
+                        Scalar::Int(value) if kind.long() && arg.code.double() => state.current = value as u32,
                         _ => return Err(format!("timer_write: {raw}")),
                     }
                 } else if normalized == Scalar::Bool(false) {
                     self.timers.remove(raw);
+                } else if let (TimedDevice::Timer, Scalar::Int(value), true) = (*kind, &normalized, arg.code.single_word()) {
+                    // The next run of the coil goes on from the value. One at or over the setting becomes the setting there.
+                    match self.timers.get_mut(raw) {
+                        Some(state) => state.current = *value as u16 as u32,
+                        // The value of a timer whose coil is OFF is 0. What another one written there does is not known.
+                        None if *value == 0 => {}
+                        None => return Err(format!("timer_write: {raw} while its coil is OFF")),
+                    }
                 } else {
                     return Err(format!("timer_write: {raw}"));
                 }
@@ -5640,6 +5648,75 @@ mod tests {
             let contact = Arg { place: Place::Timer("C20".into(), TimedDevice::Counter), code: Code::Bool };
             memory.write(&contact, Scalar::Bool(false)).unwrap();
             assert_eq!(pulse(&mut memory), (1, false, false));
+        }
+    }
+
+    /// The CPU simulator of GX Works3 shows these values (R08EN).
+    #[test]
+    fn a_counter_counts_without_a_sign_and_keeps_what_is_written() {
+        for (setting, value, counted) in
+            [(5, -1, 0), (5, -32768, -32767), (5, 32767, -32768), (32767, 32767, -32768)]
+        {
+            let mut memory = Memory::default();
+            let current = Arg::parse("d{s=CN:a=20:vt=nn}", "A16s", true).unwrap();
+            let coil = |memory: &mut Memory, on| memory.timer_coil("C20", TimedDevice::Counter, on, setting, false).unwrap().1;
+            assert!(!coil(&mut memory, true));
+            coil(&mut memory, false);
+            memory.write(&current, Scalar::Int(value)).unwrap();
+            assert!(!coil(&mut memory, false));
+            assert_eq!(memory.read(&current), Ok(Scalar::Int(value)));
+            for _ in 0..2 {
+                assert!(coil(&mut memory, true), "{value}");
+                assert_eq!(memory.read(&current), Ok(Scalar::Int(counted)), "{value}");
+                coil(&mut memory, false);
+            }
+        }
+        let long = |code| Arg { place: Place::Timer("LC21".into(), TimedDevice::LongCounter), code };
+        let mut memory = Memory::default();
+        memory.write(&long(Code::Double), Scalar::Int(5)).unwrap();
+        assert!(!memory.timer_coil("LC21", TimedDevice::LongCounter, false, 5, false).unwrap().1);
+        assert_eq!(memory.timer_coil("LC21", TimedDevice::LongCounter, true, 5, false), Ok((6, true)));
+        memory.write(&long(Code::Double), Scalar::Int(0)).unwrap();
+        assert_eq!(memory.timer_coil("LC21", TimedDevice::LongCounter, true, 5, false), Ok((0, true)));
+        assert!(memory.write(&long(Code::Word), Scalar::Int(0)).is_err());
+    }
+
+    /// The CPU simulator of GX Works3 shows these values (R08EN).
+    #[test]
+    fn a_timer_goes_on_from_a_written_value() {
+        let kind = TimedDevice::Timer;
+        let current = Arg { place: Place::Timer("T42".into(), kind), code: Code::Word };
+        let run = |memory: &mut Memory, seconds: f64, setting| {
+            memory.previous_scan_ms = memory.now_ms;
+            memory.now_ms += seconds * 1000.0;
+            memory.timer_coil("T42", kind, true, setting, false).unwrap()
+        };
+        // 1 s after the start of a timer of 10 s, then a scan, then 2 s.
+        for (value, next, later) in [(0, (0, false), (20, false)), (50, (50, false), (70, false)), (100, (100, true), (100, true)),
+            (200, (100, true), (100, true)), (-1, (100, true), (100, true))]
+        {
+            let mut memory = Memory { timer_units_ms: Some((100.0, 10.0)), ..Memory::default() };
+            assert_eq!(run(&mut memory, 1.0, 100), (10, false));
+            memory.write(&current, Scalar::Int(value)).unwrap();
+            assert_eq!(run(&mut memory, 0.0, 100), next, "{value}");
+            assert_eq!(run(&mut memory, 2.0, 100), later, "{value}");
+        }
+        // After the end the value stays as written, with the contact ON.
+        for value in [0, 9] {
+            let mut memory = Memory { timer_units_ms: Some((100.0, 10.0)), ..Memory::default() };
+            assert_eq!(run(&mut memory, 1.0, 3), (3, true));
+            memory.write(&current, Scalar::Int(value)).unwrap();
+            assert_eq!(run(&mut memory, 2.0, 3), (value as u32, true));
+            // The coil goes OFF. Only 0 is known there.
+            memory.timer_coil("T42", kind, false, 3, false).unwrap();
+            memory.write(&current, Scalar::Int(0)).unwrap();
+            assert!(memory.write(&current, Scalar::Int(1)).unwrap_err().starts_with("timer_write: T42"));
+            assert_eq!(memory.timing_image("T42"), (0, false, false));
+        }
+        for kind in [TimedDevice::Retentive, TimedDevice::LongTimer, TimedDevice::LongRetentive] {
+            let code = if kind.long() { Code::Double } else { Code::Word };
+            let arg = Arg { place: Place::Timer("X".into(), kind), code };
+            assert!(Memory::default().write(&arg, Scalar::Int(0)).is_err());
         }
     }
 
