@@ -698,3 +698,5 @@ samples/st-call-types.gx3
 samples/st-call-types.json
 samples/st-counter-values.gx3
 samples/st-counter-values.json
+samples/ld-timer-counter-values.gx3
+samples/ld-timer-counter-values.json
