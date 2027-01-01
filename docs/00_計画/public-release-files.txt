@@ -691,3 +691,6 @@ samples/st-value-forms.json
 tools/check_st_timer_devices.mjs
 samples/st-call-values.gx3
 samples/st-call-values.json
+samples/ld-counter-writes.gx3
+samples/ld-counter-writes.json
+tools/check_ld_counter_writes.mjs
