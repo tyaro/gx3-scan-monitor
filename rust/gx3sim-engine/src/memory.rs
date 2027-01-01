@@ -3261,7 +3261,8 @@ impl Memory {
             state.contact = if state.preset { state.current >= setting } else { state.contact };
             if on && !state.counter_on && !state.contact {
                 // The value of a counter has 16 bits without a sign: 65535 (written as -1) counts to 0, with the contact ON.
-                let counted = state.current.saturating_add(1);
+                let counted = state.current.checked_add(1)
+                    .ok_or_else(|| format!("counter_limit: {raw} is at the largest value, and what the CPU counts next is not known"))?;
                 state.contact = counted >= setting;
                 state.current = if kind.long() { counted } else { counted & 0xFFFF };
             }
@@ -4137,10 +4138,10 @@ impl Memory {
                 } else if let (TimedDevice::Timer, Scalar::Int(value), true) = (*kind, &normalized, arg.code.single_word()) {
                     // The next run of the coil goes on from the value. One at or over the setting becomes the setting there.
                     match self.timers.get_mut(raw) {
-                        Some(state) => state.current = *value as u16 as u32,
-                        // The value of a timer whose coil is OFF is 0. What another one written there does is not known.
+                        Some(state) if state.counter_on || *value == 0 => state.current = *value as u16 as u32,
                         None if *value == 0 => {}
-                        None => return Err(format!("timer_write: {raw} while its coil is OFF")),
+                        // What another value does there is not known. A value that the run starts from has a state too.
+                        _ => return Err(format!("timer_write: {raw} while its coil is OFF")),
                     }
                 } else {
                     return Err(format!("timer_write: {raw}"));
@@ -5678,6 +5679,12 @@ mod tests {
         assert_eq!(memory.timer_coil("LC21", TimedDevice::LongCounter, true, 5, false), Ok((6, true)));
         memory.write(&long(Code::Double), Scalar::Int(0)).unwrap();
         assert_eq!(memory.timer_coil("LC21", TimedDevice::LongCounter, true, 5, false), Ok((0, true)));
+        // What the CPU counts after the largest value is not known.
+        let mut memory = Memory::default();
+        memory.write(&long(Code::Double), Scalar::Int(-1)).unwrap();
+        let pulse = memory.timer_coil("LC21", TimedDevice::LongCounter, true, 5, false);
+        assert!(pulse.unwrap_err().starts_with("counter_limit: LC21"));
+        assert_eq!(memory.timing_image("LC21"), (u32::MAX, false, false));
         assert!(memory.write(&long(Code::Word), Scalar::Int(0)).is_err());
     }
 
@@ -5713,6 +5720,17 @@ mod tests {
             assert!(memory.write(&current, Scalar::Int(1)).unwrap_err().starts_with("timer_write: T42"));
             assert_eq!(memory.timing_image("T42"), (0, false, false));
         }
+        // The same for a value that the run starts from, until the coil has run.
+        let setting = Some(gx3sim_ir::TimerSetting::Constant(100));
+        let state = gx3sim_ir::InitialState { words: vec![], bits: vec![], labels: None, timers: vec![("T42".into(), 30, setting)] };
+        let mut memory = Memory { timer_units_ms: Some((100.0, 10.0)), ..Memory::default() };
+        memory.load_timer_presets(&state).unwrap();
+        assert!(memory.write(&current, Scalar::Int(50)).unwrap_err().starts_with("timer_write: T42"));
+        assert_eq!(memory.timing_image("T42"), (30, false, false));
+        memory.write(&current, Scalar::Int(0)).unwrap();
+        assert_eq!(run(&mut memory, 0.0, 100), (0, false));
+        memory.write(&current, Scalar::Int(50)).unwrap();
+        assert_eq!(run(&mut memory, 0.0, 100), (50, false));
         for kind in [TimedDevice::Retentive, TimedDevice::LongTimer, TimedDevice::LongRetentive] {
             let code = if kind.long() { Code::Double } else { Code::Word };
             let arg = Arg { place: Place::Timer("X".into(), kind), code };
