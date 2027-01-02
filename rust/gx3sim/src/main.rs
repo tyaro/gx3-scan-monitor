@@ -3,6 +3,7 @@ mod cause_table;
 mod comment_check;
 mod external_if;
 mod gxw_view;
+mod gxw_write;
 mod index_range;
 mod instruction_support;
 mod monitor;
@@ -40,6 +41,7 @@ CC-Link IE Control自動復元: gx3sim --multi 局1.gx3 [局1の試走設定] �
 デバイスコメントと回路の照合: gx3sim --check-comments <標準GX3> [--tree-from <圧縮GX3>] [--json <出力.json>]
 配列の範囲を出る添字: gx3sim --check-index-range <標準GX3> [--tree-from <圧縮GX3>] [--json <出力.json>]
 GX Works2 のプロジェクトを読む: gx3sim --read-gxw <GXW> [--part <部品>] [--json <出力.json>]
+GX Works2 のプロジェクトを作る: gx3sim --write-gxw <入力.json> --from <空のプロジェクト.gxw> <出力.gxw>
 試験台本の下書き: gx3sim --scenario-draft <標準GX3> [--tree-from <圧縮GX3>] --classification <分類.json> [--json <台本.json>]
 PLCopen XML予約名検査: gx3sim --check-plcopen-names <PLCopen XML>
 ST図面試作: gx3sim --generate-st-diagrams <ST本文> <試走XML> <LD出力オフセット> <FBD出力オフセット>
@@ -101,6 +103,10 @@ fn run() -> Result<(), String> {
     if args.peek().is_some_and(|arg| arg == "--read-gxw") {
         args.next();
         return gxw_view::run(args);
+    }
+    if args.peek().is_some_and(|arg| arg == "--write-gxw") {
+        args.next();
+        return gxw_write::run(args);
     }
     if args.peek().is_some_and(|arg| arg == "--block-sheets") {
         args.next();

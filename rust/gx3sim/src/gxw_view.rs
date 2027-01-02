@@ -1,5 +1,5 @@
 //! Shows the parts, the bodies and the labels of a GX Works2 project (`.gxw`).
-use gx3sim_reader::gxw::{self, Content, Label, Language, Part, Project};
+use gx3sim_reader::gxw::{self, Content, Kind, Label, Language, Part, Project};
 use std::fmt::Write;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -82,7 +82,13 @@ fn list(project: &Project) -> String {
                 } else {
                     ""
                 };
-                writeln!(out, "  {}: {}、{labels}{used}", part.name, language(part))
+                let kind = match part.kind {
+                    Some(Kind::Program) => "プログラム、",
+                    Some(Kind::FunctionBlock) => "FB、",
+                    None => "",
+                };
+                let language = language(part);
+                writeln!(out, "  {}: {kind}{language}、{labels}{used}", part.name)
             }
         };
     }
@@ -195,7 +201,7 @@ mod tests {
         let project = gxw::open(&sample("gxw-struct-fb.gxw")).unwrap();
         let text = list(&project);
         assert!(
-            text.contains("  FbCount: ST、ラベル 7 件、FB として使用\n"),
+            text.contains("  FbCount: FB、ST、ラベル 7 件、FB として使用\n"),
             "{text}"
         );
         assert!(text.contains("構造体 stItem: メンバー 6 件\n"), "{text}");

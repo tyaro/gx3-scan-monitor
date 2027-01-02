@@ -4,19 +4,26 @@
 //! The file does not encrypt a part that has a password, but its author did not
 //! want it shown: such a part has its name and the reason here, and nothing else.
 mod compound;
+mod compound_write;
 mod item;
 mod ladder;
+mod ladder_write;
+mod steps;
 #[cfg(test)]
 mod tests;
+mod write;
+#[cfg(test)]
+mod write_tests;
 
 use crate::archive::read_snapshot;
 use crate::tree::{Reader, XmlEvent};
 use compound::Compound;
 pub use ladder::{Content, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+pub use write::{write, Input};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -51,6 +58,9 @@ impl Project {
 #[derive(Debug, Serialize)]
 pub struct Part {
     pub name: String,
+    /// None when the item with the labels could not be read or has another mark.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
     /// Why nothing else of the part is here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden: Option<Hidden>,
@@ -83,6 +93,14 @@ impl Hidden {
             Self::UserManagement => "ユーザ管理が付いたプロジェクトなので、表示しません",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Program,
+    FunctionBlock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -250,6 +268,7 @@ fn read(bytes: &[u8]) -> Result<Project> {
             };
             let mut found = Part {
                 name: part.into(),
+                kind: None,
                 hidden,
                 language: None,
                 st: None,
@@ -275,7 +294,10 @@ fn read(bytes: &[u8]) -> Result<Project> {
                 match find(&format!("{part}{LABELS}")) {
                     Some((name, id)) => {
                         match inner.stream(id).and_then(|bytes| item::labels(&bytes)) {
-                            Ok(labels) => found.labels = Some(labels),
+                            Ok((kind, labels)) => {
+                                found.kind = kind;
+                                found.labels = Some(labels);
+                            }
                             Err(error) => note(name, id, error),
                         }
                     }
