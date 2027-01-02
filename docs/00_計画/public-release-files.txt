@@ -710,3 +710,4 @@ samples/states-v0.3.0/timer-restart.gx3state
 tools/check_states_v0_3_0.mjs
 samples/st-operand-forms.gx3
 samples/st-operand-forms.json
+rust/gx3sim-engine/tests/fixtures/macro-array-overlap.json.gz

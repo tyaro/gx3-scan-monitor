@@ -91,3 +91,45 @@ fn an_element_that_the_body_leaves_alone_may_hold_no_text() {
     let values = string_call(false, false, [0x4241, 0x4443, 0x0045]).unwrap();
     assert_eq!(values, [2, 22872, 16961, 0, 0, 66, 0, 0, 0x4241, 0x4443, 0x0045, 22872, 0, 0]);
 }
+
+/// P_OVER gives one array to two arguments of a macro FB: one that the body works on and an output that is copied after
+/// it. FC_RET has `nOut[0] := 7; nSee1 := nKeep[0]; nKeep[1] := 8; nSee2 := nOut[1];` with a retained nKeep, and FC_VAL
+/// `nOut[1] := 7; nVal := 8; nSee1 := nOut[1]; nSee2 := nVal;` with nVal => oRow6[nI]. Each array has 1, 2, 3 before.
+fn overlap(change: impl FnOnce(&mut TrialIr)) -> Result<Vec<Vec<u16>>, String> {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/macro-array-overlap.json.gz");
+    let mut ir = gx3sim_ir::read_ir(fixture).unwrap();
+    change(&mut ir);
+    let ranges = [(620, 3), (804, 2), (650, 3), (810, 2)]
+        .map(|(start, points)| DeviceRange { area: "D".into(), start, points, unit: AccessUnit::Word });
+    let mut runner = ScanRunner::new(Engine::new(&ir).unwrap());
+    runner.scan_observed(&ranges)?;
+    let (_, values) = runner.scan_observed(&ranges)?;
+    values.into_iter().collect()
+}
+
+#[test]
+fn an_output_copied_after_a_macro_fb_stays_in_the_array_that_the_body_works_on() {
+    assert_eq!(overlap(|_| ()).unwrap(), [vec![0, 8, 0], vec![0, 2], vec![1, 8, 3], vec![7, 8]]);
+}
+
+/// A VAR_IN_OUT that is copied has its value from before the body. GX Works3 has not been compared.
+#[test]
+fn an_in_out_copied_back_must_not_change_an_array_that_the_body_works_on() {
+    let error = overlap(|ir| {
+        let mut bodies = ir.st.as_mut().unwrap().iter_mut().filter_map(|sheet| sheet.body.as_mut());
+        let body = bodies.find(|body| body.name == "P_OVER").unwrap();
+        let call = body.calls.as_mut().unwrap().calls.iter_mut().find(|call| call.fb_type == "FC_VAL").unwrap();
+        let port = call.arguments.iter_mut().find(|port| port.formal_name == "nVal").unwrap();
+        port.direction = "inout".into();
+        port.formal_class = "VAR_IN_OUT".into();
+        port.post_move_position = Some(port.move_position);
+        // The copy in needs a place of its own before the call.
+        port.move_position = call.frame_start;
+        call.frame_start -= 1;
+        let row = port.formal_row;
+        let classes = ir.fbd.as_mut().unwrap().table_classes.get_mut(&call.callee_table).unwrap();
+        classes.iter_mut().find(|(own, _)| *own == row).unwrap().1 = "VAR_IN_OUT".into();
+    })
+    .unwrap_err();
+    assert!(error.contains("fb_direct_argument_overlap"), "{error}");
+}
