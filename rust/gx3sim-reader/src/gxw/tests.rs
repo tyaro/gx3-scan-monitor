@@ -7,7 +7,7 @@ const LABEL_FORMS: &[u8] = include_bytes!("../../../../samples/gxw-labels.gxw");
 const LADDER_LABELS: &[u8] = include_bytes!("../../../../samples/gxw-ladder-labels.gxw");
 /// Ladders and their rows as GX Works2 writes them out in its own CSV. Only the zero
 /// before a letter differs: it has `H0F0F` and `X0A` there, and `HF0F` and `XA` here.
-const LADDERS: [(&[u8], &str); 6] = [
+const LADDERS: [(&[u8], &str); 7] = [
     (
         include_bytes!("../../../../samples/gxw-ladder-basic.gxw"),
         include_str!("expected/basic.txt"),
@@ -31,6 +31,10 @@ const LADDERS: [(&[u8], &str); 6] = [
     (
         include_bytes!("../../../../samples/gxw-ladder-index.gxw"),
         include_str!("expected/index.txt"),
+    ),
+    (
+        include_bytes!("../../../../samples/gxw-ladder-devices.gxw"),
+        include_str!("expected/devices.txt"),
     ),
 ];
 
@@ -424,10 +428,11 @@ fn does_not_guess_what_it_does_not_know() {
             &[0xab, 0],
         ],
         &[&[0], &[0xf0, 1], &[0xdf, b'n']],
-        // FX and FY past 9, and real numbers in both ways of writing that are infinite,
-        // not a number, or of another length.
-        &[&[0], &[0x9e, 10]],
-        &[&[0], &[0x9f, 10]],
+        // A bit past F, and digits before a unit.
+        &[&[0], &[0xf8, 3], &[0xf2, 16], &[0xab, 0]],
+        &[&[0], &[0xf1, 4], &[0xf8, 3], &[0xab, 0]],
+        // Real numbers in both ways of writing that are infinite, not a number, or of
+        // another length.
         &[&[0x4c, 2, 0], &[0xec, 0, 0, 0x80, 0x7f], &[0xa8, 0]],
         &[&[0x4c, 2, 0], &[0xed, 0, 0, 0x80, 0x7f], &[0xa8, 0]],
         &[&[0x4c, 2, 0], &[0xed, 0, 0, 0xc0, 0x7f], &[0xa8, 0]],

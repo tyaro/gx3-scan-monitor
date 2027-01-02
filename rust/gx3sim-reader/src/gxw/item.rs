@@ -1,6 +1,6 @@
 //! Reads the items of a GX Works2 project: bodies, labels and the block passwords.
 use super::ladder::{self, Ladder};
-use super::{Label, Member};
+use super::{Kind, Label, Member};
 use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T, String>;
@@ -110,17 +110,21 @@ pub(super) fn body(bytes: &[u8]) -> Result<Body> {
     }
 }
 
-/// The labels of a program or an FB.
-pub(super) fn labels(bytes: &[u8]) -> Result<Vec<Label>> {
+/// The labels of a program or an FB, and which of them it is.
+pub(super) fn labels(bytes: &[u8]) -> Result<(Option<Kind>, Vec<Label>)> {
     let mut cursor = Cursor::new(bytes);
     cursor.head()?;
     cursor.text()?;
-    cursor.take(8)?;
+    let kind = match cursor.take(8)? {
+        [0, 0, 0, 1, 0, 0, 0, 0] => Some(Kind::Program),
+        [2, 0, 0, 1, 1, 0, 0, 0] => Some(Kind::FunctionBlock),
+        _ => None,
+    };
     cursor.text()?;
     cursor.text()?;
     let labels = list(&mut cursor, label)?;
     cursor.end(AFTER_LABELS)?;
-    Ok(labels)
+    Ok((kind, labels))
 }
 
 pub(super) fn global_labels(bytes: &[u8]) -> Result<Vec<Label>> {

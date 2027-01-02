@@ -447,6 +447,54 @@ GX Works2の単一ファイル形式（`.gxw`）を、GX Works2なしで読み�
 
 見本 [`samples/gxw-struct-fb.gxw`](samples/gxw-struct-fb.gxw)・[`samples/gxw-labels.gxw`](samples/gxw-labels.gxw)・`samples/gxw-ladder-*.gxw` は、GX Works2で作ったプロジェクトから、読取りに使う項目だけを残したものです。GX Works2では開けません。
 
+## GX Works2のプロジェクトを作る試作
+
+部品（プログラムとFB）・ラベル・構造体を書いたJSONから、`.gxw` をGX Works2なしで作ります。CPUとパラメータは、**GX Works2で新規作成して保存しただけの空のプロジェクト**から受け取ります。
+
+```powershell
+.\gx3sim.exe --write-gxw 設備.json --from 空のプロジェクト.gxw 設備.gxw
+```
+
+```json
+{
+  "parts": [
+    {
+      "name": "MAIN",
+      "labels": [{"name": "bRun", "data_type": "BOOL", "class": "VAR"}],
+      "ladder": ["LD X0", "OUT bRun", "LD bRun", "MOV K5 gSet", "END"]
+    },
+    {
+      "name": "SUB1",
+      "labels": [{"name": "fbCount", "data_type": "FbCount", "class": "VAR"}],
+      "st": "fbCount(iRun := X1);\nD200 := fbCount.oCnt + gSet;"
+    },
+    {
+      "name": "FbCount",
+      "kind": "function_block",
+      "labels": [
+        {"name": "iRun", "data_type": "BOOL", "class": "VAR_INPUT"},
+        {"name": "oCnt", "data_type": "INT", "class": "VAR_OUTPUT"}
+      ],
+      "st": "IF iRun THEN\n  oCnt := oCnt + 1;\nEND_IF;"
+    }
+  ],
+  "global_labels": [
+    {
+      "name": "Global1",
+      "labels": [{"name": "gSet", "data_type": "INT", "class": "VAR_GLOBAL", "device": "D100"}]
+    }
+  ]
+}
+```
+
+- **入力の形は `--read-gxw` の `--json` と同じです。** 読んだJSONを直して、そのまま渡せます。`kind` を省くとプログラムになります。ラダーの行は `"MOV K5 D0"` のような文字列でも書けます。
+- **できたファイルは、まだコンパイルされていません。** GX Works2で開き、「全コンパイル」をしてから使ってください。エラーが無いかも、そこで分かります。この道具は、つづりと書き方だけを確かめ、回路として正しいかは見ません。
+- 空のプロジェクトは、シンプルプロジェクトで「ラベルを使用する」にチェックを入れ、ユーザ管理とセキュリティチェックを付けずに保存したものを使います。中のプログラムとラベルは引き継がず、ほかの項目（パラメータなど）はそのまま移します。元のファイルは変えず、既にあるファイルにも書きません。
+- ラベルを使わないラダーの行は、GX Works2がステップ数を数え直さないので、こちらで数えて書きます。数え方は、GX Works2 1.622が `Q04UDH` で数えた約4,700行から求めました。**同じユニバーサルモデル（`QnUD`・`QnUDH`・`QnUDE`・`QnUDEH`）のほかのCPUも同じ数え方として扱いますが、確かめたのは `Q04UDH` だけです。** それ以外のCPUでは、ラベルの無い行を断ります（デバイスをラベルに割り付けると書けます）。
+- ラダーに置くFBは、`--read-gxw` が出す形（`;FB BLK START …` の文と、入出力をつなぐ命令）のまま書きます。
+- 中身が伏せられた部品、「読めなかった項目」のあるJSON、知らない命令やデバイスの書き方は断ります。ファンクション（FUN）・SFC・構造化ラダー・ブロックパスワードは書けません。
+- GX Works2 1.622の `Q04UDH` で、作ったラダーとSTとFBのプロジェクトを開き、全コンパイルして保存できるのを確かめました。ラダーは、GX Works2だけで作った同じプログラムと、CPU用のコードが一致しました。実機への書込みは確かめていません。
+
 ## 命令・汎用FB・汎用FUNの対応表を出す
 
 GX Works3に付属する命令ライブラリ（`MlibDB.db`）と汎用FB・汎用FUNのライブラリ（`SlibDB.db`）にある名前を、このシミュレータの登録と突き合わせます。ライブラリはこのリポジトリと配布ZIPには入っていません。利用者のPCにあるものを指定してください。

@@ -711,3 +711,12 @@ tools/check_states_v0_3_0.mjs
 samples/st-operand-forms.gx3
 samples/st-operand-forms.json
 rust/gx3sim-engine/tests/fixtures/macro-array-overlap.json.gz
+rust/gx3sim-reader/src/gxw/compound_write.rs
+rust/gx3sim-reader/src/gxw/expected/devices.txt
+rust/gx3sim-reader/src/gxw/expected/steps.txt
+rust/gx3sim-reader/src/gxw/ladder_write.rs
+rust/gx3sim-reader/src/gxw/steps.rs
+rust/gx3sim-reader/src/gxw/write.rs
+rust/gx3sim-reader/src/gxw/write_tests.rs
+rust/gx3sim/src/gxw_write.rs
+samples/gxw-ladder-devices.gxw

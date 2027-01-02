@@ -4,7 +4,7 @@
 //! below 80H is an instruction, and the ones after it are its operands. The numbers
 //! of the instructions are not published: `instructions.csv` has the ones that GX
 //! Works2 saved for a CSV with known names. Anything else is given as its bytes.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
@@ -17,7 +17,7 @@ pub struct Row {
     pub content: Content,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Content {
     /// An operand that is not known is `?` and its bytes.
@@ -46,16 +46,18 @@ pub(super) struct Ladder {
 }
 
 const NOP: &[u8] = &[];
-const POINTER_ROW: u8 = 0x3c;
-const STATEMENT: u8 = 0x80;
-const NOTE: u8 = 0x82;
-const LABEL: u8 = 0xdf;
-const INDEX: u8 = 0xf0;
-const DIGITS: u8 = 0xf1;
-const BIT: u8 = 0xf2;
-const INDIRECT: u8 = 0xf3;
-const UNIT: u8 = 0xf8;
-const NETWORK: u8 = 0xf9;
+pub(super) const POINTER_ROW: u8 = 0x3c;
+pub(super) const STATEMENT: u8 = 0x80;
+pub(super) const NOTE: u8 = 0x82;
+pub(super) const LABEL: u8 = 0xdf;
+pub(super) const INDEX: u8 = 0xf0;
+pub(super) const DIGITS: u8 = 0xf1;
+pub(super) const BIT: u8 = 0xf2;
+pub(super) const INDIRECT: u8 = 0xf3;
+pub(super) const UNIT: u8 = 0xf8;
+pub(super) const NETWORK: u8 = 0xf9;
+/// The block of an SFC program: `BL1\S0`.
+pub(super) const BLOCK: u8 = 0xfc;
 
 /// The name and the number of operands, by the number without the steps.
 fn instructions() -> &'static HashMap<Vec<u8>, (&'static str, usize)> {
@@ -172,11 +174,11 @@ fn plain(part: &[u8]) -> Option<(String, bool)> {
         0x98 => ("S", false),
         0x9c => ("X", true),
         0x9d => ("Y", true),
-        // Only 0 has been seen, so nothing says how it writes the ones past 9.
-        0x9e if number(bytes)? < 10 => ("FX", false),
-        0x9f if number(bytes)? < 10 => ("FY", false),
+        0x9e => ("FX", true),
+        0x9f => ("FY", true),
         0xa0 => ("B", true),
         0xa1 => ("SB", true),
+        0xa2 => ("DX", true),
         0xa3 => ("DY", true),
         0xa8 => ("D", false),
         0xa9 => ("SD", false),
@@ -192,6 +194,7 @@ fn plain(part: &[u8]) -> Option<(String, bool)> {
         0xd0 => ("P", false),
         0xd1 => ("I", false),
         0xd2 => ("N", false),
+        0xdc => ("BL", false),
         0xd8 => ("U", true),
         0xd9 => ("J", false),
         _ => return None,
@@ -208,7 +211,7 @@ fn plain(part: &[u8]) -> Option<(String, bool)> {
 /// An operand with the parts before it. Only the ways of putting them together that
 /// GX Works2 has saved for a known text are read. An index is of what comes after it:
 /// `F0 F8 AB` is `U0Z1\G0` and `F8 F0 AB` is `U0\G0Z1`.
-fn operand(before: &[&[u8]], part: &[u8]) -> Option<String> {
+pub(super) fn operand(before: &[&[u8]], part: &[u8]) -> Option<String> {
     let (name, device) = plain(part)?;
     let kinds = before.iter().map(|part| part[0]).collect::<Vec<_>>();
     let values = before
@@ -226,6 +229,18 @@ fn operand(before: &[&[u8]], part: &[u8]) -> Option<String> {
         ([BIT], [bit @ 0..=15]) => format!("{name}.{bit:X}"),
         ([INDIRECT], [_]) => format!("@{name}"),
         ([INDIRECT, INDEX], [_, index]) => format!("@{name}Z{index}"),
+        ([INDIRECT, UNIT], [_, unit]) => format!("@U{unit:X}\\{name}"),
+        ([UNIT, BIT], [unit, bit @ 0..=15]) => format!("U{unit:X}\\{name}.{bit:X}"),
+        ([INDEX, UNIT, BIT], [index, unit, bit @ 0..=15]) => {
+            format!("U{unit:X}Z{index}\\{name}.{bit:X}")
+        }
+        ([NETWORK, BIT], [network, bit @ 0..=15]) => format!("J{network}\\{name}.{bit:X}"),
+        ([NETWORK, DIGITS], [network, digits]) => format!("J{network}\\K{digits}{name}"),
+        ([NETWORK, DIGITS, INDEX], [network, digits, index]) => {
+            format!("J{network}\\K{digits}{name}Z{index}")
+        }
+        ([BLOCK], [block]) => format!("BL{block}\\{name}"),
+        ([BLOCK, DIGITS], [block, digits]) => format!("BL{block}\\K{digits}{name}"),
         _ => {
             let (kind, unit, unit_index, device_index) = match (&kinds[..], &values[..]) {
                 (&[kind], &[unit]) => (kind, unit, None, None),
@@ -359,7 +374,7 @@ pub(super) fn read(bytes: &[u8], start: usize) -> Ladder {
         let place = start + at;
         at += contents.len() + 2;
         let kind = contents.first().copied();
-        if let Some(INDEX | DIGITS | BIT | INDIRECT | UNIT | NETWORK) = kind {
+        if let Some(INDEX | DIGITS | BIT | INDIRECT | UNIT | NETWORK | BLOCK) = kind {
             before.push(contents);
             continue;
         }
