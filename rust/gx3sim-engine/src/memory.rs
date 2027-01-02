@@ -31,6 +31,15 @@ pub(crate) enum Scalar {
 }
 
 impl Scalar {
+    /// Whether both hold the same bits: `0.0` and `-0.0` differ, and a NaN is the same as itself.
+    pub fn same(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Float(one), Self::Float(other)) => one.bits() == other.bits(),
+            (Self::LongReal(one), Self::LongReal(other)) => one.to_bits() == other.to_bits(),
+            _ => self == other,
+        }
+    }
+
     pub fn bit(self) -> Result<bool> {
         match self {
             Self::Bool(v) => Ok(v),

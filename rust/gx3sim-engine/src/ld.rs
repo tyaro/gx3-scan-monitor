@@ -218,7 +218,7 @@ impl WiredOutputs {
     fn check(&self, mem: &Memory) -> Result<()> {
         let kept = self.kept.lock().map_err(|_| "wired outputs are not available")?;
         let now = self.read(mem)?;
-        match self.own.iter().zip(kept.iter().zip(&now)).find(|(_, (before, after))| before != after) {
+        match self.own.iter().zip(kept.iter().zip(&now)).find(|(_, (before, after))| !before.same(**after)) {
             Some((arg, _)) => Err(Self::overlap(&mem.shared_cell(std::slice::from_ref(arg), std::slice::from_ref(arg)).unwrap_or_default())),
             None => Ok(()),
         }
@@ -3147,5 +3147,38 @@ impl Row {
             return Err(format!("{:?}: stack_unbalanced", self.key));
         }
         Ok(flow)
+    }
+}
+
+#[cfg(test)]
+mod wired_outputs {
+    use super::*;
+    use crate::real::Real32;
+
+    /// What an instruction after the body leaves in a REAL, and in an LREAL, that the body wrote.
+    #[test]
+    fn a_zero_with_the_other_sign_is_a_change() {
+        let real = |value: f64| Scalar::Float(Real32::new(value).unwrap());
+        for (code, zero, minus, one) in [
+            ("Ar32", real(0.0), real(-0.0), real(1.0)),
+            ("Ar64", Scalar::LongReal(0.0), Scalar::LongReal(-0.0), Scalar::LongReal(1.0)),
+        ] {
+            let own = Arg::parse("D10", code, true).unwrap();
+            let mut memory = Memory::default();
+            let mut after = |body, later| {
+                memory.write(&own, body).unwrap();
+                let wired = WiredOutputs::new(vec![own.clone()]);
+                wired.keep(&memory, &[]).unwrap();
+                memory.write(&own, later).unwrap();
+                wired.check(&memory)
+            };
+            for same in [zero, minus, one] {
+                assert_eq!(after(same, same), Ok(()), "{code}");
+            }
+            for (body, later) in [(zero, minus), (minus, zero), (zero, one)] {
+                let error = after(body, later).unwrap_err();
+                assert!(error.contains("fb_wired_output_overlap"), "{code}: {error}");
+            }
+        }
     }
 }

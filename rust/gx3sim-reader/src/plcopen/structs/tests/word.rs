@@ -266,13 +266,46 @@ fn a_number_with_a_point_is_a_real() {
 
 #[test]
 fn a_diagram_does_not_take_a_minus_before_a_name() {
-    for (wired, accepted) in [("Count", true), ("-5", true), ("-Count", false), ("-(Count)", false)] {
+    let compile = |language: &str, group: &str, parts: &str| {
         let source = super::project(TYPES, VARS, ";").replace(
             r#"<BodyContent xsi:type="ST"><ST>;</ST></BodyContent>"#,
-            &format!(r#"<BodyContent xsi:type="FBD"><Network evaluationOrder="1"><FbdObject xsi:type="DataSource" identifier="{wired}"><ConnectionPointOut connectionPointOutId="1"/></FbdObject><FbdObject xsi:type="DataSink" identifier="D9"><ConnectionPointIn><Connection refConnectionPointOutId="1"/></ConnectionPointIn></FbdObject></Network></BodyContent>"#),
+            &format!(r#"<BodyContent xsi:type="{language}"><{group} evaluationOrder="1">{parts}</{group}></BodyContent>"#),
         );
-        let result = parse_project(&xml(source.as_bytes()).unwrap(), true)
-            .and_then(|(pous, globals)| Lower::new(&pous, &globals)?.program(&pous["TRIAL"]).map(|_| ()));
-        assert_eq!(result.is_ok(), accepted, "{wired}: {result:?}");
+        parse_project(&xml(source.as_bytes()).unwrap(), true)
+            .and_then(|(pous, globals)| Lower::new(&pous, &globals)?.program(&pous["TRIAL"]).map(|_| ()))
+    };
+    let out = |id: u32| format!(r#"<ConnectionPointOut connectionPointOutId="{id}"/>"#);
+    let link = |id: u32| format!(r#"<ConnectionPointIn><Connection refConnectionPointOutId="{id}"/></ConnectionPointIn>"#);
+    let refused = |result: Result<(), String>, wired: &str| {
+        let error = result.expect_err(wired);
+        assert!(error.contains("LD・FBD の端子では未対応の式です"), "{wired}: {error}");
+    };
+    for (wired, accepted) in [("Count", true), ("-5", true), ("-Count", false), ("-(Count)", false)] {
+        let parts = format!(
+            r#"<FbdObject xsi:type="DataSource" identifier="{wired}">{}</FbdObject><FbdObject xsi:type="DataSink" identifier="D9">{}</FbdObject>"#,
+            out(1),
+            link(1)
+        );
+        for (language, group) in [("FBD", "Network"), ("LD", "Rung")] {
+            let result = compile(language, group, &parts);
+            if accepted {
+                assert_eq!(result, Ok(()), "{language}: {wired}");
+            } else {
+                refused(result, wired);
+            }
+        }
     }
+    // The contact of a ladder.
+    let rung = |contact: &str| {
+        let parts = format!(
+            r#"<LdObject xsi:type="LeftPowerRail">{}</LdObject><LdObject xsi:type="Contact" operand="{contact}">{}{}</LdObject><LdObject xsi:type="Coil" operand="M9">{}</LdObject>"#,
+            out(1),
+            link(1),
+            out(2),
+            link(2)
+        );
+        compile("LD", "Rung", &parts)
+    };
+    assert_eq!(rung("Flag"), Ok(()));
+    refused(rung("-Flag"), "-Flag");
 }

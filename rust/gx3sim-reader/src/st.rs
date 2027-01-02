@@ -1386,7 +1386,7 @@ mod tests {
             ":mc{op=cl{op=#:ct=a:as=[as{vt=A16}:as{vt=A16}]}:as=[c{s=#:v=2:si=s}:l{id=#}]}",
             ":mc{op=m{op=#}}]}"
         );
-        let symbols = |given: i64| {
+        let symbols = |given: i64, range: (i64, i64)| {
             let instance = fb_instance("uCase7", "FC_BOOL");
             let labels = vec![
                 ("_lid/7/1", instance),
@@ -1397,7 +1397,9 @@ mod tests {
                 ("_lid/9/1", fb_label("9", 1, "tBoolIn", "VAR_GLOBAL", given, true)),
                 ("_lid/9/2", fb_label("9", 2, "tBoolOut", "VAR_GLOBAL", 1, true)),
             ];
-            let arrays = ["_lid/8/1", "_lid/8/2", "_lid/9/1", "_lid/9/2"].map(|key| (key, vec![(0, 3)])).into();
+            let arrays = [("_lid/8/1", (0, 3)), ("_lid/8/2", (0, 3)), ("_lid/9/1", range), ("_lid/9/2", (0, 3))]
+                .map(|(key, range)| (key, vec![range]))
+                .into();
             Symbols::for_test(labels, arrays, &["9"]).with_fb("FC_BOOL", "8")
         };
         let run = |macro_type: bool, expected: &[u16]| {
@@ -1405,7 +1407,7 @@ mod tests {
             let array = json!([1, [[0, 3]], null]);
             let aggregates = json!({"structures": {}, "declarations": {
                 "_lid/8/1": array, "_lid/8/2": array, "_lid/8/3": row, "_lid/8/4": row, "_lid/9/1": array, "_lid/9/2": array}});
-            let mut doc = fb_trial(&symbols(1), (caller, called), ("FC_BOOL", text, body), aggregates, macro_type).unwrap();
+            let mut doc = fb_trial(&symbols(1, (0, 3)), (caller, called), ("FC_BOOL", text, body), aggregates, macro_type).unwrap();
             doc["labels"]["declarations"] = json!({"_lid/9/1": [1, [[0, 3]]], "_lid/9/2": [1, [[0, 3]]]});
             doc["label_device_aliases"] = json!({"_lid/9/1": ["M", 800], "_lid/9/2": ["M", 803]});
             expect(doc, 812, expected);
@@ -1413,8 +1415,11 @@ mod tests {
         run(true, &[1, 1]);
         // The subroutine type copies the arrays before and after the body.
         run(false, &[2, 2]);
-        let error = fb_trial(&symbols(4), (caller, called), ("FC_BOOL", text, body), json!(null), true).unwrap_err();
-        assert!(error.contains("array shape"), "{error}");
+        // An INT array, and arrays of BOOL with another first index or another length.
+        for (given, range) in [(4, (0, 3)), (1, (1, 3)), (1, (0, 4)), (1, (0, 2))] {
+            let error = fb_trial(&symbols(given, range), (caller, called), ("FC_BOOL", text, body), json!(null), true).unwrap_err();
+            assert!(error.contains("array shape"), "{given} {range:?}: {error}");
+        }
     }
 
     /// The converted rows are those GX Works3 saved for this text. Its CPU simulator shows 4 and 3.
