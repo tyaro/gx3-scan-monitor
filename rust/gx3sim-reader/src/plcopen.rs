@@ -13,7 +13,7 @@ mod st_diagrams;
 mod structs;
 pub use st_diagrams::generate_st_diagrams;
 pub use gx3_write::{readback, write_standard, Readback, ReadbackError, ReadbackHashes};
-pub use skeleton::build_skeleton;
+pub use skeleton::{build_project, build_skeleton};
 
 use crate::{
     tree::{Reader, XmlEvent},

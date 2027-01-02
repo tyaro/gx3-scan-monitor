@@ -4,7 +4,7 @@ mod labels;
 mod navigation;
 mod parameters;
 
-use super::{gx3_write::pair_cpu, structs::parse_pous_for_gx3, read_xml_for_gx3, schedule, Kind, Node, Pou};
+use super::{gx3_write::{diagram, pair_cpu, Sheet}, structs::parse_pous_for_gx3, read_xml_for_gx3, schedule, Kind, Node, Pou};
 use crate::{
     archive::Archive,
     database::{Database, Value},
@@ -279,6 +279,31 @@ fn empty_body(seed: &Archive, entry: &GeneratedPou<'_>) -> Result<(String, Vec<u
     Ok((format!("{:016x}{suffix}", entry.body), db.edited_bytes()?))
 }
 
+/// A sheet as a compressed project holds it: ST and FBD are text there, a ladder stays a database.
+/// GX Works3 opens a compressed project with the database of an ST or FBD sheet as an empty one.
+fn compressed_body(member: String, data: Vec<u8>) -> Result<(String, Vec<u8>)> {
+    let Some(stem) = member.strip_suffix("_STDB.db").map(|id| format!("{id}_STDB"))
+        .or_else(|| member.strip_suffix("_FBDDB.db").map(|id| format!("{id}_FBDDB")))
+    else {
+        return Ok((member, data));
+    };
+    let st = stem.ends_with("_STDB");
+    let db = Database::open(data, &member)?;
+    let rows = db.query(if st { "SELECT id, data FROM StBlocks" } else { "SELECT id, data FROM worksheet" })?;
+    let [row] = rows.as_slice() else {
+        return Err(format!("{member}: 本文行を一意に特定できません"));
+    };
+    let id = row[0].text().ok_or("本文行IDが不正です")?;
+    let text = if st {
+        // The line between is the position of the block. A sheet has one block here.
+        format!("\u{feff}{id}\r\n1\r\n{}", row[1].text().ok_or("ST本文が不正です")?)
+    } else {
+        let sheet = crate::project::parameters::utf16(row[1].blob().ok_or("FBD本文が不正です")?)?;
+        format!("\u{feff}{id}\r\n{sheet}")
+    };
+    Ok((format!("{stem}.txs"), text.into_bytes()))
+}
+
 fn step_info(seed: &Archive) -> Result<Vec<u8>> {
     let member = seed
         .names()
@@ -313,8 +338,28 @@ pub fn build_skeleton(
     seed_standard: &Path,
     seed_compressed: &Path,
 ) -> Result<(Vec<u8>, SkeletonReport)> {
+    build(xml, [standard, compressed, seed_standard, seed_compressed], false)
+}
+
+/// The skeleton with the bodies of the XML in it. It needs no save in GX Works3 in between, only
+/// the conversion there.
+pub fn build_project(
+    xml: &Path,
+    standard: &Path,
+    compressed: &Path,
+    seed_standard: &Path,
+    seed_compressed: &Path,
+) -> Result<(Vec<u8>, SkeletonReport)> {
+    build(xml, [standard, compressed, seed_standard, seed_compressed], true)
+}
+
+fn build(
+    xml: &Path,
+    [standard, compressed, seed_standard, seed_compressed]: [&Path; 4],
+    with_bodies: bool,
+) -> Result<(Vec<u8>, SkeletonReport)> {
     let (source, raw) = read_xml_for_gx3(xml)?;
-    let pous = parse_pous_for_gx3(&source, false)?;
+    let pous = parse_pous_for_gx3(&source, with_bodies)?;
     let files = groups(&source, &pous)?;
     let template =
         fs::read(compressed).map_err(|e| format!("圧縮テンプレートを開けません: {e}"))?;
@@ -379,8 +424,18 @@ pub fn build_skeleton(
         )?,
     );
     let step = step_info(&seed)?;
+    let sheets: BTreeMap<_, _> = generated
+        .iter()
+        .map(|entry| (entry.source.name.to_ascii_uppercase(), Sheet { id: entry.id, label: entry.label, body: entry.body }))
+        .collect();
     for entry in &generated {
-        let (member, body) = empty_body(&seed, entry)?;
+        let (mut member, mut body) = empty_body(&seed, entry)?;
+        if with_bodies {
+            let node = entry.source.node.required("MainBody")?.required("BodyContent")?;
+            body = diagram::replace_body(body, &member, node, entry.source.pou, &pous, &sheets)
+                .map_err(|err| format!("{}: {err}", entry.source.name))?;
+            (member, body) = compressed_body(member, body)?;
+        }
         if members.insert(member, body).is_some()
             || members
                 .insert(format!("{}_StepInfo.db", entry.id), step.clone())
@@ -418,7 +473,7 @@ pub fn build_skeleton(
     Ok((
         bytes,
         SkeletonReport {
-            state: "awaiting_gx_works3_standard_save",
+            state: if with_bodies { "awaiting_gx_works3_conversion" } else { "awaiting_gx_works3_standard_save" },
             cpu,
             xml_sha256,
             template_standard_sha256: standard.sha256().into(),
@@ -436,6 +491,35 @@ pub fn build_skeleton(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compressed_project_has_st_and_fbd_as_text() {
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");
+        let archive = Archive::open(&samples.join("iec-tank-pump.gx3")).unwrap();
+        let mut kinds = BTreeMap::new();
+        for name in archive.names().filter(|name| ["_STDB.db", "_LDDB.db", "_FBDDB.db"].iter().any(|end| name.ends_with(end))) {
+            let data = archive.read(name).unwrap();
+            let (member, body) = compressed_body(name.into(), data.clone()).unwrap();
+            let kind = name.rsplit('_').next().unwrap();
+            *kinds.entry(kind.to_owned()).or_insert(0) += 1;
+            if kind == "LDDB.db" {
+                assert_eq!((member.as_str(), &body), (name, &data));
+                continue;
+            }
+            assert_eq!(member, name.replace(".db", ".txs"));
+            let text = String::from_utf8(body).unwrap();
+            let (id, rest) = text.strip_prefix('\u{feff}').unwrap().split_once("\r\n").unwrap();
+            assert!(id.starts_with("_guid/") && id.len() == 42, "{id}");
+            if kind == "STDB.db" {
+                let db = Database::open(data, name).unwrap();
+                let source = db.query("SELECT data FROM StBlocks").unwrap();
+                assert_eq!(rest.strip_prefix("1\r\n"), source[0][0].text());
+            } else {
+                assert!(rest.starts_with("<?xml version=\"1.0\" encoding=\"utf-16\"?><body ") && rest.ends_with("</body>"));
+            }
+        }
+        assert_eq!(kinds, [("FBDDB.db".into(), 3), ("LDDB.db".into(), 2), ("STDB.db".into(), 4)].into());
+    }
 
     #[test]
     fn leaves_the_conversion_of_the_template_behind() {

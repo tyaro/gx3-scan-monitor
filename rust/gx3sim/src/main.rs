@@ -48,6 +48,7 @@ CPU設定の表示: gx3sim --show-cpu-settings <標準GX3>
 CPU設定の書込み: gx3sim --write-cpu-settings <設定JSON> <標準GX3> <出力GX3>
 CPU設定を画面で行う手順: gx3sim --cpu-settings-guide <設定JSON> <標準GX3> [出力Markdown] [--before <設定前の標準GX3>]
 PLCopen XML骨組み生成: gx3sim --build-plcopen-skeleton <PLCopen XML> <標準テンプレート> <圧縮テンプレート> <標準書式見本> <圧縮書式見本> <出力GX3>
+PLCopen XMLから本文入りのGX3: gx3sim --build-plcopen-project <PLCopen XML> <標準テンプレート> <圧縮テンプレート> <標準書式見本> <圧縮書式見本> <出力GX3>
 PLCopen XML照合: gx3sim --compare-plcopen <PLCopen XML> <全変換済み標準GX3> <対応する圧縮GX3> <試験定義.json> [結果.json]
 試験定義にSHA-256を入れる: gx3sim --set-compare-hashes <PLCopen XML> <全変換済み標準GX3> <対応する圧縮GX3> <試験定義.json>
 PLCopen XMLからGX3を作る手順: gx3sim --plcopen-guide <PLCopen XML> <作業フォルダー> <R04CPU|R08ENCPU> [出力Markdown]
@@ -225,17 +226,18 @@ fn run() -> Result<(), String> {
             .map_err(|err| format!("{err}\n画面で設定する手順は --cpu-settings-guide で出せます"))?;
         return save_plcopen(output, &bytes, &report);
     }
-    if args.peek().is_some_and(|arg| arg == "--build-plcopen-skeleton") {
-        args.next();
+    if let Some(command) = args.next_if(|arg| arg == "--build-plcopen-skeleton" || arg == "--build-plcopen-project") {
         let paths = args.map(PathBuf::from).collect::<Vec<_>>();
         let [source, standard, compressed, format_standard, format_compressed, output] =
             paths.as_slice()
         else {
             return Err(USAGE.into());
         };
-        let (bytes, report) = gx3sim_reader::plcopen::build_skeleton(
-            source, standard, compressed, format_standard, format_compressed,
-        )?;
+        let (bytes, report) = if command == "--build-plcopen-project" {
+            gx3sim_reader::plcopen::build_project
+        } else {
+            gx3sim_reader::plcopen::build_skeleton
+        }(source, standard, compressed, format_standard, format_compressed)?;
         return save_plcopen(output, &bytes, &report);
     }
     if args.peek().is_some_and(|arg| arg == "--monitor") {

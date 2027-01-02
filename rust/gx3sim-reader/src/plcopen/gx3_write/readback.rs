@@ -127,7 +127,7 @@ fn read(
             let actual = Database::member(&archive, &member)?.query(query)?;
             let source = node.required("MainBody")?.required("BodyContent")?;
             let expected_body =
-                diagram::replace_body(&archive, &member, source, pou, &pous, &sheets)?;
+                diagram::replace_body(archive.read(&member)?, &member, source, pou, &pous, &sheets)?;
             let expected = Database::open(expected_body, &member)?.query(query)?;
             if !body_matches(&actual, &expected, lang) {
                 return Err(format!("PLCopen XMLと保存済み本文が一致しません: {member}"));
