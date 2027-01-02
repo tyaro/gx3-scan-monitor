@@ -439,8 +439,15 @@ mod tests {
         assert_eq!(out(&mut cpu, 1), (1, true, true));
         assert_eq!(out(&mut restart(&cpu), 30), (1, true, true));
         let current = crate::memory::Arg::for_ld("C0", "A16", true, &Default::default()).unwrap();
-        cpu.state.memory.write(&current, crate::memory::Scalar::Int(0)).unwrap();
-        assert_eq!(out(&mut restart(&cpu), 5), (0, true, true));
+        for written in [0, 2_u32] {
+            cpu.state.memory.write(&current, crate::memory::Scalar::Int(written.into())).unwrap();
+            let mut restored = restart(&cpu);
+            // Neither the next coil nor one more pulse counts or looks at the setting.
+            for scan in 0..3 {
+                assert_eq!(out(&mut restored, 5), (written, true, true), "{written} after {scan} scans");
+                restored.state.memory.timer_coil("C0", TimedDevice::Counter, false, 5, false).unwrap();
+            }
+        }
         // A long counter and a long timer stay done too.
         let mut cpu = Engine::new(&doc).unwrap();
         cpu.scan().unwrap();

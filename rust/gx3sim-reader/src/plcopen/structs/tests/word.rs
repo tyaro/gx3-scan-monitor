@@ -168,8 +168,16 @@ fn the_gx3_side_refuses_words_and_the_new_operators() {
             .replace("One.PX := Two.PY;", "One := Two;");
         parse_pous_for_gx3(&xml(source.as_bytes()).unwrap(), true).map(|_| ())
     };
-    let error = read("Count INT, Flag BOOL", "Count := -Count;").unwrap_err();
-    assert!(error.contains("名前やかっこに付けた -"), "{error}");
+    for st in [
+        "Count := -Count;",
+        "Count := 1 + (2 * -Count);",
+        "Flag := NOT (Count = -(Count + 1));",
+        "IF Flag THEN Count := 1; ELSE Count := -Count; END_IF;",
+        "Count := Bump(-Count);",
+    ] {
+        let error = read("Count INT, Flag BOOL", st).unwrap_err();
+        assert!(error.contains("名前やかっこに付けた -"), "{st}: {error}");
+    }
     for st in [
         "Flag := Count = 1;",
         "Flag := Count <> 1;",
@@ -253,5 +261,18 @@ fn a_number_with_a_point_is_a_real() {
     ] {
         let error = steps(TYPES, vars, st).err().unwrap_or_else(|| panic!("accepted {st}"));
         assert!(error.contains(part), "{st}: {error}");
+    }
+}
+
+#[test]
+fn a_diagram_does_not_take_a_minus_before_a_name() {
+    for (wired, accepted) in [("Count", true), ("-5", true), ("-Count", false), ("-(Count)", false)] {
+        let source = super::project(TYPES, VARS, ";").replace(
+            r#"<BodyContent xsi:type="ST"><ST>;</ST></BodyContent>"#,
+            &format!(r#"<BodyContent xsi:type="FBD"><Network evaluationOrder="1"><FbdObject xsi:type="DataSource" identifier="{wired}"><ConnectionPointOut connectionPointOutId="1"/></FbdObject><FbdObject xsi:type="DataSink" identifier="D9"><ConnectionPointIn><Connection refConnectionPointOutId="1"/></ConnectionPointIn></FbdObject></Network></BodyContent>"#),
+        );
+        let result = parse_project(&xml(source.as_bytes()).unwrap(), true)
+            .and_then(|(pous, globals)| Lower::new(&pous, &globals)?.program(&pous["TRIAL"]).map(|_| ()));
+        assert_eq!(result.is_ok(), accepted, "{wired}: {result:?}");
     }
 }
