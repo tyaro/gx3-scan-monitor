@@ -1,5 +1,5 @@
 use super::*;
-use crate::memory::{Memory, Scalar, TransferValue};
+use crate::memory::{Memory, TransferValue};
 use crate::fbd_aggregate::{AggregateMove, AggregateOperand};
 use gx3sim_ir::st::{ActualSource, StArgumentBinding};
 use std::collections::BTreeSet;
@@ -371,15 +371,10 @@ struct Direct {
     write_backs: BTreeSet<i64>,
 }
 
-/// Whether nothing changed: `0.0` and `-0.0` differ, and a NaN is the same as itself.
+/// Whether nothing changed.
 fn same_value(one: &TransferValue, other: &TransferValue) -> bool {
     match (one, other) {
-        (TransferValue::Scalar(Scalar::Float(one)), TransferValue::Scalar(Scalar::Float(other))) => {
-            one.bits() == other.bits()
-        }
-        (TransferValue::Scalar(Scalar::LongReal(one)), TransferValue::Scalar(Scalar::LongReal(other))) => {
-            one.to_bits() == other.to_bits()
-        }
+        (TransferValue::Scalar(one), TransferValue::Scalar(other)) => one.same(*other),
         _ => one == other,
     }
 }
@@ -891,7 +886,7 @@ impl Call {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::Memory;
+    use crate::memory::{Memory, Scalar};
     use crate::st_expression::BinaryOp;
 
     const LIST: &str = "_lid/1/1";
