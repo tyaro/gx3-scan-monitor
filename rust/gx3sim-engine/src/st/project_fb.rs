@@ -357,8 +357,10 @@ fn ladder_body(name: &str, body: &gx3sim_ir::fbd::LdFbBody) -> Result<StBody> {
     .map_err(|error| format!("invalid LD FB body: {error}"))
 }
 
-/// The arrays and structures that the body of a macro type FB works on itself. A port that is copied back after the
-/// body must leave them as they are: what GX Works3 does otherwise has not been compared.
+/// The arrays and structures that the body of a macro type FB works on itself. An output that is copied after the body
+/// may change the arrays of `arrays`, as in GX Works3. Nothing else may change after the body: a VAR_IN_OUT that is
+/// written back must leave all of them as they are, and an output those of `texts` and `structures`. What GX Works3
+/// does then has not been compared.
 #[derive(Default)]
 struct Direct {
     arrays: Vec<AggregateOperand>,
@@ -953,6 +955,42 @@ mod tests {
             (moves(&[("D20", 1), ("D21", 1)]), BTreeMap::from([(3, Calculated { span: SPAN, transfer })])),
         ] {
             let error = run(after, calculated).unwrap_err();
+            assert!(error.contains("fb_direct_argument_overlap"), "{error}");
+        }
+    }
+
+    /// The body works on LIST itself and writes 7 to LIST[1]. The output copied first changes that to 8, and the
+    /// VAR_IN_OUT written back after it is compared with what the output left.
+    #[test]
+    fn a_write_back_after_a_copied_output_is_compared_with_what_the_output_left() {
+        let item = |i| element(Expression::Literal(Scalar::Int(i)));
+        let step = |to, value| (SPAN, Statement::Move(to, Expression::Literal(Scalar::Int(value))));
+        let shapes = gx3sim_ir::fbd::Aggregates {
+            declarations: BTreeMap::from([(LIST.to_owned(), (Some(2), vec![(0, 10)], None))]),
+            structures: BTreeMap::new(),
+        };
+        let run = |to, value| {
+            let mut memory = Memory::default();
+            (0..10).for_each(|i| set(&mut memory, &item(i), i));
+            let call = Call {
+                direct: Direct {
+                    arrays: vec![AggregateOperand::compile(LIST, "Awa", false, &shapes).unwrap()],
+                    write_backs: BTreeSet::from([2]),
+                    ..Default::default()
+                },
+                in_outs: InOuts::default(),
+                before: Ports::new(BTreeMap::new(), BTreeMap::new()),
+                body: CallBody::St(program(BTreeMap::from([(1, step(item(1), 7))]))),
+                after: Ports::one_by_one(BTreeMap::from([(1, step(item(1), 8)), (2, step(to, value))]), BTreeMap::new()),
+            };
+            call.run(&mut memory, &mut []).map(|()| [item(1), item(2), device("D9")].map(|at| memory.load(&at).unwrap()))
+        };
+        // Another place, and what the element already has.
+        assert_eq!(run(device("D9"), 5), Ok([8, 2, 5].map(Scalar::Int)));
+        assert_eq!(run(item(1), 8), Ok([8, 2, 0].map(Scalar::Int)));
+        // The element of the output, back to what the body wrote too, and another one.
+        for (to, value) in [(item(1), 9), (item(1), 7), (item(2), 5)] {
+            let error = run(to, value).unwrap_err();
             assert!(error.contains("fb_direct_argument_overlap"), "{error}");
         }
     }
