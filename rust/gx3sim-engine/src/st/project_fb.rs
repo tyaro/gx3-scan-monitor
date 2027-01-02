@@ -183,7 +183,14 @@ impl Calculated {
 }
 
 /// The ports on one side of the call, in the saved order.
-struct Ports(Vec<(StProgram, Option<Calculated>)>);
+struct Ports(Vec<Step>);
+
+struct Step {
+    /// Where the last of its ports is saved.
+    position: i64,
+    moves: StProgram,
+    port: Option<Calculated>,
+}
 
 impl Ports {
     fn new(
@@ -193,42 +200,47 @@ impl Ports {
         let mut steps = Vec::with_capacity(calculated.len() + 1);
         for (position, port) in calculated {
             let later = moves.split_off(&position);
-            steps.push((program(moves), Some(port)));
+            steps.push(Step { position, moves: program(moves), port: Some(port) });
             moves = later;
         }
-        steps.push((program(moves), None));
+        let position = moves.last_key_value().map_or(0, |(position, _)| *position);
+        steps.push(Step { position, moves: program(moves), port: None });
         Self(steps)
     }
 
     /// The same, with each move in a step of its own.
     fn one_by_one(moves: BTreeMap<i64, (Span, Statement)>, calculated: BTreeMap<i64, Calculated>) -> Self {
-        let mut steps: BTreeMap<(i64, bool), (StProgram, Option<Calculated>)> =
-            calculated.into_iter().map(|(position, port)| ((position, false), (program(BTreeMap::new()), Some(port)))).collect();
-        steps.extend(moves.into_iter().map(|(position, step)| ((position, true), (program(BTreeMap::from([(position, step)])), None))));
+        let calculated = calculated.into_iter().map(|(position, port)| {
+            ((position, false), Step { position, moves: program(BTreeMap::new()), port: Some(port) })
+        });
+        let moves = moves.into_iter().map(|(position, step)| {
+            ((position, true), Step { position, moves: program(BTreeMap::from([(position, step)])), port: None })
+        });
+        let steps: BTreeMap<(i64, bool), Step> = calculated.chain(moves).collect();
         Self(steps.into_values().collect())
     }
 
     fn prepare(&self, mem: &mut impl StMemory, inputs: &[Prepared]) -> Result<Vec<Prepared>> {
-        let ports = self.0.iter().filter_map(|(_, port)| port.as_ref());
+        let ports = self.0.iter().filter_map(|step| step.port.as_ref());
         ports.map(|port| port.prepare(mem, inputs)).collect()
     }
 
-    /// `check` follows each step.
+    /// `check` follows each step, with its position.
     fn run<M: StMemory>(
         &self,
         prepared: Vec<Prepared>,
         mem: &mut M,
         edges: &mut [bool],
-        check: impl Fn(&mut M) -> Result<()>,
+        mut check: impl FnMut(&mut M, i64) -> Result<()>,
     ) -> Result<()> {
         let mut prepared = prepared.into_iter();
         let mut written = Vec::new();
-        for (moves, port) in &self.0 {
+        for Step { position, moves, port } in &self.0 {
             moves.run(mem, edges)?;
             if let Some((port, prepared)) = port.as_ref().and_then(|port| Some((port, prepared.next()?))) {
                 written.extend(port.run(prepared, mem)?.map(|element| (port, element)));
             }
-            check(mem)?;
+            check(mem, *position)?;
         }
         // A later port may still have changed the index of one written before it.
         for (port, element) in written {
@@ -345,14 +357,18 @@ fn ladder_body(name: &str, body: &gx3sim_ir::fbd::LdFbBody) -> Result<StBody> {
     .map_err(|error| format!("invalid LD FB body: {error}"))
 }
 
-/// The arrays and structures that the body of a macro type FB works on itself. A port that is copied back after the
-/// body must leave them as they are: what GX Works3 does otherwise has not been compared.
+/// The arrays and structures that the body of a macro type FB works on itself. An output that is copied after the body
+/// may change the arrays of `arrays`, as in GX Works3. Nothing else may change after the body: a VAR_IN_OUT that is
+/// written back must leave all of them as they are, and an output those of `texts` and `structures`. What GX Works3
+/// does then has not been compared.
 #[derive(Default)]
 struct Direct {
     arrays: Vec<AggregateOperand>,
     /// The elements of the arrays of STRING.
     texts: Vec<Arg>,
     structures: Vec<Arc<whole::WholeCells>>,
+    /// Where the VAR_IN_OUT ports that are copied are written back.
+    write_backs: BTreeSet<i64>,
 }
 
 /// Whether nothing changed: `0.0` and `-0.0` differ, and a NaN is the same as itself.
@@ -373,12 +389,15 @@ impl Direct {
         self.arrays.is_empty() && self.texts.is_empty() && self.structures.is_empty()
     }
 
-    fn cells(&self, mem: &mut impl StMemory) -> Result<Vec<Arg>> {
-        let mut cells: Vec<_> = self.arrays.iter().flat_map(|array| array.cells().iter().cloned()).collect();
+    /// The cells of the structures, then those of the arrays, with the number of the first.
+    fn cells(&self, mem: &mut impl StMemory) -> Result<(Vec<Arg>, usize)> {
+        let mut cells = Vec::new();
         for structure in &self.structures {
             cells.extend(structure.cells(mem)?);
         }
-        Ok(cells)
+        let structures = cells.len();
+        cells.extend(self.arrays.iter().flat_map(|array| array.cells().iter().cloned()));
+        Ok((cells, structures))
     }
 }
 
@@ -559,6 +578,7 @@ impl Call {
                     "ST FB {class} argument with a calculated index and another that the call may change is unsupported"
                 ));
             }
+            whole.write_backs.extend(port.post_move_position.filter(|_| inout));
             // A calculated index keeps its value from before the call, a variable does not.
             if inout && chained::all_index_nodes(node).is_some_and(|indexes| indexes.iter().any(|index| moves(index))) {
                 moving.insert(whole::root(&port.actual_operand));
@@ -835,26 +855,32 @@ impl Call {
         self.in_outs.check(mem, &inputs)?;
         self.in_outs.check_structures(mem, &inputs)?;
         let outputs = self.after.prepare(mem, &inputs)?;
-        self.before.run(inputs, mem, edges, |_| Ok(()))?;
+        self.before.run(inputs, mem, edges, |_, _| Ok(()))?;
         match &self.body {
             CallBody::St(body) => body.run(mem, edges)?,
             CallBody::Ladder(body) => body.run(mem.shared_memory()?, edges)?,
         }
         if self.direct.is_empty() {
-            return self.after.run(outputs, mem, edges, |_| Ok(()));
+            return self.after.run(outputs, mem, edges, |_, _| Ok(()));
         }
-        let cells = self.direct.cells(mem)?;
+        let (cells, structures) = self.direct.cells(mem)?;
         let read = |mem: &Memory| cells.iter().map(|cell| mem.read_transfer(cell)).collect::<Result<Vec<_>>>();
         let read_texts = |mem: &Memory| self.direct.texts.iter().map(|cell| mem.text_storage(cell)).collect::<Result<Vec<_>>>();
-        let kept = read(mem.shared_memory()?)?;
+        let mut kept = read(mem.shared_memory()?)?;
         let kept_texts = read_texts(mem.shared_memory()?)?;
-        self.after.run(outputs, mem, edges, |mem| {
+        self.after.run(outputs, mem, edges, |mem, position| {
             let mem = mem.shared_memory()?;
             let now = read(mem)?;
-            let changed = cells.iter().zip(kept.iter().zip(&now)).find(|(_, (kept, now))| !same_value(kept, now));
+            // As in the CPU simulator of GX Works3, an output that is copied may end in an array that the body works on:
+            // what it writes there stays. The others have not been compared.
+            let refused = if self.direct.write_backs.contains(&position) { cells.len() } else { structures };
+            let changed = cells.iter().zip(kept.iter().zip(&now)).take(refused).find(|(_, (kept, now))| !same_value(kept, now));
             let texts = read_texts(mem)?;
             let changed_text = self.direct.texts.iter().zip(kept_texts.iter().zip(&texts)).find(|(_, (kept, now))| kept != now);
-            let Some(cell) = changed.map(|(cell, _)| cell).or(changed_text.map(|(cell, _)| cell)) else { return Ok(()) };
+            let Some(cell) = changed.map(|(cell, _)| cell).or(changed_text.map(|(cell, _)| cell)) else {
+                kept = now;
+                return Ok(());
+            };
             let cell = std::slice::from_ref(cell);
             let name = mem.shared_cell(cell, cell).unwrap_or_default();
             Err(format!("fb_direct_argument_overlap: a macro FB works on {name} itself, and another argument is copied back to it"))
@@ -933,6 +959,42 @@ mod tests {
         }
     }
 
+    /// The body works on LIST itself and writes 7 to LIST[1]. The output copied first changes that to 8, and the
+    /// VAR_IN_OUT written back after it is compared with what the output left.
+    #[test]
+    fn a_write_back_after_a_copied_output_is_compared_with_what_the_output_left() {
+        let item = |i| element(Expression::Literal(Scalar::Int(i)));
+        let step = |to, value| (SPAN, Statement::Move(to, Expression::Literal(Scalar::Int(value))));
+        let shapes = gx3sim_ir::fbd::Aggregates {
+            declarations: BTreeMap::from([(LIST.to_owned(), (Some(2), vec![(0, 10)], None))]),
+            structures: BTreeMap::new(),
+        };
+        let run = |to, value| {
+            let mut memory = Memory::default();
+            (0..10).for_each(|i| set(&mut memory, &item(i), i));
+            let call = Call {
+                direct: Direct {
+                    arrays: vec![AggregateOperand::compile(LIST, "Awa", false, &shapes).unwrap()],
+                    write_backs: BTreeSet::from([2]),
+                    ..Default::default()
+                },
+                in_outs: InOuts::default(),
+                before: Ports::new(BTreeMap::new(), BTreeMap::new()),
+                body: CallBody::St(program(BTreeMap::from([(1, step(item(1), 7))]))),
+                after: Ports::one_by_one(BTreeMap::from([(1, step(item(1), 8)), (2, step(to, value))]), BTreeMap::new()),
+            };
+            call.run(&mut memory, &mut []).map(|()| [item(1), item(2), device("D9")].map(|at| memory.load(&at).unwrap()))
+        };
+        // Another place, and what the element already has.
+        assert_eq!(run(device("D9"), 5), Ok([8, 2, 5].map(Scalar::Int)));
+        assert_eq!(run(item(1), 8), Ok([8, 2, 0].map(Scalar::Int)));
+        // The element of the output, back to what the body wrote too, and another one.
+        for (to, value) in [(item(1), 9), (item(1), 7), (item(2), 5)] {
+            let error = run(to, value).unwrap_err();
+            assert!(error.contains("fb_direct_argument_overlap"), "{error}");
+        }
+    }
+
     /// `Inst(Pos := D1, Value := LIST[Inst.Pos + 1], Other := Inst.Pos + 1)` with Inst.Pos at D0.
     #[test]
     fn calculated_inputs_use_the_values_before_the_ports_are_copied() {
@@ -955,7 +1017,7 @@ mod tests {
             ]),
         );
         let prepared = ports.prepare(&mut memory, &[]).unwrap();
-        ports.run(prepared, &mut memory, &mut [], |_| Ok(())).unwrap();
+        ports.run(prepared, &mut memory, &mut [], |_, _| Ok(())).unwrap();
         let shown = ["D0", "D2", "D3"].map(|name| memory.load(&device(name)).unwrap());
         assert_eq!(shown, [5, 103, 3].map(Scalar::Int));
     }
@@ -976,7 +1038,7 @@ mod tests {
         let ports = Ports::new(moves, BTreeMap::from([(1, Calculated { span: SPAN, transfer })]));
         let prepared = ports.prepare(&mut memory, &[]).unwrap();
         set(&mut memory, &device("D0"), 7);
-        ports.run(prepared, &mut memory, &mut [], |_| Ok(())).unwrap();
+        ports.run(prepared, &mut memory, &mut [], |_, _| Ok(())).unwrap();
         let shown = [5, 7].map(|i| {
             memory.load(&element(Expression::Literal(Scalar::Int(i)))).unwrap()
         });
@@ -1097,7 +1159,7 @@ mod tests {
             set(&mut memory, &at(2), body);
             set(&mut memory, &device("D1"), first);
             set(&mut memory, &device("D2"), 140);
-            after.run(prepared, &mut memory, &mut [], |_| Ok(())).map(|()| [3, 4].map(|i| memory.load(&at(i)).unwrap()))
+            after.run(prepared, &mut memory, &mut [], |_, _| Ok(())).map(|()| [3, 4].map(|i| memory.load(&at(i)).unwrap()))
         };
         let moved = |result: Result<_>| result.unwrap_err().starts_with("fb_argument_moved");
         for (inout, write_position) in [(true, 1), (true, 3), (false, 1), (false, 3)] {
@@ -1141,11 +1203,11 @@ mod tests {
         let after = ports(2, Transfer::Back { from: device("D1"), to: element(next("D0")), input: 0 });
         let inputs = before.prepare(&mut memory, &[]).unwrap();
         let outputs = after.prepare(&mut memory, &inputs).unwrap();
-        before.run(inputs, &mut memory, &mut [], |_| Ok(())).unwrap();
+        before.run(inputs, &mut memory, &mut [], |_, _| Ok(())).unwrap();
         assert_eq!(memory.load(&device("D1")).unwrap(), Scalar::Int(105));
         set(&mut memory, &device("D0"), 7);
         set(&mut memory, &device("D1"), 33);
-        after.run(outputs, &mut memory, &mut [], |_| Ok(())).unwrap();
+        after.run(outputs, &mut memory, &mut [], |_, _| Ok(())).unwrap();
         let shown = [5, 8].map(|i| memory.load(&element(Expression::Literal(Scalar::Int(i)))).unwrap());
         assert_eq!(shown, [33, 108].map(Scalar::Int));
     }

@@ -420,7 +420,7 @@ mod tests {
     /// The body works on both arrays themselves, so they may be one. A retained output is copied after the body, over
     /// what the body has in `gPlainIn` when `gPlainOut` (D283 to D285) is there too.
     #[test]
-    fn a_retained_array_must_not_undo_what_a_macro_fb_has_in_an_array_in_out() {
+    fn a_retained_array_is_copied_over_what_a_macro_fb_has_in_an_array_in_out() {
         use gx3sim_engine::scan_boundary::{AccessUnit, DeviceRange, ScanRunner};
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/macro-fb-arrays.gx3");
         let (sample, _) = convert(&path, Options::default()).unwrap();
@@ -476,10 +476,8 @@ mod tests {
         // The body writes `nTbl[0] + 2` in D284, from D283 (11, then 61) or from D282 (3, then 53).
         assert_eq!(scan(false, true, 280).unwrap(), [[11, 13, 13], [61, 63, 63]]);
         assert_eq!(scan(false, false, 282).unwrap(), [[11, 5, 13], [61, 55, 63]]);
-        for error in [scan(true, true, 280), scan(true, false, 282)] {
-            let error = error.unwrap_err();
-            assert!(error.contains("fb_direct_argument_overlap"), "{error}");
-        }
+        assert_eq!(scan(true, true, 280).unwrap(), [[0, 13, 0], [0, 63, 0]]);
+        assert_eq!(scan(true, false, 282).unwrap(), [[0, 5, 0], [0, 55, 0]]);
     }
 
     /// `samples/st-fb-index.gx3` with one constant changed so that an index leaves its array.
