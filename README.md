@@ -338,6 +338,13 @@ XMLから全変換済みのGX3を作り、XMLの試走と比べるまでの手�
 - 途中のファイルは、作業フォルダーの決まった名前（手順に出ます）で置きます。手順を1つ終えて出し直すと、ファイルを読んで状態が変わります。XMLを直すと、作り直しが要る手順が「違う」になります。
 - 全変換が通っただけでは「照合済み」になりません。GX3を読み戻してXMLと比べ、試走の値を `--compare-plcopen` で比べます。`--compare-plcopen` の最後に書いた `結果.json` を、この手順が読みます。比べ直すと、前の `結果.json` は置き換えます。試験定義の `sha256` は、`--set-compare-hashes` で今のファイルの値を入れます。全変換のエラーと警告の件数は、画面で見ます。
 - ST・LD・FBDの骨組みと本文をgx3simが書ける範囲のXMLでは、GX Works3では保存と全変換だけをします。書けないXMLでは理由を出し、GX Works3にXMLを取り込む手順に変えます。取込みで入るのはSTの本文だけです。
+- **本文入りのGX3を1回で作るときは `--build-plcopen-project` を使います。** 空のひな形と書式見本（どちらも標準形式と圧縮形式の組。用意のしかたは上の手順の最初の2つ）から、ST・LD・FBDの本文が入った圧縮形式のGX3ができます。GX Works3での途中の保存は要らず、開いて「全変換」をするだけです。
+
+  ```powershell
+  .\gx3sim.exe --build-plcopen-project project.xml 標準ひな形.gx3 圧縮ひな形.gx3 標準書式見本.gx3 圧縮書式見本.gx3 project.gx3
+  ```
+
+  下の見本のXMLで作ったGX3を、GX Works3 1.130Lで全変換し（エラー0・警告0）、標準形式で保存して、`--compare-plcopen` が一致することを確かめました。
 - GX3への書込みで使えるSTの演算は、`+`・`-`・`*`・`/`、`AND`・`OR`・`NOT` と、6つの比較（`INT`）です。FBDの `SUB` はまだ書けません。
 - 見本は [`samples/iec-tank-pump`](samples/iec-tank-pump/build.mjs)（ST・LD・FBDのプログラム・FB・ファンクション）と、この手順でR04CPU用に作って全変換した（エラー0・警告0）[`samples/iec-tank-pump.gx3`](samples/iec-tank-pump.gx3) です。[`tools/check_iec_tank_pump.mjs`](tools/check_iec_tank_pump.mjs) が、両方の試走を手で計算した値と比べます。同じ入力をGX Works3のCPUシミュレータにも入れ、スキャンの回数で決まる2点を除く11点が一致しました。実機では確かめていません。
 

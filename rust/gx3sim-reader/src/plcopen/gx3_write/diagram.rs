@@ -4,22 +4,20 @@ mod ladder;
 use super::{Class, DeclType, Kind, Pou, Sheet};
 use crate::plcopen::Node;
 use crate::{
-    archive::Archive,
     database::{Database, Value},
     device, Result,
 };
 use gx3sim_ir::plcopen::Type;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn replace_body(
-    archive: &Archive,
+pub(in crate::plcopen) fn replace_body(
+    original: Vec<u8>,
     member: &str,
     source: &Node,
     pou: &Pou,
     pous: &BTreeMap<String, Pou>,
     sheets: &BTreeMap<String, Sheet>,
 ) -> Result<Vec<u8>> {
-    let original = archive.read(member)?;
     match pou.language {
         "ST" => {
             let db = Database::open(original.clone(), member)?;

@@ -1,5 +1,5 @@
 //! Write the supported source sheets into a matched GX3 pair.
-mod diagram;
+pub(super) mod diagram;
 mod readback;
 
 pub(super) use readback::readback_files;
@@ -21,10 +21,10 @@ use std::{
     path::Path,
 };
 
-struct Sheet {
-    id: u64,
-    label: u64,
-    body: u64,
+pub(super) struct Sheet {
+    pub(super) id: u64,
+    pub(super) label: u64,
+    pub(super) body: u64,
 }
 
 fn identify(
@@ -360,7 +360,9 @@ pub fn write_standard(
             _ => "_FBDDB.db",
         };
         let member = format!("{:016x}{suffix}", sheet.body);
-        let data = diagram::replace_body(&archive, &member, source, pou, &pous, &sheets)
+        let data = archive
+            .read(&member)
+            .and_then(|sheet| diagram::replace_body(sheet, &member, source, pou, &pous, &sheets))
             .map_err(|err| format!("{name}: {err}"))?;
         replacements.insert(member, data);
     }
